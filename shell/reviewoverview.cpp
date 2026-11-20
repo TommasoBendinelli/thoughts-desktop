@@ -10316,8 +10316,15 @@ void MentalModelView::rewrite(bool fixedPartOnly)
     m_writer->start(python, arguments);
 }
 
+void MentalModelView::setReviewedSince(std::function<int(const QDateTime &)> count)
+{
+    m_reviewedSince = std::move(count);
+}
+
 void MentalModelView::reload()
 {
+    // While Refresh writes, the status says so; the finished writer reloads.
+    if (m_writer) return;
     QFile file(path());
     if (!file.open(QIODevice::ReadOnly)) {
         m_status->setText(i18n("No Mental Model yet."));
@@ -10329,8 +10336,13 @@ void MentalModelView::reload()
         return;
     }
     m_loaded = QFileInfo(file).lastModified();
-    m_status->setText(i18n("Your fixed part, then what Refresh learned from your review cards, starred feedback and drawings · updated %1",
-                           QLocale().toString(m_loaded, QLocale::ShortFormat)));
+    const QString updated = QLocale().toString(m_loaded, QLocale::ShortFormat);
+    // Cards studied since it was written are not in it yet: say so, and how to add them.
+    const int studied = m_reviewedSince ? m_reviewedSince(m_loaded) : 0;
+    m_status->setText(studied > 0 ? i18np("Your fixed part, then what Refresh learned from your review cards, starred feedback and drawings · updated %2 · 1 card reviewed since: click Refresh to add it",
+                                          "Your fixed part, then what Refresh learned from your review cards, starred feedback and drawings · updated %2 · %1 cards reviewed since: click Refresh to add them",
+                                          studied, updated)
+                                  : i18n("Your fixed part, then what Refresh learned from your review cards, starred feedback and drawings · updated %1", updated));
     // No HTML: quoted card text such as "docs-import-<id>" must show as written, not as a tag.
     m_text->document()->setMarkdown(QString::fromUtf8(file.readAll()),
                                     QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub | QTextDocument::MarkdownNoHTML));
