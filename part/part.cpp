@@ -1261,6 +1261,7 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_fedoraRepository, &FedoraRepository::syncTransferProgressChanged, this, &Part::syncTransferProgressChanged);
     connect(m_fedoraRepository, &FedoraRepository::syncJournalEvent, this, &Part::syncJournalEvent);
     connect(m_fedoraRepository, &FedoraRepository::renderStatusChanged, this, &Part::fedoraRenderStatusChanged);
+    connect(m_fedoraRepository, &FedoraRepository::acceptedSourcesPublished, this, &Part::fedoraAcceptedSourcesPublished);
     connect(m_fedoraRepository, &FedoraRepository::renderStatusChanged, this, [this](const QString &target, const QJsonObject &status) {
         if (!m_agentProposalUndoState.available || m_agentProposalUndoState.action != QLatin1String("disregard")
             || (!m_agentProposalUndoState.target.isEmpty() && target != QLatin1String("all") && target != m_agentProposalUndoState.target)) {
@@ -8848,10 +8849,14 @@ void Part::finishLiveAgentProposalDecision(const Thoughts::LiveProposalDecisionR
     decided.requestedIds = pending.requestedIds;
     decided.label = pending.label;
     pushAgentProposalUndoState(decided, pending.redo);
-    // Saved only here until a Sync sends it: without this the decision waited
+    // Saved only here until it is sent: without this the decision waited
     // for the next Sync anyone started, while agents could change the same
     // proposals on the server.
-    Q_EMIT agentProposalsDecidedLocally();
+    QStringList decidedPaths {result.request.sourcePath};
+    for (const auto &other : std::as_const(result.otherSources)) {
+        decidedPaths.append(other.path);
+    }
+    Q_EMIT agentProposalsDecidedLocally(pending.action, decidedPaths);
     if (m_pendingLiveProposalDecisions.isEmpty()) {
         hideAgentProposalStatus(true);
         if (m_pageView) {
@@ -9167,6 +9172,11 @@ void Part::checkFedoraRemoteWork()
             Q_EMIT self->fedoraRemoteWorkChecked(pending, stateKey);
         }
     });
+}
+
+bool Part::publishAcceptedFedoraSources(const QStringList &paths, const QString &traceId)
+{
+    return m_fedoraRepository && m_fedoraRepository->publishAcceptedSources(paths, traceId);
 }
 
 void Part::requestFedoraBuildForTarget(const QString &target, const QString &traceId)

@@ -22,6 +22,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace Thoughts
@@ -243,7 +244,13 @@ public:
     OKULARPART_EXPORT QString proposalDecisionDatabase() const;
     QJsonObject pendingChanges() const;
     QJsonObject pendingDocumentChanges(const QString &target) const;
-    void publishSources(const QString &buildTarget = QString(), const QString &traceId = QString());
+    OKULARPART_EXPORT void publishSources(const QString &buildTarget = QString(), const QString &traceId = QString());
+    // Sends the files of proposals the user accepted on this computer, and only those (the publisher's
+    // --path), then asks the server to bring the PDFs up to date: no full Sync. An accepted proposal
+    // leaves the PDF as it looked (it showed the proposed text already), so nothing waits for a build.
+    // False when a Sync or another publication is running or a path is not a Library source: then the
+    // caller runs a Sync. acceptedSourcesPublished() tells how it ended.
+    OKULARPART_EXPORT bool publishAcceptedSources(const QStringList &paths, const QString &traceId = QString());
     void publishNewSourceDocument(const QString &project, const QString &buildTarget, const QString &traceId = QString());
     OKULARPART_EXPORT QJsonObject buildActivity(const QString &target) const;
     QJsonObject sourcePublicationActivity() const;
@@ -314,6 +321,8 @@ Q_SIGNALS:
     void syncTransferProgressChanged(const QString &traceId, const QJsonObject &absoluteSnapshot);
     void syncJournalEvent(const QString &traceId, const QJsonObject &event);
     void connectionStateChanged(bool online, const QString &message);
+    // publishAcceptedSources() ended: ok, or why not (the decisions stay saved; a Sync sends them).
+    void acceptedSourcesPublished(bool ok, const QString &message);
     void renderStatusChanged(const QString &target, const QJsonObject &status);
     void buildSourceDiffReady(const QString &buildId, const QJsonObject &diff, const QString &error);
     void buildInputSnapshotChanged(const QString &target, const QJsonObject &snapshot, const QString &error);
@@ -569,7 +578,7 @@ private:
     // The publisher's "source_tree_verified": this Sync's own publication is all that
     // changed on the server since the installer's check, which then holds through it.
     Q_INVOKABLE void noteVerifiedSourcePublication(const QJsonObject &publication);
-    QStringList sourcePublicationArguments(const QString &target, const QString &project = QString()) const;
+    OKULARPART_EXPORT QStringList sourcePublicationArguments(const QString &target, const QString &project = QString(), const QStringList &paths = {}) const;
     QString buildRunDirectory(const QString &runId) const;
     Q_INVOKABLE bool applyChangePage(const QJsonObject &page, qint64 expectedCursor);
     Q_INVOKABLE bool applyProjectionSnapshot(const QJsonObject &snapshot);
@@ -578,7 +587,7 @@ private:
     // What the server supports is asked again at the start of every Sync (one GET /v1/ready sets
     // every flag); this forgets the last answer.
     OKULARPART_EXPORT void forgetServerSupport();
-    void beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId);
+    OKULARPART_EXPORT void beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId);
     void continueManualSyncAfterOverleaf();
     void synchronizeLibraryProjects();
     // The default-folder rename (documents/ -> default/): runs the local
@@ -785,6 +794,17 @@ private:
     bool m_renamingLibrary = false;
     bool m_removingLibrary = false;
     bool m_publishingSources = false;
+    // The running publication is publishAcceptedSources()'s.
+    bool m_acceptedSourcesPublication = false;
+    // A Sync asked for while it ran starts when it ends (beginManualSync's arguments).
+    struct DeferredManualSync {
+        QString target;
+        bool conditionalRenderCheck = false;
+        QString traceId;
+    };
+    std::optional<DeferredManualSync> m_manualSyncAfterAcceptedSources;
+    // Ends publishAcceptedSources()'s run: tells the caller, then starts a Sync that waited for it.
+    OKULARPART_EXPORT void finishAcceptedSourcesPublication(bool ok, const QString &message);
     bool m_pollingBuild = false;
     bool m_traceCapabilityKnown = false;
     bool m_clientReviewSourcesReady = false;

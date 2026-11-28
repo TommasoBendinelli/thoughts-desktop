@@ -6683,8 +6683,23 @@ void FedoraRepository::forgetServerSupport()
     m_reviewTagPhaseSupport = -1;
 }
 
+void FedoraRepository::finishAcceptedSourcesPublication(bool ok, const QString &message)
+{
+    m_acceptedSourcesPublication = false;
+    Q_EMIT acceptedSourcesPublished(ok, message);
+    if (const auto deferred = std::exchange(m_manualSyncAfterAcceptedSources, std::nullopt)) {
+        QTimer::singleShot(0, this, [this, deferred] { beginManualSync(deferred->target, deferred->conditionalRenderCheck, deferred->traceId); });
+    }
+}
+
 void FedoraRepository::beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId)
 {
+    // The accepted proposals' files are on their way: the Sync starts when they arrived, so it
+    // never takes that publication of a few files for its own.
+    if (m_acceptedSourcesPublication) {
+        m_manualSyncAfterAcceptedSources = DeferredManualSync {target, conditionalRenderCheck, traceId};
+        return;
+    }
     m_clientReviewSourcesReady = false;
     m_clientReviewSourceReplacementReady = false;
     m_clientReviewCardMoveReady = false;
@@ -14267,6 +14282,15 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
         applyTraceId(traceId);
     }
     QJsonObject state = readRepositoryState();
+    // A run of accepted proposals' files that was not finished (Thoughts quit meanwhile): this
+    // publication sends every changed source, those files too.
+    if (!m_publishingSources && state.contains(QStringLiteral("source_publication_paths"))) {
+        state.remove(QStringLiteral("source_publication_paths"));
+        if (!writeRepositoryState(state)) {
+            Q_EMIT connectionStateChanged(false, QStringLiteral("The source publication could not be journaled."));
+            return;
+        }
+    }
     if (!buildTarget.isEmpty() && buildActivity(buildTarget).value(QStringLiteral("active")).toBool()) {
         m_targetedBuildTarget = buildTarget;
         if (ensureClient()) {
@@ -14371,6 +14395,8 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
                          {QStringLiteral("status"), QStringLiteral("publishing")},
                          {QStringLiteral("started_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
                      });
+        // A Sync publishes every changed source.
+        state.remove(QStringLiteral("source_publication_paths"));
     }
     state.insert(QStringLiteral("source_publication_requested"), true);
     if (!buildTarget.isEmpty()) {
@@ -14385,6 +14411,79 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
             scheduleManualSyncAdvance();
         }
     }
+}
+
+bool FedoraRepository::publishAcceptedSources(const QStringList &paths, const QString &traceId)
+{
+    if (paths.isEmpty() || m_syncCoordinator.running() || m_publishingSources || m_acceptedSourcesPublication) {
+        return false;
+    }
+    QJsonObject state = readRepositoryState();
+    if (state.value(QStringLiteral("source_publication_requested")).toBool() || !deferredTargetedBuilds(state).isEmpty()) {
+        return false;
+    }
+    // Only sources the manifest manages; anything else is left to a Sync.
+    QSet<QString> managed;
+    {
+        QFile manifestFile(m_sourceManifestPath);
+        if (!manifestFile.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        const QJsonObject manifest = QJsonDocument::fromJson(manifestFile.readAll()).object();
+        for (const QJsonValue &project : manifest.value(QStringLiteral("projects")).toArray()) {
+            for (const QJsonValue &file : project.toObject().value(QStringLiteral("files")).toArray()) {
+                const QJsonObject entry = file.toObject();
+                if (entry.value(QStringLiteral("role")).toString() == QLatin1String("source")) {
+                    managed.insert(entry.value(QStringLiteral("path")).toString());
+                }
+            }
+        }
+    }
+    QStringList sorted = paths;
+    sorted.removeDuplicates();
+    sorted.sort();
+    for (const QString &path : std::as_const(sorted)) {
+        if (path.isEmpty() || QDir::isAbsolutePath(path) || QDir::cleanPath(path) != path || path.startsWith(QLatin1String("../")) || !managed.contains(path)) {
+            return false;
+        }
+    }
+    if (!traceId.isEmpty()) {
+        applyTraceId(traceId);
+    }
+    const QString runId = m_activeTraceId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : m_activeTraceId;
+    applyTraceId(runId);
+    const QString runDirectory = buildRunDirectory(runId);
+    QJsonArray command {sourcePublisherExecutable()};
+    for (const QString &argument : sourcePublicationArguments(QString(), QString(), sorted)) {
+        command.append(argument);
+    }
+    const QJsonObject request {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("submission_command"), command},
+        {QStringLiteral("accepted_paths"), QJsonArray::fromStringList(sorted)},
+    };
+    const QString requestPath = QDir(runDirectory).filePath(QStringLiteral("request.json"));
+    if (!writeJsonFile(requestPath, QJsonDocument(request).toJson(QJsonDocument::Indented))) {
+        return false;
+    }
+    QFile::setPermissions(requestPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    state.insert(QStringLiteral("source_publication_run"),
+                 QJsonObject {
+                     {QStringLiteral("run_id"), runId},
+                     {QStringLiteral("trace_id"), runId},
+                     {QStringLiteral("status"), QStringLiteral("publishing")},
+                     {QStringLiteral("started_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                     {QStringLiteral("paths"), QJsonArray::fromStringList(sorted)},
+                 });
+    state.insert(QStringLiteral("source_publication_requested"), true);
+    state.insert(QStringLiteral("source_publication_paths"), QJsonArray::fromStringList(sorted));
+    if (!writeRepositoryState(state)) {
+        return false;
+    }
+    m_acceptedSourcesPublication = true;
+    startPendingSourcePublication();
+    // Not started (no credential, no publisher): it said why and acceptedSourcesPublished(false) followed.
+    return m_publishingSources;
 }
 
 void FedoraRepository::publishNewSourceDocument(const QString &project, const QString &buildTarget, const QString &traceId)
@@ -15056,7 +15155,7 @@ void FedoraRepository::refreshRenderStateAfterExplicitOperation()
     });
 }
 
-QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project) const
+QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project, const QStringList &paths) const
 {
     const QString manifest = m_sourceManifestPath;
     QStringList arguments {QStringLiteral("--root"),
@@ -15074,6 +15173,12 @@ QStringList FedoraRepository::sourcePublicationArguments(const QString &target, 
     }
     if (!project.isEmpty()) {
         arguments.append({QStringLiteral("--project"), project});
+    }
+    // Only these Library sources (publishAcceptedSources()).
+    if (target.isEmpty()) {
+        for (const QString &path : paths) {
+            arguments.append({QStringLiteral("--path"), path});
+        }
     }
     return arguments;
 }
@@ -15115,6 +15220,12 @@ void FedoraRepository::startPendingSourcePublication()
     }
     const QString requestedTarget = state.value(QStringLiteral("source_publication_build_target")).toString();
     const QString requestedProject = state.value(QStringLiteral("source_publication_project")).toString();
+    QStringList requestedPaths;
+    if (requestedTarget.isEmpty()) {
+        for (const QJsonValue &value : state.value(QStringLiteral("source_publication_paths")).toArray()) {
+            requestedPaths.append(value.toString());
+        }
+    }
     QJsonObject run = requestedTarget.isEmpty() ? state.value(QStringLiteral("source_publication_run")).toObject() : state.value(QStringLiteral("build_runs")).toObject().value(requestedTarget).toObject();
     if (run.isEmpty()) {
         const QString message =
@@ -15122,10 +15233,14 @@ void FedoraRepository::startPendingSourcePublication()
         state.remove(QStringLiteral("source_publication_requested"));
         state.remove(QStringLiteral("source_publication_build_target"));
         state.remove(QStringLiteral("source_publication_project"));
+        state.remove(QStringLiteral("source_publication_paths"));
         writeRepositoryState(state);
         Q_EMIT connectionStateChanged(false, message);
         if (m_syncCoordinator.running()) {
             failManualSync(message);
+        }
+        if (m_acceptedSourcesPublication) {
+            finishAcceptedSourcesPublication(false, message);
         }
         return;
     }
@@ -15155,6 +15270,7 @@ void FedoraRepository::startPendingSourcePublication()
         failedState.remove(QStringLiteral("source_publication_requested"));
         failedState.remove(QStringLiteral("source_publication_build_target"));
         failedState.remove(QStringLiteral("source_publication_project"));
+        failedState.remove(QStringLiteral("source_publication_paths"));
         const QJsonArray deferred = deferredTargetedBuilds(failedState);
         storeDeferredTargetedBuilds(failedState, {});
         QJsonObject statuses = failedState.value(QStringLiteral("render_statuses")).toObject();
@@ -15187,6 +15303,9 @@ void FedoraRepository::startPendingSourcePublication()
             }
         }
         Q_EMIT connectionStateChanged(false, message);
+        if (requestedTarget.isEmpty() && m_acceptedSourcesPublication) {
+            finishAcceptedSourcesPublication(false, message);
+        }
     };
     if (!requestedProject.isEmpty() && run.value(QStringLiteral("status")).toString() == QLatin1String("preparing")) {
         run.insert(QStringLiteral("status"), QStringLiteral("publishing"));
@@ -15217,7 +15336,7 @@ void FedoraRepository::startPendingSourcePublication()
     }
     process->setProcessEnvironment(environment);
     process->setProgram(executable);
-    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject);
+    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject, requestedPaths);
     process->setArguments(arguments);
     process->setProcessChannelMode(QProcess::SeparateChannels);
     const QString publicationLog = QDir(runDirectory).filePath(QStringLiteral("source-publication.log"));
@@ -15259,6 +15378,7 @@ void FedoraRepository::startPendingSourcePublication()
                 state.remove(QStringLiteral("source_publication_build_target"));
                 state.remove(QStringLiteral("source_publication_requested"));
                 state.remove(QStringLiteral("source_publication_project"));
+                state.remove(QStringLiteral("source_publication_paths"));
             }
             if (requestedTarget.isEmpty()) {
                 QJsonObject completedRun = state.value(QStringLiteral("source_publication_run")).toObject();
@@ -15295,12 +15415,24 @@ void FedoraRepository::startPendingSourcePublication()
                     if (m_syncCoordinator.running()) {
                         failManualSync(message, trackingError);
                     }
+                    if (m_acceptedSourcesPublication) {
+                        finishAcceptedSourcesPublication(false, message);
+                    }
                     process->deleteLater();
                     return;
                 }
                 if (m_syncCoordinator.running()) {
                     m_syncCoordinator.completeSourcePublication(QString());
                     m_syncCoordinator.sourceSnapshot.reset();
+                } else if (m_acceptedSourcesPublication) {
+                    // The accepted text is on the server: it brings the PDFs up to date by itself now,
+                    // as after a Sync, and this computer's PDF already shows that text.
+                    if (ensureClient()) {
+                        if (QNetworkReply *reply = m_client->renderCheck(QStringLiteral("all"), QUuid::createUuid().toString(QUuid::WithoutBraces))) {
+                            connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+                        }
+                    }
+                    finishAcceptedSourcesPublication(true, QString());
                 }
             }
             if (requestedTarget.isEmpty() && publishedSourceFrontier >= 0) {

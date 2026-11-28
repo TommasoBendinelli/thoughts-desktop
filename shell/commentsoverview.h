@@ -378,7 +378,8 @@ Q_SIGNALS:
     void agentProposalsResolveRequested(const QString &bundleId, const QString &action, const QStringList &proposalIds);
     // The user accepted or rejected proposals here, or undid that, and the
     // sources on this computer changed: the app sends it by itself shortly.
-    void agentProposalsDecidedLocally();
+    // action "accept", "disregard" or "undo"; sourcePaths the files written (absolute).
+    void agentProposalsDecidedLocally(const QString &action, const QStringList &sourcePaths);
     void reviewCorrespondenceReviewRequested(const QVariantMap &payload);
     // "Remove from Project" on an agent conversation row: @p record is the removed next revision to queue.
     void agentConversationRemoveRequested(const QVariantMap &record);

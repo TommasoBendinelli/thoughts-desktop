@@ -623,6 +623,7 @@ private Q_SLOTS:
     void testUnchangedBuildReusesVerifiedPdfPublication();
     void testTargetedActivationFailureKeepsExplicitTarget();
     void testAgentProposalResolutionPersistence();
+    void testAcceptedSourcesPublication();
     void testSyncCoordinatorLifecycleResetsTransientState();
     void testManualSyncResumesAfterSourceArtifactRefresh();
     void testManualSyncRetriesAfterBackgroundLibraryActivity();
@@ -6317,6 +6318,106 @@ void PartTest::testTargetedActivationFailureKeepsExplicitTarget()
 
     repository->m_stateRoot = originalStateRoot;
     repository->m_cachedRepositoryStateValid = false;
+}
+
+// Accepted proposals' files go alone (publishAcceptedSources, user 28 Nov 2026):
+// only sources the manifest manages, never beside a Sync or another publication,
+// one --path per file; when the publisher cannot run, the request is cleared and
+// the caller is told, so a Sync sends the decision instead.
+void PartTest::testAcceptedSourcesPublication()
+{
+    const QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalManifest = repository->m_sourceManifestPath;
+    const auto restore = qScopeGuard([&] {
+        repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Idle;
+        repository->m_acceptedSourcesPublication = false;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_sourceManifestPath = originalManifest;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+    const QString source = QStringLiteral("docs-paper/tex/source/paper.tex");
+    const QString manifestPath = QDir(stateRoot.path()).filePath(QStringLiteral("source-manifest.json"));
+    {
+        const QJsonArray files {QJsonObject {{QStringLiteral("path"), source}, {QStringLiteral("role"), QStringLiteral("source")}},
+                                QJsonObject {{QStringLiteral("path"), QStringLiteral("docs-paper/tex/assets/plot.pdf")}, {QStringLiteral("role"), QStringLiteral("asset")}}};
+        const QJsonObject manifest {{QStringLiteral("schema_version"), 1},
+                                    {QStringLiteral("projects"), QJsonArray {QJsonObject {{QStringLiteral("project"), QStringLiteral("docs-paper")},
+                                                                                          {QStringLiteral("targets"), QJsonArray {QStringLiteral("paper.pdf")}},
+                                                                                          {QStringLiteral("files"), files}}}}};
+        QFile file(manifestPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+    }
+    repository->m_sourceManifestPath = manifestPath;
+
+    // One --path per file; a targeted build publishes as before.
+    const QStringList scoped = repository->sourcePublicationArguments(QString(), QString(), {QStringLiteral("a.tex"), QStringLiteral("b.tex")});
+    QCOMPARE(scoped.count(QStringLiteral("--path")), 2);
+    QVERIFY(scoped.join(QLatin1Char('\n')).endsWith(QStringLiteral("--path\na.tex\n--path\nb.tex")));
+    QVERIFY(!repository->sourcePublicationArguments(QStringLiteral("paper.pdf"), QString(), {QStringLiteral("a.tex")}).contains(QStringLiteral("--path")));
+
+    // Refused, and nothing recorded: no file, a file the manifest does not manage as a source,
+    // a path outside the Library.
+    QSignalSpy published(repository, SIGNAL(acceptedSourcesPublished(bool, QString)));
+    QVERIFY(!repository->publishAcceptedSources({}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("docs-paper/tex/source/other.tex")}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("docs-paper/tex/assets/plot.pdf")}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("../") + source}));
+    QVERIFY(!repository->publishAcceptedSources({QDir(stateRoot.path()).filePath(source)}));
+    // ... beside another publication, and during a Sync.
+    QJsonObject state = repository->readRepositoryState();
+    state.insert(QStringLiteral("source_publication_requested"), true);
+    QVERIFY(repository->writeRepositoryState(state));
+    QVERIFY(!repository->publishAcceptedSources({source}));
+    state.remove(QStringLiteral("source_publication_requested"));
+    QVERIFY(repository->writeRepositoryState(state));
+    repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Running;
+    QVERIFY(!repository->publishAcceptedSources({source}));
+    repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Idle;
+    QCOMPARE(published.size(), 0);
+    QVERIFY(!repository->readRepositoryState().contains(QStringLiteral("source_publication_paths")));
+
+    // A managed source while the publisher cannot run (tests have none, and no credential):
+    // the caller is told at once and the request is cleared.
+    QVERIFY(!repository->publishAcceptedSources({source, source}));
+    QCOMPARE(published.size(), 1);
+    QCOMPARE(published.first().at(0).toBool(), false);
+    QVERIFY(!published.first().at(1).toString().isEmpty());
+    QVERIFY(!repository->m_acceptedSourcesPublication);
+    QVERIFY(!repository->m_publishingSources);
+    const QJsonObject after = repository->readRepositoryState();
+    QVERIFY(!after.contains(QStringLiteral("source_publication_requested")));
+    QVERIFY(!after.contains(QStringLiteral("source_publication_paths")));
+    QCOMPARE(after.value(QStringLiteral("source_publication_run")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("failed"));
+    QCOMPARE(after.value(QStringLiteral("source_publication_run")).toObject().value(QStringLiteral("paths")).toArray(), QJsonArray {source});
+
+    // A Sync asked for while the files are on their way starts when they arrived, never beside them.
+    repository->m_acceptedSourcesPublication = true;
+    repository->beginManualSync(QString(), true, QString());
+    QVERIFY(!repository->m_syncCoordinator.running());
+    QVERIFY(repository->m_manualSyncAfterAcceptedSources.has_value());
+    QVERIFY(repository->m_manualSyncAfterAcceptedSources->conditionalRenderCheck);
+    // (Starting it is the Sync tests' business: no Sync runs in this one.)
+    repository->m_manualSyncAfterAcceptedSources.reset();
+    repository->finishAcceptedSourcesPublication(true, QString());
+    QVERIFY(!repository->m_acceptedSourcesPublication);
+    QVERIFY(!repository->m_manualSyncAfterAcceptedSources.has_value());
+    QCOMPARE(published.size(), 2);
+    QCOMPARE(published.last().at(0).toBool(), true);
+
+    // A Sync's own publication never inherits the files of an unfinished run (Thoughts quit meanwhile).
+    QJsonObject unfinished = repository->readRepositoryState();
+    unfinished.insert(QStringLiteral("source_publication_paths"), QJsonArray {source});
+    QVERIFY(repository->writeRepositoryState(unfinished));
+    repository->publishSources(QString());
+    QVERIFY(!repository->readRepositoryState().contains(QStringLiteral("source_publication_paths")));
 }
 
 void PartTest::testAgentProposalResolutionPersistence()
@@ -27695,15 +27796,19 @@ void PartTest::testAgentProposalCheckMarker()
 
     // A click accepts at once, only the proposal clicked; Undo brings it back.
     settle();
-    // The app sends the saved decision with a Sync shortly after (18 Nov: it
-    // waited 21 minutes for someone's Sync while agents changed the file).
-    QSignalSpy decidedLocally(&part, SIGNAL(agentProposalsDecidedLocally()));
+    // The app sends the saved decision shortly after (18 Nov: it waited 21
+    // minutes for someone's Sync while agents changed the file); an accepted one
+    // goes alone with the file written (28 Nov).
+    QSignalSpy decidedLocally(&part, SIGNAL(agentProposalsDecidedLocally(QString, QStringList)));
     QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, marker(idB).center());
     QTRY_VERIFY(marker(idB).isEmpty());
     const QByteArray acceptedB = wrapperA + " New B " + wrapperC + "\nNext " + wrapperD + "\n";
     QTRY_COMPARE(readFile(sourcePath), acceptedB);
     QTRY_VERIFY(part.m_pendingLiveProposalDecisions.isEmpty());
     QCOMPARE(decidedLocally.size(), 1);
+    QCOMPARE(decidedLocally.first().at(0).toString(), QStringLiteral("accept"));
+    QCOMPARE(decidedLocally.first().at(1).toStringList().size(), 1);
+    QCOMPARE(QFileInfo(decidedLocally.first().at(1).toStringList().first()).canonicalFilePath(), QFileInfo(sourcePath).canonicalFilePath());
     QVERIFY(pending(idA) && pending(idC) && pending(idD));
     QVERIFY(part.m_agentProposalUndoState.available);
     QCOMPARE(part.m_agentProposalUndoState.proposalIds, QStringList {idB});

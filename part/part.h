@@ -289,6 +289,9 @@ public:
     // Answers whether the repository waits for a running Sync first.
     Q_INVOKABLE bool reloadServerConnection();
     Q_INVOKABLE void requestFedoraBuildForTarget(const QString &target, const QString &traceId = QString());
+    // Accepted proposals' files, relative to the Library folder, sent alone (FedoraRepository::publishAcceptedSources);
+    // false when that cannot start now. fedoraAcceptedSourcesPublished() follows.
+    Q_INVOKABLE bool publishAcceptedFedoraSources(const QStringList &paths, const QString &traceId = QString());
     Q_INVOKABLE void requestFedoraRenderStatus(const QString &target);
     Q_INVOKABLE void requestFedoraRenderStateAfterExplicitOperation();
     Q_INVOKABLE void requestFedoraBuildSourceDiff(const QString &buildId);
@@ -583,8 +586,10 @@ Q_SIGNALS:
                                               const QString &status,
                                               const QString &message);
     // An Accept or Reject in this reader was saved to its source on this
-    // computer: the app sends it with a Sync shortly after (Shell::proposalDecided).
-    void agentProposalsDecidedLocally();
+    // computer: the app sends it shortly after (Shell::proposalDecided). action is
+    // "accept" or "disregard"; sourcePaths are the files written (absolute).
+    void agentProposalsDecidedLocally(const QString &action, const QStringList &sourcePaths);
+    void fedoraAcceptedSourcesPublished(bool ok, const QString &message);
     void sourceConflictResolutionBundleReady(const QVariantMap &bundle, const QString &error);
     // Timing and outcome events for the developer log (ids and durations only).
     void developerEvent(const QString &event, const QJsonObject &metadata);

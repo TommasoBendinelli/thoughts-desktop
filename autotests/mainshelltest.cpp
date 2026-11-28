@@ -348,6 +348,15 @@ public:
         targetCalls.append({target, publishSources, traceId});
     }
 
+    // Accepted proposals' files the shell sent alone; false: as if a Sync or a publication were running.
+    QList<QStringList> acceptedPublications;
+    bool acceptedPublicationStarts = true;
+    Q_INVOKABLE bool publishAcceptedFedoraSources(const QStringList &paths, const QString &)
+    {
+        acceptedPublications.append(paths);
+        return acceptedPublicationStarts;
+    }
+
     Q_INVOKABLE QString localDocumentPath() const
     {
         return {};
@@ -627,6 +636,7 @@ private Q_SLOTS:
     void testAServerChangeRunsTheCheckAtOnce();
     void testSucceededSyncKeepsItsBuildWarning();
     void testProposalDecisionStartsOneSync();
+    void testAcceptedProposalsAreSentAlone();
     void testLocalChangeStartsOneSync();
     void testVisibleSyncButtonsUseGlobalScope_data();
     void testVisibleSyncButtonsUseGlobalScope();
@@ -8925,6 +8935,113 @@ void MainShellTest::testProposalDecisionStartsOneSync()
         decide();
         QTRY_COMPARE(probe.conditionalFullSyncs, 8);
         endSync(2);
+    }
+    delete Shell::s_commentsOverview.data();
+    delete shell;
+}
+
+// Accepting proposals sends their files alone, with no Sync: the PDF shows the
+// accepted text already (user, 28 Nov 2026). A rejection or an Undo in the same
+// run, a file outside the Library, a send that cannot start or that failed: a Sync.
+void MainShellTest::testAcceptedProposalsAreSentAlone()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QTemporaryDir outside;
+    QVERIFY(outside.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://thoughts.example.org");
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("docs-paper/tex/source")));
+    const QString paperRelative = QStringLiteral("docs-paper/tex/source/paper.tex");
+    const QString figuresRelative = QStringLiteral("docs-paper/tex/source/figures.tex");
+    const QString paper = QDir(library.path()).filePath(paperRelative);
+    const QString elsewhere = QDir(outside.path()).filePath(QStringLiteral("other.tex"));
+    for (const QString &path : {paper, QDir(library.path()).filePath(figuresRelative), elsewhere}) {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("text\n");
+    }
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    Shell::s_commentsOverview = new Thoughts::CommentsOverview(library.path());
+    Shell::s_commentsOverviewShell = shell;
+    constexpr int delay = 200;
+    Shell::resetAutomaticSyncForTesting();
+    Shell::resetProposalDecisionSyncForTesting(delay);
+    const int activeTab = shell->m_tabWidget->currentIndex();
+    QVERIFY(activeTab >= 0);
+    KParts::ReadWritePart *const originalPart = shell->m_tabs.at(activeTab).part;
+    {
+        SyncDispatchProbe probe;
+        shell->m_tabs[activeTab].part = &probe;
+        const auto restore = qScopeGuard([&] {
+            if (shell->m_fedoraManualSyncState == 1 || shell->hasProcessManualSyncOperation()) {
+                shell->updateCommentsOverviewManualSyncState(3, QStringLiteral("test cleanup"), QString());
+            }
+            shell->m_tabs[activeTab].part = originalPart;
+            Shell::resetAutomaticSyncForTesting();
+            Shell::resetProposalDecisionSyncForTesting();
+            if (savedServer.isEmpty()) {
+                qunsetenv("THOUGHTS_SERVER_URL");
+            } else {
+                qputenv("THOUGHTS_SERVER_URL", savedServer);
+            }
+            if (savedRoot.isEmpty()) {
+                qunsetenv("THOUGHTS_HOME");
+            } else {
+                qputenv("THOUGHTS_HOME", savedRoot);
+            }
+        });
+        const auto endSync = [&] {
+            shell->updateCommentsOverviewManualSyncState(1, QString(), QString());
+            shell->updateCommentsOverviewManualSyncState(2, QString(), QString());
+        };
+        const QStringList both {figuresRelative, paperRelative};
+
+        // Two accepts (the Comments view's absolute path, thoughtsctl's relative one): one send, no Sync.
+        Shell::proposalDecided(QStringLiteral("accept"), {paper});
+        Shell::proposalDecided(QStringLiteral("accept"), {figuresRelative, paper});
+        QCOMPARE(Shell::pendingAcceptedDecisionPaths(), both);
+        QTRY_COMPARE(probe.acceptedPublications.size(), 1);
+        QCOMPARE(probe.acceptedPublications.first(), both);
+        QTest::qWait(2 * delay);
+        QCOMPARE(probe.conditionalFullSyncs, 0);
+        QVERIFY(Shell::pendingAcceptedDecisionPaths().isEmpty());
+
+        // The send failed on the way: a Sync sends the decision.
+        shell->acceptedSourcesPublished(false, QStringLiteral("The server did not answer."));
+        QTRY_COMPARE(probe.conditionalFullSyncs, 1);
+        endSync();
+
+        // A rejection in the same run changes the PDF: a Sync, nothing alone.
+        Shell::proposalDecided(QStringLiteral("accept"), {paper});
+        Shell::proposalDecided(QStringLiteral("disregard"), {paper});
+        QVERIFY(Shell::pendingAcceptedDecisionPaths().isEmpty());
+        QTRY_COMPARE(probe.conditionalFullSyncs, 2);
+        QCOMPARE(probe.acceptedPublications.size(), 1);
+        endSync();
+
+        // A file outside the Library, an Undo, a decision without its files: a Sync each.
+        Shell::proposalDecided(QStringLiteral("accept"), {elsewhere});
+        QTRY_COMPARE(probe.conditionalFullSyncs, 3);
+        endSync();
+        Shell::proposalDecided(QStringLiteral("undo"), {});
+        QTRY_COMPARE(probe.conditionalFullSyncs, 4);
+        endSync();
+        Shell::proposalDecided();
+        QTRY_COMPARE(probe.conditionalFullSyncs, 5);
+        endSync();
+
+        // The repository cannot start it now (a Sync or a publication runs there): a Sync.
+        probe.acceptedPublicationStarts = false;
+        Shell::proposalDecided(QStringLiteral("accept"), {paper});
+        QTRY_COMPARE(probe.conditionalFullSyncs, 6);
+        QCOMPARE(probe.acceptedPublications.size(), 2);
+        QCOMPARE(probe.acceptedPublications.last(), QStringList {paperRelative});
+        endSync();
+        QCOMPARE(probe.targetCalls.size(), 0);
     }
     delete Shell::s_commentsOverview.data();
     delete shell;

@@ -365,7 +365,9 @@ private Q_SLOTS:
     void updateCommentsOverviewRenderState(const QJsonObject &state);
     void updateCommentsOverviewAgentProposalResolution(const QString &operationId, const QStringList &proposalIds, const QString &action, const QString &status, const QString &message);
     // A reader tab saved an Accept or Reject to its source (Part::agentProposalsDecidedLocally).
-    void readerProposalDecided();
+    void readerProposalDecided(const QString &action, const QStringList &sourcePaths);
+    // Part::fedoraAcceptedSourcesPublished: a failed one is sent by a Sync instead.
+    void acceptedSourcesPublished(bool ok, const QString &message);
     void openTrackedDocument(const QString &pdfPath);
     // Shows this window in front, restored if it was minimized.
     void presentWindow();
@@ -675,8 +677,14 @@ private:
     static void refreshAutomaticSyncNotice();
     // Forgets failed automatic Syncs and their wait (tests).
     static void resetAutomaticSyncForTesting();
-    // The Sync that follows a proposal decision made on this computer.
-    static void proposalDecided();
+    // Sends a proposal decision made on this computer: the files of accepted proposals
+    // alone (FedoraRepository::publishAcceptedSources), anything else with a Sync.
+    // action "accept" with the files written (absolute or relative to the Library
+    // folder) can go alone; no action means a Sync.
+    static void proposalDecided(const QString &action = QString(), const QStringList &sourcePaths = {});
+    // What the next decision send does (tests): the Library-relative files to send alone,
+    // empty when a Sync goes instead.
+    static QStringList pendingAcceptedDecisionPaths();
     // Edit… and Cover the Whole Document… of a reader tab's Cards list.
     void editSidebarReviewCardAreas(KParts::ReadWritePart *sourcePart, const QString &cardId, bool wholeDocument);
     static void startProposalDecisionSync();

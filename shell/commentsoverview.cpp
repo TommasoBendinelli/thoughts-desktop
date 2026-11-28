@@ -8424,7 +8424,14 @@ bool CommentsOverview::resolveLiveAgentProposals(const QString &action, QString 
                     : i18np("Rejected — saved to TeX. The next Sync updates the PDF.", "%1 proposals rejected — saved to TeX. The next Sync updates the PDF.", count);
             if (failed > 0) summary += QLatin1Char(' ') + i18np("1 other proposal was left undecided: %2", "%1 other proposals were left undecided: %2", failed, failure);
             guard->m_summary->setText(summary);
-            Q_EMIT guard->agentProposalsDecidedLocally();
+            QStringList decidedPaths;
+            for (const auto &source : std::as_const(undo)) {
+                decidedPaths.append(source.path);
+                for (const auto &other : source.otherSources) {
+                    decidedPaths.append(other.path);
+                }
+            }
+            Q_EMIT guard->agentProposalsDecidedLocally(action, decidedPaths);
             // The decision changed sources, so a reload follows and redraws the list's counts
             // here: it shows the outcome again when it ends.
             guard->m_summaryAfterReload = summary;
@@ -8484,7 +8491,7 @@ void CommentsOverview::undoLiveAgentProposalDecision()
             guard->m_summaryAfterReload = message;
             guard->m_summaryAfterReloadDeadline = QDeadlineTimer(10000);
             if (restored) {
-                Q_EMIT guard->agentProposalsDecidedLocally();
+                Q_EMIT guard->agentProposalsDecidedLocally(QStringLiteral("undo"), {});
             }
             guard->startFullReload(false, QStringLiteral("proposal decision undone"));
         }, Qt::QueuedConnection);

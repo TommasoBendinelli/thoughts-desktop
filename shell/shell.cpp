@@ -246,7 +246,8 @@ static QPointer<Thoughts::SyncStateWatch> s_remoteWorkWatch;
 static constexpr int AnnouncedWorkRetryMs = 2000;
 // A decision on a proposal made on this computer is sent by a Sync the app
 // starts by itself this long after the last decision.
-static constexpr int ProposalDecisionSyncDelayMs = 5 * 1000;
+// Accepting the proposals of a passage one by one goes out as one send.
+static constexpr int ProposalDecisionSyncDelayMs = 2 * 1000;
 // How often the app looks whether the Sync journal can be compacted, and how
 // long Thoughts must not have been the active application before it is.
 static constexpr int SyncJournalUpkeepIntervalMs = 60 * 1000;
@@ -8416,7 +8417,9 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
             shell->refreshCommentsOverviewDocumentSyncStates();
         }
     });
-    connect(overview, &Thoughts::CommentsOverview::agentProposalsDecidedLocally, overview, [] { proposalDecided(); });
+    connect(overview, &Thoughts::CommentsOverview::agentProposalsDecidedLocally, overview, [](const QString &action, const QStringList &paths) {
+        proposalDecided(action, paths);
+    });
     connect(overview, &Thoughts::CommentsOverview::agentProposalsResolveRequested, overview, [overview](const QString &bundleId, const QString &action, const QStringList &proposalIds) {
         QString operationId;
         QString error;
@@ -9194,7 +9197,11 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
             if (s_commentsOverview) {
                 s_commentsOverview->reload();
             }
-            proposalDecided();
+            QStringList decidedPaths {request.value(QStringLiteral("source")).toString()};
+            for (const QJsonValue &other : result.value(QStringLiteral("other_sources")).toArray()) {
+                decidedPaths.append(other.toObject().value(QStringLiteral("source")).toString());
+            }
+            proposalDecided(request.value(QStringLiteral("action")).toString(), decidedPaths);
         }
         return result;
     }
@@ -9899,13 +9906,50 @@ QPointer<QTimer> s_proposalDecisionSyncTimer;
 bool s_proposalDecisionSyncWanted = false;
 // ProposalDecisionSyncDelayMs, shorter in tests.
 int s_proposalDecisionSyncDelayMs = ProposalDecisionSyncDelayMs;
+// The files of the accepted proposals waiting to be sent alone, relative to the
+// Library folder; s_proposalDecisionNeedsSync when one of the decisions needs a Sync
+// (a rejection or an undo changes the PDF, and an unknown file is left to a Sync).
+QSet<QString> s_acceptedDecisionPaths;
+bool s_proposalDecisionNeedsSync = false;
+
+// A decided file as the publisher names it: relative to the Library folder; empty when outside it.
+QString librarySourcePath(const QString &path)
+{
+    const QString root = QFileInfo(ShellUtils::docsRoot()).canonicalFilePath();
+    if (root.isEmpty() || path.isEmpty()) {
+        return {};
+    }
+    const QString absolute = QFileInfo(QDir::isAbsolutePath(path) ? path : QDir(root).filePath(path)).canonicalFilePath();
+    if (absolute.isEmpty()) {
+        return {};
+    }
+    const QString relative = QDir(root).relativeFilePath(absolute);
+    if (relative.isEmpty() || relative == QLatin1String("..") || relative.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(relative)) {
+        return {};
+    }
+    return relative;
+}
 }
 
 // The user accepted or rejected a proposal on this computer, or undid that.
-// A Sync sends it by itself ProposalDecisionSyncDelayMs after the last such
-// decision, so a run of decisions goes as one Sync.
-void Shell::proposalDecided()
+// It is sent by itself ProposalDecisionSyncDelayMs after the last such decision,
+// so a run of decisions goes as one: accepted proposals' files alone (the PDF
+// shows their text already), anything else with a Sync (user, 28 Nov 2026: a
+// whole Sync for an Accept "is a bit stupid").
+void Shell::proposalDecided(const QString &action, const QStringList &sourcePaths)
 {
+    bool alone = action == QLatin1String("accept") && !sourcePaths.isEmpty();
+    for (const QString &path : sourcePaths) {
+        const QString relative = librarySourcePath(path);
+        if (relative.isEmpty()) {
+            alone = false;
+        } else if (alone) {
+            s_acceptedDecisionPaths.insert(relative);
+        }
+    }
+    if (!alone) {
+        s_proposalDecisionNeedsSync = true;
+    }
     // A change the user made on this computer: automatic Syncs wait no longer.
     s_automaticSync.localChange();
     refreshAutomaticSyncNotice();
@@ -9918,9 +9962,30 @@ void Shell::proposalDecided()
     s_proposalDecisionSyncTimer->start(s_proposalDecisionSyncDelayMs);
 }
 
-void Shell::readerProposalDecided()
+void Shell::readerProposalDecided(const QString &action, const QStringList &sourcePaths)
 {
-    proposalDecided();
+    proposalDecided(action, sourcePaths);
+}
+
+void Shell::acceptedSourcesPublished(bool ok, const QString &message)
+{
+    Q_UNUSED(message)
+    if (!ok) {
+        // Still saved on this computer: a Sync sends it, with whatever else waits.
+        proposalDecided();
+    }
+    updateCommentsOverviewDocumentSyncPresentations();
+    updatePdfSyncStatus();
+}
+
+QStringList Shell::pendingAcceptedDecisionPaths()
+{
+    if (s_proposalDecisionNeedsSync) {
+        return {};
+    }
+    QStringList paths(s_acceptedDecisionPaths.cbegin(), s_acceptedDecisionPaths.cend());
+    paths.sort();
+    return paths;
 }
 
 void Shell::startProposalDecisionSync()
@@ -9933,6 +9998,8 @@ void Shell::startProposalDecisionSync()
     // decision stays saved on this computer and goes with the user's next Sync.
     if (Thoughts::ServerAddress::normalized(Thoughts::ServerAddress::configured()).isEmpty() || s_automaticSync.lastFailureNeedsUser()) {
         s_proposalDecisionSyncWanted = false;
+        s_acceptedDecisionPaths.clear();
+        s_proposalDecisionNeedsSync = false;
         return;
     }
     Shell *first = nullptr;
@@ -9946,6 +10013,8 @@ void Shell::startProposalDecisionSync()
     }
     if (!first || !first->fedoraGatewayPart()) {
         s_proposalDecisionSyncWanted = false;
+        s_acceptedDecisionPaths.clear();
+        s_proposalDecisionNeedsSync = false;
         return;
     }
     // Never while a Sync or a build runs: one follows when it has ended. And an
@@ -9956,6 +10025,17 @@ void Shell::startProposalDecisionSync()
         return;
     }
     s_proposalDecisionSyncWanted = false;
+    const QStringList alone = pendingAcceptedDecisionPaths();
+    s_acceptedDecisionPaths.clear();
+    s_proposalDecisionNeedsSync = false;
+    if (!alone.isEmpty()) {
+        bool started = false;
+        QMetaObject::invokeMethod(first->fedoraGatewayPart(), "publishAcceptedFedoraSources", Qt::DirectConnection, Q_RETURN_ARG(bool, started),
+                                  Q_ARG(QStringList, alone), Q_ARG(QString, QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        if (started) {
+            return;
+        }
+    }
     first->triggerFedoraSyncWithInitiationControl(QStringLiteral("proposal_decision"));
 }
 
@@ -9963,6 +10043,8 @@ void Shell::resetProposalDecisionSyncForTesting(int delayMs)
 {
     s_proposalDecisionSyncDelayMs = delayMs > 0 ? delayMs : ProposalDecisionSyncDelayMs;
     s_proposalDecisionSyncWanted = false;
+    s_acceptedDecisionPaths.clear();
+    s_proposalDecisionNeedsSync = false;
     if (s_proposalDecisionSyncTimer) {
         s_proposalDecisionSyncTimer->stop();
     }
@@ -14007,7 +14089,8 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
             SIGNAL(agentProposalResolutionStatusChanged(QString, QStringList, QString, QString, QString)),
             this,
             SLOT(updateCommentsOverviewAgentProposalResolution(QString, QStringList, QString, QString, QString))); // clazy:exclude=old-style-connect
-    connect(part, SIGNAL(agentProposalsDecidedLocally()), this, SLOT(readerProposalDecided())); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(agentProposalsDecidedLocally(QString, QStringList)), this, SLOT(readerProposalDecided(QString, QStringList))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(fedoraAcceptedSourcesPublished(bool, QString)), this, SLOT(acceptedSourcesPublished(bool, QString))); // clazy:exclude=old-style-connect
     connect(part, &KParts::ReadOnlyPart::urlChanged, this, [this, part](const QUrl &) {
         schedulePdfLibraryPartRefresh(part);
         refreshReaderTabTitles();
