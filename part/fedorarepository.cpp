@@ -6906,10 +6906,21 @@ void FedoraRepository::synchronizeLibraryProjects()
     }
     m_projectSyncRunning = true;
     const auto fail = [this, active](const QString &error) { if (!active()) return; m_projectSyncRunning = false; failManualSync(QStringLiteral("Library project synchronization failed."), error); };
-    const auto send = [this, operation, fail, active] {
+    // Fedora cannot read an imported PDF (a cut-off download, a damaged file). Sending it
+    // again cannot succeed, and as the first queued change it would hold back every later
+    // change and fail every Sync (28 Nov 2026): forget the import and say which PDF it was.
+    const auto refusedPdf = [this, operation, active](const QString &refusal) {
+        if (!active()) return;
+        const QString error = Thoughts::LibraryProjectStore(m_docsRoot).dropRefusedImport(operation.value(QStringLiteral("operation_id")).toString());
+        m_projectSyncRunning = false;
+        schedulePendingChangesRefresh();
+        failManualSync(QStringLiteral("%1 was not imported: the server cannot read this PDF.").arg(operation.value(QStringLiteral("name")).toString()),
+                       error.isEmpty() ? refusal + QStringLiteral("\nImport a complete copy of the PDF again. Your other changes go on with the next Sync.") : error);
+    };
+    const auto send = [this, operation, fail, refusedPdf, active] {
         if (!active()) return;
         QJsonObject payload = Thoughts::SourceDocumentMove::serverPayload(operation); payload.remove(QStringLiteral("local_path")); payload.remove(QStringLiteral("size_bytes"));
-        const auto finished = [this, operation, fail, active](QNetworkReply *reply) {
+        const auto finished = [this, operation, fail, refusedPdf, active](QNetworkReply *reply) {
             if (!active()) { reply->deleteLater(); return; }
             if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404) {
                 reply->deleteLater();
@@ -6950,6 +6961,13 @@ void FedoraRepository::synchronizeLibraryProjects()
                     failManualSync(QStringLiteral("Moving %1 was cancelled; nothing changed. Choose Move to project again.")
                                        .arg(operation.value(QStringLiteral("document_name")).toString()), error.details.isEmpty() ? error.summary : error.details);
                     return;
+                }
+                if (operation.value(QStringLiteral("action")).toString() == QLatin1String("import")) {
+                    if (const QString refusal = Thoughts::LibraryProjectStore::unreadablePdfRefusal(status, body); !refusal.isEmpty()) {
+                        reply->deleteLater();
+                        refusedPdf(refusal);
+                        return;
+                    }
                 }
                 reply->deleteLater(); fail(error.summary + QLatin1Char('\n') + error.details); return;
             }
@@ -7009,16 +7027,22 @@ void FedoraRepository::synchronizeLibraryProjects()
     if (digest != operation.value(QStringLiteral("sha256")).toString()) { file->deleteLater(); fail(QStringLiteral("The imported copy has changed since it was selected.")); return; }
     auto *upload = m_client->uploadObject(file, digest.toLatin1(), file->size(), htmlImport ? QByteArrayLiteral("text/html") : folderImport ? QByteArrayLiteral("application/vnd.thoughts.folder+json") : QByteArrayLiteral("application/pdf"));
     file->setParent(upload);
-    connect(upload, &QNetworkReply::finished, this, [this, upload, operation, digest, send, fail, active, folderImport, htmlImport] {
+    connect(upload, &QNetworkReply::finished, this, [this, upload, operation, digest, send, fail, refusedPdf, active, folderImport, htmlImport] {
         if (!active()) { upload->deleteLater(); return; }
         if (upload->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(upload); upload->deleteLater(); fail(error.summary); return; }
         upload->deleteLater();
         if (htmlImport) { send(); return; }
         if (folderImport) { emitSyncProgress(QStringLiteral("importing_folder"), 0, 0, QStringLiteral("Rendering imported folder")); send(); return; }
         auto *import = m_client->importLibraryPdf({{QStringLiteral("document_id"), operation.value(QStringLiteral("document_id"))}, {QStringLiteral("filename"), operation.value(QStringLiteral("filename"))}, {QStringLiteral("object_sha256"), digest}});
-        connect(import, &QNetworkReply::finished, this, [this, import, operation, send, fail, active] {
+        connect(import, &QNetworkReply::finished, this, [this, import, operation, send, fail, refusedPdf, active] {
             if (!active()) { import->deleteLater(); return; }
-            if (import->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(import); import->deleteLater(); fail(error.summary); return; }
+            if (import->error() != QNetworkReply::NoError) {
+                const QString refusal = operation.value(QStringLiteral("action")).toString() == QLatin1String("import")
+                    ? Thoughts::LibraryProjectStore::unreadablePdfRefusal(import->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), import->peek(import->bytesAvailable()))
+                    : QString();
+                if (!refusal.isEmpty()) { import->deleteLater(); refusedPdf(refusal); return; }
+                const auto error = replyErrorInfo(import); import->deleteLater(); fail(error.summary); return;
+            }
             const auto result = QJsonDocument::fromJson(import->readAll()).object();
             import->deleteLater();
             if (result.value(QStringLiteral("document_id")) != operation.value(QStringLiteral("document_id"))) { fail(QStringLiteral("The server returned a different document identifier.")); return; }

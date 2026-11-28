@@ -666,6 +666,7 @@ private Q_SLOTS:
     void testAcceptedSourceManifestKeepsIdenticalFile();
     void testInstalledNewSourceBaselineCanBePublished();
     void testSyncChecksServerStateAfterLibraryProjectChanges();
+    void testRefusedPdfImportNoLongerBlocksSync();
     void testLocalSourceToolDrainsLargeOutputAndPreservesDiagnostics();
     void testLibraryActivationInspectionDoesNotBlockUi();
     void testSharedBuildInputScopedCutoverAcceptsEachFrozenTarget();
@@ -9984,6 +9985,160 @@ void PartTest::testSyncChecksServerStateAfterLibraryProjectChanges()
     for (const ScriptedHttpRequest &request : syncRequests()) targets.append(QString::fromLatin1(request.method + ' ' + request.target));
     QCOMPARE(targets,
              QStringList({QStringLiteral("POST /v1/library/projects"), QStringLiteral("GET /v1/library/projects"), QStringLiteral("GET /v2/sync/state")}));
+}
+
+void PartTest::testRefusedPdfImportNoLongerBlocksSync()
+{
+    // Fedora cannot read a cut-off PDF and refuses its import every time (409 "Imported PDF
+    // is invalid"). First in the queue, it failed every later Sync (28 Nov 2026). The Sync now
+    // forgets that import, says which PDF it was, and the change queued after it follows on.
+    const QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *const repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalOutboxPath = repository->m_outboxPath;
+    const bool originalOutboxReady = repository->m_outboxReady;
+    FedoraRepository::SyncCoordinator originalCoordinator = std::move(repository->m_syncCoordinator);
+    const QString originalActiveTraceId = repository->m_activeTraceId;
+    auto originalClient = std::move(repository->m_client);
+    auto originalOutbox = std::move(repository->m_outbox);
+    const QString originalDesktopSyncStorePath = repository->m_desktopSyncStorePath;
+    const QString originalSourceChangeTrackerRoot = repository->m_sourceChangeTrackerRoot;
+    auto originalDesktopSyncStore = std::move(repository->m_desktopSyncStore);
+    auto originalSourceChangeTracker = std::move(repository->m_sourceChangeTracker);
+    const auto cleanup = qScopeGuard([&] {
+        repository->m_client.reset();
+        repository->m_sourceChangeTracker.reset();
+        repository->m_desktopSyncStore.reset();
+        repository->m_outbox.reset();
+        repository->m_desktopSyncStorePath = originalDesktopSyncStorePath;
+        repository->m_sourceChangeTrackerRoot = originalSourceChangeTrackerRoot;
+        repository->m_desktopSyncStore = std::move(originalDesktopSyncStore);
+        repository->m_docsRoot = originalDocsRoot;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_outboxPath = originalOutboxPath;
+        repository->m_outbox = std::move(originalOutbox);
+        repository->m_sourceChangeTracker = std::move(originalSourceChangeTracker);
+        repository->m_client = std::move(originalClient);
+        repository->m_outboxReady = originalOutboxReady;
+        repository->m_syncCoordinator = std::move(originalCoordinator);
+        repository->m_activeTraceId = originalActiveTraceId;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_docsRoot = temporary.path();
+    repository->m_stateRoot = temporary.path();
+    repository->m_outboxPath = QDir(temporary.path()).filePath(QStringLiteral("outbox.json"));
+    repository->m_outbox = testSyncOutbox(temporary.path());
+    repository->m_outboxReady = false;
+    repository->m_cachedRepositoryStateValid = false;
+    repository->m_syncCoordinator.reset();
+
+    // Two queued imports into a Project at revision 4, each with this computer's copy of its
+    // PDF, declared in the Project's manifest as importPdf() declares them.
+    const QDir root(temporary.path());
+    QVERIFY(root.mkpath(QStringLiteral(".thoughts/projects/staged")));
+    const QString manifest = Thoughts::ProjectConfiguration::path(temporary.path(), QStringLiteral("project"));
+    QVERIFY(QDir().mkpath(QFileInfo(manifest).absolutePath()));
+    QVERIFY(Thoughts::ProjectConfiguration::save(manifest, Thoughts::ProjectConfiguration::empty(temporary.path(), QStringLiteral("project"), QStringLiteral("Project"))).isEmpty());
+    const auto queued = [&](const QString &name, const QByteArray &bytes, const QString &operationId, const QString &documentId, int baseRevision) {
+        const QString filename = QString(name).replace(QLatin1Char(' '), QLatin1Char('_')) + QStringLiteral("_0123456789ab_c31098e7.pdf");
+        const QString path = root.filePath(QStringLiteral(".thoughts/projects/staged/") + filename);
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return QJsonObject();
+        file.close();
+        const QJsonObject values{{QStringLiteral("document_id"), documentId}, {QStringLiteral("filename"), filename}, {QStringLiteral("name"), name},
+                                 {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())}};
+        if (!Thoughts::ProjectConfiguration::change(temporary.path(), QJsonObject{{QStringLiteral("id"), QStringLiteral("project")}}, QStringLiteral("import"), values).isEmpty())
+            return QJsonObject();
+        QJsonObject operation = values;
+        operation.insert(QStringLiteral("action"), QStringLiteral("import"));
+        operation.insert(QStringLiteral("operation_id"), operationId);
+        operation.insert(QStringLiteral("project_id"), QStringLiteral("project"));
+        operation.insert(QStringLiteral("base_revision"), baseRevision);
+        operation.insert(QStringLiteral("local_path"), path);
+        operation.insert(QStringLiteral("size_bytes"), bytes.size());
+        return operation;
+    };
+    const QJsonObject cut = queued(QStringLiteral("Cut off paper"), QByteArrayLiteral("%PDF-1.7\n1 0 obj\n<< /Length 900 >>\nstream\n"),
+                                   QStringLiteral("a42bbe74-5178-4b7d-927b-d30c03421ca1"), QStringLiteral("7b34f84e-391b-49f2-89c1-9bef04b3a926"), 4);
+    const QJsonObject whole = queued(QStringLiteral("Whole paper"), QByteArrayLiteral("%PDF-1.7\n%%EOF\n"),
+                                     QStringLiteral("fa59abe8-0513-43d0-8efa-18be9f91ba1a"), QStringLiteral("0b1e7e4c-2f43-4a39-9d1a-5c0f6a7b8c9d"), 5);
+    QVERIFY(!cut.isEmpty() && !whole.isEmpty());
+    QFile catalogue(temporary.filePath(QStringLiteral(".thoughts/library-projects.json")));
+    QVERIFY(catalogue.open(QIODevice::WriteOnly));
+    catalogue.write(QJsonDocument(QJsonObject {{QStringLiteral("pending"), QJsonArray {cut, whole}}}).toJson());
+    catalogue.close();
+
+    ScriptedHttpServer server;
+    QVERIFY2(server.error().isEmpty(), qPrintable(server.error()));
+    const QJsonValue refusedFilename = cut.value(QStringLiteral("filename"));
+    server.setHandler([refusedFilename](const ScriptedHttpRequest &request) {
+        const QJsonObject body = QJsonDocument::fromJson(request.body).object();
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/objects")) return jsonResponse(QJsonObject());
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/imports"))
+            return jsonResponse(QJsonObject {{QStringLiteral("document_id"), body.value(QStringLiteral("document_id"))}});
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects")) {
+            if (body.value(QStringLiteral("filename")) == refusedFilename)
+                return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("Imported PDF is invalid: Stream has ended unexpectedly")}}, 409);
+            return jsonResponse(QJsonObject {{QStringLiteral("projects"), QJsonArray()}});
+        }
+        if (request.target == QByteArrayLiteral("/v1/library/projects")) return jsonResponse(QJsonObject(), 404);
+        return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("end of test")}}, 500);
+    });
+    repository->m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("token"), repository);
+
+    repository->syncNow(QStringLiteral("55555555-5555-4555-8555-555555555555"));
+    QTRY_VERIFY_WITH_TIMEOUT(repository->m_syncCoordinator.state == FedoraRepository::ManualSyncState::Failed, 10000);
+    QVERIFY2(repository->m_syncCoordinator.message == QStringLiteral("Cut off paper was not imported: the server cannot read this PDF."),
+             qPrintable(repository->m_syncCoordinator.message));
+    QVERIFY2(repository->m_syncCoordinator.details.startsWith(QStringLiteral("Imported PDF is invalid: Stream has ended unexpectedly\n")),
+             qPrintable(repository->m_syncCoordinator.details));
+    // The refused import is forgotten with its copy and its manifest entry; the import after it
+    // follows on from revision 4, which the refused one never moved on.
+    const QJsonArray pending = Thoughts::LibraryProjectStore(temporary.path()).pending();
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.first().toObject().value(QStringLiteral("operation_id")), whole.value(QStringLiteral("operation_id")));
+    QCOMPARE(pending.first().toObject().value(QStringLiteral("base_revision")).toInt(), 4);
+    QVERIFY(!QFileInfo::exists(cut.value(QStringLiteral("local_path")).toString()));
+    QVERIFY(QFileInfo::exists(whole.value(QStringLiteral("local_path")).toString()));
+    QStringList declared;
+    for (const QJsonValue &document : Thoughts::ProjectConfiguration::read(manifest).value(QStringLiteral("documents")).toArray())
+        declared.append(document.toObject().value(QStringLiteral("document_id")).toString());
+    QCOMPARE(declared, QStringList {whole.value(QStringLiteral("document_id")).toString()});
+
+    // The next Sync sends the other import.
+    repository->syncNow(QStringLiteral("66666666-6666-4666-8666-666666666666"));
+    QTRY_VERIFY_WITH_TIMEOUT(Thoughts::LibraryProjectStore(temporary.path()).pending().isEmpty(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!repository->m_syncCoordinator.running(), 10000);
+    QList<int> sentRevisions;
+    for (const ScriptedHttpRequest &request : server.requests()) {
+        const QJsonObject body = QJsonDocument::fromJson(request.body).object();
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects"))
+            sentRevisions.append(body.value(QStringLiteral("base_revision")).toInt());
+    }
+    QCOMPARE(sentRevisions, QList<int>({4, 4}));
+
+    // A refused move (dropPending()) moved neither of its Projects on either: the changes
+    // queued after it on the source or the destination follow on one revision earlier.
+    const QJsonArray queue {
+        QJsonObject {{QStringLiteral("operation_id"), QStringLiteral("move")}, {QStringLiteral("action"), QStringLiteral("move_document")},
+                     {QStringLiteral("project_id"), QStringLiteral("a")}, {QStringLiteral("base_revision"), 2},
+                     {QStringLiteral("destination_project_id"), QStringLiteral("b")}, {QStringLiteral("destination_revision"), 7}},
+        QJsonObject {{QStringLiteral("operation_id"), QStringLiteral("rename-a")}, {QStringLiteral("project_id"), QStringLiteral("a")}, {QStringLiteral("base_revision"), 3}},
+        QJsonObject {{QStringLiteral("operation_id"), QStringLiteral("rename-b")}, {QStringLiteral("project_id"), QStringLiteral("b")}, {QStringLiteral("base_revision"), 8}},
+        QJsonObject {{QStringLiteral("operation_id"), QStringLiteral("move-back")}, {QStringLiteral("project_id"), QStringLiteral("c")}, {QStringLiteral("base_revision"), 1},
+                     {QStringLiteral("destination_project_id"), QStringLiteral("a")}, {QStringLiteral("destination_revision"), 4}}};
+    QJsonObject dropped;
+    const QJsonArray rest = Thoughts::LibraryProjectStore::withoutOperation(queue, QStringLiteral("move"), &dropped);
+    QCOMPARE(dropped.value(QStringLiteral("operation_id")).toString(), QStringLiteral("move"));
+    QCOMPARE(rest.size(), 3);
+    QCOMPARE(rest[0].toObject().value(QStringLiteral("base_revision")).toInt(), 2);
+    QCOMPARE(rest[1].toObject().value(QStringLiteral("base_revision")).toInt(), 7);
+    QCOMPARE(rest[2].toObject().value(QStringLiteral("base_revision")).toInt(), 1);
+    QCOMPARE(rest[2].toObject().value(QStringLiteral("destination_revision")).toInt(), 3);
 }
 
 void PartTest::testLocalSourceToolDrainsLargeOutputAndPreservesDiagnostics()
