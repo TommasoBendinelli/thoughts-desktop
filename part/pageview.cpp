@@ -6156,7 +6156,8 @@ void PageView::reloadAgentProposalOverlays(bool keepCurrent)
                                                 && !Thoughts::validCompilerReviewCorrespondence(correspondence, pdfInfo.fileName(), pdfSha256, pageCount)) {
                                                 continue;
                                             }
-                                            for (const QJsonValue &locationValue : correspondence.value(QStringLiteral("locations")).toArray()) {
+                                            // Only the words that differ from the original, when the server marked them (28 Nov 2026).
+                                            for (const QJsonValue &locationValue : Thoughts::changedAgentProposalPlaces(correspondence.value(QStringLiteral("locations")).toArray())) {
                                                 const QJsonObject location = locationValue.toObject();
                                                 if (location.value(QStringLiteral("pdf_filename")).toString().compare(pdfInfo.fileName(), Qt::CaseInsensitive) != 0
                                                     || location.value(QStringLiteral("pdf_sha256")).toString() != pdfSha256) {
@@ -6212,7 +6213,9 @@ void PageView::reloadAgentProposalOverlays(bool keepCurrent)
                                         }
                                         const QString id = proposal.value(QStringLiteral("id")).toString();
                                         const QJsonObject placement = proposal.value(QStringLiteral("placement")).toObject();
-                                        const auto appendFragments = [&](const QJsonArray &fragments, const QString &role) {
+                                        const auto appendFragments = [&](const QJsonArray &allFragments, const QString &role) {
+                                            // Only the words that differ from the original, when the server marked them.
+                                            const QJsonArray fragments = Thoughts::changedAgentProposalPlaces(allFragments);
                                             QString preview = proposal.value(role).toObject().value(QStringLiteral("preview")).toString();
                                             if (preview.isEmpty()) {
                                                 preview = proposal.value(QStringLiteral("body_preview")).toString();
