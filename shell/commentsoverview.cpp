@@ -435,7 +435,7 @@ protected:
     }
 };
 
-enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, LivePage };
+enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, LivePage, Shared, SharingEnded };
 
 // Small palette-aware outlines stay legible even when the platform PDF icon is tiny.
 QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
@@ -443,6 +443,11 @@ QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
     QIcon icon;
     QColor ink = palette.color(QPalette::Text);
     if (symbol == LibrarySymbol::MissingSource) { ink = QColor(180, 105, 0); }
+    if (symbol == LibrarySymbol::Shared) { ink = palette.color(QPalette::Highlight); }
+    if (symbol == LibrarySymbol::SharingEnded) {
+        const QColor base = palette.color(QPalette::Base);
+        ink = QColor((ink.red() + base.red()) / 2, (ink.green() + base.green()) / 2, (ink.blue() + base.blue()) / 2);
+    }
     if (symbol == LibrarySymbol::Source) {
         const QColor accent = palette.color(QPalette::Highlight);
         ink = QColor((ink.red() + accent.red()) / 2, (ink.green() + accent.green()) / 2, (ink.blue() + accent.blue()) / 2);
@@ -460,6 +465,27 @@ QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
             painter.drawPath(triangle);
             painter.drawLine(QPointF(12, 9), QPointF(12, 14));
             painter.drawPoint(QPointF(12, 17));
+            painter.end();
+            icon.addPixmap(pixmap);
+            continue;
+        }
+        if (symbol == LibrarySymbol::Shared || symbol == LibrarySymbol::SharingEnded) {
+            // Two people: a Project shared with someone, in the accent colour; dimmed and struck through
+            // once the sharing ended (28 Nov 2026: a chain did not say whether it was shared).
+            painter.drawEllipse(QPointF(9, 8), 3.2, 3.2);
+            QPainterPath shoulders;
+            shoulders.moveTo(2.5, 20); shoulders.cubicTo(2.5, 14, 15.5, 14, 15.5, 20);
+            painter.drawPath(shoulders);
+            painter.drawArc(QRectF(14, 6, 5.4, 5.4), 300 * 16, 240 * 16);
+            QPainterPath behind;
+            behind.moveTo(17.5, 14); behind.cubicTo(20, 14.2, 21.5, 16.4, 21.5, 19);
+            painter.drawPath(behind);
+            if (symbol == LibrarySymbol::SharingEnded) {
+                painter.setPen(QPen(palette.color(QPalette::Base), 4, Qt::SolidLine, Qt::RoundCap));
+                painter.drawLine(QPointF(3, 3), QPointF(21, 21));
+                painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
+                painter.drawLine(QPointF(3, 3), QPointF(21, 21));
+            }
             painter.end();
             icon.addPixmap(pixmap);
             continue;
@@ -13690,8 +13716,8 @@ void CommentsOverview::updateLibraryTree()
     }
     const QIcon folderIcon = librarySymbol(LibrarySymbol::Folder, palette());
     const QIcon documentsIcon = librarySymbol(LibrarySymbol::Documents, palette());
-    const QIcon sharedIcon = librarySymbol(LibrarySymbol::Linked, palette());
-    const QIcon sharingEndedIcon = librarySymbol(LibrarySymbol::Unlinked, palette());
+    const QIcon sharedIcon = librarySymbol(LibrarySymbol::Shared, palette());
+    const QIcon sharingEndedIcon = librarySymbol(LibrarySymbol::SharingEnded, palette());
     // A document built from its sources (LaTeX, Markdown) shows a page of source; an imported PDF a
     // page of text (25 Nov 2026: the chain and the broken chain did not say which was which).
     const QIcon linkedIcon = librarySymbol(LibrarySymbol::Source, palette());
