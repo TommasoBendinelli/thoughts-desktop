@@ -3784,8 +3784,13 @@ void CommentsOverviewTest::testAddProjectAsksForItsPdfs()
             input->accept();
         } else if (auto *files = qobject_cast<QFileDialog *>(modal)) {
             fileDialogTitle = files->windowTitle();
-            files->selectFile(pdf);
-            static_cast<QDialog *>(files)->accept();
+            // The path goes straight into the dialog's name field: selectFile() leaves that field
+            // alone while it has focus, and accept() checks a directory listing that may not be
+            // loaded yet, so done() accepts.
+            auto *name = files->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+            QVERIFY(name);
+            name->setText(pdf);
+            static_cast<QDialog *>(files)->done(QDialog::Accepted);
         }
     });
     driver.start(20);

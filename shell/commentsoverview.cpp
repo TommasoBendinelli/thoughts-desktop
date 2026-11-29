@@ -9897,14 +9897,6 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 });
             };
             if (item == root) {
-                // PDFs are what a new Project needs first, and the Documents row, whose menu also has
-                // Import PDF…, is easy to miss.
-                auto *addPdfs = menu.addAction(QIcon::fromTheme(QStringLiteral("document-import")), i18n("Add PDFs…"));
-                addPdfs->setObjectName(QStringLiteral("libraryProjectAddPdfsAction"));
-                addPdfs->setEnabled(!m_syncOperationRunning);
-                connect(addPdfs, &QAction::triggered, this, [this, project] {
-                    importLibraryPdfs(project, i18n("Add PDFs to “%1”", project.value(QStringLiteral("name")).toString()));
-                });
                 // The project's sources in the editor at once: its source folder (the first that is here).
                 QString folderPath;
                 for (const auto &value : project.value(QStringLiteral("source_folders")).toArray()) {
@@ -9918,6 +9910,14 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 openInCode->setObjectName(QStringLiteral("libraryProjectOpenInVSCodeAction"));
                 openInCode->setEnabled(!folderPath.isEmpty());
                 connect(openInCode, &QAction::triggered, this, [this, folderPath] { Q_EMIT openSourceRequested(folderPath, 0); });
+                // PDFs are what a new Project needs first, and the Documents row, whose menu also has
+                // Import PDF…, is easy to miss.
+                auto *addPdfs = menu.addAction(QIcon::fromTheme(QStringLiteral("document-import")), i18n("Add PDFs…"));
+                addPdfs->setObjectName(QStringLiteral("libraryProjectAddPdfsAction"));
+                addPdfs->setEnabled(!m_syncOperationRunning);
+                connect(addPdfs, &QAction::triggered, this, [this, project] {
+                    importLibraryPdfs(project, i18n("Add PDFs to “%1”", project.value(QStringLiteral("name")).toString()));
+                });
                 // Who has the project, and sharing it with a username or an email address (project-links.md 14).
                 auto *share = menu.addAction(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share…"));
                 share->setObjectName(QStringLiteral("libraryProjectShareAction"));
