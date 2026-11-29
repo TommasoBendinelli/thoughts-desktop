@@ -152,8 +152,8 @@ QString sessionName(const QDateTime &local, bool askedHere)
 QString promptHeader(Agent agent, const QString &computer, const QDateTime &local, const QString &pageId, bool askedHere)
 {
     QString header = askedHere ? QStringLiteral("[Thoughts on %1 started this session at %2 because the owner chose “New session on this computer” "
-                                                "in Send to Agent or Ask Agent (page %3). What they sent follows: what Copy for agent copies from the "
-                                                "page they read, or their question about it. Nobody watches this session: answer the owner with "
+                                                "in Send to Agent, Ask Agent or New Note (page %3). What they sent follows: what Copy for agent copies from the "
+                                                "page they read, their question about it, or their note. Nobody watches this session: answer the owner with "
                                                 "Thoughts notes (send_note). If what follows only gives you the page, send a short note that you have "
                                                 "it and wait for their request.")
                                      .arg(computer, QLocale::c().toString(local, QStringLiteral("HH:mm")), pageId)

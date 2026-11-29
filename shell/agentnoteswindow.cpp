@@ -405,9 +405,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         second->addWidget(m_status, 1);
         second->addWidget(m_markAllRead, 0, Qt::AlignTop);
         barLayout->addLayout(second);
-        // The phone's study mode: the page beside these notes, to the agent.
+        // A new note to an agent: words, and the reader's page on screen when there is one.
         auto *sendPage = new QToolButton(bar);
-        sendPage->setText(i18n("Send Page to Agent…"));
+        sendPage->setText(i18n("New Note…"));
         sendPage->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         sendPage->setAutoRaise(true);
         m_sendPage = sendPage;
@@ -415,7 +415,7 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
     } else {
         m_markAllRead = new QPushButton(i18n("Mark All as Read"), bar);
         m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Refresh"), bar);
-        m_sendPage = new QPushButton(i18n("Send Page to Agent…"), bar);
+        m_sendPage = new QPushButton(i18n("New Note…"), bar);
         auto *barLayout = new QHBoxLayout(bar);
         barLayout->setContentsMargins(12, 8, 12, 8);
         // The notes list beside the open note, hidden or shown as the reader's sidebar (⌘B).
@@ -444,10 +444,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         barLayout->addWidget(m_markAllRead);
         barLayout->addWidget(m_refresh);
     }
-    m_sendPage->setObjectName(QStringLiteral("agentNotesSendPage"));
-    m_sendPage->setIcon(QIcon::fromTheme(QStringLiteral("document-send")));
-    m_sendPage->setToolTip(i18n("Send the page on screen in the reader to the agent, drawn on or as it is, with a comment"));
-    m_sendPage->hide();
+    m_sendPage->setObjectName(QStringLiteral("agentNotesNewNote"));
+    m_sendPage->setIcon(QIcon::fromTheme(QStringLiteral("document-new"), QIcon::fromTheme(QStringLiteral("document-send"))));
+    m_sendPage->setToolTip(i18n("Write to an agent: your words, with the reader's page on screen when a PDF is open (drawn on or as it is)"));
     m_markAllRead->setObjectName(QStringLiteral("agentNotesMarkAllRead"));
     m_refresh->setObjectName(QStringLiteral("agentNotesRefresh"));
     m_refresh->setToolTip(refreshTip);
@@ -1233,7 +1232,9 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
 
     // A picture that failed to load is asked for again when the note is shown again.
     m_image->setLinks(note.links);
-    if (!sameNote || m_image->sha256() != note.imageSha256 || m_image->failed()) {
+    // A page of words alone (New Note with no document open): its message is all of it.
+    m_image->setVisible(note.hasPicture());
+    if (note.hasPicture() && (!sameNote || m_image->sha256() != note.imageSha256 || m_image->failed())) {
         m_image->setSource(note.imageSha256, QSize(note.imageWidth, note.imageHeight));
         loadImage(m_image, note.imageUrl, note.imageSha256, note.mediaType);
     }
@@ -1241,7 +1242,7 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     // The user's own pages are answered by the agent with a note of its own; agent notes get a reply box.
     m_replyBox->setVisible(!note.isPhonePage());
     if (m_replyDock) m_replyDock->setVisible(!note.isPhonePage());
-    m_drawTools->setVisible(!note.isPhonePage());
+    m_drawTools->setVisible(!note.isPhonePage() && note.hasPicture());
     if (!sameNote) setDrawTool(int(AgentNoteCanvas::Tool::None));
     syncDrawing();
     if (m_center && !note.isPhonePage()) {
@@ -1495,7 +1496,9 @@ void AgentNotesView::setDrawTool(int which)
     } else {
         m_canvas->setDocument(nullptr);
         m_canvas->hide();
-        m_image->show();
+        // A note of words alone has no picture to show again.
+        const auto shown = m_center && !m_shownNoteId.isEmpty() ? m_center->note(m_shownNoteId) : std::nullopt;
+        m_image->setVisible(!shown || shown->hasPicture());
     }
     syncDrawing();
 }
@@ -1654,8 +1657,8 @@ void AgentNotesView::rebuildFilterMenu()
 
 void AgentNotesView::setPageProvider(PageProvider provider)
 {
+    // New Note works without a page too: the button stays.
     m_pageProvider = std::move(provider);
-    m_sendPage->setVisible(bool(m_pageProvider));
 }
 
 void AgentNotesView::openComposer(const QString &noteId)
@@ -1675,27 +1678,23 @@ void AgentNotesView::openComposer(const QString &noteId)
 
 void AgentNotesView::sendPage()
 {
-    if (!m_center || !m_pageProvider) return;
-    const auto capture = m_pageProvider();
-    if (!capture) {
-        QMessageBox::information(this, i18n("Send Page to Agent"), i18n("Open a PDF in the reader first: its page on screen is what goes to the agent."));
-        return;
-    }
-    // As wide as the phone sends a page: small print stays readable, the upload quick.
-    const QImage image = capture->render ? capture->render(1600) : QImage();
-    if (image.isNull()) {
-        QMessageBox::warning(this, i18n("Send Page to Agent"), i18n("The page could not be drawn."));
-        return;
-    }
+    if (!m_center) return;
+    // New Note (29 Nov 2026, in place of Send Page to Agent): the reader's page on screen when a
+    // PDF is open there (the composer can leave it out), else words alone.
     AgentNotes::Center::Page page;
-    page.title = capture->page > 0 ? i18nc("@title document, page number", "%1 · page %2", capture->documentName, capture->page) : capture->documentName;
-    page.documentId = capture->documentId;
-    page.documentFilename = capture->documentFilename;
-    page.documentName = capture->documentName;
-    page.reviewCardId = capture->reviewCardId;
-    page.page = capture->page;
-    page.pages = capture->pages;
-    page.image = image;
+    const auto capture = m_pageProvider ? m_pageProvider() : std::nullopt;
+    // As wide as the phone sends a page: small print stays readable, the upload quick.
+    const QImage image = capture && capture->render ? capture->render(1600) : QImage();
+    if (capture && !image.isNull()) {
+        page.title = capture->page > 0 ? i18nc("@title document, page number", "%1 · page %2", capture->documentName, capture->page) : capture->documentName;
+        page.documentId = capture->documentId;
+        page.documentFilename = capture->documentFilename;
+        page.documentName = capture->documentName;
+        page.reviewCardId = capture->reviewCardId;
+        page.page = capture->page;
+        page.pages = capture->pages;
+        page.image = image;
+    }
     auto *composer = new AgentNoteComposer(m_center, page, window());
     composer->setAttribute(Qt::WA_DeleteOnClose);
     composer->show();

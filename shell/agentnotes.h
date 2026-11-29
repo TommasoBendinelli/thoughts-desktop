@@ -234,6 +234,8 @@ struct Note {
     // A page the user sent to an agent from the phone's reader (or this Mac's): origin.kind
     // "phone_page".
     bool isPhonePage() const;
+    // A page of words alone (New Note with no document open): no picture, no drawing.
+    bool hasPicture() const { return !imageUrl.isEmpty(); }
     // A reading overlay mark's explanation (origin.kind "overlay_mark", reading-overlays.md "Mark
     // notes"): opened from its mark, never listed (the server leaves it out of the list; an older
     // server does not, so the list here drops it too).

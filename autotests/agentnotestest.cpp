@@ -545,6 +545,7 @@ private Q_SLOTS:
     void drawnReplySendsTheComposite();
     void highlightOnTheNoteItself();
     void pageGoesToTheAgent();
+    void newNoteWithoutAPage();
     void markNotesAreNeverListed();
     void markNoteOpensByItsId();
     void askedPageNamesItsSession();
@@ -2235,8 +2236,8 @@ void AgentNotesTest::drawnReplySendsTheComposite()
     QVERIFY(waitFor([&] { return !tool("agentNoteInlineUndo")->isEnabled() && image->isVisible() && !canvas->isVisible(); }));
 }
 
-// Send Page to Agent: the page on screen, drawn on or as it is, goes as the phone's study mode
-// sends it (origin.kind "phone_page"); the agent's page watcher finds it.
+// New Note (Send Page to Agent before 29 Nov 2026): the page on screen, drawn on or as it is, goes
+// as the phone's study mode sends it (origin.kind "phone_page"); the agent's page watcher finds it.
 void AgentNotesTest::pageGoesToTheAgent()
 {
     FakeServer server;
@@ -2244,8 +2245,8 @@ void AgentNotesTest::pageGoesToTheAgent()
     client.setServer(server.url(), "secret");
     Center center(&client, statePath());
     AgentNotesView sidebar(AgentNotesView::Layout::Sidebar, &center, {}, {}, {});
-    auto *sendPage = sidebar.findChild<QAbstractButton *>(QStringLiteral("agentNotesSendPage"));
-    QVERIFY(sendPage && sendPage->isHidden());
+    auto *sendPage = sidebar.findChild<QAbstractButton *>(QStringLiteral("agentNotesNewNote"));
+    QVERIFY(sendPage);
     int rendered = 0;
     sidebar.setPageProvider([&]() -> std::optional<AgentNotesView::PageCapture> {
         AgentNotesView::PageCapture capture;
@@ -2302,6 +2303,93 @@ void AgentNotesTest::pageGoesToTheAgent()
     QCOMPARE(center.unreadCount(), 0);
     sidebar.selectNote(page.id);
     QVERIFY(!sidebar.findChild<QWidget *>(QStringLiteral("agentNoteReplyBox"))->isVisible());
+}
+
+// New Note with no PDF open, or with its page left out: words alone, no picture (server
+// agent_note_text_pages_v1); such a note shows its words and no picture or drawing tools.
+void AgentNotesTest::newNoteWithoutAPage()
+{
+    FakeServer server;
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    AgentNotesView window(AgentNotesView::Layout::Split, &center, {}, {}, {});
+    window.setPageProvider([]() -> std::optional<AgentNotesView::PageCapture> { return std::nullopt; });
+    window.resize(900, 700);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto *newNote = window.findChild<QAbstractButton *>(QStringLiteral("agentNotesNewNote"));
+    QVERIFY(newNote && newNote->isVisible());
+    QCOMPARE(newNote->text(), QStringLiteral("New Note…"));
+    newNote->click();
+    AgentNoteComposer *composer = nullptr;
+    QVERIFY(waitFor([&] { return (composer = openComposer()) != nullptr; }));
+    QVERIFY(composer->isPage() && !composer->hasPage());
+    QCOMPARE(composer->windowTitle(), QStringLiteral("New Note"));
+    QVERIFY(QTest::qWaitForWindowExposed(composer));
+    QVERIFY(!composer->findChild<QScrollArea *>(QStringLiteral("agentNoteComposerScroll"))->isVisible());
+    QVERIFY(!composer->findChild<QToolButton *>(QStringLiteral("agentNotePen"))->isVisible());
+    QVERIFY(composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"))->isVisible());
+    QCOMPARE(composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"))->text(), QStringLiteral("Whoever answers your pages"));
+    auto *send = composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"));
+    // Words alone need words.
+    QVERIFY(!send->isEnabled());
+    composer->findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"))->setPlainText(QStringLiteral("Why does the reward drop after step 200?\nOn the GRPO run."));
+    QVERIFY(send->isEnabled());
+    QPointer<AgentNoteComposer> guard(composer);
+    send->click();
+    QVERIFY(waitFor([&] { return !guard || !guard->isVisible(); }));
+    const QJsonObject body = server.bodies.last();
+    QVERIFY(!body.contains(QStringLiteral("image")));
+    QCOMPARE(body.value(QStringLiteral("title")).toString(), QStringLiteral("Why does the reward drop after step 200?"));
+    QCOMPARE(body.value(QStringLiteral("message")).toString(), QStringLiteral("Why does the reward drop after step 200?\nOn the GRPO run."));
+    QCOMPARE(body.value(QStringLiteral("origin")).toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("phone_page"));
+
+    // A page left out with Without the Page: the same words-only note.
+    window.setPageProvider([]() -> std::optional<AgentNotesView::PageCapture> {
+        AgentNotesView::PageCapture capture;
+        capture.documentName = QStringLiteral("AgentsVsNetwork");
+        capture.documentId = QStringLiteral("doc-7");
+        capture.page = 2;
+        capture.pages = 9;
+        capture.render = [](int width) {
+            QImage page(width, width, QImage::Format_RGB32);
+            page.fill(Qt::white);
+            return page;
+        };
+        return capture;
+    });
+    newNote->click();
+    composer = nullptr;
+    QVERIFY(waitFor([&] { return (composer = openComposer()) != nullptr && composer != guard; }));
+    QVERIFY(composer->hasPage());
+    QVERIFY(QTest::qWaitForWindowExposed(composer));
+    composer->findChild<QToolButton *>(QStringLiteral("agentNoteDropPage"))->click();
+    QVERIFY(!composer->hasPage());
+    QVERIFY(!composer->findChild<QScrollArea *>(QStringLiteral("agentNoteComposerScroll"))->isVisible());
+    composer->findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"))->setPlainText(QStringLiteral("About this paper in general"));
+    QPointer<AgentNoteComposer> second(composer);
+    composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"))->click();
+    QVERIFY(waitFor([&] { return !second || !second->isVisible(); }));
+    const QJsonObject without = server.bodies.last();
+    QVERIFY(!without.contains(QStringLiteral("image")));
+    // The page's title and document stay: the agent knows what the words are about.
+    QCOMPARE(without.value(QStringLiteral("title")).toString(), QStringLiteral("AgentsVsNetwork · page 2"));
+    QCOMPARE(without.value(QStringLiteral("document_id")).toString(), QStringLiteral("doc-7"));
+
+    // Listed: its words, no picture, no drawing tools.
+    Note note;
+    note.id = QStringLiteral("aaaaaaaa-0000-4000-8000-000000000001");
+    note.sequence = 9;
+    note.title = QStringLiteral("A question");
+    note.message = QStringLiteral("Why does the reward drop?");
+    note.createdAt = QDateTime::currentDateTimeUtc();
+    note.origin = QJsonObject{{QStringLiteral("kind"), QStringLiteral("phone_page")}, {QStringLiteral("device"), QStringLiteral("mac")}};
+    QVERIFY(!note.hasPicture());
+    center.merge({note});
+    window.selectNote(note.id);
+    QVERIFY(waitFor([&] { return window.shownNoteId() == note.id; }));
+    QVERIFY(!window.findChild<QWidget *>(QStringLiteral("agentNoteImage"))->isVisible());
 }
 
 // Ask About This on a reading overlay's mark (reading-overlays.md §4): a page like Send Page's

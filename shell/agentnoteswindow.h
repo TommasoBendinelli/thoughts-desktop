@@ -145,7 +145,7 @@ public:
     void showList();
     // Sidebar: "Open Large" and a click on a picture show the note in the Agent Notes window.
     void setLargeOpener(NoteOpener openLarge) { m_openLarge = std::move(openLarge); }
-    // "Send Page to Agent…": the page it sends (none: the button is hidden).
+    // New Note…: the reader's page on screen it offers (none, or no PDF open: words alone).
     void setPageProvider(PageProvider provider);
     // Opens a link of a note's picture (a Library PDF page or a web page).
     using LinkOpener = std::function<void(const QString &href)>;
@@ -163,7 +163,8 @@ public:
     // The window's notes list is shown (Hide Sidebar, ⌘B); always for the sidebar's own list.
     bool listShown() const;
 
-    // The phone's tools: draw on the note's picture (and reply), send a page, delete a note.
+    // The phone's tools: draw on the note's picture (and reply), a new note (New Note…: the page on
+    // screen, or words alone), delete a note.
     void openComposer(const QString &noteId);
     void sendPage();
     void deleteNote(const QString &noteId);

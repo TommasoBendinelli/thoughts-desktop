@@ -1569,6 +1569,11 @@ void Center::sendReply(const QString &noteId, std::function<void(bool, const QSt
     current->error.clear();
     m_replyCallbacks.insert(noteId, std::move(done));
     Q_EMIT draftChanged(noteId);
+    if (target->imageUrl.isEmpty()) {
+        // A note of words alone (agent_note_text_pages_v1): nothing to draw on, the words go alone.
+        postReply(noteId, QByteArray(), QString(), QSize());
+        return;
+    }
     const bool drawn = !current->drawing.isNull() && !current->drawing.isEmpty();
     // The picture from the cache (downloaded if it went): drawn on, or sent as it is.
     m_client->image(target->imageUrl, target->imageSha256, target->mediaType, this,
@@ -1647,25 +1652,32 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
         finishReply(noteId, false, i18n("This note is no longer listed."));
         return;
     }
-    // Without a drawing: an empty stroke document at the picture's size, as the phone sends.
+    // Without a drawing: an empty stroke document at the picture's size, as the phone sends. A note
+    // without a picture: neither picture nor strokes.
+    const bool pictured = !image.isEmpty();
     const AnnotationDocument strokes = !current->drawing.isNull() ? current->drawing : AnnotationDocument(size.width(), size.height());
     const QString message = current->message.trimmed();
+    if (!pictured && message.isEmpty()) {
+        finishReply(noteId, false, i18n("Write something to send."));
+        return;
+    }
     // A reply that continues the conversation that sent the note asks nothing about sources
     // (the view says where it goes instead): it carries the default, what agents used before.
     const QString sources = continuedConversation(*target, answer(noteId)) ? ReplySources::defaultValue() : replySources();
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(image);
-    hash.addData(strokes.toJson());
+    if (pictured) hash.addData(strokes.toJson());
     hash.addData(message.toUtf8());
     hash.addData(sources.toUtf8());
     const QByteArray content = hash.result();
     // A retry of the same reply keeps its id: the server answers it once.
     if (current->replyId.isEmpty() || current->sentContent != content) current->replyId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     current->sentContent = content;
-    QJsonObject body{{QStringLiteral("reply_id"), current->replyId},
-                     {QStringLiteral("image"),
-                      QJsonObject{{QStringLiteral("media_type"), mediaType}, {QStringLiteral("data_base64"), QString::fromLatin1(image.toBase64())}}},
-                     {QStringLiteral("strokes"), QJsonDocument::fromJson(strokes.toJson()).object()}};
+    QJsonObject body{{QStringLiteral("reply_id"), current->replyId}};
+    if (pictured) {
+        body.insert(QStringLiteral("image"), QJsonObject{{QStringLiteral("media_type"), mediaType}, {QStringLiteral("data_base64"), QString::fromLatin1(image.toBase64())}});
+        body.insert(QStringLiteral("strokes"), QJsonDocument::fromJson(strokes.toJson()).object());
+    }
     if (!message.isEmpty()) body.insert(QStringLiteral("message"), message);
     // A server before agent_note_reply_sources_v1 ignores it, and its agents use everything.
     body.insert(QStringLiteral("sources"), sources);
@@ -1824,12 +1836,21 @@ void Center::finishReply(const QString &noteId, bool ok, const QString &error)
 
 void Center::sendPage(const Page &page, std::function<void(bool, const QString &)> done)
 {
-    const bool drawn = !page.drawing.isNull() && !page.drawing.isEmpty();
-    const QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
+    // New Note with no document open: words alone (server agent_note_text_pages_v1, 29 Nov 2026).
+    const bool pictured = !page.image.isNull();
+    const QString words = page.verbatim ? page.message : page.message.trimmed();
+    if (!pictured && words.isEmpty()) {
+        if (done) done(false, i18n("Write something to send."));
+        return;
+    }
+    const bool drawn = pictured && !page.drawing.isNull() && !page.drawing.isEmpty();
     QByteArray png;
-    QBuffer buffer(&png);
-    buffer.open(QIODevice::WriteOnly);
-    image.save(&buffer, "PNG");
+    if (pictured) {
+        const QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        image.save(&buffer, "PNG");
+    }
     // As the phone's study mode: a note from this device, origin.kind "phone_page".
     QJsonObject origin{{QStringLiteral("kind"), QStringLiteral("phone_page")},
                        {QStringLiteral("device"), QStringLiteral("mac")},
@@ -1844,19 +1865,21 @@ void Center::sendPage(const Page &page, std::function<void(bool, const QString &
     }
     QJsonObject body{{QStringLiteral("note_id"), page.noteId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : page.noteId},
                      {QStringLiteral("title"), page.title.trimmed().left(200)},
-                     {QStringLiteral("origin"), origin},
-                     {QStringLiteral("image"),
-                      QJsonObject{{QStringLiteral("media_type"), QStringLiteral("image/png")}, {QStringLiteral("data_base64"), QString::fromLatin1(png.toBase64())}}}};
-    const QString message = page.verbatim ? page.message : page.message.trimmed();
-    if (!message.isEmpty()) body.insert(QStringLiteral("message"), message);
+                     {QStringLiteral("origin"), origin}};
+    if (pictured)
+        body.insert(QStringLiteral("image"),
+                    QJsonObject{{QStringLiteral("media_type"), QStringLiteral("image/png")}, {QStringLiteral("data_base64"), QString::fromLatin1(png.toBase64())}});
+    if (!words.isEmpty()) body.insert(QStringLiteral("message"), words);
     if (!page.documentId.isEmpty()) body.insert(QStringLiteral("document_id"), page.documentId);
     if (!page.documentFilename.isEmpty()) body.insert(QStringLiteral("document_filename"), page.documentFilename);
     if (!page.reviewCardId.isEmpty()) body.insert(QStringLiteral("review_card_id"), page.reviewCardId);
-    m_client->post(QStringLiteral("/v1/agent-notes"), body, this, [this, done = std::move(done)](const Client::WriteResult &result) {
+    m_client->post(QStringLiteral("/v1/agent-notes"), body, this, [this, pictured, done = std::move(done)](const Client::WriteResult &result) {
         DeveloperLog::record(result.failure == Client::Failure::None ? QStringLiteral("agent_notes.page.sent") : QStringLiteral("agent_notes.page.failed"),
-                             {{QStringLiteral("status"), result.status}});
+                             {{QStringLiteral("status"), result.status}, {QStringLiteral("pictured"), pictured}});
         if (result.failure != Client::Failure::None) {
-            if (done) done(false, result.error);
+            // A server before agent_note_text_pages_v1 wants a picture with every note.
+            const bool tooOld = !pictured && result.status == 400 && result.error.contains(QLatin1String("image is required"));
+            if (done) done(false, tooOld ? i18n("The server takes a note without a page only after its next update. Open a PDF and send its page instead.") : result.error);
             return;
         }
         refresh();

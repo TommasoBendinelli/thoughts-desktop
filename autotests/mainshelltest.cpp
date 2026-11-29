@@ -10476,8 +10476,8 @@ void MainShellTest::testAgentNotesSidebarEntry()
     QVERIFY(placeholder);
     QTRY_VERIFY2(placeholder->isVisibleTo(shell) && placeholder->text().contains(QStringLiteral("not connected")), qPrintable(placeholder->text()));
     QVERIFY(!Thoughts::AgentNotes::Center::instance()->isStarted());
-    // Send Page to Agent: the page on screen in this tab, drawn by Poppler at the width asked.
-    auto *sendPage = panel->findChild<QAbstractButton *>(QStringLiteral("agentNotesSendPage"));
+    // New Note: the page on screen in this tab, drawn by Poppler at the width asked.
+    auto *sendPage = panel->findChild<QAbstractButton *>(QStringLiteral("agentNotesNewNote"));
     QVERIFY(sendPage && sendPage->isVisibleTo(shell));
     QVERIFY(panel->m_pageProvider);
     const auto capture = panel->m_pageProvider();

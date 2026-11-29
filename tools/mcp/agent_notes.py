@@ -1425,7 +1425,8 @@ def reply_files(directory: Path) -> dict:
         except (OSError, ValueError):
             continue
         local = record.get("local") or {}
-        if record.get("reply_id") and (directory / local.get("image", "")).is_file():
+        # A reply of words alone (to a page without a picture) has no image: its record is the whole set.
+        if record.get("reply_id") and (local.get("image") is None and "image" in local or (directory / (local.get("image") or "")).is_file()):
             found[record["reply_id"]] = (int(match.group(1)), record)
     return found
 
@@ -1464,7 +1465,7 @@ def local_entry(root: Path, directory: Path, record: dict, new: bool) -> dict:
     entry["sources"], entry["sources_rule"] = reply_sources(record.get("sources"))
     photo = record.get("photo") if isinstance(record.get("photo"), dict) else None
     entry.update(note_title=note.get("title"), review_card_id=note.get("review_card_id"), document_id=note.get("document_id"),
-                 folder=str(directory), image_path=str(directory / local["image"]),
+                 folder=str(directory), image_path=str(directory / local["image"]) if local.get("image") else None,
                  strokes_path=str(directory / local["strokes"]) if local.get("strokes") else None,
                  # A picture sent with the reply ("Send with picture" on the phone: the glasses camera).
                  photo_path=str(directory / local["photo"]) if local.get("photo") else None,
@@ -1481,8 +1482,9 @@ def store_reply(client: Client, root: Path, reply: dict) -> dict:
     existing = reply_files(directory).get(reply["reply_id"])
     if existing:
         return local_entry(root, directory, existing[1], new=False)
-    image = client.download(reply["image_url"])
-    media_type = image_info(image)[0]
+    # None for a reply of words alone to a page without a picture (agent_note_text_pages_v1).
+    image = client.download(reply["image_url"]) if reply.get("image_url") else None
+    media_type = image_info(image)[0] if image is not None else None
     strokes = client.download(reply["strokes_url"]) if reply.get("strokes_url") else None
     photo_record = reply.get("photo") if isinstance(reply.get("photo"), dict) else None
     photo = client.download(photo_record["url"]) if photo_record and photo_record.get("url") else None
@@ -1494,7 +1496,7 @@ def store_reply(client: Client, root: Path, reply: dict) -> dict:
         number = next((int(m.group(1)) for p in directory.glob("reply-*.json")
                        if (m := re.fullmatch(r"reply-(\d+)\.json", p.name)) and _reply_id(p) == reply["reply_id"]), None)
         number = number or next_reply_number(directory)
-        local = {"image": f"reply-{number}{extension(media_type)}", "json": f"reply-{number}.json",
+        local = {"image": f"reply-{number}{extension(media_type)}" if image is not None else None, "json": f"reply-{number}.json",
                  "strokes": f"reply-{number}.strokes.json" if strokes is not None else None}
         if photo is not None:
             local["photo"] = f"reply-{number}.photo{extension(image_info(photo)[0])}"
@@ -1505,12 +1507,13 @@ def store_reply(client: Client, root: Path, reply: dict) -> dict:
         if photo is not None:
             atomic_write(directory / local["photo"], photo)
         write_json(directory / local["json"], record)
-        atomic_write(directory / local["image"], image)       # last: a reply-*.png means the set is complete
+        if image is not None:
+            atomic_write(directory / local["image"], image)   # last: a reply-*.png means the set is complete
         line = {"reply_id": reply["reply_id"], "note_id": note_id, "sequence": reply.get("sequence"),
                 "created_at": reply.get("created_at"), "note_title": record["note"].get("title"),
                 "stroke_count": reply.get("stroke_count"), "message": reply.get("message"),
                 "sources": reply_sources(reply.get("sources"))[0],
-                "image": f"{directory.name}/{local['image']}",
+                "image": f"{directory.name}/{local['image']}" if local["image"] else None,
                 "strokes": f"{directory.name}/{local['strokes']}" if local["strokes"] else None,
                 "photo": f"{directory.name}/{local['photo']}" if local.get("photo") else None,
                 "photo_capture": (photo_record or {}).get("capture") if local.get("photo") else None,
