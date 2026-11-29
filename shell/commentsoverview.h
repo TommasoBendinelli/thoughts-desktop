@@ -624,6 +624,8 @@ private:
     // Once per link: the member's copy stopped following (or the member left the owner's project).
     void noticeEndedProjectLinks();
     QHash<QString, ProjectShares::LinkState> m_projectLinks;
+    // Every link, live or ended (a project shared with several people has one per person).
+    QList<ProjectShares::LinkState> m_projectLinkList;
     QElapsedTimer m_projectLinksAsked;
     bool m_projectLinksPending = false;
     QNetworkAccessManager *m_projectLinksNetwork = nullptr;

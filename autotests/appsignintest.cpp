@@ -286,6 +286,7 @@ private Q_SLOTS:
     void accessRequests();
     void projectShareDialog();
     void projectShareEnded();
+    void projectShareSeveral();
     void problemReports();
     void signInAnswers();
     void devicesAnswer();
@@ -1135,6 +1136,100 @@ void AppSignInTest::projectShareEnded()
     member.show();
     QTRY_VERIFY(child<QLabel>(member, QStringLiteral("projectShareStatus"))->text().contains(QStringLiteral("alex stopped sharing this project on")));
     QVERIFY(!child<QLabel>(member, QStringLiteral("projectShareStatus"))->text().contains(QStringLiteral("Only you have this project.")));
+}
+
+void AppSignInTest::projectShareSeveral()
+{
+    using namespace Thoughts::ProjectShares;
+    // A project is shared with several people at once (server protocol/project-links.md 16): one link per person.
+    const QLocale english(QLocale::English);
+    const auto link = [](const QString &id, const QString &role, const QString &status, const QString &peer, const QString &created,
+                         const QString &endedAt = QString(), const QString &reason = QString()) {
+        QJsonObject value {{QStringLiteral("link_id"), id}, {QStringLiteral("project_id"), QStringLiteral("new:team")}, {QStringLiteral("role"), role},
+                           {QStringLiteral("status"), status}, {QStringLiteral("peer_username"), peer}, {QStringLiteral("created_at"), created}};
+        value.insert(QStringLiteral("ended_at"), endedAt.isEmpty() ? QJsonValue() : QJsonValue(endedAt));
+        value.insert(QStringLiteral("end_reason"), reason.isEmpty() ? QJsonValue() : QJsonValue(reason));
+        return value;
+    };
+    const QString recently = QDateTime::currentDateTimeUtc().addDays(-1).toString(Qt::ISODateWithMs);
+    const QJsonObject answer {{QStringLiteral("links"), QJsonArray {
+        link(QStringLiteral("l-alex"), QStringLiteral("owner"), QStringLiteral("active"), QStringLiteral("alex"), QStringLiteral("2026-11-25T10:00:00Z")),
+        link(QStringLiteral("l-kim"), QStringLiteral("owner"), QStringLiteral("ended"), QStringLiteral("kim"), QStringLiteral("2026-11-23T10:00:00Z"), recently, QStringLiteral("leave")),
+        link(QStringLiteral("l-sam"), QStringLiteral("owner"), QStringLiteral("active"), QStringLiteral("sam"), QStringLiteral("2026-11-24T10:00:00Z"))}}};
+    QCOMPARE(allLinks(answer).size(), 3);
+    const LinkState state = linkStates(answer).value(QStringLiteral("new:team"));
+    QCOMPARE(state.linkId, QStringLiteral("l-alex")); // the newest live link
+    QCOMPARE(state.peers, (QStringList {QStringLiteral("sam"), QStringLiteral("alex")})); // everyone live, oldest first
+    QCOMPARE(linkSentence(state, english), QStringLiteral("Shared with sam and alex."));
+    QCOMPARE(refusal(409, QJsonObject {{QStringLiteral("error_code"), QStringLiteral("project_link_limit")}}),
+             QStringLiteral("This project is shared with as many people as it can be. Stop sharing it with someone first."));
+    QCOMPARE(listing(QJsonObject {{QStringLiteral("shared_with_you_by"), QStringLiteral("robin")},
+                                  {QStringLiteral("also_shared_with"), QJsonArray {QStringLiteral("alex"), QStringLiteral("kim")}}})
+                 .alsoSharedWith,
+             (QStringList {QStringLiteral("alex"), QStringLiteral("kim")}));
+
+    // The owner's dialog: every person with their own Stop Sharing, one more person can be added.
+    FakeServer server;
+    server.links = answer;
+    const auto share = [](const QString &id, const QString &name) {
+        return QJsonObject {{QStringLiteral("link_id"), id}, {QStringLiteral("username"), name}};
+    };
+    server.shares = QJsonObject {{QStringLiteral("name"), QStringLiteral("Team")},
+                                 {QStringLiteral("shares"), QJsonArray {share(QStringLiteral("l-sam"), QStringLiteral("sam")), share(QStringLiteral("l-alex"), QStringLiteral("alex"))}},
+                                 {QStringLiteral("invitations"), QJsonArray {QJsonObject {{QStringLiteral("invitation_id"), QStringLiteral("inv-1")}, {QStringLiteral("email"), QStringLiteral("a@example.org")}},
+                                                                            QJsonObject {{QStringLiteral("invitation_id"), QStringLiteral("inv-2")}, {QStringLiteral("email"), QStringLiteral("b@example.org")}}}},
+                                 {QStringLiteral("spare_libraries"), 1000},
+                                 {QStringLiteral("people"), QJsonArray {QJsonObject {{QStringLiteral("username"), QStringLiteral("kim")}}}}};
+    Secrets secrets;
+    secrets.tokens.insert(Platform::desktopDeviceAccount(), "app-token");
+    QVERIFY(ServerAddress::save(QStringLiteral("https://thoughts.example.org")));
+    ProjectShareDialog owner(QJsonObject {{QStringLiteral("id"), QStringLiteral("new:team")}, {QStringLiteral("name"), QStringLiteral("Team")}}, secrets.hooks(server));
+    owner.show();
+    QTRY_COMPARE(owner.findChildren<QWidget *>(QStringLiteral("projectShareRow")).size(), 2);
+    QCOMPARE(owner.findChildren<QWidget *>(QStringLiteral("projectShareInvitationRow")).size(), 2);
+    QCOMPARE(owner.findChildren<QPushButton *>(QStringLiteral("projectShareStop")).size(), 2);
+    QCOMPARE(child<QLabel>(owner, QStringLiteral("projectShareStatus"))->text(), QStringLiteral("Shared with:"));
+    QVERIFY(child<QLineEdit>(owner, QStringLiteral("projectShareInput"))->isEnabled());
+    QCOMPARE(child<QLineEdit>(owner, QStringLiteral("projectShareInput"))->placeholderText(), QStringLiteral("Add someone else: username or email address"));
+    // Someone not in yet is still one tap away.
+    auto *kim = owner.findChild<QPushButton *>(QStringLiteral("projectShareKnownPerson"));
+    QVERIFY(kim && kim->text() == QStringLiteral("kim"));
+    // Stop Sharing on the second person stops only theirs.
+    bool confirmed = false;
+    QTimer poll;
+    connect(&poll, &QTimer::timeout, &owner, [&] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(widget); box && box->isVisible() && box->text().startsWith(QStringLiteral("alex keeps a copy"))) {
+                box->button(QMessageBox::Ok)->click();
+                confirmed = true;
+            }
+        }
+    });
+    poll.start(20);
+    owner.findChildren<QPushButton *>(QStringLiteral("projectShareStop")).at(1)->click();
+    QTRY_VERIFY(confirmed);
+    poll.stop();
+    QTRY_VERIFY(server.requests.contains(QStringLiteral("DELETE /v1/project-shares/l-alex")));
+    QVERIFY(!server.requests.contains(QStringLiteral("DELETE /v1/project-shares/l-sam")));
+
+    // Two invitations and nobody in yet.
+    server.shares.insert(QStringLiteral("shares"), QJsonArray());
+    ProjectShareDialog invited(QJsonObject {{QStringLiteral("id"), QStringLiteral("new:team")}, {QStringLiteral("name"), QStringLiteral("Team")}}, secrets.hooks(server));
+    invited.show();
+    QTRY_COMPARE(invited.findChildren<QWidget *>(QStringLiteral("projectShareInvitationRow")).size(), 2);
+    QVERIFY(child<QLabel>(invited, QStringLiteral("projectShareStatus"))->text().endsWith(QStringLiteral("Not shared yet. 2 invitations waiting:")));
+
+    // A member sees who else has it.
+    server.links = QJsonObject();
+    server.shares = QJsonObject {{QStringLiteral("name"), QStringLiteral("Team")}, {QStringLiteral("shared_with_you_by"), QStringLiteral("robin")},
+                                 {QStringLiteral("also_shared_with"), QJsonArray {QStringLiteral("alex"), QStringLiteral("kim")}},
+                                 {QStringLiteral("shares"), QJsonArray()}, {QStringLiteral("invitations"), QJsonArray()}, {QStringLiteral("people"), QJsonArray()}};
+    ProjectShareDialog member(QJsonObject {{QStringLiteral("id"), QStringLiteral("new:team")}, {QStringLiteral("name"), QStringLiteral("Team")}}, secrets.hooks(server));
+    member.show();
+    QTRY_VERIFY(child<QLabel>(member, QStringLiteral("projectShareStatus"))->text().contains(QStringLiteral("robin shared this project with you.")));
+    const QString text = child<QLabel>(member, QStringLiteral("projectShareStatus"))->text();
+    QVERIFY2(text.contains(QStringLiteral("Also shared with %1.").arg(QLocale().createSeparatedList({QStringLiteral("alex"), QStringLiteral("kim")}))), qPrintable(text));
+    QVERIFY(!child<QLineEdit>(member, QStringLiteral("projectShareInput"))->isEnabled());
 }
 
 void AppSignInTest::serverDialogListsDevices()

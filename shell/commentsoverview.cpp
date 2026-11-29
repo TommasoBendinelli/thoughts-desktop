@@ -13282,11 +13282,16 @@ void CommentsOverview::refreshProjectLinks()
         const auto states = Thoughts::ProjectShares::linkStates(answer);
         const auto digest = [](const QHash<QString, Thoughts::ProjectShares::LinkState> &links) {
             QStringList parts;
-            for (auto it = links.cbegin(); it != links.cend(); ++it) parts.append(it.key() + QLatin1Char('|') + it->linkId + QLatin1Char('|') + it->status + QLatin1Char('|') + it->peer);
+            for (auto it = links.cbegin(); it != links.cend(); ++it)
+                parts.append(it.key() + QLatin1Char('|') + it->linkId + QLatin1Char('|') + it->status + QLatin1Char('|') + it->peer + QLatin1Char('|') + it->peers.join(QLatin1Char(',')));
             parts.sort();
             return parts.join(QLatin1Char('\n'));
         };
-        if (digest(states) == digest(m_projectLinks)) return;
+        m_projectLinkList = Thoughts::ProjectShares::allLinks(answer);
+        if (digest(states) == digest(m_projectLinks)) {
+            noticeEndedProjectLinks(); // one person of several may have left while the others stay
+            return;
+        }
         m_projectLinks = states;
         scheduleLibraryTreeUpdate(QStringLiteral("project links"));
         noticeEndedProjectLinks();
@@ -13304,7 +13309,13 @@ void CommentsOverview::noticeEndedProjectLinks()
             names.insert(metadata.value(QStringLiteral("id")).toString(), metadata.value(QStringLiteral("name")).toString());
         }
     }
-    for (const auto &link : std::as_const(m_projectLinks)) {
+    // Every link: a project shared with several people has one per person, and one of them may end while
+    // the others stay. A link that is not its project's shown state is noticed only within a week of its
+    // end (older ones were behind a single shown link before; they are not news).
+    const QDateTime week = QDateTime::currentDateTimeUtc().addDays(-7);
+    for (const auto &link : std::as_const(m_projectLinkList)) {
+        const auto shown = m_projectLinks.constFind(link.projectId);
+        if ((shown == m_projectLinks.constEnd() || shown->linkId != link.linkId) && !(link.endedAt.isValid() && link.endedAt > week)) continue;
         const bool member = link.role == QLatin1String("member") && link.status == QLatin1String("frozen");
         const bool left = link.role == QLatin1String("owner") && link.status == QLatin1String("ended") && link.endReason == QLatin1String("leave");
         // By link and end: sharing again resumes the same link, which can end again.
@@ -13312,7 +13323,10 @@ void CommentsOverview::noticeEndedProjectLinks()
         if ((!member && !left) || link.linkId.isEmpty() || noticed.contains(key)) continue;
         noticed.append(key);
         const QString name = names.value(link.projectId).isEmpty() ? link.projectId : names.value(link.projectId);
-        auto *box = new QMessageBox(QMessageBox::Information, i18n("“%1” is no longer shared", name), Thoughts::ProjectShares::linkSentence(link), QMessageBox::Ok, this);
+        // Others may still share it: then the title says who left, not that the project is no longer shared.
+        const bool othersStay = shown != m_projectLinks.constEnd() && shown->live();
+        const QString title = othersStay ? i18n("%1 left “%2”", link.peer, name) : i18n("“%1” is no longer shared", name);
+        auto *box = new QMessageBox(QMessageBox::Information, title, Thoughts::ProjectShares::linkSentence(link), QMessageBox::Ok, this);
         box->setObjectName(QStringLiteral("projectLinkEndedNotice"));
         box->setAttribute(Qt::WA_DeleteOnClose);
         box->open();

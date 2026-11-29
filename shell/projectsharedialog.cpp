@@ -52,6 +52,11 @@ Listing listing(const QJsonObject &answer)
     Listing result;
     result.name = text(answer, QStringLiteral("name"));
     result.sharedWithYouBy = text(answer, QStringLiteral("shared_with_you_by"));
+    for (const QJsonValue &value : answer.value(QStringLiteral("also_shared_with")).toArray()) {
+        if (value.isString() && !value.toString().isEmpty()) {
+            result.alsoSharedWith.append(value.toString());
+        }
+    }
     for (const QJsonValue &value : answer.value(QStringLiteral("shares")).toArray()) {
         const QJsonObject share = value.toObject();
         if (!text(share, QStringLiteral("link_id")).isEmpty()) {
@@ -98,17 +103,36 @@ bool LinkState::ended() const
     return status == QLatin1String("ended") || status == QLatin1String("frozen");
 }
 
-QHash<QString, LinkState> linkStates(const QJsonObject &answer)
+QList<LinkState> allLinks(const QJsonObject &answer)
 {
-    QHash<QString, LinkState> result;
+    QList<LinkState> result;
     for (const QJsonValue &value : answer.value(QStringLiteral("links")).toArray()) {
         const QJsonObject link = value.toObject();
         LinkState state{text(link, QStringLiteral("link_id")), text(link, QStringLiteral("project_id")), text(link, QStringLiteral("role")),
                         text(link, QStringLiteral("status")), text(link, QStringLiteral("peer_username")), text(link, QStringLiteral("end_reason")),
-                        moment(link, QStringLiteral("created_at")), moment(link, QStringLiteral("ended_at"))};
-        if (state.projectId.isEmpty() || (!state.live() && !state.ended())) {
-            continue;
+                        moment(link, QStringLiteral("created_at")), moment(link, QStringLiteral("ended_at")), {}};
+        if (!state.projectId.isEmpty() && (state.live() || state.ended())) {
+            result.append(state);
         }
+    }
+    return result;
+}
+
+QHash<QString, LinkState> linkStates(const QJsonObject &answer)
+{
+    QHash<QString, LinkState> result;
+    QList<LinkState> links = allLinks(answer);
+    // The people of a project's live links, oldest first: the owner shares it with several people.
+    std::stable_sort(links.begin(), links.end(), [](const LinkState &first, const LinkState &second) {
+        return first.createdAt < second.createdAt;
+    });
+    QHash<QString, QStringList> peers;
+    for (const LinkState &state : std::as_const(links)) {
+        if (state.live() && !state.peer.isEmpty() && !peers[state.projectId].contains(state.peer)) {
+            peers[state.projectId].append(state.peer);
+        }
+    }
+    for (const LinkState &state : std::as_const(links)) {
         const auto known = result.constFind(state.projectId);
         const bool better = known == result.constEnd()
             || (state.live() && (!known->live() || state.createdAt > known->createdAt))
@@ -117,6 +141,9 @@ QHash<QString, LinkState> linkStates(const QJsonObject &answer)
             result.insert(state.projectId, state);
         }
     }
+    for (auto it = result.begin(); it != result.end(); ++it) {
+        it->peers = peers.value(it.key());
+    }
     return result;
 }
 
@@ -124,7 +151,9 @@ QString linkSentence(const LinkState &state, const QLocale &locale)
 {
     const bool owner = state.role == QLatin1String("owner");
     if (state.live()) {
-        return owner ? i18n("Shared with %1.", state.peer) : i18n("%1 shared this project with you.", state.peer);
+        // Everyone the owner shares it with: "Shared with sam, alex and kim."
+        const QString people = state.peers.size() > 1 ? locale.createSeparatedList(state.peers) : state.peer;
+        return owner ? i18n("Shared with %1.", people) : i18n("%1 shared this project with you.", state.peer);
     }
     if (!state.ended()) {
         return QString();
@@ -191,7 +220,10 @@ QString refusal(int httpStatus, const QJsonObject &answer)
         return i18n("The server does not have this project yet. Sync, then share it.");
     }
     if (code == QLatin1String("project_link_exists") || code == QLatin1String("invitation_pending")) {
-        return detail.isEmpty() ? i18n("This project is already shared with someone, or it was shared with you; only its owner can share it.") : detail;
+        return detail.isEmpty() ? i18n("This project is already shared with this person, or it was shared with you; only its owner can share it.") : detail;
+    }
+    if (code == QLatin1String("project_link_limit")) {
+        return detail.isEmpty() ? i18n("This project is shared with as many people as it can be. Stop sharing it with someone first.") : detail;
     }
     if (code == QLatin1String("project_link_collision")) {
         return i18n("That person's Library already has a project or files with the same names, so it cannot get this one.");
@@ -318,7 +350,11 @@ void ProjectShareDialog::render(const ProjectShares::Listing &listing)
         delete item;
     }
     if (!listing.sharedWithYouBy.isEmpty()) {
-        m_status->setText(i18n("%1 shared this project with you. Only %1 can share it with others.", listing.sharedWithYouBy));
+        QString status = i18n("%1 shared this project with you. Only %1 can share it with others.", listing.sharedWithYouBy);
+        if (!listing.alsoSharedWith.isEmpty()) {
+            status += QStringLiteral("\n\n") + i18n("Also shared with %1.", QLocale().createSeparatedList(listing.alsoSharedWith));
+        }
+        m_status->setText(status);
         setSharing(false);
         return;
     }
@@ -337,11 +373,14 @@ void ProjectShareDialog::render(const ProjectShares::Listing &listing)
     if (!listing.shares.isEmpty()) {
         status.append(i18n("Shared with:"));
     } else if (!listing.invitations.isEmpty()) {
-        status.append(i18n("Not shared yet. Invitation waiting:"));
+        status.append(i18np("Not shared yet. Invitation waiting:", "Not shared yet. %1 invitations waiting:", listing.invitations.size()));
     } else if (status.isEmpty()) {
         status.append(i18n("Only you have this project."));
     }
     m_status->setText(status.join(QStringLiteral("\n\n")));
+    // Shared or invited already: the field adds one more person (several people share one project).
+    m_input->setPlaceholderText(listing.shares.isEmpty() && listing.invitations.isEmpty() ? i18n("Username or email address")
+                                                                                          : i18n("Add someone else: username or email address"));
     const auto row = [this](const QString &label, const QString &objectName) {
         auto *line = new QWidget;
         line->setObjectName(objectName);

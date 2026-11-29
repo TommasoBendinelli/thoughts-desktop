@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Share… of a Library project (thoughts-server protocol/project-links.md 14): who has the project,
-// Stop sharing, pending invitations with Send again and Withdraw, and sharing with a username or
-// inviting an email address. The server sends no email: an invitation goes out from this
+// Share… of a Library project (thoughts-server protocol/project-links.md 14, 16): everyone who has the
+// project, each with Stop sharing, pending invitations with Send again and Withdraw, and sharing with
+// one more username or inviting an email address (a project is shared with several people at once). The server sends no email: an invitation goes out from this
 // computer's email app, or as a copied link.
 #pragma once
 
@@ -47,6 +47,8 @@ struct Listing {
     QList<Person> people;
     QString name;
     QString sharedWithYouBy;
+    // For a project shared with you: the other people its owner shares it with.
+    QStringList alsoSharedWith;
     QList<Share> shares;
     QList<Invitation> invitations;
     int spareLibraries = 0;
@@ -85,12 +87,18 @@ struct LinkState {
     QString endReason; // "revoke", "leave", "owner_removed_project"
     QDateTime createdAt;
     QDateTime endedAt;
+    // The people of every live link of the project, oldest first (the owner shares it with several
+    // people, one link each); empty when no link of it is live.
+    QStringList peers;
     bool live() const;
     bool ended() const;
 };
-// One state per Project: a live link wins (the newest), else the one that ended last.
+// Every link of the answer, live or ended, in the server's order.
+QList<LinkState> allLinks(const QJsonObject &answer);
+// One state per Project: a live link wins (the newest, with the people of every live link in
+// `peers`), else the one that ended last.
 QHash<QString, LinkState> linkStates(const QJsonObject &answer);
-// What the state means, in a sentence: "Sharing with x ended on 24 Nov. …".
+// What the state means, in a sentence: "Shared with sam and alex." or "Sharing with x ended on 24 Nov. …".
 QString linkSentence(const LinkState &state, const QLocale &locale = QLocale());
 // A request to the server with this computer's device token (Sign In); 401 without one.
 void send(QNetworkAccessManager *network, const AppSignIn::Hooks &hooks, const QByteArray &method, const QString &path,
