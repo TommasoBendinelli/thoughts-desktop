@@ -3336,6 +3336,7 @@ void FedoraRepository::SyncCoordinator::begin(const QString &filename, bool chec
     blockedAuthoringPaths.clear();
     pendingAuthoringPaths.clear();
     providerErrors.clear();
+    refusedImports.clear();
     publishedSourceFrontier = -1;
     renderCheckedSourceFrontier = -1;
     discoveryReentries = 0;
@@ -6843,6 +6844,45 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
     continueManualSyncAfterOverleaf();
 }
 
+// Whether the server refused a queued PDF import for a reason sending it again cannot change: the
+// PDF cannot be read (a download that stopped part way) or has no pages, it is too large, or (the
+// standalone import step, which has no revisions) its name or identity is taken. A Project change
+// answers 409 also when the Project changed on another device: that one stays queued. Servers
+// before 29 Nov 2026 refused an unreadable PDF with a 409 naming it, recognised by its text.
+bool FedoraRepository::importRefusedForGood(int status, const QByteArray &body, bool importStep)
+{
+    const QJsonObject refusal = QJsonDocument::fromJson(body).object();
+    if (refusal.value(QStringLiteral("error_code")).toString() == QLatin1String("imported_pdf_invalid")) return true;
+    if (status == 413 || status == 422) return true;
+    if (status != 409) return false;
+    if (importStep) return true;
+    const QString detail = refusal.value(QStringLiteral("detail")).toString();
+    return detail.startsWith(QLatin1String("Imported PDF is invalid")) || detail.startsWith(QLatin1String("Imported PDF has no pages"));
+}
+
+// The server refused a queued PDF import for good (importRefusedForGood). Before 29 Nov 2026 it
+// stayed first in the queue and every later Sync failed on it, with no way to remove it in the app.
+// Now the import is taken back (LibraryProjectStore::cancelImport), the changes after it go on in
+// this Sync, and the Sync ends by naming the PDF and the server's reason.
+void FedoraRepository::dropRefusedImport(const QJsonObject &operation, const QString &reason)
+{
+    const QString name = operation.value(QStringLiteral("name")).toString().trimmed().isEmpty()
+        ? operation.value(QStringLiteral("filename")).toString() : operation.value(QStringLiteral("name")).toString().trimmed();
+    const QString cancelError = Thoughts::LibraryProjectStore(m_docsRoot).cancelImport(operation.value(QStringLiteral("operation_id")).toString());
+    m_projectSyncRunning = false;
+    schedulePendingChangesRefresh();
+    if (!cancelError.isEmpty()) {
+        failManualSync(QStringLiteral("The server refused the PDF \u201c%1\u201d, and it could not be taken out of the queue.").arg(name),
+                       reason + QLatin1Char('\n') + cancelError);
+        return;
+    }
+    qWarning().noquote() << QStringLiteral("Refused PDF import taken out of the queue: %1 (%2)").arg(name, reason);
+    m_syncCoordinator.refusedImports.append(
+        QStringLiteral("\u201c%1\u201d was not imported: %2 It was taken out of the queue; import a complete copy of the PDF to add it.")
+            .arg(name, reason.endsWith(QLatin1Char('.')) ? reason : reason + QLatin1Char('.')));
+    synchronizeLibraryProjects();
+}
+
 void FedoraRepository::synchronizeLibraryProjects()
 {
     if (m_projectSyncRunning || !m_client || !m_syncCoordinator.running()) return;
@@ -6951,6 +6991,11 @@ void FedoraRepository::synchronizeLibraryProjects()
                                        .arg(operation.value(QStringLiteral("document_name")).toString()), error.details.isEmpty() ? error.summary : error.details);
                     return;
                 }
+                if (operation.value(QStringLiteral("action")).toString() == QLatin1String("import") && importRefusedForGood(status, body, false)) {
+                    reply->deleteLater();
+                    dropRefusedImport(operation, error.summary);
+                    return;
+                }
                 reply->deleteLater(); fail(error.summary + QLatin1Char('\n') + error.details); return;
             }
             const auto snapshot = QJsonDocument::fromJson(reply->readAll()).object(); reply->deleteLater();
@@ -7011,14 +7056,26 @@ void FedoraRepository::synchronizeLibraryProjects()
     file->setParent(upload);
     connect(upload, &QNetworkReply::finished, this, [this, upload, operation, digest, send, fail, active, folderImport, htmlImport] {
         if (!active()) { upload->deleteLater(); return; }
-        if (upload->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(upload); upload->deleteLater(); fail(error.summary); return; }
+        if (upload->error() != QNetworkReply::NoError) {
+            const int status = upload->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray body = upload->peek(upload->bytesAvailable());
+            const auto error = replyErrorInfo(upload); upload->deleteLater();
+            if (!folderImport && !htmlImport && importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+            fail(error.summary); return;
+        }
         upload->deleteLater();
         if (htmlImport) { send(); return; }
         if (folderImport) { emitSyncProgress(QStringLiteral("importing_folder"), 0, 0, QStringLiteral("Rendering imported folder")); send(); return; }
         auto *import = m_client->importLibraryPdf({{QStringLiteral("document_id"), operation.value(QStringLiteral("document_id"))}, {QStringLiteral("filename"), operation.value(QStringLiteral("filename"))}, {QStringLiteral("object_sha256"), digest}});
         connect(import, &QNetworkReply::finished, this, [this, import, operation, send, fail, active] {
             if (!active()) { import->deleteLater(); return; }
-            if (import->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(import); import->deleteLater(); fail(error.summary); return; }
+            if (import->error() != QNetworkReply::NoError) {
+                const int status = import->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QByteArray body = import->peek(import->bytesAvailable());
+                const auto error = replyErrorInfo(import); import->deleteLater();
+                if (importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+                fail(error.summary); return;
+            }
             const auto result = QJsonDocument::fromJson(import->readAll()).object();
             import->deleteLater();
             if (result.value(QStringLiteral("document_id")) != operation.value(QStringLiteral("document_id"))) { fail(QStringLiteral("The server returned a different document identifier.")); return; }
@@ -11124,7 +11181,11 @@ void FedoraRepository::failManualSync(const QString &message, const QString &det
     if (!m_syncCoordinator.running()) {
         return;
     }
-    m_syncCoordinator.fail(message, details);
+    // PDFs this Sync took out of the queue (dropRefusedImport) are named also when it fails later.
+    QString allDetails = details;
+    for (const QString &refused : std::as_const(m_syncCoordinator.refusedImports))
+        if (!allDetails.contains(refused)) allDetails += (allDetails.isEmpty() ? QString() : QStringLiteral("\n")) + refused;
+    m_syncCoordinator.fail(message, allDetails);
     m_syncCoordinator.failureKind = !kind.isEmpty() ? kind : !replyKind.isEmpty() ? replyKind : QStringLiteral("bug");
     emitReaderTransferSnapshot(true);
     Q_EMIT manualSyncStateChanged(m_syncCoordinator.state, m_syncCoordinator.message, m_syncCoordinator.details);
@@ -11175,7 +11236,8 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
                 failedDocuments.append(value);
             }
         }
-        const bool allChangesSynced = m_syncCoordinator.blockedAuthoringPaths.isEmpty() && m_syncCoordinator.providerErrors.isEmpty();
+        const bool allChangesSynced = m_syncCoordinator.blockedAuthoringPaths.isEmpty() && m_syncCoordinator.providerErrors.isEmpty()
+            && m_syncCoordinator.refusedImports.isEmpty();
         emitReaderStepTiming(QStringLiteral("done"));
         m_readerPhaseClock.invalidate();
         QJsonObject completion {{QStringLiteral("failed_documents"), failedDocuments},
@@ -11191,8 +11253,15 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
     }
     const bool refreshRenderState = !m_syncCoordinator.isDocument() && !skipRenderStateRefresh;
     if (!m_syncCoordinator.blockedAuthoringPaths.isEmpty() || !m_syncCoordinator.providerErrors.isEmpty()) {
-        const QStringList problems = m_syncCoordinator.blockedAuthoringPaths + m_syncCoordinator.providerErrors;
+        const QStringList problems = m_syncCoordinator.refusedImports + m_syncCoordinator.blockedAuthoringPaths + m_syncCoordinator.providerErrors;
         failManualSync(QStringLiteral("Available updates were synchronized; some documents need attention."), problems.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
+        return;
+    }
+    if (!m_syncCoordinator.refusedImports.isEmpty()) {
+        // Everything else was synced; the refused PDFs are named (dropRefusedImport).
+        const int count = int(m_syncCoordinator.refusedImports.size());
+        failManualSync(count == 1 ? QStringLiteral("Synced, but one PDF was not imported.") : QStringLiteral("Synced, but %1 PDFs were not imported.").arg(count),
+                       m_syncCoordinator.refusedImports.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
         return;
     }
     // A PDF the server could not build does not undo a Sync whose changes arrived: the Sync

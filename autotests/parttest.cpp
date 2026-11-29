@@ -624,6 +624,8 @@ private Q_SLOTS:
     void testTargetedActivationFailureKeepsExplicitTarget();
     void testAgentProposalResolutionPersistence();
     void testAcceptedSourcesPublication();
+    void testRefusedImportForGood();
+    void testRefusedImportLetsTheRestOfTheQueueSync();
     void testSyncCoordinatorLifecycleResetsTransientState();
     void testManualSyncResumesAfterSourceArtifactRefresh();
     void testManualSyncRetriesAfterBackgroundLibraryActivity();
@@ -6324,6 +6326,29 @@ void PartTest::testTargetedActivationFailureKeepsExplicitTarget()
 // only sources the manifest manages, never beside a Sync or another publication,
 // one --path per file; when the publisher cannot run, the request is cleared and
 // the caller is told, so a Sync sends the decision instead.
+void PartTest::testRefusedImportForGood()
+{
+    using Okular::FedoraRepository;
+    const auto body = [](const QString &detail, const QString &code = {}) {
+        QJsonObject refusal {{QStringLiteral("detail"), detail}};
+        if (!code.isEmpty()) refusal.insert(QStringLiteral("error_code"), code);
+        return QJsonDocument(refusal).toJson(QJsonDocument::Compact);
+    };
+    // The server reads the PDF and cannot (since 29 Nov 2026 a 422 at either step).
+    QVERIFY(FedoraRepository::importRefusedForGood(422, body(QStringLiteral("Imported PDF is invalid: EOF marker not found"), QStringLiteral("imported_pdf_invalid")), true));
+    QVERIFY(FedoraRepository::importRefusedForGood(422, body(QStringLiteral("Imported PDF has no pages"), QStringLiteral("imported_pdf_invalid")), false));
+    QVERIFY(FedoraRepository::importRefusedForGood(413, body(QStringLiteral("Project change is too large")), false));
+    // Earlier servers: a 409 naming the unreadable PDF.
+    QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("Imported PDF is invalid: EOF marker not found")), false));
+    // The standalone import step has no revisions: its 409s (name or identity taken) never pass.
+    QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("A different Library PDF already uses this filename")), true));
+    // A Project that changed on another device, a lost connection, a server error: kept queued.
+    QVERIFY(!FedoraRepository::importRefusedForGood(409, body(QStringLiteral("This project changed on another device. Sync and try again")), false));
+    QVERIFY(!FedoraRepository::importRefusedForGood(0, QByteArray(), true));
+    QVERIFY(!FedoraRepository::importRefusedForGood(500, body(QStringLiteral("Internal Server Error")), false));
+    QVERIFY(!FedoraRepository::importRefusedForGood(503, body(QStringLiteral("Library projects are not configured")), true));
+}
+
 void PartTest::testAcceptedSourcesPublication()
 {
     const QTemporaryDir stateRoot;
@@ -9891,6 +9916,116 @@ void PartTest::testInstalledNewSourceBaselineCanBePublished()
     QVERIFY(!mixed.contains(QStringLiteral("role")));
     const QJsonObject alone = Internal::installedNewSourceMetadata(QStringLiteral("docs-new/markdown/source/first.md"), baselines);
     QCOMPARE(alone, (QJsonObject {{QStringLiteral("kind"), QStringLiteral("file")}, {QStringLiteral("source_kind"), QStringLiteral("source")}}));
+}
+
+void PartTest::testRefusedImportLetsTheRestOfTheQueueSync()
+{
+    // 28 Nov 2026: the server refused a cut-off PDF, the import stayed first in the queue and
+    // every later Sync failed on it. Now the import is taken back, the change queued after it is
+    // sent one revision back, and the Sync ends by naming the PDF.
+    const QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *const repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalOutboxPath = repository->m_outboxPath;
+    const bool originalOutboxReady = repository->m_outboxReady;
+    FedoraRepository::SyncCoordinator originalCoordinator = std::move(repository->m_syncCoordinator);
+    const QString originalActiveTraceId = repository->m_activeTraceId;
+    auto originalClient = std::move(repository->m_client);
+    auto originalOutbox = std::move(repository->m_outbox);
+    const QString originalDesktopSyncStorePath = repository->m_desktopSyncStorePath;
+    const QString originalSourceChangeTrackerRoot = repository->m_sourceChangeTrackerRoot;
+    auto originalDesktopSyncStore = std::move(repository->m_desktopSyncStore);
+    auto originalSourceChangeTracker = std::move(repository->m_sourceChangeTracker);
+    const auto cleanup = qScopeGuard([&] {
+        repository->m_client.reset();
+        repository->m_sourceChangeTracker.reset();
+        repository->m_desktopSyncStore.reset();
+        repository->m_outbox.reset();
+        repository->m_desktopSyncStorePath = originalDesktopSyncStorePath;
+        repository->m_sourceChangeTrackerRoot = originalSourceChangeTrackerRoot;
+        repository->m_desktopSyncStore = std::move(originalDesktopSyncStore);
+        repository->m_docsRoot = originalDocsRoot;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_outboxPath = originalOutboxPath;
+        repository->m_outbox = std::move(originalOutbox);
+        repository->m_sourceChangeTracker = std::move(originalSourceChangeTracker);
+        repository->m_client = std::move(originalClient);
+        repository->m_outboxReady = originalOutboxReady;
+        repository->m_syncCoordinator = std::move(originalCoordinator);
+        repository->m_activeTraceId = originalActiveTraceId;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_docsRoot = temporary.path();
+    repository->m_stateRoot = temporary.path();
+    repository->m_outboxPath = QDir(temporary.path()).filePath(QStringLiteral("outbox.json"));
+    repository->m_outbox = testSyncOutbox(temporary.path());
+    repository->m_outboxReady = false;
+    repository->m_cachedRepositoryStateValid = false;
+    repository->m_syncCoordinator.reset();
+
+    QVERIFY(QDir(temporary.path()).mkpath(QStringLiteral(".thoughts")));
+    const QString staged = temporary.filePath(QStringLiteral("default/cut_0123456789ab_cdef0123.pdf"));
+    QVERIFY(QDir(temporary.path()).mkpath(QStringLiteral("default")));
+    const QByteArray cut = QByteArrayLiteral("%PDF-1.7\n1 0 obj << /Type /Catalog");
+    { QFile file(staged); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(cut); }
+    const QString digest = QString::fromLatin1(QCryptographicHash::hash(cut, QCryptographicHash::Sha256).toHex());
+    QFile catalogue(temporary.filePath(QStringLiteral(".thoughts/library-projects.json")));
+    QVERIFY(catalogue.open(QIODevice::WriteOnly));
+    catalogue.write(QJsonDocument(QJsonObject {{QStringLiteral("pending"), QJsonArray {
+        QJsonObject {{QStringLiteral("action"), QStringLiteral("import")},
+                     {QStringLiteral("operation_id"), QStringLiteral("0b6f3a52-6a7e-4d2b-9f7e-1c2d3e4f5a6b")},
+                     {QStringLiteral("project_id"), QStringLiteral("project")}, {QStringLiteral("base_revision"), 3},
+                     {QStringLiteral("document_id"), QStringLiteral("5d0c3a1e-2b4f-4e6a-8c9d-0e1f2a3b4c5d")},
+                     {QStringLiteral("filename"), QFileInfo(staged).fileName()}, {QStringLiteral("name"), QStringLiteral("Cut paper")},
+                     {QStringLiteral("sha256"), digest}, {QStringLiteral("local_path"), staged}, {QStringLiteral("size_bytes"), cut.size()}},
+        QJsonObject {{QStringLiteral("action"), QStringLiteral("rename")},
+                     {QStringLiteral("operation_id"), QStringLiteral("8f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b")},
+                     {QStringLiteral("project_id"), QStringLiteral("project")}, {QStringLiteral("base_revision"), 4},
+                     {QStringLiteral("name"), QStringLiteral("Renamed")}}}}}).toJson());
+    catalogue.close();
+
+    ScriptedHttpServer server;
+    QVERIFY2(server.error().isEmpty(), qPrintable(server.error()));
+    server.setHandler([](const ScriptedHttpRequest &request) {
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/objects"))
+            return jsonResponse(QJsonObject {{QStringLiteral("status"), QStringLiteral("stored")}});
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/imports"))
+            return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("Imported PDF is invalid: EOF marker not found")},
+                                             {QStringLiteral("error_code"), QStringLiteral("imported_pdf_invalid")}}, 422);
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects"))
+            return jsonResponse(QJsonObject {{QStringLiteral("projects"), QJsonArray()}});
+        if (request.target == QByteArrayLiteral("/v1/library/projects")) return jsonResponse(QJsonObject(), 404);
+        return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("end of test")}}, 500);
+    });
+    repository->m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("token"), repository);
+    const auto syncRequests = [&server] {
+        QList<ScriptedHttpRequest> requests = server.requests();
+        requests.removeIf([](const ScriptedHttpRequest &request) { return request.target == QByteArrayLiteral("/v1/ready"); });
+        return requests;
+    };
+    repository->syncNow(QStringLiteral("55555555-5555-4555-8555-555555555555"));
+    QTRY_VERIFY_WITH_TIMEOUT(repository->m_syncCoordinator.state == FedoraRepository::ManualSyncState::Failed, 10000);
+    QStringList targets;
+    QJsonObject rename;
+    for (const ScriptedHttpRequest &request : syncRequests()) {
+        targets.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects")) rename = QJsonDocument::fromJson(request.body).object();
+    }
+    QCOMPARE(targets.mid(0, 4), QStringList({QStringLiteral("POST /v1/objects"), QStringLiteral("POST /v1/library/imports"),
+                                             QStringLiteral("POST /v1/library/projects"), QStringLiteral("GET /v1/library/projects")}));
+    QCOMPARE(rename.value(QStringLiteral("action")).toString(), QStringLiteral("rename"));
+    QCOMPARE(rename.value(QStringLiteral("base_revision")).toInt(), 3);
+    QVERIFY(Thoughts::LibraryProjectStore(temporary.path()).pending().isEmpty());
+    QVERIFY(!QFileInfo::exists(staged));
+    QCOMPARE(repository->m_syncCoordinator.refusedImports.size(), 1);
+    QVERIFY(repository->m_syncCoordinator.refusedImports.first().contains(QStringLiteral("Cut paper")));
+    QVERIFY(repository->m_syncCoordinator.refusedImports.first().contains(QStringLiteral("EOF marker not found")));
+    // This Sync then failed for another reason (the test server's end): it still names the PDF.
+    QVERIFY(repository->m_syncCoordinator.details.contains(QStringLiteral("\u201cCut paper\u201d was not imported")));
 }
 
 void PartTest::testSyncChecksServerStateAfterLibraryProjectChanges()

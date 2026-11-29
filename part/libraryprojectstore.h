@@ -37,6 +37,60 @@ class LibraryProjectStore {
         return document.isObject() && QJsonDocument(document.object()).toJson() == bytes
             && document.object() == ProjectConfiguration::empty(root(), id, name);
     }
+    // Removes a queued operation from state. The changes queued after it counted it: the server
+    // takes a Project's changes one after another, one revision each, so a later change of the
+    // same Project (or a move into it) names a base revision Fedora never reaches without the
+    // dropped one, and would be refused as "changed on another device" at every later Sync.
+    // Each of them moves one revision back.
+    static QJsonObject withoutPending(QJsonObject &state, const QString &operationId) {
+        QJsonArray retained; QJsonObject dropped;
+        for (const auto &value : state.value(QStringLiteral("pending")).toArray()) {
+            auto op = value.toObject();
+            if (dropped.isEmpty() && op.value(QStringLiteral("operation_id")).toString() == operationId) { dropped = op; continue; }
+            if (!dropped.isEmpty()) op = followingDroppedChange(op, dropped);
+            retained.append(op);
+        }
+        state.insert(QStringLiteral("pending"), retained);
+        return dropped;
+    }
+    static QJsonObject followingDroppedChange(QJsonObject op, const QJsonObject &dropped) {
+        QList<QPair<QString, int>> counted {{dropped.value(QStringLiteral("project_id")).toString(), dropped.value(QStringLiteral("base_revision")).toInt()}};
+        if (dropped.contains(QStringLiteral("destination_revision")))
+            counted.append({dropped.value(QStringLiteral("destination_project_id")).toString(), dropped.value(QStringLiteral("destination_revision")).toInt()});
+        const auto back = [&op](const QString &projectKey, const QString &revisionKey, const QString &project, int revision) {
+            if (op.value(projectKey).toString() == project && op.contains(revisionKey) && op.value(revisionKey).toInt() > revision)
+                op.insert(revisionKey, op.value(revisionKey).toInt() - 1);
+        };
+        for (const auto &[project, revision] : counted) {
+            if (project.isEmpty()) continue;
+            back(QStringLiteral("project_id"), QStringLiteral("base_revision"), project, revision);
+            back(QStringLiteral("destination_project_id"), QStringLiteral("destination_revision"), project, revision);
+        }
+        return op;
+    }
+    // See cancelImport; state is written by the caller.
+    QString cancelImportIn(QJsonObject &state, const QString &operationId) const {
+        QJsonObject import;
+        for (const auto &value : state.value(QStringLiteral("pending")).toArray())
+            if (value.toObject().value(QStringLiteral("operation_id")).toString() == operationId) import = value.toObject();
+        if (import.value(QStringLiteral("action")).toString() != QLatin1String("import")) return QStringLiteral("The import is no longer waiting to be sent.");
+        withoutPending(state, operationId);
+        const QString projectId = import.value(QStringLiteral("project_id")).toString();
+        const QJsonObject project {{QStringLiteral("id"), projectId}};
+        // The manifest lists the document since the import was queued (ProjectConfiguration::change).
+        if (ProjectConfiguration::change(root(), project, QStringLiteral("remove_document"), {{QStringLiteral("document_id"), import.value(QStringLiteral("document_id"))}}).isEmpty())
+            recordGenerated(state, projectId);
+        const QString staged = QFileInfo(import.value(QStringLiteral("local_path")).toString()).absoluteFilePath();
+        const QString inside = QDir(root()).absolutePath() + QLatin1Char('/');
+        bool shared = false;
+        for (const auto &value : state.value(QStringLiteral("pending")).toArray())
+            if (QFileInfo(value.toObject().value(QStringLiteral("local_path")).toString()).absoluteFilePath() == staged) shared = true;
+        if (!shared && staged.startsWith(inside) && staged.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+            QFile::setPermissions(staged, QFile::permissions(staged) | QFileDevice::WriteOwner);
+            QFile::remove(staged);
+        }
+        return {};
+    }
     void recordGenerated(QJsonObject &state, const QString &id) const {
         QFile file(ProjectConfiguration::path(root(), id));
         if (QFileInfo(file.fileName()).isSymLink() || !file.open(QIODevice::ReadOnly)) return;
@@ -889,6 +943,19 @@ public:
         QLockFile lock(m_path + QStringLiteral(".lock"));
         if (!lock.tryLock(1000)) return QStringLiteral("Another project change is being saved. Try again.");
         auto state = read(); if (!m_error.isEmpty()) return m_error;
+        if (action == QLatin1String("remove_document")) {
+            // A PDF still waiting to be sent: take its import back instead of queueing a removal
+            // behind it (the import would be sent first, and could be the change that fails).
+            for (const auto &value : state.value(QStringLiteral("pending")).toArray()) {
+                const auto op = value.toObject();
+                // The Library window names a waiting import by its filename (its row id), others by its identity.
+                const QString removed = values.value(QStringLiteral("document_id")).toString();
+                if (op.value(QStringLiteral("action")).toString() != QLatin1String("import") || removed.isEmpty()
+                    || (op.value(QStringLiteral("document_id")).toString() != removed && op.value(QStringLiteral("filename")).toString() != removed)) continue;
+                const QString error = cancelImportIn(state, op.value(QStringLiteral("operation_id")).toString());
+                return error.isEmpty() ? write(state) : error;
+            }
+        }
         if (action == QLatin1String("move_document") || action == QLatin1String("move_source") || action == QLatin1String("move_source_document")) {
             const auto currentProjects = projects();
             QJsonObject source, destination;
@@ -1050,15 +1117,35 @@ public:
         }
         return QStringLiteral("The project change is no longer pending.");
     }
-    // Drop a queued operation Fedora refused for good (a reviewed move whose plan no longer holds).
+    // Drop a queued operation Fedora refused for good (a reviewed move whose plan no longer holds,
+    // a PDF the server cannot read). See withoutPending for the changes queued after it.
     QString dropPending(const QString &operationId) const {
         QLockFile lock(m_path + QStringLiteral(".lock"));
         if (!lock.tryLock(1000)) return QStringLiteral("The project catalogue is busy.");
         auto state = read(); if (!m_error.isEmpty()) return m_error;
-        QJsonArray retained;
-        for (const auto &value : state.value(QStringLiteral("pending")).toArray())
-            if (value.toObject().value(QStringLiteral("operation_id")).toString() != operationId) retained.append(value);
-        state.insert(QStringLiteral("pending"), retained); return write(state);
+        withoutPending(state, operationId);
+        return write(state);
+    }
+    // Takes back a PDF import Fedora has not applied: the queued change goes (withoutPending), this
+    // computer's Project manifest no longer lists the document, and the copy staged in the Project's
+    // default folder is removed unless another queued import still uses it. A PDF the server refused
+    // (it cannot read it) and Remove document on a PDF still waiting to be sent both end here; before
+    // 29 Nov 2026 a refused import stayed first in the queue and every later Sync failed on it.
+    QString cancelImport(const QString &operationId) const {
+        QLockFile lock(m_path + QStringLiteral(".lock"));
+        if (!lock.tryLock(1000)) return QStringLiteral("The project catalogue is busy.");
+        auto state = read(); if (!m_error.isEmpty()) return m_error;
+        const QString error = cancelImportIn(state, operationId);
+        return error.isEmpty() ? write(state) : error;
+    }
+    // The queued import of this document, while Fedora has not applied it; empty otherwise.
+    QJsonObject pendingImport(const QString &documentId) const {
+        if (documentId.isEmpty()) return {};
+        for (const auto &value : read().value(QStringLiteral("pending")).toArray()) {
+            const auto op = value.toObject();
+            if (op.value(QStringLiteral("action")).toString() == QLatin1String("import") && op.value(QStringLiteral("document_id")).toString() == documentId) return op;
+        }
+        return {};
     }
     // Fedora refused the import's folder name (409 source_folder_exists): take
     // the next longer hex (rule N) and rename this computer's copy. The next

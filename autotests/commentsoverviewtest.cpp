@@ -606,6 +606,7 @@ private Q_SLOTS:
     void testFailedProjectShowsWarningInLibrary();
     void testSourceFileRenameAndDelete();
     void testWebsiteImportPersistence();
+    void testRefusedImportIsTakenBack();
     void testServerImportSourceLink();
     void testWebsiteImportMenu_data();
     void testWebsiteImportMenu();
@@ -2763,6 +2764,76 @@ void CommentsOverviewTest::testEmptyLibraryProjectPersistence()
     QFile corrupt(store.path()); QVERIFY(corrupt.open(QIODevice::WriteOnly)); corrupt.write("broken"); corrupt.close();
     QVERIFY(!store.enqueue(QStringLiteral("create"), project).isEmpty());
     QVERIFY(corrupt.open(QIODevice::ReadOnly)); QCOMPARE(corrupt.readAll(), QByteArray("broken"));
+}
+
+void CommentsOverviewTest::testRefusedImportIsTakenBack()
+{
+    // 28 Nov 2026: a cut-off PDF the server refused stayed first in the queue and every later
+    // Sync failed on it, with no way to remove it in the app. Taking an import back drops it,
+    // moves the changes queued after it one revision back, and removes its local copy; Remove
+    // document on a PDF still waiting to be sent does the same.
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const auto pdf = [&temporary](const QString &name, const QString &text) {
+        const QString path = temporary.filePath(name);
+        QPdfWriter writer(path); QPainter painter(&writer); painter.drawText(100, 100, text);
+        return path;
+    };
+    const QString first = pdf(QStringLiteral("first.pdf"), QStringLiteral("First"));
+    const QString second = pdf(QStringLiteral("second.pdf"), QStringLiteral("Second"));
+    const QJsonObject project {{QStringLiteral("id"), QStringLiteral("new:reading")}, {QStringLiteral("name"), QStringLiteral("Reading")}, {QStringLiteral("revision"), 4}};
+    const QJsonObject other {{QStringLiteral("id"), QStringLiteral("new:other")}, {QStringLiteral("name"), QStringLiteral("Other")}, {QStringLiteral("revision"), 9}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray{project, other}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    QVERIFY(registerCatalogueProject(temporary.path(), other));
+    QVERIFY(store.importPdf(project, first, QStringLiteral("First paper")).isEmpty());
+    QVERIFY(store.enqueue(QStringLiteral("rename"), other, {{QStringLiteral("name"), QStringLiteral("Elsewhere")}}).isEmpty());
+    QVERIFY(store.importPdf(project, second, QStringLiteral("Second paper")).isEmpty());
+    QVERIFY(store.enqueue(QStringLiteral("rename"), project, {{QStringLiteral("name"), QStringLiteral("Papers")}}).isEmpty());
+    auto pending = store.pending();
+    QCOMPARE(pending.size(), 4);
+    const auto refused = pending[0].toObject(), waiting = pending[2].toObject();
+    QCOMPARE(refused.value(QStringLiteral("base_revision")).toInt(), 4);
+    QCOMPARE(waiting.value(QStringLiteral("base_revision")).toInt(), 5);
+    QCOMPARE(pending[3].toObject().value(QStringLiteral("base_revision")).toInt(), 6);
+    const QString refusedCopy = refused.value(QStringLiteral("local_path")).toString(), waitingCopy = waiting.value(QStringLiteral("local_path")).toString();
+    QVERIFY(QFileInfo::exists(refusedCopy) && QFileInfo::exists(waitingCopy));
+    const auto listed = [&temporary](const QString &documentId) {
+        QString error;
+        const auto manifest = Thoughts::ProjectConfiguration::read(Thoughts::ProjectConfiguration::path(temporary.path(), QStringLiteral("new:reading")), &error);
+        for (const auto &document : manifest.value(QStringLiteral("documents")).toArray())
+            if (document.toObject().value(QStringLiteral("document_id")).toString() == documentId) return true;
+        return false;
+    };
+    QVERIFY(listed(refused.value(QStringLiteral("document_id")).toString()));
+    QCOMPARE(store.pendingImport(refused.value(QStringLiteral("document_id")).toString()).value(QStringLiteral("operation_id")), refused.value(QStringLiteral("operation_id")));
+
+    QVERIFY(store.cancelImport(refused.value(QStringLiteral("operation_id")).toString()).isEmpty());
+    pending = store.pending();
+    QCOMPARE(pending.size(), 3);
+    // The other Project's change keeps its revision; this Project's changes follow on from 4 again.
+    QCOMPARE(pending[0].toObject().value(QStringLiteral("project_id")).toString(), QStringLiteral("new:other"));
+    QCOMPARE(pending[0].toObject().value(QStringLiteral("base_revision")).toInt(), 9);
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("base_revision")).toInt(), 4);
+    QCOMPARE(pending[2].toObject().value(QStringLiteral("base_revision")).toInt(), 5);
+    QVERIFY(!QFileInfo::exists(refusedCopy));
+    QVERIFY(QFileInfo::exists(waitingCopy));
+    QVERIFY(!listed(refused.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(listed(waiting.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(store.pendingImport(refused.value(QStringLiteral("document_id")).toString()).isEmpty());
+    QVERIFY(!store.cancelImport(refused.value(QStringLiteral("operation_id")).toString()).isEmpty());
+
+    // Remove document on the PDF still waiting to be sent takes its import back too.
+    // (The Library window names it by its filename, its row id there.)
+    QVERIFY(store.enqueue(QStringLiteral("remove_document"), project, {{QStringLiteral("document_id"), waiting.value(QStringLiteral("filename"))}}).isEmpty());
+    pending = store.pending();
+    QCOMPARE(pending.size(), 2);
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("action")).toString(), QStringLiteral("rename"));
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("base_revision")).toInt(), 4);
+    QVERIFY(!QFileInfo::exists(waitingCopy));
+    QVERIFY(!listed(waiting.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(QFileInfo::exists(first) && QFileInfo::exists(second));
 }
 
 void CommentsOverviewTest::testWebsiteImportPersistence()

@@ -296,6 +296,8 @@ public:
     // the whole Library no longer waits for them; while Thoughts runs, one long poll follows the
     // first of them and remoteWorkFound announces the Sync that fetches the new PDFs.
     OKULARPART_EXPORT QJsonArray pendingServerBuilds() const;
+    // Whether the server refused a queued PDF import for good (see the definition).
+    OKULARPART_EXPORT static bool importRefusedForGood(int status, const QByteArray &body, bool importStep);
     // A finished Sync's warning: "pdf_build_failed" when the sources were synced and the server
     // could not build a PDF. Empty while a Sync runs and after one without warnings.
     OKULARPART_EXPORT QString manualSyncWarningCode() const;
@@ -410,6 +412,8 @@ private:
         QStringList blockedAuthoringPaths;
         QStringList pendingAuthoringPaths;
         QStringList providerErrors;
+        // Queued PDF imports the server refused for good in this Sync, one line each (dropRefusedImport).
+        QStringList refusedImports;
         qint64 publishedSourceFrontier = -1;
         qint64 renderCheckedSourceFrontier = -1;
         QJsonObject serverState;
@@ -590,6 +594,7 @@ private:
     OKULARPART_EXPORT void beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId);
     void continueManualSyncAfterOverleaf();
     void synchronizeLibraryProjects();
+    void dropRefusedImport(const QJsonObject &operation, const QString &reason);
     // The default-folder rename (documents/ -> default/): runs the local
     // migration when Fedora's catalogue shows it migrated, or when a previous
     // run was interrupted; reloads this repository's in-memory state after it.
