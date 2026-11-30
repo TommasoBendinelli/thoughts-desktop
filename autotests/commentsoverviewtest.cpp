@@ -5179,12 +5179,6 @@ void CommentsOverviewTest::testSourceFileRenameAndDelete()
     QVERIFY(!overview.renameSourceFile(renamed, QStringLiteral("  ")).isEmpty());
     QVERIFY(QFileInfo::exists(renamed));
 
-    // Delete moves the file to the Trash instead of erasing it.
-    overview.m_libraryInventoryDirty = false;
-    QVERIFY(overview.deleteSourceFile(renamed).isEmpty());
-    QVERIFY(!QFileInfo::exists(renamed));
-    QVERIFY(overview.m_libraryInventoryDirty);
-
     // New files get the extension, a title, and the preamble of the folder's other .tex files.
     QVERIFY(writeFile(folder + QStringLiteral("/main.tex"), QByteArrayLiteral("\\input{style}\n\\begin{document}\nBody.\n\\end{document}\n")));
     overview.m_libraryInventoryDirty = false;
@@ -5204,6 +5198,22 @@ void CommentsOverviewTest::testSourceFileRenameAndDelete()
     QVERIFY(!overview.createSourceFile(folder, QStringLiteral(".hidden"), QStringLiteral("md")).isEmpty());
     QVERIFY(!overview.createSourceFile(folder, QStringLiteral(" "), QStringLiteral("md")).isEmpty());
     QVERIFY(!QFileInfo::exists(QFileInfo(folder).dir().filePath(QStringLiteral("escape.md"))));
+
+    // Delete moves the file to the Trash instead of erasing it. Last, because a temporary folder on a
+    // drive without a Trash (Windows with the drive's Recycle Bin set to remove files immediately, a
+    // network drive) can't take it: QFile::moveToTrash refuses rather than erase, and so does Delete.
+    overview.m_libraryInventoryDirty = false;
+    const QString deleteError = overview.deleteSourceFile(renamed);
+    if (!deleteError.isEmpty() && QFileInfo::exists(renamed) && !overview.m_libraryInventoryDirty && !QFile::moveToTrash(renamed)) {
+        QVERIFY2(deleteError.contains(QStringLiteral("so it was kept")), qPrintable(deleteError));
+#ifdef Q_OS_WIN
+        QVERIFY2(deleteError.contains(QStringLiteral("Recycle Bin")), qPrintable(deleteError));
+#endif
+        QSKIP("The temporary folder's drive has no Trash; Delete kept the file and said so.");
+    }
+    QVERIFY2(deleteError.isEmpty(), qPrintable(deleteError));
+    QVERIFY(!QFileInfo::exists(renamed));
+    QVERIFY(overview.m_libraryInventoryDirty);
 }
 
 void CommentsOverviewTest::testFailedProjectShowsWarningInLibrary()
