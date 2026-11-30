@@ -308,7 +308,7 @@ if(BUILD_DESKTOP)
 
     ecm_add_test(reviewcardeditortest.cpp ../shell/reviewcardeditor.cpp ../shell/reviewstore.cpp ../shell/reviewdocumenttools.cpp
         TEST_NAME "reviewcardeditortest"
-        LINK_LIBRARIES Qt6::Widgets Qt6::Sql Qt6::Test Poppler::Qt6 KF6::I18n okularcore thoughtsdesktopsync okulardocscommentsync
+        LINK_LIBRARIES Qt6::Widgets Qt6::Sql Qt6::Test Poppler::Qt6 KF6::I18n KF6::Archive okularcore thoughtsdesktopsync okulardocscommentsync
     )
 
     ecm_add_test(thoughtscommandprotocoltest.cpp ../shell/thoughtscommandprotocol.cpp

@@ -80,6 +80,20 @@ ReviewAnchorPlan planReviewSourceAnchor(const QString &docsRoot, const QString &
 ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
                                          const QString &pdfSha256, const QList<ReviewArea> &areas, const QString &cardId,
                                          bool replaceCardMarkers = false);
+// Removing parts of a card marked in a note (the bin in Edit Review Card): the lines of its
+// passages that only the @p removed areas show leave the card, and its markers move to the
+// lines that stay, without linking the @p kept areas again (they need not hold whole words).
+// A word's line is the build's line of its center. A line a kept area shows too stays (a
+// paragraph that runs on past a page break); lines no word shows (blank, \begin, drawings) go
+// with the removed lines around them; a float goes or stays whole; a cut the marker writer
+// refuses (inside an equation or list) keeps more lines until it is accepted. @p sourceId is
+// the card's source file (Library path), which must still be the PDF's build of it.
+// The result is ready for ReviewStore::replaceCardAreas: regions are @p kept in reading order.
+// withoutSource for a PDF without editable source (save the kept areas as they are). With
+// nothing left, an error and *removesAll (ask whether to delete the card instead).
+ReviewAnchorPlan planReviewPartRemoval(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath, const QString &pdfSha256,
+                                       const QString &cardId, const QString &sourceId, const QList<ReviewArea> &kept,
+                                       const QList<ReviewArea> &removed, bool *removesAll = nullptr);
 // A review card for a whole section: the user names a section or subsection by its heading (a
 // selection of it, or a click on it) and the card hides its body, from just below the heading to
 // just before the next heading of the same or a higher level, across pages; the heading stays

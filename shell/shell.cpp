@@ -2910,6 +2910,8 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
     , m_isValid(true)
 {
     setObjectName(QStringLiteral("okular::Shell#"));
+    // Edit Review Card's Edit in VS Code opens the card's source as Open Source in VS Code does.
+    Thoughts::setReviewSourceOpener(openSourceInVisualStudioCode);
     startRemoteWorkWatch();
     startSyncJournalUpkeep();
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this] { styleMainToolBarActions(); });

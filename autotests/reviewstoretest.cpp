@@ -29,6 +29,7 @@
 #include <QPainter>
 #include <poppler-qt6.h>
 #include "../shell/reviewdocumenttools.h"
+#include "reviewlinkeddocument.h"
 #include "../shell/agentproposalparser.h"
 #include <functional>
 #include <QUuid>
@@ -90,99 +91,7 @@ QJsonObject readObject(const QString &path)
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
-// A built TeX document as Sync installs it: a PDF whose pages show the given lines, its source,
-// and a verified source bundle whose reverse-SyncTeX lookup maps each drawn line to its source
-// line (0: drawn content that maps to no authored line, such as a generated table).
-struct LinkedDocument {
-    struct Line { QString text; int sourceLine = 0; double baseline = 0; };
-    QString root, pdfPath, bundle, sourceId, sourcePath, pdfSha;
-    QByteArray source;
-    QVariantMap document;
-    bool build(const QString &directory, const QByteArray &sourceText, const QList<QList<Line>> &pages,
-               const QList<QPair<int, QRectF>> &drawings = {}, const QByteArray &builtSource = {})
-    {
-        root = directory;
-        pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/paper.pdf"));
-        bundle = QDir(root).filePath(QStringLiteral("bundle"));
-        sourceId = QStringLiteral("docs-test/tex/source/main.tex");
-        sourcePath = QDir(root).filePath(sourceId);
-        source = sourceText;
-        if (!QDir().mkpath(QFileInfo(pdfPath).absolutePath())) return false;
-        {
-            QPdfWriter writer(pdfPath);
-            writer.setResolution(72);
-            writer.setPageSize(QPageSize(QPageSize::A4));
-            writer.setPageMargins(QMarginsF(0, 0, 0, 0));
-            QPainter painter(&writer);
-            for (int page = 0; page < pages.size(); ++page) {
-                if (page) writer.newPage();
-                for (const auto &line : pages[page]) painter.drawText(QPointF(30, line.baseline), line.text);
-                for (const auto &drawing : drawings)
-                    if (drawing.first == page + 1) painter.drawRect(drawing.second);
-            }
-        }
-        const auto put = [](const QString &path, const QByteArray &bytes) {
-            QDir().mkpath(QFileInfo(path).absolutePath());
-            QFile f(path);
-            return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
-        };
-        const auto digest = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
-        if (!put(sourcePath, source)) return false;
-        const QByteArray built = builtSource.isEmpty() ? source : builtSource;
-        const QString sourceSha = digest(built);
-        const QString lookupPath = QDir(root).filePath(QStringLiteral("lookup.zip"));
-        {
-            KZip zip(lookupPath);
-            if (!zip.open(QIODevice::WriteOnly)) return false;
-            zip.writeFile(QStringLiteral("format.json"), QByteArrayLiteral("{\"schema_version\":1,\"format\":\"thoughts-reverse-synctex\"}"));
-            for (int page = 0; page < pages.size(); ++page) {
-                QString entries;
-                for (const auto &line : pages[page]) {
-                    if (line.sourceLine > 0)
-                        entries += QStringLiteral("h\t%1\t%2\t0\t%3\t600\t14\t4\n").arg(sourceId).arg(line.sourceLine).arg(line.baseline);
-                }
-                zip.writeFile(QStringLiteral("pages/%1.tsv").arg(page + 1), entries.toUtf8());
-            }
-            if (!zip.close()) return false;
-        }
-        QFile lookup(lookupPath);
-        if (!lookup.open(QIODevice::ReadOnly)) return false;
-        const auto lookupBytes = lookup.readAll();
-        const auto lookupSha = digest(lookupBytes);
-        QFile pdf(pdfPath);
-        if (!pdf.open(QIODevice::ReadOnly)) return false;
-        pdfSha = digest(pdf.readAll());
-        if (!put(bundle + QStringLiteral("/objects/") + sourceSha, built) || !put(bundle + QStringLiteral("/objects/") + lookupSha, lookupBytes)) return false;
-        const QJsonObject segment {{QStringLiteral("start_page"), 1}, {QStringLiteral("page_count"), int(pages.size())},
-            {QStringLiteral("source_available"), true}, {QStringLiteral("lookup_format"), QStringLiteral("thoughts-reverse-synctex-v1")},
-            {QStringLiteral("lookup_object"), lookupSha}, {QStringLiteral("lookup_sha256"), lookupSha},
-            {QStringLiteral("inputs"), QJsonArray{QJsonObject{{QStringLiteral("synctex_path"), sourceId}, {QStringLiteral("source_file"), sourceId}, {QStringLiteral("source_sha256"), sourceSha}}}}};
-        const QJsonObject manifest {{QStringLiteral("schema_version"), 1}, {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
-            {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-            {QStringLiteral("pdf"), QJsonObject{{QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfSha},
-                {QStringLiteral("page_count"), int(pages.size())}, {QStringLiteral("project"), QStringLiteral("docs-test")}, {QStringLiteral("segments"), QJsonArray{segment}}}},
-            {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("path"), sourceId}, {QStringLiteral("sha256"), sourceSha}, {QStringLiteral("object"), sourceSha}}}}};
-        const auto artifact = QJsonDocument(manifest).toJson();
-        const auto artifactSha = digest(artifact);
-        if (!put(bundle + QStringLiteral("/objects/") + artifactSha, artifact)) return false;
-        if (!writeObject(bundle + QStringLiteral("/documents/paper.pdf.json"), {{QStringLiteral("artifact_sha256"), artifactSha}, {QStringLiteral("schema_version"), 1},
-                {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact-pointer")}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-                {QStringLiteral("pdf_sha256"), pdfSha}})) return false;
-        document = prepareBasicReviewCards(pdfPath);
-        document.insert(QStringLiteral("source_bundle_root"), bundle);
-        return document.value(QStringLiteral("pdf_sha256")).toString() == pdfSha;
-    }
-    // A band around the line drawn at @p baseline, normalized to an A4 page.
-    static QRectF band(double baseline, double left = 0.0, double right = 1.0)
-    {
-        return QRectF(QPointF(left, (baseline - 18) / 842.0), QPointF(right, (baseline + 8) / 842.0));
-    }
-    QByteArray current() const
-    {
-        QFile f(sourcePath);
-        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
-    }
-};
+using ReviewTestFixtures::LinkedDocument;
 
 }
 
@@ -274,6 +183,7 @@ private Q_SLOTS:
     void skippedCardKeepsItsDueDateAndReturnsToItsPlace();
     void dueFromIsWhenIsDueNowStarts();
     void severalAreasOnTwoPagesMarkOneSegmentEach();
+    void removingAPartOfAMarkedCardMovesItsMarkers();
     void rectangleAroundFloatMarksTheWholeEnvironment();
     void unmappableAreaIsRefusedAndNothingIsWritten();
     void placingAgainMovesTheCardsMarkers();
@@ -5538,6 +5448,115 @@ void ReviewStoreTest::unmappableAreaIsRefusedAndNothingIsWritten()
     QVERIFY2(partial.failedArea == 1, qPrintable(partial.error));
     QVERIFY(!partial.error.isEmpty());
     QCOMPARE(ReviewStore(dir.path()).cards().size(), 0);
+}
+
+// The bin in Edit Review Card (30 Nov 2026): a part of a card marked in a note leaves the card by the
+// lines only that part shows. The kept parts are not linked again, so it works with the tight areas
+// the server draws, which cut words and which linking them again refused.
+void ReviewStoreTest::removingAPartOfAMarkedCardMovesItsMarkers()
+{
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QByteArray start = "\\ReviewCardMaskStart{" + id.toUtf8() + "}{0}%\n", end = "\\ReviewCardMaskEnd{" + id.toUtf8() + "}{0}%\n";
+    // Line 7 is one source line that runs on past the page break.
+    const QByteArray unmarked("\\documentclass{article}\n\\begin{document}\nOpening sentence outside the card.\nAlpha bravo charlie delta.\n\n"
+                              "Echo foxtrot golf hotel, which runs on past the page break.\n\nIndia juliet kilo lima.\nClosing sentence after the card.\n\\end{document}\n");
+    const QByteArray marked("\\documentclass{article}\n\\begin{document}\nOpening sentence outside the card.\n" + start + "Alpha bravo charlie delta.\n\n"
+                            "Echo foxtrot golf hotel, which runs on past the page break.\n\nIndia juliet kilo lima.\n" + end
+                            + "Closing sentence after the card.\n\\end{document}\n");
+    const QList<QList<LinkedDocument::Line>> pages {
+        {{QStringLiteral("Opening sentence outside the card."), 3, 100}, {QStringLiteral("Alpha bravo charlie delta."), 5, 200},
+         {QStringLiteral("Echo foxtrot golf hotel,"), 7, 300}},
+        {{QStringLiteral("which runs on past the page break."), 7, 100}, {QStringLiteral("India juliet kilo lima."), 9, 200},
+         {QStringLiteral("Closing sentence after the card."), 11, 300}}};
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), marked, pages));
+    // The card's parts as the editor shows them: tight blocks whose right edge cuts words.
+    const auto block = [](double from, double to) { return QRectF(QPointF(0.0, (from - 18) / 842.0), QPointF(0.2, (to + 8) / 842.0)); };
+    const ReviewArea first{1, block(200, 300)}, runOn{2, block(100, 100)}, last{2, block(200, 200)};
+    const auto expected = [&](const QList<QPair<int, int>> &ranges) { return markReviewSourceRanges(doc.sourceId, unmarked, ranges, id).replacement; };
+    // Linking the kept parts again, as Save did before, is refused: they cut words.
+    QVERIFY(planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {first, runOn}, id, true).error.contains(QStringLiteral("complete words")));
+
+    // The last part: its line goes, the paragraph that runs on stays whole.
+    bool all = true;
+    auto plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last}, &all);
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QVERIFY(!all);
+    QCOMPARE(plan.original, marked);
+    QCOMPARE(plan.replacement, expected({{4, 6}}));
+    QCOMPARE(plan.path, doc.sourcePath);
+    QCOMPARE(plan.regions.size(), 2);
+    QCOMPARE(plan.regions.first().toObject().value(QStringLiteral("page")).toInt(), 1);
+    QVERIFY(!plan.pageVisualSha256.isEmpty());
+    QCOMPARE(plan.anchor.value(QStringLiteral("segments")).toArray().size(), 1);
+    // The first part: the card starts with the paragraph that runs on.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn, last}, {first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, expected({{6, 8}}));
+    // The first and the last part at once, in any order.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn}, {last, first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, expected({{6, 6}}));
+    // A part whose every line the card's other parts show too: nothing would change.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, last}, {runOn});
+    QVERIFY2(plan.error.contains(QStringLiteral("also shows in the card's other parts")), qPrintable(plan.error));
+    QVERIFY(plan.replacement.isEmpty());
+    // Every part: nothing would remain, which the editor asks about instead.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {}, {first, runOn, last}, &all);
+    QVERIFY(all);
+    QVERIFY(!plan.error.isEmpty());
+    // A PDF without editable source keeps the kept areas as they are.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, QString(), {first}, {last});
+    QVERIFY2(plan.error.isEmpty() && plan.withoutSource, qPrintable(plan.error));
+    QCOMPARE(doc.current(), marked);
+
+    // Saved as Edit Areas saves a placement: the markers move and the card keeps the kept areas.
+    QVERIFY(writeObject(dir.filePath(QStringLiteral("reviews/cards/%1.json").arg(id)), [&] {
+        auto record = reviewCard(id, QStringLiteral("paper"), doc.pdfSha);
+        auto primary = record.value(QStringLiteral("primary")).toObject();
+        primary.insert(QStringLiteral("source_anchor"), readReviewSourceAnchor(doc.sourceId, marked, id).anchor);
+        record.insert(QStringLiteral("primary"), primary);
+        return record;
+    }()));
+    ReviewStore store(dir.path());
+    const ReviewCard card = store.cards().first();
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last});
+    QString error;
+    QVERIFY2(store.replaceCardAreas(card, doc.pdfSha, QStringLiteral("What is hidden now?"), plan, &error), qPrintable(error));
+    QCOMPARE(doc.current(), expected({{4, 6}}));
+    const auto primary = store.cards().first().record.value(QStringLiteral("primary")).toObject();
+    QCOMPARE(primary.value(QStringLiteral("regions")).toArray(), plan.regions);
+    QCOMPARE(primary.value(QStringLiteral("source_anchor")).toObject(), plan.anchor);
+    QCOMPARE(primary.value(QStringLiteral("question")).toString(), QStringLiteral("What is hidden now?"));
+
+    // Right after that, before the next build: only the card's own markers differ from the PDF's
+    // source, and its lines are still found.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn}, {first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.original, expected({{4, 6}}));
+    QCOMPARE(plan.replacement, expected({{6, 6}}));
+    // Any other change since the build: refused until the new PDF arrives.
+    QFile edited(doc.sourcePath);
+    QVERIFY(edited.open(QIODevice::WriteOnly));
+    edited.write(QByteArray(marked).replace("Opening sentence", "Opening words"));
+    edited.close();
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last});
+    QVERIFY2(plan.error.contains(QStringLiteral("main.tex changed since this PDF was built")), qPrintable(plan.error));
+
+    // A picture with its caption: only the caption shows words, and the picture goes whole with it.
+    const QByteArray pictureUnmarked("\\documentclass{article}\n\\begin{document}\nAlpha bravo charlie delta.\n\\begin{center}\n\\includegraphics{picture}\n"
+                                     "\\captionof{figure}{Echo foxtrot golf hotel.}\n\\end{center}\n\nIndia juliet kilo lima.\n\\end{document}\n");
+    const QByteArray picture("\\documentclass{article}\n\\begin{document}\n" + start + "Alpha bravo charlie delta.\n\\begin{center}\n\\includegraphics{picture}\n"
+                             "\\captionof{figure}{Echo foxtrot golf hotel.}\n\\end{center}\n\nIndia juliet kilo lima.\n" + end + "\\end{document}\n");
+    QTemporaryDir pictureDir;
+    LinkedDocument pictureDoc;
+    QVERIFY(pictureDoc.build(pictureDir.path(), picture, {{{QStringLiteral("Alpha bravo charlie delta."), 4, 100}, {QStringLiteral("Echo foxtrot golf hotel."), 7, 300}},
+                                                          {{QStringLiteral("India juliet kilo lima."), 10, 100}}}));
+    plan = planReviewPartRemoval(pictureDir.path(), pictureDoc.bundle, pictureDoc.pdfPath, pictureDoc.pdfSha, id, pictureDoc.sourceId,
+                                 {{1, block(100, 100)}, {2, block(100, 100)}}, {{1, block(300, 300)}});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, markReviewSourceRanges(pictureDoc.sourceId, pictureUnmarked, {{3, 3}, {9, 9}}, id).replacement);
 }
 
 void ReviewStoreTest::placingAgainMovesTheCardsMarkers()

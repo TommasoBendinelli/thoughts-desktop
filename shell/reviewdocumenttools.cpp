@@ -679,6 +679,40 @@ QList<FloatEnvironment> texFloatEnvironments(const QByteArray &source) {
     }
     return found;
 }
+// Every environment of a TeX source (\begin{...} to its \end{...}) and every display math
+// \[ ... \], by their lines, outside comments.
+QList<FloatEnvironment> texEnvironments(const QByteArray &source) {
+    static const QRegularExpression environment(QStringLiteral(R"(\\(begin|end)\s*\{([^}]+)\}|(?<!\\)\\(\[|\]))"));
+    QList<FloatEnvironment> found;
+    QList<QPair<QString, int>> open;
+    const auto lines = source.split('\n');
+    for (int index = 0; index < lines.size(); ++index) {
+        QByteArray active;
+        const auto &line = lines[index];
+        for (int j = 0; j < line.size(); ++j) {
+            if (line[j] == '%') break;
+            active += line[j];
+            if (line[j] == '\\' && j + 1 < line.size()) active += line[++j];
+        }
+        auto matches = environment.globalMatch(QString::fromUtf8(active));
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            const bool opening = match.captured(1) == QLatin1String("begin") || match.captured(3) == QLatin1String("[");
+            const QString name = match.captured(3).isEmpty() ? match.captured(2).trimmed() : QStringLiteral("\\[");
+            if (opening) {
+                open.append({name, index + 1});
+                continue;
+            }
+            for (int i = int(open.size()) - 1; i >= 0; --i) {
+                if (open[i].first != name) continue;
+                if (open[i].second < index + 1) found.append({open[i].second, index + 1});
+                open.erase(open.begin() + i, open.end());
+                break;
+            }
+        }
+    }
+    return found;
+}
 // The smallest float environment around every line, or {0, 0}.
 FloatEnvironment enclosingFloat(const QList<FloatEnvironment> &floats, const QList<int> &lines) {
     FloatEnvironment best;
@@ -1759,6 +1793,343 @@ ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString 
     }
     if (auto *first = pageAt(plan.regions.first().toObject().value(QStringLiteral("page")).toInt())) plan.pageVisualSha256 = fingerprint(*first);
     return plan;
+}
+
+ReviewAnchorPlan planReviewPartRemoval(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath, const QString &pdfSha256,
+                                       const QString &cardId, const QString &sourceId, const QList<ReviewArea> &kept,
+                                       const QList<ReviewArea> &removed, bool *removesAll) {
+    ReviewAnchorPlan plan;
+    if (removesAll) *removesAll = false;
+    const auto fail = [&plan](const QString &error) { plan.error = error; return plan; };
+    if (removed.isEmpty()) return fail(QStringLiteral("Choose a part of the card to remove."));
+    if (kept.isEmpty()) {
+        if (removesAll) *removesAll = true;
+        return fail(QStringLiteral("Nothing of the card's passage would remain."));
+    }
+    const auto bytes = read(pdfPath);
+    if (bytes.isEmpty() || digest(bytes) != pdfSha256) return fail(QStringLiteral("The PDF changed while the card was edited. Reopen the card and try again."));
+    auto pdf = document(bytes);
+    if (!pdf) return fail(QStringLiteral("The review page is unavailable."));
+    QList<ReviewArea> keptAreas = kept;
+    std::stable_sort(keptAreas.begin(), keptAreas.end(), [](const ReviewArea &a, const ReviewArea &b) {
+        return a.page != b.page ? a.page < b.page : a.rect.normalized().top() < b.rect.normalized().top();
+    });
+    for (const auto &area : keptAreas + removed) {
+        const QRectF r = area.rect.normalized();
+        if (area.page < 1 || area.page > pdf->numPages() || r.isEmpty() || r.left() < -1e-9 || r.top() < -1e-9 || r.right() > 1 + 1e-9 || r.bottom() > 1 + 1e-9)
+            return fail(QStringLiteral("The review page is unavailable."));
+    }
+    QHash<int, std::shared_ptr<Poppler::Page>> pages;
+    QHash<int, std::shared_ptr<std::vector<std::unique_ptr<Poppler::TextBox>>>> pageBoxes;
+    const auto pageAt = [&](int number) -> Poppler::Page * {
+        if (number < 1 || number > pdf->numPages()) return nullptr;
+        if (!pages.contains(number)) pages.insert(number, std::shared_ptr<Poppler::Page>(pdf->page(number - 1).release()));
+        return pages.value(number).get();
+    };
+    const auto boxesAt = [&](int number) -> const std::vector<std::unique_ptr<Poppler::TextBox>> & {
+        if (!pageBoxes.contains(number))
+            pageBoxes.insert(number, std::make_shared<std::vector<std::unique_ptr<Poppler::TextBox>>>(pageAt(number)->textList()));
+        return *pageBoxes.value(number);
+    };
+    const auto inPoints = [&](const ReviewArea &area) {
+        const QRectF r = area.rect.normalized();
+        const QSizeF size = pageAt(area.page)->pageSizeF();
+        return QRectF(r.x() * size.width(), r.y() * size.height(), r.width() * size.width(), r.height() * size.height());
+    };
+    // What stays: the kept areas as the card's regions, and their text as its answer anchor.
+    QStringList answers;
+    for (const auto &area : std::as_const(keptAreas)) {
+        const QRectF r = area.rect.normalized();
+        plan.regions.append(QJsonObject{{QStringLiteral("page"), area.page}, {QStringLiteral("rect"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()}}});
+        if (const QString text = pageAt(area.page)->text(inPoints(area)).simplified(); !text.isEmpty()) answers.append(text);
+    }
+    if (!answers.isEmpty()) {
+        const QString answer = answers.join(QLatin1Char(' '));
+        plan.answerAnchor = {{QStringLiteral("version"), 1}, {QStringLiteral("normalized_text"), answer}, {QStringLiteral("text_sha256"), digest(answer.toUtf8())}};
+    }
+    if (auto *first = pageAt(keptAreas.first().page)) plan.pageVisualSha256 = fingerprint(*first);
+    // A PDF without editable source: its areas are the card, as Edit Areas saves them.
+    if (sourceId.isEmpty() || DocumentIdentityStore(docsRoot).forVersion(pdfPath, pdfSha256).value(QStringLiteral("kind")).toString() == QLatin1String("unlinked")) {
+        plan.withoutSource = true;
+        return plan;
+    }
+    const auto pointer = QJsonDocument::fromJson(read(QDir(bundleRoot).filePath(QStringLiteral("documents/%1.json").arg(QFileInfo(pdfPath).fileName())))).object();
+    const auto artifactSha = pointer.value(QStringLiteral("artifact_sha256")).toString();
+    const auto artifact = QRegularExpression(QStringLiteral("^[a-f0-9]{64}$")).match(artifactSha).hasMatch()
+        ? read(QDir(bundleRoot).filePath(QStringLiteral("objects/%1").arg(artifactSha))) : QByteArray();
+    const auto manifest = QJsonDocument::fromJson(artifact).object();
+    if (artifact.isEmpty() || digest(artifact) != artifactSha || manifest.value(QStringLiteral("pdf")).toObject().value(QStringLiteral("pdf_sha256")).toString() != pdfSha256) {
+        plan.sourceMapUnavailable = true;
+        return fail(QStringLiteral("Sync this document to install its verified source information."));
+    }
+    QString builtSha, builtObject;
+    for (const auto &value : manifest.value(QStringLiteral("sources")).toArray()) {
+        if (value.toObject().value(QStringLiteral("path")).toString() != sourceId) continue;
+        builtSha = value.toObject().value(QStringLiteral("sha256")).toString();
+        builtObject = value.toObject().value(QStringLiteral("object")).toString();
+    }
+    const QString sourcePath = QDir(docsRoot).filePath(sourceId);
+    const QByteArray source = read(sourcePath);
+    const QString fileName = QFileInfo(sourceId).fileName();
+    if (source.isEmpty()) return fail(QStringLiteral("The card's source %1 is not on this computer. Sync, then try again.").arg(sourceId));
+    if (const auto marked = readReviewSourceAnchor(sourceId, source, cardId, true); !marked.error.isEmpty()) {
+        const QString problem = reviewCardMarkerProblem(sourceId, source, cardId);
+        return fail(problem.isEmpty() ? marked.error : problem);
+    }
+    const auto strip = stripReviewCardMarkers(sourceId, source, cardId);
+    if (!strip.error.isEmpty()) return fail(strip.error);
+    // The PDF's lines are the build's: the source must be what it was built from, apart from the
+    // card's own markers (placed or moved on this computer since). builtLine maps a line of the
+    // build to the line it is now.
+    const QString stale = QStringLiteral("%1 changed since this PDF was built. Wait for the new PDF (it arrives with the next Sync), then remove the part.").arg(fileName);
+    if (builtSha.isEmpty()) return fail(stale);
+    QHash<int, int> builtToCurrent;
+    if (digest(source) != builtSha) {
+        const auto built = QRegularExpression(QStringLiteral("^[a-f0-9]{64}$")).match(builtObject).hasMatch()
+            ? read(QDir(bundleRoot).filePath(QStringLiteral("objects/%1").arg(builtObject))) : QByteArray();
+        const auto builtStrip = !built.isEmpty() && digest(built) == builtSha ? stripReviewCardMarkers(sourceId, built, cardId) : ReviewMarkerStrip{};
+        if (built.isEmpty() || digest(built) != builtSha || !builtStrip.error.isEmpty() || builtStrip.text != strip.text) return fail(stale);
+        QHash<int, int> currentOf; // a line without the card's markers -> its line now
+        for (int line = 1; line <= strip.lineMap.size(); ++line) if (strip.lineMap[line - 1]) currentOf.insert(strip.lineMap[line - 1], line);
+        for (int line = 1; line <= builtStrip.lineMap.size(); ++line)
+            if (builtStrip.lineMap[line - 1]) builtToCurrent.insert(line, currentOf.value(builtStrip.lineMap[line - 1]));
+    }
+    const auto builtLine = [&builtToCurrent](int line) { return builtToCurrent.isEmpty() ? line : builtToCurrent.value(line); };
+    // The card's passages: the lines between each start marker and its end marker.
+    QList<int> markerLines;
+    for (int line = 1; line <= strip.lineMap.size(); ++line) if (!strip.lineMap[line - 1]) markerLines.append(line);
+    QList<QPair<int, int>> passages;
+    for (int i = 0; i + 1 < markerLines.size(); i += 2) passages.append({markerLines[i] + 1, markerLines[i + 1] - 1});
+    if (passages.isEmpty()) return fail(QStringLiteral("The card has no passage marked in %1.").arg(fileName));
+
+    // Which lines the removed and the kept areas show, by the build's line of each word.
+    Okular::DocsCommentSynchronizer::Options options; options.docsRoot = docsRoot; options.sourceBundleRoot = bundleRoot; options.allowLegacySourceResolution = false; options.cacheSourceResolution = true;
+    Okular::DocsCommentSynchronizer resolver(options);
+    const QString stem = QFileInfo(pdfPath).completeBaseName();
+    const QString wanted = QFileInfo(sourcePath).canonicalFilePath();
+    QHash<int, QSet<const Poppler::TextBox *>> furnitureOf;
+    const auto isFurniture = [&](int number, const std::unique_ptr<Poppler::TextBox> &box) {
+        if (!furnitureOf.contains(number)) {
+            QList<QList<PageTextLine>> neighbours;
+            for (const int other : {number - 1, number + 1})
+                if (other >= 1 && other <= pdf->numPages() && pageAt(other)) neighbours.append(pageTextLines(boxesAt(other)));
+            furnitureOf.insert(number, pageFurniture(pageTextLines(boxesAt(number)), pageAt(number)->pageSizeF().height(), neighbours));
+        }
+        return furnitureOf[number].contains(box.get());
+    };
+    // Words are placed by the build's line of their center, without guessing from the words around
+    // them (a drawing's labels such as "x" would match any formula line).
+    const auto lineOf = [&](int number, const std::unique_ptr<Poppler::TextBox> &box) {
+        const auto center = box->boundingBox().center();
+        const auto mapped = resolver.resolveSource({stem, number, center.x(), center.y(), box->text(), pdfPath, true});
+        const QString path = mapped.success ? mapped.sourcePath : mapped.fallbackSourcePath;
+        if (path.isEmpty() || QFileInfo(path).canonicalFilePath() != wanted) return 0;
+        if (mapped.snapshotLine > 0) return builtLine(mapped.snapshotLine);
+        return mapped.success && builtToCurrent.isEmpty() ? mapped.line : 0;
+    };
+    const bool tex = sourceId.endsWith(QLatin1String(".tex"), Qt::CaseInsensitive);
+    const auto sourceLines = source.split('\n');
+    const auto floats = tex ? texFloatEnvironments(source) : QList<FloatEnvironment>{};
+    const auto environments = tex ? texEnvironments(source) : QList<FloatEnvironment>{};
+    const auto floatOf = [&floats](int line) {
+        FloatEnvironment found;
+        for (const auto &environment : floats)
+            if (environment.begin <= line && line <= environment.end && (!found.begin || environment.end - environment.begin < found.end - found.begin)) found = environment;
+        return found;
+    };
+    const auto passageOf = [&passages](int line) {
+        for (int i = 0; i < passages.size(); ++i) if (passages[i].first <= line && line <= passages[i].second) return i;
+        return -1;
+    };
+    // Every area in reading order (single-column notes: page, then top), with the lines its
+    // words show in that order.
+    struct Shown { int line = 0; int letters = 0; bool inFloat = false; };
+    struct Part { ReviewArea area; bool removed = false; QList<Shown> words; };
+    QList<Part> parts;
+    for (const auto &area : std::as_const(keptAreas)) parts.append({area, false, {}});
+    for (const auto &area : removed) parts.append({area, true, {}});
+    std::stable_sort(parts.begin(), parts.end(), [](const Part &a, const Part &b) {
+        return a.area.page != b.area.page ? a.area.page < b.area.page : a.area.rect.normalized().top() < b.area.rect.normalized().top();
+    });
+    // A part's words are read when needed: every removed part, the kept parts on their pages and the
+    // pages next to them (floats set there), and the nearest kept parts around each removed run.
+    QString unmapped;
+    QSet<int> read;
+    const auto readPart = [&](int index) {
+        if (read.contains(index)) return;
+        read.insert(index);
+        auto &part = parts[index];
+        const QRectF rect = inPoints(part.area);
+        for (const auto &box : boxesAt(part.area.page)) {
+            const QString text = box->text();
+            if (text.trimmed().isEmpty() || !rect.contains(box->boundingBox().center()) || isFurniture(part.area.page, box)) continue;
+            const int letters = int(std::count_if(text.cbegin(), text.cend(), [](QChar c) { return c.isLetter(); }));
+            const int line = lineOf(part.area.page, box);
+            if (!line) { if (part.removed && letters && unmapped.isEmpty()) unmapped = text; continue; }
+            if (passageOf(line) < 0) continue;
+            part.words.append({line, letters, floatOf(line).begin > 0});
+        }
+    };
+    QSet<int> removedPages;
+    for (const auto &area : removed) removedPages.insert(area.page);
+    for (int k = 0; k < parts.size(); ++k) {
+        const int page = parts[k].area.page;
+        if (parts[k].removed || removedPages.contains(page) || removedPages.contains(page - 1) || removedPages.contains(page + 1)) readPart(k);
+    }
+    // The line a kept part shows first or last, read from its words of three letters or more
+    // outside floats (floats are set away from their source).
+    const auto edgeLine = [&parts](int index, bool last) {
+        const auto &words = parts[index].words;
+        const int count = int(words.size());
+        for (int k = 0; k < count; ++k) {
+            const auto &word = words[last ? count - 1 - k : k];
+            if (word.letters >= 3 && !word.inFloat) return word.line;
+        }
+        return 0;
+    };
+    // The nearest kept part before (step -1) or after (+1) a removed run that shows a line of the
+    // passages, and that line (its last before, its first after); 0 when none does.
+    const auto boundary = [&](int from, int step) {
+        for (int k = from; k >= 0 && k < parts.size(); k += step) {
+            if (parts[k].removed) continue;
+            readPart(k);
+            if (const int line = edgeLine(k, step < 0)) return line;
+        }
+        return 0;
+    };
+    QSet<int> drop, keepFloats;
+    bool shown = false;
+    for (int i = 0; i < parts.size();) {
+        if (!parts[i].removed) { ++i; continue; }
+        // A run of removed parts in a row, between the kept parts around it.
+        int end = i;
+        while (end + 1 < parts.size() && parts[end + 1].removed) ++end;
+        const int before = boundary(i - 1, -1), after = boundary(end + 1, 1);
+        QHash<int, QPair<int, int>> spans; // passage -> lines the run's words show (outside floats)
+        for (int k = i; k <= end; ++k) {
+            for (const auto &word : std::as_const(parts[k].words)) {
+                if (!word.letters) continue;
+                shown = true;
+                const auto environment = floatOf(word.line);
+                if (environment.begin) {
+                    // A float shown in a removed part goes whole, unless a kept part shows it too.
+                    for (int line = environment.begin; line <= environment.end; ++line) if (passageOf(line) >= 0) drop.insert(line);
+                    continue;
+                }
+                const int passage = passageOf(word.line);
+                auto &span = spans[passage];
+                span = span.first ? qMakePair(std::min(span.first, word.line), std::max(span.second, word.line)) : qMakePair(word.line, word.line);
+            }
+        }
+        for (auto it = spans.cbegin(); it != spans.cend(); ++it) {
+            const auto &[first, last] = passages[it.key()];
+            // From the passage's start when no kept part shows it earlier, else from the line after
+            // the kept part's last (a paragraph that continues stays) and no earlier than the
+            // removed words; to the passage's end likewise.
+            const int lowest = before >= first && before <= last ? before + 1 : first;
+            const int highest = after >= first && after <= last ? after - 1 : last;
+            int from = lowest == first ? first : std::max(lowest, it.value().first);
+            int to = highest == last ? last : std::min(highest, it.value().second);
+            // An environment the removed lines reach into (its \begin or \end line, a picture, shows
+            // no words) goes whole when it lies between the kept parts.
+            for (bool grew = true; grew && from <= to;) {
+                grew = false;
+                for (const auto &environment : environments) {
+                    if (environment.begin > to || environment.end < from || environment.begin < lowest || environment.end > highest) continue;
+                    if (environment.begin < from || environment.end > to) {
+                        from = std::min(from, environment.begin);
+                        to = std::max(to, environment.end);
+                        grew = true;
+                    }
+                }
+            }
+            for (int line = from; line <= to; ++line) drop.insert(line);
+        }
+        i = end + 1;
+    }
+    // A float a kept part shows stays whole.
+    for (const auto &part : std::as_const(parts)) {
+        if (part.removed) continue;
+        for (const auto &word : part.words) {
+            if (!word.letters || !word.inFloat) continue;
+            const auto environment = floatOf(word.line);
+            for (int line = environment.begin; line <= environment.end; ++line) keepFloats.insert(line);
+        }
+    }
+    for (const int line : std::as_const(keepFloats)) drop.remove(line);
+    // A float cut by the removed lines goes whole when no kept part shows it.
+    for (const auto &environment : floats) {
+        bool any = false, all = true;
+        for (int line = environment.begin; line <= environment.end; ++line) {
+            if (passageOf(line) < 0) continue;
+            if (drop.contains(line)) any = true;
+            else all = false;
+        }
+        if (any && !all && !keepFloats.contains(environment.begin))
+            for (int line = environment.begin; line <= environment.end; ++line) if (passageOf(line) >= 0) drop.insert(line);
+    }
+    // The runs of lines that stay, without blank or comment lines at their ends, become passages.
+    QList<QPair<int, int>> keptRanges, cuts; // cuts: the original passage of each kept range
+    for (const auto &[first, last] : std::as_const(passages)) {
+        for (int line = first; line <= last;) {
+            if (drop.contains(line)) { ++line; continue; }
+            int end = line;
+            while (end + 1 <= last && !drop.contains(end + 1)) ++end;
+            int from = line, to = end;
+            while (from <= to && ignorableSourceLine(sourceLines.value(from - 1), tex)) ++from;
+            while (to >= from && ignorableSourceLine(sourceLines.value(to - 1), tex)) --to;
+            if (from <= to) { keptRanges.append({from, to}); cuts.append({first, last}); }
+            line = end + 1;
+        }
+    }
+    bool dropped = false;
+    for (const int line : std::as_const(drop)) dropped = dropped || !ignorableSourceLine(sourceLines.value(line - 1), tex);
+    if (!shown)
+        return fail(unmapped.isEmpty()
+            ? QStringLiteral("This part shows no text of the note, so its lines cannot be found. Use Edit in VS Code to move the card's markers.")
+            : QStringLiteral("The text of this part cannot be traced to %1 (“%2”). Use Edit in VS Code to move the card's markers.").arg(fileName, unmapped));
+    if (!dropped)
+        return fail(QStringLiteral("Every line of this part also shows in the card's other parts (a paragraph continues there), so the card would not change. "
+                                   "Use Edit in VS Code to move the card's markers."));
+    if (keptRanges.isEmpty()) {
+        if (removesAll) *removesAll = true;
+        return fail(QStringLiteral("Nothing of the card's passage would remain."));
+    }
+    // In the source without the card's markers, which the marker writer numbers.
+    const auto unmarked = [&strip](int line) { return line >= 1 && line <= strip.lineMap.size() ? strip.lineMap[line - 1] : 0; };
+    // A cut inside an equation, list or figure is refused by the writer: the kept range then
+    // grows a line at a time at its cut ends (keeping more, never less) until it is accepted.
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        QList<QPair<int, int>> ranges;
+        for (const auto &[from, to] : std::as_const(keptRanges)) ranges.append({unmarked(from), unmarked(to)});
+        int failedRange = -1;
+        auto marked = markReviewSourceRanges(sourceId, strip.text, ranges, cardId, &failedRange, true);
+        if (marked.error.isEmpty()) {
+            if (marked.replacement == source)
+                return fail(QStringLiteral("The lines of this part are inside an equation, list or figure that the card's other parts show too, so the card would not change. "
+                                           "Use Edit in VS Code to move the card's markers."));
+            plan.path = sourcePath;
+            plan.original = source;
+            plan.replacement = marked.replacement;
+            plan.anchor = marked.anchor;
+            return plan;
+        }
+        if (failedRange < 0 || failedRange >= keptRanges.size()) return fail(marked.error);
+        auto &range = keptRanges[failedRange];
+        const auto &passage = cuts[failedRange];
+        if (range.first <= passage.first && range.second >= passage.second) return fail(marked.error);
+        if (range.first > passage.first) --range.first;
+        if (range.second < passage.second) ++range.second;
+        // Ranges that now touch become one passage.
+        for (int i = int(keptRanges.size()) - 1; i > 0; --i) {
+            if (cuts[i] == cuts[i - 1] && keptRanges[i].first <= keptRanges[i - 1].second + 1) {
+                keptRanges[i - 1].second = std::max(keptRanges[i - 1].second, keptRanges[i].second);
+                keptRanges.removeAt(i);
+                cuts.removeAt(i);
+            }
+        }
+    }
+    return fail(QStringLiteral("The card's markers could not be placed around the lines that stay. Use Edit in VS Code to move them."));
 }
 
 // ---- Review cards for a whole section ----
