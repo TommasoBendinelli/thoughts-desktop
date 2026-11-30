@@ -4167,7 +4167,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_agentNotesButton->setAutoDefault(false);
     m_syncButton = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Sync"), this);
     m_syncButton->setObjectName(QStringLiteral("commentsOverviewSync"));
-    m_syncButton->setToolTip(i18n("Publish source edits, synchronize changes, and update only PDFs whose build inputs changed"));
+    m_syncButton->setToolTip(i18n("Send your changes to the server and get the changes from your other devices and shared projects"));
     m_syncButton->setAutoDefault(false);
     m_viewerButton = new QPushButton(QIcon::fromTheme(QStringLiteral("document-preview")), i18n("Viewer"), this);
     m_viewerButton->setObjectName(QStringLiteral("commentsOverviewViewer"));
@@ -6062,7 +6062,7 @@ void CommentsOverview::updateIdleSyncPresentation()
             statusDetails.append(i18np("%1 other pending change", "%1 other pending changes", other - libraryChanges));
         }
         if (files > 0) {
-            statusDetails.append(i18np("%1 changed source or build-input file", "%1 changed source or build-input files", files));
+            statusDetails.append(i18np("%1 changed file waiting for Sync", "%1 changed files waiting for Sync", files));
         }
     }
     if (m_pendingChanges.value(QStringLiteral("source_state")).toString() == QLatin1String("unknown")) {
@@ -6077,10 +6077,10 @@ void CommentsOverview::updateIdleSyncPresentation()
         statusDetails.append(i18n("PDF status: %1", documentStatus));
     }
     if (m_pdfStatusCheckedAt.isValid()) {
-        statusDetails.append(i18n("Server observation time: %1", m_pdfStatusCheckedAt.toUTC().toString(Qt::ISODateWithMs)));
+        statusDetails.append(i18n("Last checked with the server: %1", QLocale().toString(m_pdfStatusCheckedAt.toLocalTime(), QLocale::ShortFormat)));
     }
     if (m_pdfLastSuccessfulBuildAt.isValid()) {
-        statusDetails.append(i18n("Last successful server PDF build: %1", m_pdfLastSuccessfulBuildAt.toUTC().toString(Qt::ISODateWithMs)));
+        statusDetails.append(i18n("Last PDF built on the server: %1", QLocale().toString(m_pdfLastSuccessfulBuildAt.toLocalTime(), QLocale::ShortFormat)));
     }
     if (!m_pdfStatusRefreshError.isEmpty()) {
         statusDetails.append(m_pdfStatusRefreshError);
@@ -6095,7 +6095,7 @@ void CommentsOverview::updateIdleSyncPresentation()
         m_idlePdfSyncTimestampDetails.clear();
     } else if (m_lastSuccessfulSyncAt.isValid()) {
         m_idlePdfSyncTimestampText = i18n("Last sync: %1", compactSyncActivityAge(qMax<qint64>(0, m_lastSuccessfulSyncAt.secsTo(QDateTime::currentDateTimeUtc()))));
-        m_idlePdfSyncTimestampDetails = i18n("Last successful full synchronization on this computer: %1", m_lastSuccessfulSyncAt.toString(Qt::ISODateWithMs));
+        m_idlePdfSyncTimestampDetails = i18n("Last full Sync on this computer: %1", QLocale().toString(m_lastSuccessfulSyncAt.toLocalTime(), QLocale::ShortFormat));
     } else {
         m_idlePdfSyncTimestampText = i18n("Last sync: Never");
         m_idlePdfSyncTimestampDetails.clear();
@@ -6178,7 +6178,7 @@ void CommentsOverview::setSyncSnapshot(const QJsonObject &presentations,
     if (!m_syncOperationRunning) {
         m_syncButton->setText(i18n("Sync"));
         m_syncButton->setEnabled(aggregate.value(QStringLiteral("enabled")).toBool(true));
-        m_syncButton->setToolTip(i18n("Publish source edits, synchronize changes, and update only PDFs whose build inputs changed"));
+        m_syncButton->setToolTip(i18n("Send your changes to the server and get the changes from your other devices and shared projects"));
     }
     // The Library tree shows nothing of the pending changes, and of the Sync
     // states only each document's tooltip and icon.
@@ -6239,7 +6239,7 @@ void CommentsOverview::syncStarted(const QDateTime &startedAt)
     beginSyncElapsedPresentation(startedAt);
     m_syncButton->setEnabled(false);
     m_syncButton->setText(SyncStatusLabels::syncing());
-    m_syncButton->setToolTip(i18n("Synchronization is in progress; use Logs to see its journal"));
+    m_syncButton->setToolTip(i18n("Syncing now. Logs shows each step."));
 }
 
 void CommentsOverview::syncFinished(bool success, const QString &message, const QString &details, const QString &errorCode, const QString &operationId)
@@ -6263,7 +6263,7 @@ void CommentsOverview::syncFinished(bool success, const QString &message, const 
     updateIdleSyncPresentation();
     m_syncButton->setEnabled(m_aggregateSyncPresentation.value(QStringLiteral("enabled")).toBool(true));
     m_syncButton->setText(i18n("Sync"));
-    m_syncButton->setToolTip(i18n("Publish source edits, synchronize changes, and update only PDFs whose build inputs changed"));
+    m_syncButton->setToolTip(i18n("Send your changes to the server and get the changes from your other devices and shared projects"));
     if (!success) {
         const QString failureDetails = message.isEmpty() ? details : message + (details.isEmpty() ? QString() : QLatin1Char('\n') + details);
         m_pdfSyncTimestamp->setToolTip(failureDetails);
