@@ -2001,12 +2001,20 @@ void Reviews::contextMenuRequested(const QPoint pos)
             resolve = menu.addAction(resolved ? i18n("Reopen") : i18n("Resolve"));
             resolve->setObjectName(QStringLiteral("resolveSidebarFeedback"));
         }
+        // The star (document-feedback.md §14): use it for the Mental Model; never on a comment.
+        QAction *star = nullptr;
+        const bool starred = Thoughts::DocumentFeedback::isStarred(record);
+        if (Thoughts::DocumentFeedback::canStar(record)) {
+            star = menu.addAction(starred ? i18n("Remove Star") : i18n("Star for the Mental Model"));
+            star->setObjectName(QStringLiteral("starSidebarFeedback"));
+        }
         auto *remove = menu.addAction(i18n("Delete"));
         remove->setObjectName(QStringLiteral("deleteSidebarFeedback"));
         QAction *chosen = menu.exec(m_view->viewport()->mapToGlobal(pos));
         if (chosen == edit) Q_EMIT feedbackRequested(id, true);
         else if (chosen == remove) Q_EMIT feedbackDeleteRequested(id);
         else if (resolve && chosen == resolve) Q_EMIT feedbackResolveRequested(id, !resolved);
+        else if (star && chosen == star) Q_EMIT feedbackStarRequested(id, !starred);
         return;
     }
     if (m_model->isAgentProposal(annotationModelIndex(currentIndex))) {
@@ -2345,6 +2353,8 @@ void Reviews::setDocumentFeedback(const QList<QJsonObject> &records)
         // A comment of the other person of a shared Project says whose it is.
         const QString sharedBy = record.value(QStringLiteral("shared_author")).toObject().value(QStringLiteral("username")).toString().trimmed();
         if (!sharedBy.isEmpty()) notes.append(i18n("by %1", sharedBy));
+        // Starred for the Mental Model (document-feedback.md §14).
+        if (Thoughts::DocumentFeedback::isStarred(record)) notes.append(i18n("\u2605 Mental Model"));
         if (!comment.isEmpty()) notes.append(passage);
         if (Thoughts::DocumentFeedback::isResolved(record)) notes.append(i18n("Resolved"));
         if (m_earlierFeedbackIds.contains(id)) notes.append(i18n("Earlier version"));

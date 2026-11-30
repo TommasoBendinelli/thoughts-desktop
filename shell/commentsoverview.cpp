@@ -4380,6 +4380,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_tabs->addTab(m_diaryPage, i18n("Diary"));
     m_tabs->addTab(m_commentsPage, i18n("Annotations"));
     m_mentalModelView = new MentalModelView(m_reviewPage);
+    m_mentalModelView->setDocsRoot(m_docsRoot);
     connect(m_mentalModelView, &MentalModelView::cardRequested, this, &CommentsOverview::showReviewCardInfo);
     // A rewritten Mental Model note goes to the server with a Sync, as a note edited here would.
     connect(m_mentalModelView, &MentalModelView::libraryNoteWritten, this, &CommentsOverview::syncRequested);

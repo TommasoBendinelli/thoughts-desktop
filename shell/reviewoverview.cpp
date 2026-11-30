@@ -9424,10 +9424,15 @@ MentalModelView::MentalModelView(QWidget *parent)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path()).absolutePath()));
     });
     bar->addWidget(reveal);
+    m_ownWords = new QPushButton(i18n("Your Words…"), this);
+    m_ownWords->setObjectName(QStringLiteral("mentalModelOwnWords"));
+    m_ownWords->setToolTip(i18n("Write part of the Mental Model yourself. It is shown first, as you wrote it, and Refresh never changes it."));
+    connect(m_ownWords, &QPushButton::clicked, this, &MentalModelView::editOwnWords);
+    bar->addWidget(m_ownWords);
     m_refresh = new QPushButton(i18n("Refresh"), this);
     m_refresh->setObjectName(QStringLiteral("mentalModelRefresh"));
-    m_refresh->setToolTip(i18n("Write the Mental Model again from your review cards"));
-    connect(m_refresh, &QPushButton::clicked, this, &MentalModelView::rewrite);
+    m_refresh->setToolTip(i18n("Write the Mental Model again from your review cards, the feedback you starred and your own words"));
+    connect(m_refresh, &QPushButton::clicked, this, [this] { rewrite(); });
     bar->addWidget(m_refresh);
     layout->addLayout(bar);
     m_text = new QTextBrowser(this);
@@ -9446,7 +9451,97 @@ QString MentalModelView::path()
     return QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("mental-model/mental-model.md"));
 }
 
-void MentalModelView::rewrite()
+void MentalModelView::setDocsRoot(const QString &docsRoot)
+{
+    m_docsRoot = docsRoot;
+}
+
+QString MentalModelView::libraryNotePath(const QString &name) const
+{
+    if (m_docsRoot.isEmpty()) return {};
+    QFile file(QDir(m_docsRoot).filePath(QStringLiteral(".thoughts/library-projects.json")));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    // As build.py finds it: any Project's file of that name; with several, the newest.
+    QString found;
+    QDateTime newest;
+    for (const QJsonValue &project : QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("projects")).toArray()) {
+        for (const QJsonValue &source : project.toObject().value(QStringLiteral("sources")).toArray()) {
+            for (const QJsonValue &entry : source.toObject().value(QStringLiteral("files")).toArray()) {
+                const QString relative = entry.toObject().value(QStringLiteral("id")).toString();
+                if (QFileInfo(relative).fileName().compare(name, Qt::CaseInsensitive) != 0 || relative.split(QLatin1Char('/')).contains(QStringLiteral(".."))) continue;
+                const QFileInfo info(QDir(m_docsRoot).filePath(relative));
+                if (info.isFile() && (found.isEmpty() || info.lastModified() > newest)) {
+                    found = info.filePath();
+                    newest = info.lastModified();
+                }
+            }
+        }
+    }
+    return found;
+}
+
+QString MentalModelView::ownWordsPath(bool create) const
+{
+    const QString note = libraryNotePath(QStringLiteral("mental-model-manual.md"));
+    if (!note.isEmpty()) return note;
+    // Next to the generated note, in the same Project, so the phone and agents read it as well.
+    const QString generated = libraryNotePath(QStringLiteral("mental-model.md"));
+    const QString path = !generated.isEmpty() ? QFileInfo(generated).dir().filePath(QStringLiteral("mental-model-manual.md"))
+                                              : QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md"));
+    if (create && !QFileInfo::exists(path)) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (file.open(QIODevice::NewOnly | QIODevice::WriteOnly))
+            file.write(i18n("# Mental Model: in my own words\n\n<!-- Write here what an agent should know about you before it explains something new: what you know, "
+                            "how you learn, what you want from an explanation. The Mental Model shows it first, as you wrote it, and its writer reads it "
+                            "as your own words. Refresh never changes this note. -->\n\n")
+                           .toUtf8());
+    }
+    return path;
+}
+
+void MentalModelView::editOwnWords()
+{
+    const QString path = ownWordsPath(true);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        m_status->setText(i18n("Your own words could not be opened: %1", path));
+        return;
+    }
+    const QString before = QString::fromUtf8(file.readAll());
+    file.close();
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("mentalModelOwnWordsDialog"));
+    dialog.setWindowTitle(i18n("Mental Model: Your Words"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *explanation = new QLabel(i18n("What you write here is shown first on the Mental Model, as you wrote it, and the agent that writes the rest reads it "
+                                        "as your own words. Refresh never changes it. It is the note “%1”.",
+                                        QFileInfo(path).fileName()),
+                                   &dialog);
+    explanation->setWordWrap(true);
+    layout->addWidget(explanation);
+    auto *editor = new QPlainTextEdit(&dialog);
+    editor->setObjectName(QStringLiteral("mentalModelOwnWordsText"));
+    editor->setPlainText(before);
+    editor->moveCursor(QTextCursor::End);
+    editor->setMinimumSize(560, 360);
+    layout->addWidget(editor, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted || editor->toPlainText() == before) return;
+    QSaveFile saved(path);
+    if (!saved.open(QIODevice::WriteOnly) || saved.write(editor->toPlainText().toUtf8()) < 0 || !saved.commit()) {
+        m_status->setText(i18n("Your own words could not be saved in %1.", path));
+        return;
+    }
+    // A Library note goes to the server with a Sync; the page shows the words at once.
+    if (!path.startsWith(QFileInfo(MentalModelView::path()).absolutePath())) Q_EMIT libraryNoteWritten();
+    if (QFileInfo::exists(QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("summary.md")))) rewrite(true);
+}
+
+void MentalModelView::rewrite(bool ownWordsOnly)
 {
     if (m_writer) return;
     // The generator and its prompt ship in the app; they run from a copy next to the document.
@@ -9463,13 +9558,15 @@ void MentalModelView::rewrite()
     m_writer = new QProcess(this);
     m_writer->setProcessChannelMode(QProcess::SeparateChannels);
     m_refresh->setEnabled(false);
-    m_status->setText(i18n("Writing from your review cards… (a minute or two)"));
+    m_ownWords->setEnabled(false);
+    m_status->setText(ownWordsOnly ? i18n("Adding your own words…") : i18n("Writing from your review cards, starred feedback and your own words… (a few minutes)"));
     connect(m_writer, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
         const QString error = QString::fromUtf8(m_writer->readAllStandardError());
         const QString output = QString::fromUtf8(m_writer->readAllStandardOutput());
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
+        m_ownWords->setEnabled(true);
         if (status == QProcess::NormalExit && exitCode == 0) {
             reload();
             // build.py rewrote the Library note (it says so on a line of its own).
@@ -9486,11 +9583,15 @@ void MentalModelView::rewrite()
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
+        m_ownWords->setEnabled(true);
         m_status->setText(i18n("The Mental Model was not rewritten: python3 could not be started."));
     });
-    m_writer->start(QStringLiteral("python3"), {folder.filePath(QStringLiteral("build.py")), QStringLiteral("--thoughtsctl"),
-                                                 QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("thoughtsctl")),
-                                                 QStringLiteral("--out"), path()});
+    QStringList arguments{folder.filePath(QStringLiteral("build.py")), QStringLiteral("--thoughtsctl"),
+                          QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("thoughtsctl")), QStringLiteral("--out"), path()};
+    if (!m_docsRoot.isEmpty()) arguments << QStringLiteral("--docs") << m_docsRoot;
+    // The page the model wrote last, with the user's own words as they are now.
+    if (ownWordsOnly) arguments << QStringLiteral("--summary") << QDir(QFileInfo(path()).absolutePath()).filePath(QStringLiteral("summary.md"));
+    m_writer->start(QStringLiteral("python3"), arguments);
 }
 
 void MentalModelView::reload()
@@ -9498,13 +9599,14 @@ void MentalModelView::reload()
     QFile file(path());
     if (!file.open(QIODevice::ReadOnly)) {
         m_status->setText(i18n("No Mental Model yet."));
-        m_text->setMarkdown(i18n("A Mental Model describes you from your review cards: what you know well and what not yet, "
-                                 "what interests you, how you study, and what you like in answers. Each point links to the cards "
-                                 "it comes from. It is written by an agent from your cards and appears here."));
+        m_text->setMarkdown(i18n("A Mental Model describes you from your review cards, the feedback you starred and your own words: "
+                                 "what you know well and what not yet, what interests you, how you study, and what you like in answers. "
+                                 "Each point links to the cards it comes from. It is written by an agent and appears here; "
+                                 "what you write under Your Words is shown first, as you wrote it."));
         return;
     }
     m_loaded = QFileInfo(file).lastModified();
-    m_status->setText(i18n("Written from your review cards · updated %1", QLocale().toString(m_loaded, QLocale::ShortFormat)));
+    m_status->setText(i18n("Written from your review cards, starred feedback and your own words · updated %1", QLocale().toString(m_loaded, QLocale::ShortFormat)));
     // No HTML: quoted card text such as "docs-import-<id>" must show as written, not as a tag.
     m_text->document()->setMarkdown(QString::fromUtf8(file.readAll()),
                                     QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub | QTextDocument::MarkdownNoHTML));

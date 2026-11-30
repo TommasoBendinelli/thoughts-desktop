@@ -98,8 +98,11 @@ bool readLibrary(const QString &databasePath, const QString &docsRoot, Library *
 // them. Comments (kind "other") are left out: they never go to agents. @p versionPath gives the
 // file of a PDF version (by its SHA-256), or an empty path and the reason it is not available; it
 // is asked once per version, in the order documentFeedbackVersions() lists them.
-// Request: "since" (ISO 8601: feedback created then or later), "include_pages" (default true),
-// "images_dir" (a folder: each drawing and text box gets a PNG of its page with its marks on it).
+// Request: "since" (ISO 8601: feedback created then or later), "include_pages" (default true;
+// with it each drawing and text box also gets "area_text", the text of its page around it),
+// "images_dir" (a folder: each drawing and text box gets a PNG of its page with its marks on it),
+// "starred" (true: only feedback starred for the Mental Model, false: only feedback without a star).
+// Every item says whether it is "starred".
 using VersionPath = std::function<QString(const QString &pdfSha256, QString *unavailable)>;
 QJsonObject documentFeedback(const Library &library, const QJsonObject &request, const VersionPath &versionPath);
 // The PDF versions documentFeedback() reads for @p request, newest feedback first (empty when the

@@ -600,6 +600,7 @@ private Q_SLOTS:
     void testReviewCardFeedbackFromTheSelection();
     void testReviewCardFeedbackChangePassage();
     void testDocumentFeedbackChangePassage();
+    void testDocumentFeedbackStar();
     void testReviewCardFeedbackSharedAcrossCards();
     void testDocumentFeedbackWaitsForServerSupport();
     void testAttachmentFeedbackWaitsForItsOwnCapability();
@@ -2879,6 +2880,82 @@ void PartTest::testReviewCardFeedbackChangePassage()
     QCOMPARE(written.size(), writes);
     QCOMPARE(batches.size(), 2);
     part.clearReviewMask();
+}
+
+void PartTest::testDocumentFeedbackStar()
+{
+    // The star (document-feedback.md §14): off for new feedback, offered in the editor of a like, a
+    // dislike, a question, a drawing or a text box, never on a comment; the sidebar stars too.
+    const QString documentId = QStringLiteral("c1e62ecc-2dfb-4259-97cc-e319b1186848");
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    auto *feedback = part.m_pageView->documentFeedback();
+    QList<QJsonObject> written;
+    feedback->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    feedback->setDocument(documentId, shownSha);
+    auto area = std::make_unique<Okular::RegularAreaRect>();
+    area->appendShape(Okular::NormalizedRect(0.29, 0.162, 0.43, 0.171));
+    part.m_document->setPageTextSelection(0, std::move(area), QColor(Qt::blue));
+
+    // A new one: the star is there and off; starred, a like is kept even without text.
+    auto *editor = part.m_pageView->openNewDocumentFeedbackEditor();
+    QVERIFY(editor);
+    auto *star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && !star->isChecked());
+    // Comment hides it: a comment never goes to agents.
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackOther"))->click();
+    QVERIFY(!star->isVisibleTo(editor) && !editor->starred());
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackLike"))->click();
+    QVERIFY(star->isVisibleTo(editor));
+    star->click();
+    QVERIFY(editor->starred());
+    editor->close();
+    QTRY_COMPARE(written.size(), 1);
+    QCOMPARE(written.last().value(QStringLiteral("polarity")).toString(), QStringLiteral("positive"));
+    QVERIFY(Thoughts::DocumentFeedback::isStarred(written.last()));
+    const QString likeId = written.last().value(QStringLiteral("feedback_id")).toString();
+
+    // An existing one: the editor shows its star; taking it away is a new revision.
+    editor = part.m_pageView->openDocumentFeedbackEditor(likeId);
+    star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && star->isChecked());
+    star->click();
+    editor->close();
+    QTRY_COMPARE(written.size(), 2);
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(written.last()));
+    QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 2);
+
+    // A drawing has no passage, but a star; so does starDocumentFeedback (the sidebar's Star).
+    const QJsonObject drawing = Thoughts::DocumentFeedback::createDrawing(1, {{{QPointF(0.1, 0.5), QPointF(0.3, 0.6)}}}, documentId, shownSha, QStringLiteral("mac-okular"));
+    QVERIFY(feedback->write(drawing));
+    const QString drawingId = drawing.value(QStringLiteral("feedback_id")).toString();
+    editor = part.m_pageView->openDocumentFeedbackEditor(drawingId);
+    star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && !star->isChecked());
+    star->click();
+    editor->close();
+    QTRY_VERIFY(Thoughts::DocumentFeedback::isStarred(feedback->record(drawingId)));
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(feedback->record(drawingId)).size(), 1);
+    QVERIFY(part.m_pageView->starDocumentFeedback(drawingId, false));
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(feedback->record(drawingId)));
+    QVERIFY(part.m_pageView->starDocumentFeedback(likeId, true));
+    QVERIFY(Thoughts::DocumentFeedback::isStarred(feedback->record(likeId)));
+    // Never a comment.
+    const QJsonObject comment = Thoughts::DocumentFeedback::withKind(feedback->record(likeId), Thoughts::DocumentFeedback::other());
+    QVERIFY(feedback->write(Thoughts::DocumentFeedback::edit(comment, comment.value(QStringLiteral("polarity")).toString(), QStringLiteral("A note"), QStringLiteral("mac-okular"))));
+    QVERIFY(!part.m_pageView->starDocumentFeedback(likeId, true));
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(feedback->record(likeId)));
 }
 
 void PartTest::testDocumentFeedbackChangePassage()

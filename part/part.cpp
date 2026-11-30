@@ -891,6 +891,7 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_reviewsWidget.data(), &Reviews::feedbackRequested, this, &Part::showFeedback);
     connect(m_reviewsWidget.data(), &Reviews::feedbackDeleteRequested, m_pageView.data(), &PageView::deleteDocumentFeedback);
     connect(m_reviewsWidget.data(), &Reviews::feedbackResolveRequested, m_pageView.data(), &PageView::resolveDocumentFeedback);
+    connect(m_reviewsWidget.data(), &Reviews::feedbackStarRequested, m_pageView.data(), &PageView::starDocumentFeedback);
     connect(m_reviewsWidget.data(), &Reviews::earlierFeedbackToggled, this, [this](bool shown) { m_pageView->documentFeedback()->setShowEarlier(shown); });
     // The Overlay tab lists the page's reading overlays; opening it, or a mark, shows them.
     m_reviewsWidget->readingOverlayList()->setLayer(m_pageView->readingOverlays());

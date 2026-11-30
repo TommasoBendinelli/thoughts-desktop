@@ -183,6 +183,7 @@ Q_SIGNALS:
     void feedbackRequested(const QString &feedbackId, bool edit);
     void feedbackDeleteRequested(const QString &feedbackId);
     void feedbackResolveRequested(const QString &feedbackId, bool resolved);
+    void feedbackStarRequested(const QString &feedbackId, bool starred);
     void earlierFeedbackToggled(bool shown);
     // The user opened the Overlay tab.
     void readingOverlaysOpened();

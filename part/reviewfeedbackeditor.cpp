@@ -136,6 +136,19 @@ ReviewFeedbackEditor::ReviewFeedbackEditor(const QJsonObject &record, bool isNew
         addChoice(m_other, QStringLiteral("reviewFeedbackOther"), i18n("Comment"), ReviewCardFeedback::neutral());
     }
     polarityRow->addStretch(1);
+    // The star (§14), at the end of the row; hidden until enableStar.
+    m_star = new QToolButton(this);
+    m_star->setObjectName(QStringLiteral("reviewFeedbackStar"));
+    m_star->setCheckable(true);
+    m_star->setAutoRaise(true);
+    m_star->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_star->setStyleSheet(QStringLiteral("QToolButton { font-size: 17px; padding: 0px 4px; } QToolButton:checked { color: #d99a00; }"));
+    m_star->setChecked(DocumentFeedback::isStarred(record));
+    m_star->setAccessibleName(i18n("Use for the Mental Model"));
+    m_star->hide();
+    connect(m_star, &QToolButton::toggled, this, [this] { updateStar(); });
+    polarityRow->addWidget(m_star);
+    updateStar();
     layout->addLayout(polarityRow);
     const bool negative = record.value(QStringLiteral("polarity")).toString() == ReviewCardFeedback::negative();
     const QString kind = DocumentFeedback::kindOf(record);
@@ -254,7 +267,9 @@ ReviewFeedbackEditor::ReviewFeedbackEditor(const QJsonObject &record, bool isNew
     buttons->addWidget(m_ask);
     layout->addLayout(buttons);
     connect(group, &QButtonGroup::buttonToggled, this, [this](QAbstractButton *, bool checked) {
-        if (checked) updateAskMode();
+        if (!checked) return;
+        updateAskMode();
+        updateStar();
     });
     connect(m_comment, &QPlainTextEdit::textChanged, this, [this] {
         if (m_ask) m_ask->setEnabled(!comment().isEmpty());
@@ -283,12 +298,37 @@ void ReviewFeedbackEditor::updateAskMode()
     m_ask->setVisible(ask);
     m_ask->setEnabled(!comment().isEmpty());
     m_comment->setPlaceholderText(ask ? i18n("Your question for the agent") : m_commentPlaceholder);
+    updateStar();
     // A question goes to the agent as words and the page: its pictures would not go with it.
     if (m_picturesEnabled && m_new) {
         m_picturesRow->setVisible(!ask);
         if (ask) m_pictureMessage->hide();
     }
     if (isVisible()) adjustSize();
+}
+
+void ReviewFeedbackEditor::enableStar()
+{
+    m_star->setProperty("offered", true);
+    updateStar();
+}
+
+void ReviewFeedbackEditor::updateStar()
+{
+    if (!m_star) return;
+    // A comment never goes to agents, so it has no star; a new question is asked, not kept.
+    const bool shown = m_star->property("offered").toBool() && kind() != DocumentFeedback::other() && !(m_new && asking());
+    const bool wasVisible = m_star->isVisibleTo(this);
+    m_star->setVisible(shown);
+    m_star->setText(m_star->isChecked() ? QStringLiteral("\u2605") : QStringLiteral("\u2606"));
+    m_star->setToolTip(m_star->isChecked() ? i18n("Starred: used for the Mental Model. Click to remove the star.")
+                                           : i18n("Star: use this for the Mental Model"));
+    if (isVisible() && wasVisible != shown) adjustSize();
+}
+
+bool ReviewFeedbackEditor::starred() const
+{
+    return m_star && m_star->property("offered").toBool() && m_star->isChecked() && kind() != DocumentFeedback::other() && !(m_new && asking());
 }
 
 void ReviewFeedbackEditor::setChangePassageAvailable(bool available)
@@ -328,7 +368,8 @@ bool ReviewFeedbackEditor::isNew() const
 bool ReviewFeedbackEditor::changed() const
 {
     return m_new || kind() != DocumentFeedback::kindOf(m_record) || polarity() != m_record.value(QStringLiteral("polarity")).toString() || comment() != m_record.value(QStringLiteral("comment")).toString()
-        || (m_picturesEnabled && m_pictures != DocumentFeedback::picturesOf(m_record));
+        || (m_picturesEnabled && m_pictures != DocumentFeedback::picturesOf(m_record))
+        || (m_star->property("offered").toBool() && starred() != DocumentFeedback::isStarred(m_record));
 }
 
 void ReviewFeedbackEditor::keep()
@@ -346,7 +387,10 @@ void ReviewFeedbackEditor::keep()
     const bool pictures = m_picturesEnabled && std::any_of(m_pictures.cbegin(), m_pictures.cend(), [&given](const QJsonValue &picture) {
                               return !given.contains(picture.toObject().value(QStringLiteral("object_sha256")).toString());
                           });
-    if (comment().isEmpty() && (DocumentFeedback::isTextBox(m_record) || (!pictures && (m_new || (!kind().isEmpty() && !DocumentFeedback::isDrawing(m_record))))))
+    // A new like or dislike with the star is kept without text: the star is what the user chose.
+    const bool starredLike = m_new && starred() && kind().isEmpty();
+    if (comment().isEmpty() && !starredLike
+        && (DocumentFeedback::isTextBox(m_record) || (!pictures && (m_new || (!kind().isEmpty() && !DocumentFeedback::isDrawing(m_record))))))
         return;
     if (changed()) Q_EMIT saveRequested(polarity(), comment());
 }

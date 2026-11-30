@@ -376,6 +376,8 @@ public Q_SLOTS:
     OKULARPART_EXPORT bool showDocumentFeedback(const QString &feedbackId, bool edit);
     OKULARPART_EXPORT bool deleteDocumentFeedback(const QString &feedbackId);
     OKULARPART_EXPORT bool resolveDocumentFeedback(const QString &feedbackId, bool resolved);
+    // Stars @p feedbackId for the Mental Model, or takes the star away (document-feedback.md §14).
+    OKULARPART_EXPORT bool starDocumentFeedback(const QString &feedbackId, bool starred);
     OKULARPART_EXPORT bool openDocumentFeedbackAt(const QPointF &contentPoint);
     // Change passage (the feedback editor's button): moves a highlight to another passage. Only for
     // an own highlight drawn on the displayed PDF: the card's own answer feedback while its answer

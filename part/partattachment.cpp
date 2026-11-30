@@ -1031,6 +1031,7 @@ void Part::saveAttachmentFeedback(const QString &polarity, const QJsonObject &se
     auto *editor = new Thoughts::ReviewFeedbackEditor(draft, true, widget(), true);
     editor->setAttribute(Qt::WA_DeleteOnClose);
     editor->enablePictures(m_pageView->feedbackPictureStore());
+    editor->enableStar();
     editor->setAskAvailable(true);
     const QString quote = selection.value(QStringLiteral("text_quote")).toObject().value(QStringLiteral("exact")).toString();
     connect(editor, &Thoughts::ReviewFeedbackEditor::askRequested, this, [this, quote](const QString &question) {
@@ -1040,9 +1041,11 @@ void Part::saveAttachmentFeedback(const QString &polarity, const QJsonObject &se
     });
     connect(editor, &Thoughts::ReviewFeedbackEditor::unsentQuestion, this, [this](const QString &text) { m_pageView->setUnsentQuestion(text); });
     connect(editor, &Thoughts::ReviewFeedbackEditor::saveRequested, this, [make, save, editor](const QString &chosen, const QString &comment) {
-        save(Thoughts::DocumentFeedback::withPictures(
-            Thoughts::DocumentFeedback::withKind(make(editor->kind().isEmpty() ? chosen : Thoughts::ReviewCardFeedback::positive(), Thoughts::ReviewCardFeedback::cleanComment(comment)), editor->kind()),
-            editor->pictures()));
+        save(Thoughts::DocumentFeedback::withStar(
+            Thoughts::DocumentFeedback::withPictures(
+                Thoughts::DocumentFeedback::withKind(make(editor->kind().isEmpty() ? chosen : Thoughts::ReviewCardFeedback::positive(), Thoughts::ReviewCardFeedback::cleanComment(comment)), editor->kind()),
+                editor->pictures()),
+            editor->starred()));
         editor->close();
     });
     editor->popupAt(QRect(QCursor::pos(), QSize(1, 1)));

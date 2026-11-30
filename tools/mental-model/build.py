@@ -3,25 +3,30 @@
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
 """Builds Review › Mental Model (mental-model/mental-model.md in the Thoughts application data folder).
 
-The page is what an agent reads before it explains a new topic to the user (and the user reads it too). The model
-writes it from prompt.md and four inputs of the last --months months:
-  - the review cards (a card is in the window when it was reviewed in it, or has never been reviewed): its question,
-    its note, its whole answer, its state now (status, due date, interval, counts, current tags), every review with its
-    tags, its note and group notes, the before step (mood, setup and predicted recall, before the answer was shown)
-    and the agent's prediction, and the passages of the answer the user liked or disliked; project cards (about work
-    the user is writing or building) are listed apart, under a heading that says they describe work in progress, not
-    what the user knows;
-  - the feedback on documents (`thoughtsctl list-document-feedback`): the likes, dislikes, questions, drawings and
-    text boxes the user gave while reading, with their comments, each inside the text of its page on the PDF version
-    it was given on; the pictures of drawings and text boxes go with them (comments are left out: they never go to
-    agents);
-  - the drawings agents sent to the phone (the local copies in ~/Thoughts/agent-notes): title, the card or document,
-    the text sent with it, and the user's replies; the pictures of some go with them (see note_data);
+The page is what an agent reads before it explains a new topic to the user (and the user reads it too). It has two
+parts: the user's own words, which they write by hand in the Library note mental-model-manual.md (or, without the
+Library note, in manual.md next to the output) and which are shown first, as written; and what the model writes from
+prompt.md and these inputs:
+  - the user's own words above, which the model reads as theirs;
+  - every review card: its question, its note, its whole answer, its state now (status, due date, interval, counts,
+    current tags), every review with its tags, its note and group notes, the before step (mood, setup and predicted
+    recall, before the answer was shown) and the agent's prediction, and the passages of the answer the user liked or
+    disliked; project cards (about work the user is writing or building) are listed apart, under a heading that says
+    they describe work in progress, not what the user knows;
+  - the feedback on documents the user starred for the Mental Model (`thoughtsctl list-document-feedback` with
+    "starred"): likes, dislikes, questions, drawings and text boxes, with their comments, each with the passage around
+    it on the PDF version it was given on (not whole pages); the pictures of drawings and text boxes go with them
+    (comments are never starred: they never go to agents);
+  - the drawings agents sent to the phone in the last --months months (the local copies in ~/Thoughts/agent-notes):
+    title, the card or document, the text sent with it, and the user's replies; the pictures of some go with them
+    (see note_data);
   - the explanation pilot's results, when explanation-pilot.md lies next to the output (card-pilot-gen/export_pilot.py
     writes it): blind comparisons of two explanations of a new topic, with ratings, quiz and chat questions.
 The model cites cards as [[<first 8 hex of a card id>]]; those become links that open the card. The model's page is
-kept as summary.md next to the output, and --summary builds from a page instead of asking the model. The finished page
-is also written into the Library note mental-model.md (--library-note; the user's Sync takes it to the server), which
+kept as summary.md next to the output, and --summary builds from a page instead of asking the model (Thoughts does
+that after the user edits their own words, so the page shows them at once). Refresh never writes the user's own
+words. The finished page is also written into the Library note mental-model.md (--library-note; the user's Sync takes
+it to the server), which
 agents and services read, and can be copied (scp) to --publish, for example where the phone's Review › Mental Model
 reads it. The app runs this script without that option; then THOUGHTS_MENTAL_MODEL_PUBLISH, else "publish" in
 copy-targets.json next to the output, names it. Without either, nothing is copied. The note starts with a
@@ -52,6 +57,12 @@ PROMPT = Path(__file__).with_name("prompt.md")
 COPY_TARGETS = "copy-targets.json"
 # The Library note every agent and service reads; Refresh rewrites it, so it says it is generated.
 LIBRARY_NOTE = "mental-model.md"
+# The user's own words, written by hand: a Library note next to it, else a file next to the output. Never written here.
+MANUAL_NOTE = "mental-model-manual.md"
+MANUAL_FILE = "manual.md"
+MANUAL_HEADING = "## In your own words"
+# Around a passage of feedback, this many characters of its page before and after it go to the model.
+CONTEXT = 600
 NOTE_HEADER = ("<!-- Generated by Thoughts: Review › Mental Model › Refresh on the Mac rewrites this note from your "
                "review cards and feedback, so edits here are replaced. -->")
 NOTES = Path.home() / "Thoughts/agent-notes"
@@ -180,10 +191,10 @@ def by_kind(cards):
     return [c for c in cards if c.get("review_kind") != "project"], project
 
 
-def card_data(cards, tag_groups, since):
-    """The cards of the window (reviewed in it, or never reviewed) as text for the model."""
+def card_data(cards, tag_groups):
+    """Every card as text for the model."""
     group_of = {tag: group["name"] for group in tag_groups for tag in group["tags"]}
-    shown = [c for c in cards if not c["history"] or max(when(h["reviewed_at"]) for h in c["history"]) >= since]
+    shown = list(cards)
     shown.sort(key=lambda c: (str(c.get("project")).casefold(), str((c.get("document") or {}).get("name")).casefold()))
     return len(shown), "\n\n".join(card_block(c, group_of) for c in shown)
 
@@ -259,18 +270,57 @@ def mark(text, items):
     return text, {k for _, _, k in spans}
 
 
+def excerpts(text, spans, context=CONTEXT):
+    """The parts of a page's @p text around @p spans ((start, end) pairs), each widened by @p context characters on
+    both sides to whole words, overlapping ones joined, as (start, end) pairs in order."""
+    parts = []
+    for start, end in sorted(spans):
+        start, end = max(0, start - context), min(len(text), end + context)
+        # Whole words: back to the space before, on to the space after.
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+        while end < len(text) and not text[end].isspace():
+            end += 1
+        if parts and start <= parts[-1][1]:
+            parts[-1] = (parts[-1][0], max(parts[-1][1], end))
+        else:
+            parts.append((start, end))
+    return parts
+
+
+def page_excerpts(text, items):
+    """The passages of the feedback @p items ((k, feedback)) found in a page's @p text, each with the text around it, as
+    one string (cuts shown with …), and the numbers it marked ⟦k⟧ … ⟦/k⟧; empty when none is found there."""
+    marked_text, found = mark(text, items)
+    if not found:
+        return "", set()
+    # Where the marks are in the marked text: around them, the page is cut.
+    spans = [(m.start(), m.end()) for k in found for m in [re.search(rf"⟦{k}⟧.*?⟦/{k}⟧", marked_text, re.S)] if m]
+    pieces = []
+    for start, end in excerpts(marked_text, spans):
+        piece = " ".join(marked_text[start:end].split())
+        pieces.append(("… " if start > 0 else "") + piece + (" …" if end < len(marked_text) else ""))
+    return "\n".join(pieces), found
+
+
 def feedback_line(k, item, marked, pictures, first_picture):
-    """One piece of feedback: when, what kind, the passage unless it is marked in the page text, where, the comment."""
+    """One piece of feedback: when, what kind, the passage unless it is marked in the page text, where, the text around
+    a drawing or a text box, the comment."""
     parts = [f"⟦{k}⟧ {when(item['created_at']).astimezone():%Y-%m-%d %a %H:%M}, "
              f"{FEEDBACK_KINDS.get(item['kind'], item['kind'])}"]
     if item.get("quote") and k not in marked:
-        parts.append(f"“{flat(item['quote']['exact'])}”")
+        quote = item["quote"]
+        around = (f"… {flat(quote['prefix'])} " if quote.get("prefix") else "") + f"“{flat(quote['exact'])}”" + \
+            (f" {flat(quote['suffix'])} …" if quote.get("suffix") else "")
+        parts.append(around)
     if item.get("area") and item.get("pages"):
         x, y, w, h = item["area"]
         parts.append(f"on page {item['pages'][0]}, around x {x * 100:.0f}–{(x + w) * 100:.0f} %, "
                      f"y {y * 100:.0f}–{(y + h) * 100:.0f} % of the page")
     if item.get("view") == "html_attachment":
         parts.append("in the HTML page")
+    if item.get("area_text"):
+        parts.append(f"the text there: {' '.join(item['area_text'].split())[:2 * CONTEXT]}")
     if "resolved" in item:
         parts.append("closed since" if item["resolved"] else "still open")
     if item.get("comment"):
@@ -281,13 +331,14 @@ def feedback_line(k, item, marked, pictures, first_picture):
     return " — ".join(parts)
 
 
-def feedback_data(since, images, first_picture):
-    """The feedback on documents in the window as text for the model, grouped by document and by the PDF version it was
-    given on, each page of that version that carries feedback with the passages marked; and the pictures of drawings
-    and text boxes (their numbers follow the first_picture - 1 pictures before them)."""
-    result = thoughtsctl("list-document-feedback", {"since": f"{since:%Y-%m-%dT%H:%M:%SZ}", "images_dir": str(images)})
+def feedback_data(images, first_picture):
+    """The feedback on documents the user starred as text for the model, grouped by document and by the PDF version it
+    was given on, each passage with the text around it on its page, marked; and the pictures of drawings and text boxes
+    (their numbers follow the first_picture - 1 pictures before them)."""
+    result = thoughtsctl("list-document-feedback", {"starred": True, "images_dir": str(images)})
     if not result.get("accepted"):
-        print(f"warning: no feedback on documents: {result.get('message')}", file=sys.stderr)
+        # A thoughtsctl from before stars knows none: nothing is starred, then.
+        print(f"warning: no starred feedback on documents: {result.get('message')}", file=sys.stderr)
         return 0, "", []
     versions = {v["pdf_sha256"]: v for v in result.get("versions", [])}
     groups = {}  # document id -> version -> feedback, newest feedback first
@@ -309,9 +360,10 @@ def feedback_data(since, images, first_picture):
             marked = set()
             for page in version.get("pages", []):
                 on_page = [(n, item) for n, item in numbered if page["page"] in item["pages"] and n not in marked]
-                text, found = mark(page["text"], on_page)
-                marked |= found
-                lines.append(f"page {page['page']}:\n{text}")
+                text, found = page_excerpts(page["text"], on_page)
+                if found:
+                    marked |= found
+                    lines.append(f"page {page['page']}, around {', '.join(f'⟦{n}⟧' for n in sorted(found))}:\n{text}")
             if sha and not version.get("available", True):
                 lines.append(f"(this version could not be read: {version.get('unavailable')})")
             lines.append("feedback:")
@@ -330,22 +382,25 @@ def image(path):
     return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}
 
 
-def write_page(cards, tag_groups, since, months):
-    """The model's Mental Model page, from the saved prompt, the cards, the feedback on documents, the drawings and the
-    pilot's results; with --request, what the model would read is written there instead, and nothing is returned."""
+def write_page(cards, tag_groups, since, months, manual=""):
+    """The model's Mental Model page, from the saved prompt, the user's own words, the cards, the starred feedback on
+    documents, the drawings and the pilot's results; with --request, what the model would read is written there instead,
+    and nothing is returned."""
     knowledge, projects = by_kind(cards)
-    count, data = card_data(knowledge, tag_groups, since)
-    project_count, project_data = card_data(projects, tag_groups, since)
+    count, data = card_data(knowledge, tag_groups)
+    project_count, project_data = card_data(projects, tag_groups)
     drawings, notes, pictures = note_data(since)
     pilot = args.out.parent / "explanation-pilot.md"
     with tempfile.TemporaryDirectory() as images:
-        marks, feedback, page_pictures = feedback_data(since, Path(images), len(pictures) + 1)
-        project_section = (f"\n\n{PROJECT_HEADING}\n\n{PROJECT_NOTE} The {project_count} project cards of the last {months} "
-                           f"months.\n\n{project_data}" if project_count else "")
-        request = (f"Today is {datetime.now():%d %B %Y}.\n\n# Review cards\n\nThe {count} review cards of the last {months} "
-                   f"months.\n\n{data}{project_section}\n\n# Feedback on documents\n\nThe {marks} pieces of feedback of the last {months} "
-                   f"months, by document and PDF version, newest first; {len(page_pictures)} of their pictures follow the "
-                   f"input.\n\n{feedback or 'None.'}\n\n# Drawings sent to the phone\n\nThe {drawings} drawings of the last "
+        marks, feedback, page_pictures = feedback_data(Path(images), len(pictures) + 1)
+        project_section = (f"\n\n{PROJECT_HEADING}\n\n{PROJECT_NOTE} All {project_count} project cards."
+                           f"\n\n{project_data}" if project_count else "")
+        own = (f"# Their own words\n\nWhat they wrote by hand about themselves; the page shows it first, as written.\n\n"
+               f"{manual}\n\n" if manual else "# Their own words\n\nNone yet.\n\n")
+        request = (f"Today is {datetime.now():%d %B %Y}.\n\n{own}# Review cards\n\nAll {count} review cards."
+                   f"\n\n{data}{project_section}\n\n# Feedback on documents\n\nThe {marks} pieces of feedback they starred "
+                   f"for the Mental Model, by document and PDF version, newest first; {len(page_pictures)} of their pictures "
+                   f"follow the input.\n\n{feedback or 'None.'}\n\n# Drawings sent to the phone\n\nThe {drawings} drawings of the last "
                    f"{months} months, newest first; {len(pictures)} of their pictures follow the input.\n\n{notes or 'None.'}\n\n"
                    "# Explanation pilot\n\n" + (pilot.read_text() if pilot.exists() else "No results.") + "\n")
         content = [{"type": "text", "text": request}]
@@ -389,9 +444,9 @@ def copy_target(name, out):
         return ""
 
 
-def library_note(docs):
-    """The Library note mental-model.md on this computer (a Project's default folder or a source folder), or None.
-    With several, the most recently written one, as the server serves the newest."""
+def library_note(docs, name=LIBRARY_NOTE):
+    """The Library note @p name (mental-model.md) on this computer (a Project's default folder or a source folder), or
+    None. With several, the most recently written one, as the server serves the newest."""
     try:
         projects = json.loads((Path(docs) / ".thoughts/library-projects.json").read_text())["projects"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -401,12 +456,51 @@ def library_note(docs):
         for source in project.get("sources") or []:
             for entry in source.get("files") or []:
                 relative = str(entry.get("id") or "")
-                if Path(relative).name.lower() != LIBRARY_NOTE or ".." in Path(relative).parts:
+                if Path(relative).name.lower() != name or ".." in Path(relative).parts:
                     continue
                 path = Path(docs) / relative
                 if path.is_file():
                     found.append(path)
     return max(found, key=lambda path: path.stat().st_mtime) if found else None
+
+
+def manual_path(docs, out):
+    """Where the user's own words are: the Library note mental-model-manual.md (also when it is new, next to
+    mental-model.md, and not yet in the Library's list of files), else manual.md next to the output."""
+    note = library_note(docs, MANUAL_NOTE)
+    if note:
+        return note
+    generated = library_note(docs)
+    if generated and (generated.parent / MANUAL_NOTE).is_file():
+        return generated.parent / MANUAL_NOTE
+    return out.parent / MANUAL_FILE
+
+
+def manual_text(path):
+    """The user's own words in @p path as they wrote them, without the note's title (its first heading) and the lines
+    of explanation the new note starts with (HTML comments); empty when there are none."""
+    try:
+        text = Path(path).read_text()
+    except (OSError, ValueError):
+        return ""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    lines = text.strip().splitlines()
+    if lines and re.match(r"#\s", lines[0]):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def with_manual(page, manual):
+    """The page with the user's own words as its first section, under MANUAL_HEADING, as they wrote them (their headings
+    one level under it); the page unchanged without them."""
+    if not manual:
+        return page
+    nested = re.sub(r"^(#{1,4})(\s)", lambda m: "#" * min(6, len(m.group(1)) + 2) + m.group(2), manual, flags=re.M)
+    section = f"{MANUAL_HEADING}\n\n{nested}\n"
+    first = re.search(r"^## ", page, flags=re.M)
+    if first:
+        return f"{page[:first.start()]}{section}\n{page[first.start():]}"
+    return f"{page.rstrip()}\n\n{section}"
 
 
 def write_note(note, page):
@@ -426,7 +520,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--summary", type=Path, help="use this page (Markdown, [[card]] citations) instead of asking the model")
     parser.add_argument("--request", type=Path, help="write what the model would read to this file and stop")
-    parser.add_argument("--months", type=int, default=6)
+    parser.add_argument("--months", type=int, default=6, help="the drawings sent to the phone of this many months go to the model")
     parser.add_argument("--thoughtsctl", default=THOUGHTSCTL)
     parser.add_argument("--publish", help="scp target for the phone's copy; empty to skip (default: see above)")
     parser.add_argument("--library-note", default="auto",
@@ -440,10 +534,11 @@ def main():
     ids = {c["card_id"][:8]: c["card_id"] for c in cards}
     since = datetime.now(timezone.utc) - timedelta(days=round(args.months * 30.44))
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    manual = manual_text(manual_path(args.docs, args.out))
     if args.summary:
         page = args.summary.read_text()
     else:
-        page = write_page(cards, tag_groups, since, args.months)
+        page = write_page(cards, tag_groups, since, args.months, manual)
         if page is None:
             return
         (args.out.parent / "summary.md").write_text(page + "\n")
@@ -452,6 +547,8 @@ def main():
         print(f"warning: dropped citations of unknown cards: {', '.join(unknown)}", file=sys.stderr)
         page = re.sub(r" ?\[\[(" + "|".join(unknown) + r")\]\]", "", page)
     page = re.sub(r"\[\[([0-9a-f]{8})\]\]", lambda m: f"[{m.group(1)}](thoughts-card:{ids[m.group(1)]})", page)
+    # The user's own words go in as they wrote them, after the model's citations became links.
+    page = with_manual(page, manual)
     args.out.write_text(page.rstrip() + "\n")
     print(f"{args.out}: {len(cards)} cards read")
     if args.publish:

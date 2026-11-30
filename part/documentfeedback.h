@@ -86,6 +86,17 @@ bool shownOn(const QJsonObject &record, const QString &displayedPdfSha256, const
 // (anchor.live.loaded_at, html-live-pages.md §2.1): after a Reload the feedback is from an earlier version.
 QString attachmentVersionOf(const QString &pageSha256, const QString &liveLoadedAt = QString());
 
+// A star (§14): "starred": true means the user wants this feedback used for the Mental Model.
+// Likes, dislikes, questions, drawings and text boxes can be starred; a comment (kind "other")
+// never goes to agents, so it cannot. New feedback starts without a star.
+QString starField();
+bool canStar(const QJsonObject &record);
+bool isStarred(const QJsonObject &record);
+// @p record with or without its star, as it is (no new revision): for a first write.
+QJsonObject withStar(QJsonObject record, bool starred);
+// The next revision of @p record, starred or not; the rest of the record stays.
+QJsonObject star(const QJsonObject &record, bool starred, const QString &originId, const QDateTime &now = QDateTime::currentDateTimeUtc());
+
 // A drawing on a page of the PDF (§10): pencil strokes, in normalized page coordinates, in the field
 // "drawing". Its anchor names the page and never changes, because the server keeps anchors as they
 // were first written and a drawing grows. It belongs to the PDF it was drawn on, like a like.

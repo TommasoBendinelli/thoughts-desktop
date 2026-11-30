@@ -325,10 +325,19 @@ class MentalModelView : public QWidget
 public:
     explicit MentalModelView(QWidget *parent = nullptr);
     static QString path();
+    // The Library (the folder whose .thoughts/library-projects.json lists the Projects' files).
+    void setDocsRoot(const QString &docsRoot);
     // Reads the document again; the Review tab does this each time it shows the view.
     void reload();
-    // Writes the document again from the cards (takes a minute or two), then reloads it.
-    void rewrite();
+    // Writes the document again from the cards (takes a minute or two), then reloads it. With
+    // @p ownWordsOnly the model is not asked: the page it wrote last gets the user's own words again.
+    void rewrite(bool ownWordsOnly = false);
+    // Where the user's own words are (the part of the page they write by hand, which Refresh never
+    // changes): the Library note mental-model-manual.md, else manual.md next to the document. With
+    // @p create, a missing one is made: next to the Library note mental-model.md when there is one.
+    QString ownWordsPath(bool create = false) const;
+    // Opens the user's own words to edit; saving shows them on the page at once.
+    void editOwnWords();
 
 Q_SIGNALS:
     // A cited card was clicked: show it in Browse cards.
@@ -340,7 +349,11 @@ Q_SIGNALS:
 private:
     QLabel *m_status = nullptr;
     QPushButton *m_refresh = nullptr;
+    QPushButton *m_ownWords = nullptr;
     QTextBrowser *m_text = nullptr;
+    QString m_docsRoot;
+    // A Library note path (docs-root relative) by its file name, from library-projects.json.
+    QString libraryNotePath(const QString &name) const;
     QDateTime m_loaded;
     QPointer<QProcess> m_writer; // While Refresh writes the document.
 };

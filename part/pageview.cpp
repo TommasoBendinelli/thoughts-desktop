@@ -5840,6 +5840,7 @@ Thoughts::ReviewFeedbackEditor *PageView::openDocumentFeedbackEditor(const QStri
     if (record.isEmpty() || record.value(QStringLiteral("deleted")).toBool()) return nullptr;
     auto *editor = new Thoughts::ReviewFeedbackEditor(record, false, this, true);
     editor->enablePictures(d->feedbackPictureStore);
+    editor->enableStar();
     // A question kept before questions were asked: Ask Agent sends it, then it goes (Undo brings it back).
     editor->setAskAvailable(true);
     connect(editor, &Thoughts::ReviewFeedbackEditor::askRequested, this, [this, feedbackId, record, anchor](const QString &question) {
@@ -5859,7 +5860,7 @@ Thoughts::ReviewFeedbackEditor *PageView::openDocumentFeedbackEditor(const QStri
             return Thoughts::DocumentFeedback::withTextBox(current, textBoxRectAt(d->documentFeedback->rectsOf(feedbackId).constFirst().first, Thoughts::DocumentFeedback::textBoxRect(current).topLeft(), fontSize, text),
                                                            fontSize, text, Thoughts::Platform::reviewOriginId());
         };
-        const auto next = [&]() { return Thoughts::DocumentFeedback::withPictures(nextText(), editor->pictures()); };
+        const auto next = [&]() { return Thoughts::DocumentFeedback::withStar(Thoughts::DocumentFeedback::withPictures(nextText(), editor->pictures()), editor->starred()); };
         if (current.isEmpty() || !d->documentFeedback->write(Thoughts::FeedbackVersion::stamped(next(), d->documentFeedback->reviewVersion()), &error))
             d->messageWindow->display(i18n("The feedback could not be saved: %1", error), QString(), PageViewMessage::Error, 5000);
     });
@@ -5867,7 +5868,9 @@ Thoughts::ReviewFeedbackEditor *PageView::openDocumentFeedbackEditor(const QStri
     connect(editor, &Thoughts::ReviewFeedbackEditor::resolveRequested, this, [this, feedbackId, record] { resolveDocumentFeedback(feedbackId, !Thoughts::DocumentFeedback::isResolved(record)); });
     // Not for feedback made in an HTML attachment (its editor opens at @p anchor).
     editor->setChangePassageAvailable(!anchor.isValid() && canChangeDocumentFeedbackPassage(feedbackId));
-    connect(editor, &Thoughts::ReviewFeedbackEditor::changePassageRequested, this, [this, feedbackId](const QString &polarity, const QString &kind, const QString &comment) {
+    connect(editor, &Thoughts::ReviewFeedbackEditor::changePassageRequested, this, [this, feedbackId, editor](const QString &polarity, const QString &kind, const QString &comment) {
+        // The star as the editor left it goes with the feedback to its new passage (the editor still exists while it asks).
+        if (kind != Thoughts::DocumentFeedback::other()) starDocumentFeedback(feedbackId, editor->starred());
         startPassageChange(true, feedbackId, polarity, kind, comment);
     });
     editor->popupAt(anchor.isValid() ? anchor : visiblePart(feedbackGlobalRect(d->documentFeedback->rectsOf(feedbackId))));
@@ -5896,6 +5899,7 @@ Thoughts::ReviewFeedbackEditor *PageView::openNewDocumentFeedbackEditor(const QS
     if (kind == Thoughts::DocumentFeedback::question() && !d->unsentQuestion.isEmpty()) shown.insert(QStringLiteral("comment"), d->unsentQuestion);
     auto *editor = new Thoughts::ReviewFeedbackEditor(shown, true, this, true);
     editor->enablePictures(d->feedbackPictureStore);
+    editor->enableStar();
     editor->setAskAvailable(true);
     const QString quote = feedbackText();
     const QList<QPair<int, QRectF>> lines = feedbackLines();
@@ -5908,6 +5912,7 @@ Thoughts::ReviewFeedbackEditor *PageView::openNewDocumentFeedbackEditor(const QS
     connect(editor, &Thoughts::ReviewFeedbackEditor::unsentQuestion, this, [this](const QString &text) { d->unsentQuestion = text; });
     connect(editor, &Thoughts::ReviewFeedbackEditor::saveRequested, this, [this, draft, editor](const QString &polarity, const QString &comment) {
         QJsonObject record = Thoughts::DocumentFeedback::withPictures(Thoughts::DocumentFeedback::withKind(draft, editor->kind()), editor->pictures());
+        record = Thoughts::DocumentFeedback::withStar(record, editor->starred());
         record.insert(QStringLiteral("polarity"), polarity);
         record.insert(QStringLiteral("comment"), Thoughts::ReviewCardFeedback::cleanComment(comment));
         // Created when saved.
@@ -5934,6 +5939,19 @@ bool PageView::resolveDocumentFeedback(const QString &feedbackId, bool resolved)
     if (current.isEmpty() || !Thoughts::DocumentFeedback::canResolve(current)) return false;
     QString error;
     if (!d->documentFeedback->write(Thoughts::DocumentFeedback::resolve(current, resolved, Thoughts::Platform::reviewOriginId()), &error)) {
+        d->messageWindow->display(i18n("The feedback could not be saved: %1", error), QString(), PageViewMessage::Error, 5000);
+        return false;
+    }
+    return true;
+}
+
+bool PageView::starDocumentFeedback(const QString &feedbackId, bool starred)
+{
+    const QJsonObject current = d->documentFeedback->record(feedbackId);
+    if (current.isEmpty() || current.value(QStringLiteral("deleted")).toBool() || !Thoughts::DocumentFeedback::canStar(current)) return false;
+    if (Thoughts::DocumentFeedback::isStarred(current) == starred) return true;
+    QString error;
+    if (!d->documentFeedback->write(Thoughts::DocumentFeedback::star(current, starred, Thoughts::Platform::reviewOriginId()), &error)) {
         d->messageWindow->display(i18n("The feedback could not be saved: %1", error), QString(), PageViewMessage::Error, 5000);
         return false;
     }

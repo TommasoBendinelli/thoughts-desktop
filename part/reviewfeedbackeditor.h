@@ -63,6 +63,12 @@ public:
         std::function<QByteArray(const QString &sha256)> load;
         std::function<void(const QString &sha256, QObject *context, std::function<void(bool found)> done)> fetch;
     };
+    // Offers the star (document-feedback.md §14): "use this for the Mental Model". Only for
+    // document feedback, never on a comment (Comment hides it). A new one starts without it.
+    void enableStar();
+    // Whether the record should carry the star when it is saved.
+    bool starred() const;
+
     // Offers pictures (20 November): a row of them under the comment, Add Picture…, paste
     // and drop. Only for document feedback, never on a drawing. pictures() is what the record
     // should carry when it is saved.
@@ -124,6 +130,9 @@ private:
     QPushButton *m_changePassage = nullptr;
     QPushButton *m_ask = nullptr;
     bool m_askAvailable = false;
+    // The star (§14), shown once enableStar offers it.
+    QToolButton *m_star = nullptr;
+    void updateStar();
     QString m_commentPlaceholder;
     // Pictures (§12): the store, the record's pictures as edited, the row that shows them.
     PictureStore m_store;

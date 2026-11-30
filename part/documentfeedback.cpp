@@ -383,6 +383,8 @@ QJsonObject withKind(QJsonObject record, const QString &kind)
         record.insert(QStringLiteral("kind"), kind);
         record.insert(QStringLiteral("polarity"), ReviewCardFeedback::neutral());
     }
+    // A comment cannot carry a star (§14).
+    if (kind == other()) record.remove(starField());
     return record;
 }
 
@@ -392,6 +394,35 @@ QJsonObject resolve(const QJsonObject &record, bool resolved, const QString &ori
     if (resolved) next.insert(QStringLiteral("resolved_at"), ReviewCardFeedback::timestamp(now));
     else next.remove(QStringLiteral("resolved_at"));
     return next;
+}
+
+QString starField()
+{
+    return QStringLiteral("starred");
+}
+
+bool canStar(const QJsonObject &record)
+{
+    return kindOf(record) != other();
+}
+
+bool isStarred(const QJsonObject &record)
+{
+    return canStar(record) && record.value(starField()).toBool();
+}
+
+QJsonObject withStar(QJsonObject record, bool starred)
+{
+    // Unstarred is no field at all, as every record from before stars.
+    if (starred && canStar(record)) record.insert(starField(), true);
+    else record.remove(starField());
+    return record;
+}
+
+QJsonObject star(const QJsonObject &record, bool starred, const QString &originId, const QDateTime &now)
+{
+    return withStar(ReviewCardFeedback::edit(record, record.value(QStringLiteral("polarity")).toString(), record.value(QStringLiteral("comment")).toString(), originId, now),
+                    starred);
 }
 
 bool shownOn(const QJsonObject &record, const QString &displayedPdfSha256, const QString &attachmentSha256)
@@ -618,6 +649,8 @@ std::optional<ReviewCardFeedback::Replacement> replacePassage(const QJsonObject 
     }
     QJsonObject created = withKind(create(polarity, comment, anchor, originId, now), kind);
     if (!kind.isEmpty() && current.contains(QStringLiteral("resolved_at"))) created.insert(QStringLiteral("resolved_at"), current.value(QStringLiteral("resolved_at")));
+    // The star goes with the feedback to its new passage.
+    created = withStar(created, isStarred(current));
     const QString problem = validationError(created);
     if (!problem.isEmpty()) {
         if (error) *error = problem;

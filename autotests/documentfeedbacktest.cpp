@@ -32,6 +32,7 @@ private Q_SLOTS:
     void testMergeFollowsTheServerTable_data();
     void testMergeFollowsTheServerTable();
     void testDeleteIsStickyThenUndoRevives();
+    void testStar();
     void testImmutableFieldsComeFromTheFirstWrite();
     void testCreateEditDeleteUndo();
     void testRecordsOfDocument();
@@ -319,6 +320,56 @@ void DocumentFeedbackTest::testCreateEditDeleteUndo()
     QVERIFY(!restored.contains(QStringLiteral("deleted_at")));
     QVERIFY(DocumentFeedback::applies(restored, tombstone));
     QCOMPARE(DocumentFeedback::validationError(restored), QString());
+}
+
+void DocumentFeedbackTest::testStar()
+{
+    const QJsonObject anchor = ReviewCardFeedback::anchor(QStringLiteral("the passage"), QString(), QString(), documentId, pdfSha,
+                                                          ReviewCardFeedback::regionsJson({{1, QRectF(QPointF(0.1, 0.2), QPointF(0.5, 0.25))}}));
+    const QDateTime now = QDateTime::fromString(QStringLiteral("2026-11-30T10:00:00.000Z"), Qt::ISODateWithMs);
+    // New feedback has no star: no field at all, as every record from before stars.
+    QJsonObject liked = DocumentFeedback::create(ReviewCardFeedback::positive(), QStringLiteral("Clear"), anchor, QStringLiteral("mac-okular"), now);
+    QVERIFY(!DocumentFeedback::isStarred(liked));
+    QVERIFY(!liked.contains(DocumentFeedback::starField()));
+    QVERIFY(DocumentFeedback::canStar(liked));
+    // Starred at its first write: the same revision.
+    QVERIFY(DocumentFeedback::isStarred(DocumentFeedback::withStar(liked, true)));
+    QCOMPARE(DocumentFeedback::withStar(liked, true).value(QStringLiteral("revision")).toInt(), 1);
+    // Starred later: the next revision, the rest kept, and valid for the server.
+    liked.insert(QStringLiteral("x_client_field"), 7);
+    const QJsonObject starred = DocumentFeedback::star(liked, true, QStringLiteral("mac-okular"), now.addSecs(5));
+    QVERIFY(DocumentFeedback::isStarred(starred));
+    QCOMPARE(starred.value(DocumentFeedback::starField()), QJsonValue(true));
+    QCOMPARE(starred.value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(starred.value(QStringLiteral("comment")).toString(), QStringLiteral("Clear"));
+    QCOMPARE(starred.value(QStringLiteral("x_client_field")).toInt(), 7);
+    QCOMPARE(DocumentFeedback::validationError(starred), QString());
+    // An edit keeps the star; unstarring takes the field away.
+    QVERIFY(DocumentFeedback::isStarred(DocumentFeedback::edit(starred, ReviewCardFeedback::negative(), QStringLiteral("Too long"), QStringLiteral("mac-okular"), now.addSecs(6))));
+    const QJsonObject unstarred = DocumentFeedback::star(starred, false, QStringLiteral("mac-okular"), now.addSecs(7));
+    QVERIFY(!unstarred.contains(DocumentFeedback::starField()));
+    QCOMPARE(unstarred.value(QStringLiteral("revision")).toInt(), 3);
+    // A comment never goes to agents: it cannot be starred, and a starred like made a comment loses it.
+    const QJsonObject comment = DocumentFeedback::withKind(starred, DocumentFeedback::other());
+    QVERIFY(!DocumentFeedback::canStar(comment));
+    QVERIFY(!comment.contains(DocumentFeedback::starField()));
+    QVERIFY(!DocumentFeedback::isStarred(DocumentFeedback::withStar(comment, true)));
+    QJsonObject forced = comment;
+    forced.insert(DocumentFeedback::starField(), true);
+    QVERIFY(!DocumentFeedback::isStarred(forced));
+    // A question, a drawing and a text box can be.
+    QVERIFY(DocumentFeedback::isStarred(DocumentFeedback::withStar(DocumentFeedback::withKind(liked, DocumentFeedback::question()), true)));
+    const QJsonObject drawn = DocumentFeedback::createDrawing(1, {{{QPointF(0.1, 0.1), QPointF(0.2, 0.2)}, QString()}}, documentId, pdfSha, QStringLiteral("mac-okular"), now);
+    const QJsonObject starredDrawing = DocumentFeedback::star(drawn, true, QStringLiteral("mac-okular"), now.addSecs(1));
+    QVERIFY(DocumentFeedback::isStarred(starredDrawing));
+    QCOMPARE(DocumentFeedback::strokesOf(starredDrawing).size(), 1);
+    QCOMPARE(DocumentFeedback::validationError(starredDrawing), QString());
+    const QJsonObject box = DocumentFeedback::createTextBox(1, QRectF(0.1, 0.1, 0.3, 0.05), 0.02, QStringLiteral("Note"), documentId, pdfSha, QStringLiteral("mac-okular"), now);
+    QVERIFY(DocumentFeedback::isStarred(DocumentFeedback::star(box, true, QStringLiteral("mac-okular"), now.addSecs(1))));
+    // The star goes with the feedback to a new passage.
+    const auto moved = DocumentFeedback::replacePassage(starred, ReviewCardFeedback::positive(), QString(), QStringLiteral("Clear"), anchor, QStringLiteral("mac-okular"), now.addSecs(8));
+    QVERIFY(moved);
+    QVERIFY(DocumentFeedback::isStarred(moved->created));
 }
 
 void DocumentFeedbackTest::testRecordsOfDocument()
