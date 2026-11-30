@@ -784,6 +784,9 @@ private:
     bool m_libraryPreparing = false;
     bool m_libraryActivating = false;
     bool m_projectingPdf = false;
+    // startPendingLibraryActivation() put off a generation until the running source-bundle download
+    // ends: that download delivers the project readings the activation stages.
+    bool m_libraryActivationAwaitsSourceBundle = false;
     QJsonObject m_libraryReaderPlan;
     qint64 m_libraryReaderMetadataBytes = 0;
     QString m_activeReaderTransferPlanId;

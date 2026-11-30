@@ -7327,6 +7327,12 @@ void FedoraRepository::scheduleManualSyncAdvance(int delayMs)
 
 void FedoraRepository::wakeManualSyncAfterBackgroundActivity()
 {
+    // Every end of a source-bundle download comes here: resume the Library activation that waited for
+    // it (startPendingLibraryActivation). Queued before the Sync's advance, so the activation is running
+    // by the time the Sync checks whether the Library is still busy.
+    if (std::exchange(m_libraryActivationAwaitsSourceBundle, false)) {
+        QTimer::singleShot(0, this, &FedoraRepository::projectNextPdf);
+    }
     if (m_syncCoordinator.running()) {
         scheduleManualSyncAdvance();
     }
@@ -12652,6 +12658,18 @@ void FedoraRepository::startPendingLibraryActivation()
     QJsonObject state = readRepositoryState();
     QJsonObject generation = state.value(QStringLiteral("pending_library_generation")).toObject();
     if (generation.isEmpty()) {
+        return;
+    }
+    // Activation stages each project reading from source-bundle/objects (prepareProjectReadings), but the
+    // readings arrive by the source-bundle download (refreshAgentProposalBundle), which runs beside the PDF
+    // projection. A change to readings alone, such as removing an imported PDF from a Project, projects no
+    // PDF and no source index, so activation began before the new reading had arrived and the Sync failed
+    // with "A required project reading manifest is missing or corrupt." (29 Nov 2026). Wait for the
+    // download; wakeManualSyncAfterBackgroundActivity() resumes. A targeted generation keeps the readings
+    // that are already active.
+    if (m_agentProposalBundlePulling && !generation.value(QStringLiteral("targeted_activation")).toBool()
+        && !generation.value(QStringLiteral("library")).toObject().value(QStringLiteral("project_readings")).toArray().isEmpty()) {
+        m_libraryActivationAwaitsSourceBundle = true;
         return;
     }
     generation.insert(QStringLiteral("activation_started"), true);
