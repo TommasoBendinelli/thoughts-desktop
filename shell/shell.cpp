@@ -7677,7 +7677,7 @@ void Shell::createHtmlReviewCard(const QString &pdfPath, const QVariantMap &fiel
     const auto identity = Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forFile(pdfPath, fields.value(QStringLiteral("pdf_sha256")).toString());
     if (!identity.value(QStringLiteral("document_id")).toString().isEmpty()) document.insert(QStringLiteral("document_id"), identity.value(QStringLiteral("document_id")).toString());
     if (document.value(QStringLiteral("document_id")).toString().isEmpty()) {
-        KMessageBox::error(this, i18n("The selected text has no verified document identity."), i18n("Add Review Card"));
+        KMessageBox::error(this, i18n("This PDF is not in your Library yet, or has not synced. Add it to a project and click Sync, then add the review card."), i18n("Add Review Card"));
         return;
     }
     bool accepted = false;
@@ -7753,7 +7753,7 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
         }
         page -= pageDocument.value(QStringLiteral("page_offset")).toInt();
         if (page < 1 || page > pageDocument.value(QStringLiteral("page_count")).toInt() || rect.size() != 4) {
-            KMessageBox::error(this, i18n("The selected review-card area has no verified document identity."), i18n("Add Review Card"));
+            KMessageBox::error(this, i18n("The selected area could not be read. Select it again."), i18n("Add Review Card"));
             return;
         }
         areas.append({page, QRectF(QPointF(rect[0].toDouble(), rect[1].toDouble()), QPointF(rect[2].toDouble(), rect[3].toDouble())).normalized(), textSelection});
@@ -7762,7 +7762,9 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
     const auto identity = document.isEmpty() ? QJsonObject()
         : Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forVersion(document.value(QStringLiteral("pdf_path")).toString(), document.value(QStringLiteral("pdf_sha256")).toString());
     if (identity.isEmpty() || areas.isEmpty()) {
-        KMessageBox::error(this, i18n("The selected review-card area has no verified document identity."), i18n("Add Review Card"));
+        // It used to say "no verified document identity" for both (29 Nov 2026).
+        KMessageBox::error(this, identity.isEmpty() ? i18n("This PDF is not in your Library yet, or has not synced. Add it to a project and click Sync, then add the review card.")
+                                                    : i18n("Select the text or area for the review card first."), i18n("Add Review Card"));
         return;
     }
     document.insert(QStringLiteral("document_id"), identity.value(QStringLiteral("document_id")).toString());
