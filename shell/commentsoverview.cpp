@@ -2349,6 +2349,8 @@ LiveProjectProposals readLiveProjectProposals(const QString &path)
     if (!file.open(QIODevice::ReadOnly)) { result.error = file.errorString(); return result; }
     ++Thoughts::fileReadCounts().reads;
     const QByteArray contents = file.readAll();
+    // Parsed and hashed after closing: the source is open no longer than the read.
+    file.close();
     const bool tex = QFileInfo(path).suffix().compare(QLatin1String("tex"), Qt::CaseInsensitive) == 0;
     const QByteArray marker = tex ? QByteArrayLiteral("\\agentProposedEdit") : QByteArrayLiteral("<!-- thoughts:agent-proposal:");
     if (!contents.contains(marker)) {
