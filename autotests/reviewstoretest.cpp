@@ -21,6 +21,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QCoreApplication>
 #include <QSettings>
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -191,6 +192,7 @@ class ReviewStoreTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void initTestCase();
     void oldWholeDocumentCardsAreStillRead();
     void contextNotesAreSharedNewestFirst();
     void contextNoteSectionFollowsTheOutline();
@@ -2786,6 +2788,18 @@ QJsonObject queuedEvent(const QString &syncRoot, const QString &eventId)
     }
     return {};
 }
+}
+
+void ReviewStoreTest::initTestCase()
+{
+    // Settings in a file of the test's own: without an organization name QSettings cannot write on Windows
+    // (the registry), which dropped the capability pdfOnlyCardMovesIntoASourceDocumentWithItsHistory sets.
+    static QTemporaryDir settings;
+    QVERIFY(settings.isValid());
+    QCoreApplication::setOrganizationName(QStringLiteral("ThoughtsAutotests"));
+    QCoreApplication::setApplicationName(QStringLiteral("reviewstoretest"));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
 }
 
 void ReviewStoreTest::oldWholeDocumentCardsAreStillRead()
@@ -5394,7 +5408,9 @@ void ReviewStoreTest::areasIgnoreRunningHeadersFootersAndPageNumbers()
     const auto span = [](double from, double to) { return QRectF(QPointF(0.0, from / 842.0), QPointF(1.0, to / 842.0)); };
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     // Across the page break: the bottom of page 1 with its page number, the top of page 2 with its header.
-    auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, span(302, 812)}, {2, span(22, 108)}}, id);
+    // From 305, between the lines: the area clears the line above's descenders in any default font (Segoe UI
+    // on Windows reaches 302.26).
+    auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, span(305, 812)}, {2, span(22, 108)}}, id);
     QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
     QCOMPARE(plan.replacement, markReviewSourceRanges(doc.sourceId, source, {{4, 4}, {5, 5}}, id).replacement);
     QCOMPARE(plan.regions.size(), 2);
