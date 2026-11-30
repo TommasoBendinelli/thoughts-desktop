@@ -18049,7 +18049,7 @@ void MainShellTest::testReviewSourceLinkStatusAndManualRepair()
     pdfOnly.card.record = record;
     pdfOnly.card.record.insert(QStringLiteral("source_link"),QJsonObject{{QStringLiteral("state"),QStringLiteral("pdf_without_source")}});
     cards.showBrowseCard(&pdfOnly);
-    QVERIFY(cards.m_browseDetails->toPlainText().contains(QStringLiteral("PDF without source location")));
+    QVERIFY(cards.m_browseDetails->toPlainText().contains(QStringLiteral("On the PDF (it has no source file)")));
     QVERIFY(!cards.m_browseSourceButton->isVisible());
 }
 
