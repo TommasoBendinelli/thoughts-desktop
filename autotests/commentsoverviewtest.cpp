@@ -584,6 +584,7 @@ private Q_SLOTS:
     void testLibraryDateFormatting();
     void testLibraryMetadataColumns();
     void testLibraryListsSourcedDocumentsFirst();
+    void testLibrarySortsEachGroupByName();
     void testLibraryPagesByKindAndDueCards();
     void testLibraryHeaderColumnsMenu();
     void testProjectPagesCountBuiltDocuments();
@@ -1978,7 +1979,7 @@ void CommentsOverviewTest::testProjectPagesCountBuiltDocuments()
 void CommentsOverviewTest::testLibraryListsSourcedDocumentsFirst()
 {
     // In a Project, the documents with a source (LaTeX, Markdown) come before imported PDFs, each
-    // in the Project's order; unpublished ones after, sourced first too (23 Nov 2026).
+    // group alphabetical; unpublished ones after, sourced first too.
     QTemporaryDir directory;
     const QString root = directory.path();
     const QString projectId = QStringLiteral("test-library-sources-first");
@@ -2021,6 +2022,55 @@ void CommentsOverviewTest::testLibraryListsSourcedDocumentsFirst()
     QStringList names;
     for (int row = 0; row < documents->childCount(); ++row) names.append(documents->child(row)->text(0));
     QCOMPARE(names, (QStringList{QStringLiteral("My note"), QStringLiteral("Imported paper"), QStringLiteral("Old note"), QStringLiteral("Old paper")}));
+}
+
+void CommentsOverviewTest::testLibrarySortsEachGroupByName()
+{
+    // Inside each group (sourced, then imported) the documents are in alphabetical order whatever
+    // the Project's order: case does not count, numbers count as numbers.
+    QTemporaryDir directory;
+    const QString root = directory.path();
+    const QString projectId = QStringLiteral("test-library-alphabetical");
+    int next = 0;
+    const auto entry = [&](const QString &name, bool sourced) {
+        const QString id = QStringLiteral("20000000-0000-4000-8000-%1").arg(++next, 12, 10, QLatin1Char('0'));
+        QJsonObject doc{{QStringLiteral("document_id"), id}, {QStringLiteral("id"), id}, {QStringLiteral("name"), name},
+                        {QStringLiteral("filename"), QString(name + QStringLiteral(".pdf"))}, {QStringLiteral("page_count"), 1}};
+        if (sourced) doc.insert(QStringLiteral("source_file"), QStringLiteral("docs-x/tex/source/%1.tex").arg(next));
+        else doc.insert(QStringLiteral("imported"), true);
+        return doc;
+    };
+    const QJsonArray documentEntries{entry(QStringLiteral("RL Notes"), true), entry(QStringLiteral("Zeta paper"), false),
+        entry(QStringLiteral("diffusion"), true), entry(QStringLiteral("page 10"), true), entry(QStringLiteral("alpha paper"), false),
+        entry(QStringLiteral("backward derivation"), true), entry(QStringLiteral("page 2"), true)};
+    // The Library shows a Project that has its configuration, as the one Sync writes.
+    const QString folderId = QStringLiteral("10000000-0000-4000-8000-000000000001");
+    const QString path = Thoughts::ProjectConfiguration::path(root, projectId);
+    QJsonArray declarations;
+    for (const auto &value : documentEntries) {
+        const QString id = value.toObject().value(QStringLiteral("id")).toString();
+        declarations.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("format"), QStringLiteral("pdf")},
+            {QStringLiteral("included"), true}, {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QString(id + QStringLiteral(".pdf"))}}}});
+    }
+    QVERIFY(Thoughts::ProjectConfiguration::save(path, QJsonObject{{QStringLiteral("schema_version"), 5}, {QStringLiteral("kind"), QStringLiteral("thoughts-project")},
+        {QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")}, {QStringLiteral("default_folder_id"), folderId},
+        {QStringLiteral("source_folders"), QJsonArray{QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QDir(root).relativeFilePath(QFileInfo(path).path())},
+            {QStringLiteral("document_id"), QStringLiteral("30000000-0000-4000-8000-000000000001")}}}},
+        {QStringLiteral("documents"), declarations}}).isEmpty());
+    const QJsonObject project{{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")},
+        {QStringLiteral("documents"), documentEntries}};
+    QVERIFY(writeFile(root + QStringLiteral("/.thoughts/library-projects.json"), QJsonDocument(QJsonObject{
+        {QStringLiteral("projects"), QJsonArray{project}}}).toJson()));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogPollTimer->stop();
+    overview.updateLibraryTree();
+    auto *tree = overview.m_libraryTree;
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    auto *documents = tree->topLevelItem(0)->child(0);
+    QStringList names;
+    for (int row = 0; row < documents->childCount(); ++row) names.append(documents->child(row)->text(0));
+    QCOMPARE(names, (QStringList{QStringLiteral("backward derivation"), QStringLiteral("diffusion"), QStringLiteral("page 2"),
+                                 QStringLiteral("page 10"), QStringLiteral("RL Notes"), QStringLiteral("alpha paper"), QStringLiteral("Zeta paper")}));
 }
 
 void CommentsOverviewTest::testLibraryMetadataColumns()
@@ -5437,8 +5487,9 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
             QVERIFY(details->text().contains(QStringLiteral("2402.pdf")));
         }
     }
-    // Documents with a source first (also one not built yet), then imported PDFs, each in the Project's order.
-    const QStringList expected {first, second, local, imported, anotherImport};
+    // Documents with a source first (also one not built yet), then imported PDFs, each group in
+    // alphabetical order of its names (a_second, local, z_first; numbers as numbers: 517f before 2402).
+    const QStringList expected {second, local, first, anotherImport, imported};
     for (const int column : {0, 3}) {
         for (const Qt::SortOrder direction : {Qt::AscendingOrder, Qt::DescendingOrder}) {
             tree->sortItems(column, direction);
@@ -5450,8 +5501,8 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     QVERIFY(store.enqueue(QStringLiteral("order"), project, {{QStringLiteral("documents"), QJsonArray {anotherImport, second, imported, first, local}}}).isEmpty());
     QCOMPARE(store.pending().last().toObject().value(QStringLiteral("project_id")).toString(), projectId);
     overview.reload();
-    // The new order holds within each group: sources (second, first, local), then imports (anotherImport, imported).
-    QTRY_COMPARE(order(), (QStringList {second, first, local, anotherImport, imported}));
+    // A new Project order changes the Project's PDF; the Library keeps its alphabetical groups.
+    QTRY_COMPARE(order(), expected);
     QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}, store.pending().last().toObject().value(QStringLiteral("operation_id")).toString()).isEmpty());
     // Keep a desktop reorder of the Project configuration visible before explicit Sync, with local additions.
     const QString configurationPath = Thoughts::ProjectConfiguration::path(root, projectId);
@@ -5464,13 +5515,13 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     configuration.insert(QStringLiteral("documents"), reordered);
     QVERIFY(Thoughts::ProjectConfiguration::save(configurationPath, configuration).isEmpty());
     overview.reload();
-    QTRY_COMPARE(order(), (QStringList {first, second, local, imported, anotherImport}));
-    // Sorting by build date keeps the Documents group and the Project order.
+    QTRY_COMPARE(order(), expected);
+    // Sorting by build date keeps the Documents group and its alphabetical order.
     QCOMPARE(tree->headerItem()->text(1), QStringLiteral("Date"));
     for (const Qt::SortOrder direction : {Qt::DescendingOrder, Qt::AscendingOrder}) {
         tree->sortItems(1, direction);
         QCOMPARE(tree->topLevelItem(0)->child(0)->text(0), QStringLiteral("Documents"));
-        QCOMPARE(order(), (QStringList {first, second, local, imported, anotherImport}));
+        QCOMPARE(order(), expected);
     }
 }
 
@@ -7672,7 +7723,8 @@ void CommentsOverviewTest::testProjectDocumentCommentNavigation()
     QCOMPARE(renamedProject.size(), 0);
     QCOMPARE(changed.size(), 1);
     QCOMPARE(Thoughts::LibraryProjectStore(root).pending().last().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("rename_document"));
-    QCOMPARE(library->topLevelItem(0)->child(0)->child(1)->text(0), QStringLiteral("Renamed second"));
+    // The renamed document takes its alphabetical place in the Library (Empty, First, Renamed).
+    QCOMPARE(library->topLevelItem(0)->child(0)->child(2)->text(0), QStringLiteral("Renamed second"));
     // Deleting a document is offered on its verified component in the PDF outline.
     const QString configurationPath = Thoughts::ProjectConfiguration::path(root, libraryProject.value(QStringLiteral("id")).toString());
     const QByteArray beforeDelete = readFile(configurationPath);
@@ -7799,13 +7851,14 @@ void CommentsOverviewTest::testLibraryDocumentComponentsAndLocations()
     tree->topLevelItem(0)->setExpanded(true);
     auto *documents = tree->topLevelItem(0)->child(0);
     QCOMPARE(documents->text(0), QStringLiteral("Documents"));
-    QCOMPARE(documents->child(0)->text(0), QStringLiteral("Z first"));
-    QCOMPARE(documents->child(1)->text(0), QStringLiteral("A second"));
+    // In alphabetical order, whatever the Project's order.
+    QCOMPARE(documents->child(0)->text(0), QStringLiteral("A second"));
+    QCOMPARE(documents->child(1)->text(0), QStringLiteral("Z first"));
     tree->sortItems(3, Qt::DescendingOrder);
     QCOMPARE(tree->topLevelItem(0)->child(0)->text(0), QStringLiteral("Documents"));
-    QCOMPARE(documents->child(0)->text(0), QStringLiteral("Z first"));
+    QCOMPARE(documents->child(0)->text(0), QStringLiteral("A second"));
     QSignalSpy activated(&overview, &Thoughts::CommentsOverview::documentPageActivated);
-    QVERIFY(QMetaObject::invokeMethod(tree, "itemDoubleClicked", Qt::DirectConnection, Q_ARG(QTreeWidgetItem *, documents->child(1)), Q_ARG(int, 0)));
+    QVERIFY(QMetaObject::invokeMethod(tree, "itemDoubleClicked", Qt::DirectConnection, Q_ARG(QTreeWidgetItem *, documents->child(0)), Q_ARG(int, 0)));
     QCOMPARE(activated.size(), 1);
     QCOMPARE(activated.first().at(1).toInt(), 2);
     const QString screenshot = qEnvironmentVariable("THOUGHTS_LIBRARY_TEST_SCREENSHOT");
@@ -14425,6 +14478,9 @@ void CommentsOverviewTest::testLibraryWebPages()
     QCOMPARE(group()->text(0), QStringLiteral("Web pages (2)"));
     // After Documents, Sources and the agent conversations.
     QCOMPARE(group()->data(0, orderRole).toInt(), 3);
+    // In alphabetical order of their titles, not of their file names (report.html, results.html).
+    QCOMPARE(group()->child(0)->text(0), QStringLiteral("Results table"));
+    QCOMPARE(group()->child(1)->text(0), QStringLiteral("Weekly report"));
     QHash<QString, QTreeWidgetItem *> rows;
     for (int i = 0; i < group()->childCount(); ++i) rows.insert(group()->child(i)->text(0), group()->child(i));
     QVERIFY2(rows.contains(QStringLiteral("Results table")) && rows.contains(QStringLiteral("Weekly report")), qPrintable(rows.keys().join(QStringLiteral(", "))));

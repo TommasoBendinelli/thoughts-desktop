@@ -93,6 +93,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QCollator>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -13505,6 +13506,11 @@ void CommentsOverview::updateLibraryTree()
         // and live pages), each opened in a tab beside a PDF of its folder, as a link in it opens it.
         const QIcon webPageIcon = librarySymbol(LibrarySymbol::WebPage, palette());
         const QIcon livePageIcon = librarySymbol(LibrarySymbol::LivePage, palette());
+        // Names inside a group sort as people read them: "math500" after "livecodebench", "RL Notes"
+        // among the r's, "page 2" before "page 10".
+        QCollator libraryNameCollator;
+        libraryNameCollator.setCaseSensitivity(Qt::CaseInsensitive);
+        libraryNameCollator.setNumericMode(true);
         const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id, const QJsonArray &documentEntries) {
             struct Page {
                 QString path, title, detail, pdf;
@@ -13542,6 +13548,10 @@ void CommentsOverview::updateLibraryTree()
                 }
             }
             if (pages.isEmpty()) return;
+            // In alphabetical order of the titles the rows show, across the Project's folders.
+            std::stable_sort(pages.begin(), pages.end(), [&](const Page &left, const Page &right) {
+                return libraryNameCollator.compare(left.title, right.title) < 0;
+            });
             auto *group = add(root, i18n("Web pages (%1)", pages.size()), id + QStringLiteral("/web-pages"), 0, QString());
             group->setIcon(0, webPageIcon);
             group->setData(0, LibraryOrderRole, 3);
@@ -13668,13 +13678,14 @@ void CommentsOverview::updateLibraryTree()
             int order = 0;
             // Unpublished documents stay in their Project, greyed and after the
             // published ones (protocol/project-document-publication.md). Among each, the
-            // documents with a source (LaTeX, Markdown) come before imported PDFs, each in the
-            // Project's order (23 Nov 2026).
+            // documents with a source (LaTeX, Markdown) come before imported PDFs, and each of
+            // these groups is in alphabetical order of its names.
             QJsonArray allEntries = project.value(QStringLiteral("documents")).toArray();
             for (const auto &entry : project.value(QStringLiteral("unpublished_documents")).toArray()) allEntries.append(entry);
             QJsonArray projectEntries;
             for (const bool published : {true, false}) {
                 for (const bool sourced : {true, false}) {
+                    QList<QJsonValue> group;
                     for (const auto &entry : std::as_const(allEntries)) {
                         const QJsonObject doc = entry.toObject();
                         // An imported PDF, as the rows below tell it: marked imported, or its source is a PDF.
@@ -13682,8 +13693,13 @@ void CommentsOverview::updateLibraryTree()
                             || doc.value(QStringLiteral("id")).toString().endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)
                             || doc.value(QStringLiteral("source_file")).toString().endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive);
                         if (doc.value(QStringLiteral("published")).toBool(true) == published && imported != sourced)
-                            projectEntries.append(entry);
+                            group.append(entry);
                     }
+                    std::stable_sort(group.begin(), group.end(), [&](const QJsonValue &left, const QJsonValue &right) {
+                        return libraryNameCollator.compare(left.toObject().value(QStringLiteral("name")).toString(),
+                                                           right.toObject().value(QStringLiteral("name")).toString()) < 0;
+                    });
+                    for (const QJsonValue &entry : std::as_const(group)) projectEntries.append(entry);
                 }
             }
             for (const auto &entry : std::as_const(projectEntries)) {
