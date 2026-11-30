@@ -13723,8 +13723,11 @@ void CommentsOverview::updateLibraryTree()
             populateWebPages(root, project, id, allEntries);
         }
         for (auto it = roots.cbegin(); it != roots.cend(); ++it) if (!visible.contains(it.key())) { topLevel.removeOne(it.value()); delete it.value(); }
+        // An empty Library says how to start instead of "0 projects" (29 Nov 2026).
         const QString summary = !store.error().isEmpty() ? store.error()
-            : !m_documentsLoaded ? i18n("Loading the Library…") : i18np("1 project", "%1 projects", projects.size());
+            : !m_documentsLoaded ? i18n("Loading the Library…")
+            : projects.isEmpty() ? i18n("No projects yet. Click Add project… to start one.")
+            : i18np("1 project", "%1 projects", projects.size());
         if (m_syncLibraryTree) m_syncLibrarySummary = summary;
         else m_librarySummary->setText(summary);
     }
