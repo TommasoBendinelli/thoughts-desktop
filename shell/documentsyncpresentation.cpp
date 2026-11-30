@@ -251,7 +251,7 @@ DocumentSyncPresentation documentSyncPresentation(const DocumentSyncState &state
             result.action = DocumentSyncAction::Sync;
         } else {
             setDocumentSyncStatus(result, DocumentSyncStatus::Current);
-            result.reason = i18n("This unlinked PDF has no local changes waiting to sync.");
+            result.reason = i18n("This PDF has no changes waiting to sync.");
             result.action = DocumentSyncAction::None;
         }
     } else if (state.pendingDocumentSync.contains(QStringLiteral("source_coverage_available"))
