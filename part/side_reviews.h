@@ -282,6 +282,9 @@ private:
     // highlighted one when the list was last rebuilt (saveTreeState).
     QString m_shownAgentProposalId;
     bool m_reselectShownAgentProposal = false;
+    // The highlighted row's kind and id when the list was last rebuilt (saveTreeState), to highlight a comment again.
+    int m_currentItemTypeBeforeReset = 0;
+    QString m_currentItemIdBeforeReset;
     // Sources an opening asked for while a reading was under way: read again only if it did not.
     QSet<QString> m_agentProposalSourcesAddedInFlight;
     // The last source an opening checked for its proposal (id, path, size and time) and the answer.

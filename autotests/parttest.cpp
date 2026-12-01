@@ -14095,13 +14095,29 @@ void PartTest::testSameFileSaveIgnoresOwnWatcherEvents()
     observer.documentChangedCount = 0;
     observer.urlChangedCount = 0;
 
-    auto *annotation = new Okular::TextAnnotation();
-    annotation->setTextType(Okular::TextAnnotation::Linked);
-    annotation->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.2, 0.2));
-    annotation->setContents(QStringLiteral("watcher regression"));
+#ifdef Q_OS_WIN
+    // Windows rewrites the open file in place, so a same-file save reopens it (silent swap): the pages
+    // stay, the annotation objects are rebuilt from the saved PDF.
+    constexpr bool keepsLiveDocument = false;
+#else
+    constexpr bool keepsLiveDocument = true;
+#endif
+    auto *textAnnotation = new Okular::TextAnnotation();
+    textAnnotation->setTextType(Okular::TextAnnotation::Linked);
+    textAnnotation->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.2, 0.2));
+    textAnnotation->setContents(QStringLiteral("watcher regression"));
+    Okular::Annotation *annotation = textAnnotation;
     part.m_document->addPageAnnotation(0, annotation);
     const Okular::Page *const pageBeforeSave = part.m_document->page(0);
     const QString annotationName = annotation->uniqueName();
+    const auto checkAnnotationKept = [&] {
+        if (keepsLiveDocument) {
+            QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+        } else {
+            annotation = part.m_document->page(0)->annotation(annotationName);
+            QVERIFY(annotation);
+        }
+    };
 
     // Simulate an already queued dirty notification from before save.
     part.m_dirtyHandler->start(750);
@@ -14109,24 +14125,26 @@ void PartTest::testSameFileSaveIgnoresOwnWatcherEvents()
 
     QVERIFY(part.saveAs(QUrl::fromLocalFile(pdfPath)));
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 1);
     QCOMPARE(part.m_document->page(0), pageBeforeSave);
-    QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+    checkAnnotationKept();
+    if (QTest::currentTestFailed()) return;
     QVERIFY(part.m_document->isHistoryClean());
     QCOMPARE(part.m_document->documentInfo().get(Okular::DocumentInfo::DocumentSize), KFormat().formatByteSize(QFileInfo(pdfPath).size()));
     QVERIFY(!part.m_dirtyHandler->isActive());
     QVERIFY(part.m_ignoreDirtySignalsForCurrentRevision);
     QTest::qWait(900);
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 1);
 
     const QString revisedContents = QStringLiteral("watcher regression revised");
     part.m_document->editPageAnnotationContents(0, annotation, revisedContents, revisedContents.size(), annotation->contents().size(), annotation->contents().size());
     QVERIFY(part.saveAs(QUrl::fromLocalFile(pdfPath)));
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 2);
     QCOMPARE(part.m_document->page(0), pageBeforeSave);
-    QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+    checkAnnotationKept();
+    if (QTest::currentTestFailed()) return;
     QCOMPARE(annotation->contents(), revisedContents);
     const QString persistedPdfPath = QDir(temporaryDirectory.path()).filePath(QStringLiteral("persisted.pdf"));
     QVERIFY(QFile::copy(pdfPath, persistedPdfPath));
