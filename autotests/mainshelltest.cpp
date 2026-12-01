@@ -3322,6 +3322,15 @@ void MainShellTest::testClosingAnnotatedTabClearsSidebarModel()
     QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
 }
 
+// Configure Toolbars saves the layout to the local shell.rc before KXMLGUI reads it again, and a tab switch can
+// make KXMLGUI read it again (Part::slotNewConfig -> KXMLGUIFactory::refreshActionProperties, when restoring the
+// window state closes and reopens the sidebar). A layout set only in memory then went back to the bundled one:
+// the toolbar tests below passed in the full run only because an earlier test left the sidebar closed.
+static bool saveToolbarLayout(Shell *shell, const QDomDocument &document)
+{
+    return KXMLGUIFactory::saveConfigFile(document, shell->localXMLFile());
+}
+
 void MainShellTest::testTrackedCommentActivatesExistingTab()
 {
     const QUrl firstUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
@@ -3485,6 +3494,8 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
         actionElement.setAttribute(QStringLiteral("name"), name);
         mainToolBarElement.appendChild(actionElement);
     }
+    const auto removeSavedLayout = qScopeGuard([savedLayout = shell->localXMLFile()] { QFile::remove(savedLayout); });
+    QVERIFY(saveToolbarLayout(shell, customizedToolbar));
     shell->setDOMDocument(customizedToolbar);
     shell->materializeMainToolBar();
     QVERIFY(mainToolBar->widgetForAction(overviewProxy));
@@ -3969,6 +3980,8 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     appendAction(QStringLiteral("comments_overview"));
     appendAction(QStringLiteral("render_linked_pdf"));
 
+    const auto removeSavedLayout = qScopeGuard([savedLayout = shell->localXMLFile()] { QFile::remove(savedLayout); });
+    QVERIFY(saveToolbarLayout(shell, customizedToolbar));
     shell->setDOMDocument(customizedToolbar);
     shell->materializeMainToolBar();
 
@@ -4056,6 +4069,7 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     QDomElement statusElement = statusToolbar.createElement(QStringLiteral("Action"));
     statusElement.setAttribute(QStringLiteral("name"), QStringLiteral("pdf_library_status"));
     statusMainToolBar.insertBefore(statusElement, statusMainToolBar.firstChild());
+    QVERIFY(saveToolbarLayout(shell, statusToolbar));
     shell->setDOMDocument(statusToolbar);
     shell->materializeMainToolBar();
 
@@ -4105,6 +4119,7 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
         }
         node = next;
     }
+    QVERIFY(saveToolbarLayout(shell, emptyToolbar));
     shell->setDOMDocument(emptyToolbar);
     shell->materializeMainToolBar();
     QCOMPARE(mainToolBar->actions().size(), 0);
