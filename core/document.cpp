@@ -106,6 +106,17 @@
 
 using namespace Okular;
 
+// The SyncTeX parser opens its files from UTF-8 names on Windows (synctex_parser.c), so a folder whose
+// name falls outside the ANSI code page works; elsewhere it takes the native 8-bit name as before.
+static QByteArray synctexOutputName(const QString &fileName)
+{
+#ifdef Q_OS_WIN
+    return fileName.toUtf8();
+#else
+    return QFile::encodeName(fileName);
+#endif
+}
+
 struct AllocatedPixmap {
     // owner of the page
     DocumentObserver *observer;
@@ -2497,7 +2508,7 @@ Document::OpenResult Document::openDocument(const QString &docFile, const QUrl &
 
     // no need to check for the existence of a synctex file, no parser will be
     // created if none exists
-    d->m_synctex_scanner = synctex_scanner_new_with_output_file(QFile::encodeName(docFile).constData(), nullptr, 1);
+    d->m_synctex_scanner = synctex_scanner_new_with_output_file(synctexOutputName(docFile).constData(), nullptr, 1);
     if (!d->m_synctex_scanner && QFile::exists(docFile + QLatin1String("sync"))) {
         d->loadSyncFile(docFile);
     }
@@ -5244,7 +5255,7 @@ bool Document::swapBackingFile(const QString &newFileName, const QUrl &url)
 
         if (d->m_synctex_scanner) {
             synctex_scanner_free(d->m_synctex_scanner);
-            d->m_synctex_scanner = synctex_scanner_new_with_output_file(QFile::encodeName(newFileName).constData(), nullptr, 1);
+            d->m_synctex_scanner = synctex_scanner_new_with_output_file(synctexOutputName(newFileName).constData(), nullptr, 1);
             if (!d->m_synctex_scanner && QFile::exists(newFileName + QLatin1String("sync"))) {
                 d->loadSyncFile(newFileName);
             }
