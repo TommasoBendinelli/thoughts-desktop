@@ -1270,7 +1270,7 @@ Part::Part(QObject *parent, const QVariantList &args)
         }
         const QString state = status.value(QStringLiteral("status")).toString();
         if (state == QLatin1String("attention") || state == QLatin1String("error") || state == QLatin1String("failed") || state == QLatin1String("cancelled")) {
-            showAgentProposalStatus(i18n("Rejected — saved to TeX. PDF update failed."), KMessageWidget::Error, true);
+            showAgentProposalStatus(i18n("Rejected — saved to the source file. PDF update failed."), KMessageWidget::Error, true);
         }
     });
     connect(m_fedoraRepository, &FedoraRepository::buildSourceDiffReady, this, &Part::fedoraBuildSourceDiffReady);
@@ -8864,8 +8864,8 @@ void Part::finishLiveAgentProposalDecision(const Thoughts::LiveProposalDecisionR
             const int count = pending.proposalIds.size();
             // Said where the user looks: how to take it back.
             const QString undoKey = QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText);
-            m_pageView->displayMessage(accept ? i18np("Accepted — saved to TeX. %2 undoes it.", "%1 proposals accepted — saved to TeX. %2 undoes it.", count, undoKey)
-                                              : i18np("Rejected — saved to TeX. %2 undoes it.", "%1 proposals rejected — saved to TeX. %2 undoes it.", count, undoKey),
+            m_pageView->displayMessage(accept ? i18np("Accepted — saved to the source file. %2 undoes it.", "%1 proposals accepted — saved to the source file. %2 undoes it.", count, undoKey)
+                                              : i18np("Rejected — saved to the source file. %2 undoes it.", "%1 proposals rejected — saved to the source file. %2 undoes it.", count, undoKey),
                                        QString(),
                                        PageViewMessage::Info,
                                        2500);
@@ -8935,8 +8935,8 @@ void Part::handleAgentProposalResolutionStatus(const QString &operationId, const
         return;
     }
     const QString success = pending.action == QLatin1String("accept")
-        ? i18n("Accepted — saved to TeX. No PDF rebuild needed.")
-        : i18n("Rejected — saved to TeX. PDF update queued.");
+        ? i18n("Accepted — saved to the source file. No PDF rebuild needed.")
+        : i18n("Rejected — saved to the source file. PDF update queued.");
     for (const QString &proposalId : pending.proposalIds) {
         if (m_pageView) {
             m_pageView->showAgentProposalResolutionSuccess(proposalId, success);

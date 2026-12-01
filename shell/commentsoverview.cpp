@@ -8448,8 +8448,8 @@ bool CommentsOverview::resolveLiveAgentProposals(const QString &action, QString 
                     ? i18np("Accepted in the local source. Publish the document to create its PDF.", "%1 proposals accepted in the local source. Publish the document to create its PDF.", count)
                     : i18np("Rejected in the local source.", "%1 proposals rejected in the local source.", count))
                 : action == QLatin1String("accept")
-                    ? i18np("Accepted — saved to TeX. No PDF rebuild needed.", "%1 proposals accepted — saved to TeX. No PDF rebuild needed.", count)
-                    : i18np("Rejected — saved to TeX. The next Sync updates the PDF.", "%1 proposals rejected — saved to TeX. The next Sync updates the PDF.", count);
+                    ? i18np("Accepted — saved to the source file. No PDF rebuild needed.", "%1 proposals accepted — saved to the source file. No PDF rebuild needed.", count)
+                    : i18np("Rejected — saved to the source file. The next Sync updates the PDF.", "%1 proposals rejected — saved to the source file. The next Sync updates the PDF.", count);
             if (failed > 0) summary += QLatin1Char(' ') + i18np("1 other proposal was left undecided: %2", "%1 other proposals were left undecided: %2", failed, failure);
             guard->m_summary->setText(summary);
             QStringList decidedPaths;
@@ -8603,8 +8603,8 @@ void CommentsOverview::finishAgentProposalResolution(const QStringList &proposal
     selectComment(QString(), QString());
     applyFilters();
     m_summary->setText(action == QLatin1String("accept")
-                           ? i18np("Accepted — saved to TeX. No PDF rebuild needed.", "%1 proposals accepted — saved to TeX. No PDF rebuild needed.", proposalIds.size())
-                           : i18np("Rejected — saved to TeX. PDF update queued.", "%1 proposals rejected — saved to TeX. PDF update queued.", proposalIds.size()));
+                           ? i18np("Accepted — saved to the source file. No PDF rebuild needed.", "%1 proposals accepted — saved to the source file. No PDF rebuild needed.", proposalIds.size())
+                           : i18np("Rejected — saved to the source file. PDF update queued.", "%1 proposals rejected — saved to the source file. PDF update queued.", proposalIds.size()));
 }
 
 void CommentsOverview::restoreCommentSelection(const QList<TrackedCommentTarget> &targets, const QString &currentPdfPath, const QString &currentAnnotationId, bool loadCurrentComment)
