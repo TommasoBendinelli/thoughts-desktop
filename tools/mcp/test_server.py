@@ -1376,6 +1376,33 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(server.urllib.error.URLError):
             server.NoPlainHTTP().http_open(server.urllib.request.Request('http://example.org/a.pdf'))
 
+    def test_download_that_ends_early_is_not_imported(self):
+        # read() hands back what arrived when the connection ends early, without an error.
+        server = self.server
+
+        class Response:
+            def __init__(self, data, length):
+                self.data, self.headers = data, {'Content-Length': str(length)}
+
+            def read(self, amount=-1):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exception):
+                return False
+
+        def serving(data, length):
+            return lambda *handlers: type('Opener', (), {'open': lambda opener, request, timeout=None: Response(data, length)})()
+        self.patch(server.urllib.request, 'build_opener', serving(b'%PDF-1.7\n' + b'x' * 41, 2 * 1024 * 1024))
+        with self.assertRaises(ValueError) as caught:
+            server.download_pdf('https://example.org/a.pdf', str(self.home))
+        self.assertIn('ended early (50 of 2097152 bytes)', str(caught.exception))
+        self.assertFalse((self.home / 'download.pdf').exists())
+        self.patch(server.urllib.request, 'build_opener', serving(b'%PDF-1.7\n' + b'x' * 41, 50))
+        self.assertEqual(Path(server.download_pdf('https://example.org/a.pdf', str(self.home))).read_bytes(), b'%PDF-1.7\n' + b'x' * 41)
+
     def test_first_prompt_of_a_card_conversation(self):
         self.claude_session(name='alex-61', nameSource='derived')
         block = ('Thoughts document: "GRPO"\nProject: Concepts\nReview card: 0fc5768d-a56c-53d0-9f37-7af64c3cf8a9\n'

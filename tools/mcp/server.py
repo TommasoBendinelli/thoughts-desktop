@@ -817,10 +817,15 @@ def download_pdf(url: str, directory: str) -> str:
     try:
         with opener.open(request, timeout=120) as response:
             data = response.read(IMPORT_DOWNLOAD_LIMIT + 1)
+            length = response.headers.get("Content-Length")
     except urllib.error.URLError as error:
         raise ValueError(f"The PDF could not be downloaded: {getattr(error, 'reason', error)}") from None
     if len(data) > IMPORT_DOWNLOAD_LIMIT:
         raise ValueError("The PDF is larger than 200 MiB.")
+    # read() returns what arrived when the connection ends early, without an error: the cut-off
+    # PDF would be imported, and the server refuses it at the next Sync (28 Nov 2026).
+    if length is not None and length.strip().isdigit() and int(length) != len(data):
+        raise ValueError(f"The download ended early ({len(data)} of {int(length)} bytes). Try again.")
     if not data.startswith(b"%PDF-"):
         raise ValueError("The URL did not return a PDF (for arXiv use the /pdf/ link).")
     path = os.path.join(directory, "download.pdf")
