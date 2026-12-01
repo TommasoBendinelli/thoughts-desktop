@@ -9999,6 +9999,12 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                     }
                 };
                 collect(root);
+                // In a Project shared with someone, a document built on the other person's computer
+                // has no sources on this one and looks missing; removing it removes it for everyone,
+                // so none starts ticked (29 Nov 2026: three of the owner's documents did).
+                if (const auto link = m_projectLinks.constFind(project.value(QStringLiteral("id")).toString());
+                    link != m_projectLinks.constEnd() && link->live())
+                    for (auto &entry : removable) entry.second = false;
                 if (removable.size() > 1) {
                     const bool anyMissing = std::any_of(removable.cbegin(), removable.cend(), [](const auto &entry) { return entry.second; });
                     auto *removeDocuments = menu.addAction(anyMissing ? i18n("Remove missing documents…") : i18n("Remove documents…"));
