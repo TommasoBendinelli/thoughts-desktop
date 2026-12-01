@@ -12131,8 +12131,7 @@ CommentsOverview::DocumentRowPresentation CommentsOverview::documentRowPresentat
     if (sourceLinked) {
         status.append(i18n("Source layout: linked"));
     } else {
-        status.append(i18n("Source layout: not linked"));
-        status.append(i18n("PDF only: comments are tracked, but source anchoring and targeted refresh are unavailable."));
+        status.append(i18n("A PDF you added: its comments and review cards stay on its pages."));
     }
     if (document.libraryFilename.isEmpty()) {
         status.prepend(i18n("Library: not listed"));
@@ -12645,7 +12644,7 @@ QList<QStandardItem *> CommentsOverview::makeCommentRow(const TrackedCommentDocu
         status = i18n("Linking to source…");
         statusRank = 1;
     } else if (correspondenceState == QLatin1String("no_source")) {
-        status = i18n("Unlinked PDF");
+        status = i18n("On the PDF");
     } else if (comment.logicalComment && comment.anchorStatus == QLatin1String("source_linked")) {
         status = i18np("Linked to source · %1 PDF location", "Linked to source · %1 PDF locations", comment.pdfLocations.size());
         statusRank = 0;
@@ -12653,7 +12652,7 @@ QList<QStandardItem *> CommentsOverview::makeCommentRow(const TrackedCommentDocu
         status = i18n("Lost location");
         statusRank = 1;
     } else if (comment.logicalComment || document.state == TrackedCommentDocument::PdfOnly) {
-        status = i18n("Unlinked PDF");
+        status = i18n("On the PDF");
     } else if (comment.anchorStatus == QLatin1String("anchored")) {
         status = i18n("Anchored");
         statusRank = 0;
@@ -12667,7 +12666,7 @@ QList<QStandardItem *> CommentsOverview::makeCommentRow(const TrackedCommentDocu
         status = i18n("Unlinked from source");
         statusRank = 1;
     } else {
-        status = i18n("Unlinked PDF");
+        status = i18n("On the PDF");
     }
 
     const QString date = comment.displayDate.isValid() ? comment.displayDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) : QStringLiteral("—");

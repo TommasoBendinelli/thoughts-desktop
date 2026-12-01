@@ -16650,7 +16650,7 @@ void PartTest::testDocsSourceLinkIndicator()
     QVERIFY(openDocument(&part, desktopPdf));
     QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(part.m_reviewsWidget->m_docsSourceLinkState), static_cast<int>(Reviews::DocsSourceLinkState::NotLinked), 5000);
     QCOMPARE(part.m_reviewsWidget->m_docsSourceLinkFileCount, 0);
-    QVERIFY(indicator->toolTip().contains(QStringLiteral("current_pdfs")));
+    QVERIFY(indicator->toolTip().contains(QStringLiteral("no LaTeX or Markdown source")));
     QCOMPARE(indicator->accessibleDescription(), indicator->toolTip());
     QVERIFY(!indicator->pixmap().isNull());
     QCOMPARE(part.m_reviewsWidget->layout()->count(), rows);
