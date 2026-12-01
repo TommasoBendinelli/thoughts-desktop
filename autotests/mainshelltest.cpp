@@ -11948,7 +11948,7 @@ void MainShellTest::testCardBrowserFiltersByType()
     auto *type = cards.m_browseTypeFilter;
     QStringList labels;
     for (int i = 0; i < type->count(); ++i) labels << type->itemText(i);
-    QCOMPARE(labels, QStringList({QStringLiteral("All types"), QStringLiteral("Linked to source (1)"), QStringLiteral("PDF only (1)"),
+    QCOMPARE(labels, QStringList({QStringLiteral("All types"), QStringLiteral("Linked to source (1)"), QStringLiteral("On the PDF (1)"),
                                   QStringLiteral("Linking pending (1)"), QStringLiteral("Link problem (1)")}));
     QCOMPARE(cards.m_visibleBrowseCards.size(), 4);
     for (const QString &kind : {QStringLiteral("linked"), QStringLiteral("pdf"), QStringLiteral("pending")}) {
