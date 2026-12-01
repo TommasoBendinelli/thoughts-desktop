@@ -631,6 +631,7 @@ private Q_SLOTS:
     void testProjectMenuHasNoCopyProjectName();
     void testProjectMenuChoosesReviewCardKind();
     void testLibrarySummarySaysLoadingUntilFirstLoad();
+    void testEmptyLibrarySaysHowToStart();
     void testLibraryMenuSurvivesRefresh_data();
     void testLibraryMenuSurvivesRefresh();
     void testLibraryRemovesSeveralDocumentsAtOnce();
@@ -3779,6 +3780,18 @@ void CommentsOverviewTest::testLibrarySummarySaysLoadingUntilFirstLoad()
     overview.syncFinished(true, QString());
     QTRY_VERIFY(summary->text() != QStringLiteral("Loading the Library…"));
     QVERIFY(!summary->text().startsWith(QStringLiteral("0 entries")));
+}
+
+void CommentsOverviewTest::testEmptyLibrarySaysHowToStart()
+{
+    // A first-time user saw "0 projects" next to the Add project… button.
+    QTemporaryDir temporary;
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    auto *summary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewLibrarySummary"));
+    QVERIFY(summary);
+    QTRY_COMPARE(summary->text(), QStringLiteral("No projects yet. Click Add project… to start one."));
 }
 
 void CommentsOverviewTest::testProjectMenuHasNoCopyProjectName()
