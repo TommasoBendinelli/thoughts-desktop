@@ -1036,6 +1036,10 @@ void DesktopSyncStoreTest::directorySentinelDetectsExactRename()
     tracker.setDebounceInterval(20);
     QVERIFY2(tracker.setTrackedPaths(store.baselines(&error), &error), qPrintable(error));
     QVERIFY2(tracker.reconcileNow(&error), qPrintable(error));
+    // Rename only once the change stream watches the folder, as in the
+    // application. ReadDirectoryChangesW reports nothing from before its
+    // first call; FSEvents happens to deliver the moments just before.
+    QTRY_VERIFY_WITH_TIMEOUT(DocsChangeMonitor::forRoot(temporary.path())->active(), 2000);
     QVERIFY(QFile::rename(oldPath, newPath));
 
     QTRY_VERIFY_WITH_TIMEOUT(store.summary(&error).dirtyPaths == QStringList({QStringLiteral("sources/new.tex"), QStringLiteral("sources/old.tex")}), 3000);
@@ -1073,6 +1077,8 @@ void DesktopSyncStoreTest::atomicSaveDoesNotCreateDirectoryWork()
     tracker.setDebounceInterval(20);
     QVERIFY2(tracker.setTrackedPaths(store.baselines(&error), &error), qPrintable(error));
     QVERIFY2(tracker.reconcileNow(&error), qPrintable(error));
+    // Save only once the change stream watches the folder (see above).
+    QTRY_VERIFY_WITH_TIMEOUT(DocsChangeMonitor::forRoot(temporary.path())->active(), 2000);
 
     QSaveFile replacement(path);
     QVERIFY(replacement.open(QIODevice::WriteOnly));

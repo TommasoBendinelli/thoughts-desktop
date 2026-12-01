@@ -623,7 +623,9 @@ void SyncJournalTest::testRealisticJournalStaysResponsive()
     const qint64 generatedMs = timer.restart();
 
     SyncJournal::Policy policy;
-    policy.maintenanceStartDelayMs = 300;
+    // Retention must start after the live run below exists: it finds its cutoff once per pass, so a run
+    // begun later is not among the newest it keeps. The reads before it take over 300 ms on Windows.
+    policy.maintenanceStartDelayMs = 3000;
     SyncJournal journal(path, nullptr, policy);
     // The first answers come without any maintenance: the file is used as it is.
     const QJsonObject latest = journal.latestGlobalSummary();
