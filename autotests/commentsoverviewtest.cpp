@@ -10370,7 +10370,7 @@ void CommentsOverviewTest::testMergeNeededOffersOnlyShowMerge()
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
     // initTestCase enables test mode, so this is a test-only location.
-    const QString state = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-publication.json"));
+    const QString state = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-publication.json"));
     QVERIFY(writeFile(state, QJsonDocument(QJsonObject {{QStringLiteral("conflicts"), QJsonObject {
         {QStringLiteral("docs-paper/tex/intro.tex"), QJsonObject {{QStringLiteral("conflict_id"), QStringLiteral("a")}}}}}}).toJson()));
     const auto cleanup = qScopeGuard([&state] { QFile::remove(state); });
@@ -13578,7 +13578,7 @@ void CommentsOverviewTest::testAutosaveNeverBlocksUi()
     QVERIFY(writeFile(sidecarPath, jsonLine(comment(QStringLiteral("editable"), QStringLiteral("Original"), 1, QStringLiteral("2026-08-12T12:00:00Z"), QStringLiteral("anchored")))));
 
     const QByteArray lockIdentity = QFileInfo(root).absoluteFilePath().toUtf8() + '\0' + QByteArrayLiteral("alpha");
-    const QString lockDirectory = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/comment-sync-locks"));
+    const QString lockDirectory = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/comment-sync-locks"));
     const QString lockPath = QDir(lockDirectory).filePath(QStringLiteral("comment-sync-%1.lock")
                                                               .arg(QString::fromLatin1(QCryptographicHash::hash(lockIdentity, QCryptographicHash::Sha256).toHex().left(16))));
     QVERIFY(QDir().mkpath(QFileInfo(lockPath).absolutePath()));

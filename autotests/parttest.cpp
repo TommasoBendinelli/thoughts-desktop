@@ -14483,7 +14483,7 @@ void PartTest::testCompilerCommentFixtureProjection()
     QVERIFY(pdfFile.open(QIODevice::ReadOnly));
     const QString pdfHash = QString::fromLatin1(QCryptographicHash::hash(pdfFile.readAll(), QCryptographicHash::Sha256).toHex());
     QCOMPARE(pdfHash, expected.value(QStringLiteral("pdf_sha256")).toString());
-    const QDir bundle(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundle(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     QVERIFY(QDir().mkpath(bundle.filePath(QStringLiteral("documents"))));
     QVERIFY(QDir().mkpath(bundle.filePath(QStringLiteral("objects"))));
     const QString pointerPath = bundle.filePath(QStringLiteral("documents/manual.pdf.json"));
@@ -14622,7 +14622,7 @@ void PartTest::testDocsCommentUsesVerifiedPointForOpenedPdf()
     QVERIFY(pdfFile.open(QIODevice::ReadOnly));
     const QString digest = QString::fromLatin1(QCryptographicHash::hash(pdfFile.readAll(), QCryptographicHash::Sha256).toHex());
     pdfFile.close();
-    const QDir bundle(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundle(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     QVERIFY(QDir().mkpath(bundle.filePath(QStringLiteral("documents"))));
     QVERIFY(QDir().mkpath(bundle.filePath(QStringLiteral("objects"))));
     const QString pointerPath = bundle.filePath(QStringLiteral("documents/") + filename + QStringLiteral(".json"));
@@ -27080,7 +27080,7 @@ std::optional<ProposalPdf> writeProposalPdf(const QString &root, const QString &
     made.folder = QDir(root).filePath(QStringLiteral("docs-") + name);
     made.sourcePath = QDir(root).filePath(relativeSource);
     made.pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/%1.pdf").arg(name));
-    made.bundleRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle"));
+    made.bundleRoot = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle"));
     made.projectPath = Thoughts::ProjectConfiguration::path(root, name);
     if (!QDir().mkpath(QFileInfo(made.sourcePath).absolutePath()) || !QDir().mkpath(QFileInfo(made.pdfPath).absolutePath())) return std::nullopt;
     QJsonObject project = Thoughts::ProjectConfiguration::empty(root, name, name);
@@ -27330,7 +27330,7 @@ void PartTest::testAgentProposalQuickDecisions()
     const QString pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/quick-decisions.pdf"));
     QVERIFY(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
     QVERIFY(QDir().mkpath(QFileInfo(pdfPath).absolutePath()));
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     // A Project connects the folder, so Sync manages the source and decisions get claims.
     const QString projectPath = Thoughts::ProjectConfiguration::path(root, QStringLiteral("quick-decisions"));
     QJsonObject project = Thoughts::ProjectConfiguration::empty(root, QStringLiteral("quick-decisions"), QStringLiteral("Quick decisions"));
@@ -27538,7 +27538,7 @@ void PartTest::testAgentProposalActivationTiming()
     const QString pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/activation-timing.pdf"));
     QVERIFY(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
     QVERIFY(QDir().mkpath(QFileInfo(pdfPath).absolutePath()));
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     const QString projectPath = Thoughts::ProjectConfiguration::path(root, QStringLiteral("activation-timing"));
     QJsonObject project = Thoughts::ProjectConfiguration::empty(root, QStringLiteral("activation-timing"), QStringLiteral("Activation timing"));
     QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
@@ -27809,7 +27809,7 @@ void PartTest::testAgentProposalCheckMarker()
     const QString pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/check-marker.pdf"));
     QVERIFY(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
     QVERIFY(QDir().mkpath(QFileInfo(pdfPath).absolutePath()));
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     const QString projectPath = Thoughts::ProjectConfiguration::path(root, QStringLiteral("check-marker"));
     QJsonObject project = Thoughts::ProjectConfiguration::empty(root, QStringLiteral("check-marker"), QStringLiteral("Check marker"));
     QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
@@ -28046,7 +28046,7 @@ void PartTest::testAgentProposalHoverActions()
     const QString pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/hover-actions.pdf"));
     QVERIFY(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
     QVERIFY(QDir().mkpath(QFileInfo(pdfPath).absolutePath()));
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     const QString projectPath = Thoughts::ProjectConfiguration::path(root, QStringLiteral("hover-actions"));
     QJsonObject project = Thoughts::ProjectConfiguration::empty(root, QStringLiteral("hover-actions"), QStringLiteral("Hover actions"));
     QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
@@ -28496,7 +28496,7 @@ void PartTest::testAgentProposalOverlayRendersContinuousLines()
     };
     const QByteArray manifestContents = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
     const QString artifactSha256 = QString::fromLatin1(QCryptographicHash::hash(manifestContents, QCryptographicHash::Sha256).toHex());
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents"))));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))));
     const QString manifestPath = bundleRoot.filePath(QStringLiteral("objects/%1").arg(artifactSha256));
@@ -28752,7 +28752,7 @@ void PartTest::testAgentProposalMarkerSkipsLaTeXCopies()
     };
     const QByteArray manifestContents = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
     const QString artifactSha256 = QString::fromLatin1(QCryptographicHash::hash(manifestContents, QCryptographicHash::Sha256).toHex());
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents"))));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))));
     const QString manifestPath = bundleRoot.filePath(QStringLiteral("objects/%1").arg(artifactSha256));
@@ -28884,7 +28884,7 @@ void PartTest::testAgentProposalOverlayPreservesTextSelectionMode()
     };
     const QByteArray manifestContents = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
     const QString artifactSha256 = QString::fromLatin1(QCryptographicHash::hash(manifestContents, QCryptographicHash::Sha256).toHex());
-    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QDir bundleRoot(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-bundle")));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents"))));
     QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))));
     const QString manifestPath = bundleRoot.filePath(QStringLiteral("objects/%1").arg(artifactSha256));
