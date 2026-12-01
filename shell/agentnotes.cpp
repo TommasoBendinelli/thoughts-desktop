@@ -882,7 +882,7 @@ void Client::list(int limit, QObject *context, std::function<void(const Result &
         if (failure != Failure::None) m_listVersions.remove(pathAndQuery);
         if (!guard) return;
         if (failure != Failure::None) {
-            done({{}, failure, describe(failure, reply), false});
+            done({{}, failure, describe(failure, reply), false, reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), int(reply->error())});
             return;
         }
         if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 304) {
@@ -1932,7 +1932,11 @@ void Center::finished(const Client::Result &result)
     const bool again = std::exchange(m_refreshAgain, false);
     if (result.failure != Client::Failure::None) {
         if (m_lastFailure != result.failure) {
-            DeveloperLog::record(QStringLiteral("agent_notes.list.failed"), {{QStringLiteral("failure"), int(result.failure)}});
+            // The status and the network error say whether the server or the connection failed.
+            DeveloperLog::record(QStringLiteral("agent_notes.list.failed"),
+                                 {{QStringLiteral("failure"), int(result.failure)},
+                                  {QStringLiteral("http_status"), result.httpStatus},
+                                  {QStringLiteral("network_error"), result.networkError}});
         }
         m_lastFailure = result.failure;
         m_lastError = result.error;
