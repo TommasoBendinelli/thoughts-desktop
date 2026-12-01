@@ -631,6 +631,7 @@ private Q_SLOTS:
     void testProjectMenuHasNoCopyProjectName();
     void testProjectMenuChoosesReviewCardKind();
     void testLibrarySummarySaysLoadingUntilFirstLoad();
+    void testLibrarySummaryStaysOnProjectCount();
     void testLibraryMenuSurvivesRefresh_data();
     void testLibraryMenuSurvivesRefresh();
     void testLibraryRemovesSeveralDocumentsAtOnce();
@@ -3779,6 +3780,34 @@ void CommentsOverviewTest::testLibrarySummarySaysLoadingUntilFirstLoad()
     overview.syncFinished(true, QString());
     QTRY_VERIFY(summary->text() != QStringLiteral("Loading the Library…"));
     QVERIFY(!summary->text().startsWith(QStringLiteral("0 entries")));
+}
+
+void CommentsOverviewTest::testLibrarySummaryStaysOnProjectCount()
+{
+    // The Library line says how many projects there are. Refreshing the document counts used to
+    // replace it with an older line, "N entries · N projects with sources · N PDF-only · PDF files
+    // use …", whose "projects" counted documents, so the line changed back and forth (29 Nov 2026).
+    QTemporaryDir temporary;
+    Thoughts::LibraryProjectStore store(temporary.path());
+    const QJsonObject doc {{QStringLiteral("id"), QStringLiteral("paper.pdf")}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+                          {QStringLiteral("name"), QStringLiteral("Paper")}};
+    const QJsonObject project {{QStringLiteral("id"), QStringLiteral("new:reading")}, {QStringLiteral("name"), QStringLiteral("Reading")},
+                              {QStringLiteral("documents"), QJsonArray {doc}}, {QStringLiteral("revision"), 1}};
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    auto *summary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewLibrarySummary"));
+    QVERIFY(summary);
+    QTRY_COMPARE(summary->text(), QStringLiteral("1 project"));
+    QTRY_VERIFY(overview.m_documentsLoaded);
+    overview.updateDashboardSummary(false);
+    QCOMPARE(summary->text(), QStringLiteral("1 project"));
+    overview.updateDashboardSummary(true);
+    QCOMPARE(summary->text(), QStringLiteral("1 project"));
+    QTest::qWait(300);
+    QCOMPARE(summary->text(), QStringLiteral("1 project"));
 }
 
 void CommentsOverviewTest::testProjectMenuHasNoCopyProjectName()

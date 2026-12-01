@@ -14079,7 +14079,7 @@ void CommentsOverview::publishSyncLibraryRefresh()
         m_libraryTree->addTopLevelItem(m_syncLibraryTree->takeTopLevelItem(0));
     }
     delete std::exchange(m_syncLibraryTree, nullptr);
-    m_librarySummary->setText(std::exchange(m_syncLibrarySummary, {}));
+    if (const QString summary = std::exchange(m_syncLibrarySummary, {}); !summary.isEmpty()) m_librarySummary->setText(summary);
     for (QTreeWidgetItemIterator it(m_libraryTree); *it; ++it) {
         const QString key = (*it)->data(0, LibraryIdentityRole).toString();
         (*it)->setExpanded(expanded.contains(key));
@@ -14470,30 +14470,9 @@ void CommentsOverview::updateDashboardSummary(bool refreshLibrary)
         return;
     }
 
-    const QSet<QString> pendingRemovals = pendingLibraryRemovalFilenames(m_pendingChanges);
-    const int visibleDocuments = int(std::count_if(m_documents.cbegin(), m_documents.cend(), [&pendingRemovals](const TrackedCommentDocument &document) {
-        return !document.pdfPath.isEmpty() && !pendingRemovals.contains(document.libraryFilename.toCaseFolded());
-    }));
-    const int linkedDocuments = int(std::count_if(m_documents.cbegin(), m_documents.cend(), [&pendingRemovals](const TrackedCommentDocument &document) {
-        return document.libraryKind == QLatin1String("source_linked")
-            && !pendingRemovals.contains(document.libraryFilename.toCaseFolded());
-    }));
-    const int pdfOnlyDocuments = visibleDocuments - linkedDocuments;
-    qint64 pdfBytes = 0;
-    for (const TrackedCommentDocument &document : std::as_const(m_documents)) {
-        if (pendingRemovals.contains(document.libraryFilename.toCaseFolded())) {
-            continue;
-        }
-        pdfBytes += qMax<qint64>(0, document.pdfSizeBytes);
-    }
-    const QString librarySize = QLocale().formattedDataSize(pdfBytes, 1, QLocale::DataSizeIecFormat);
-    const QString summary = !m_documentsLoaded ? i18n("Loading the Library…") : i18n("%1 · %2 · %3 · PDF files use %4",
-                                   i18np("%1 entry", "%1 entries", visibleDocuments),
-                                   i18np("%1 project with sources", "%1 projects with sources", linkedDocuments),
-                                   i18np("%1 PDF-only", "%1 PDF-only", pdfOnlyDocuments),
-                                   librarySize);
-    if (m_syncLibraryTree) m_syncLibrarySummary = summary;
-    else m_librarySummary->setText(summary);
+    // The Library line ("3 projects") is written by updateLibraryTree() alone. This function used to
+    // write an older line over it, "44 entries · 3 projects with sources · 41 PDF-only · PDF files use
+    // 120 MB", whose "projects" counted documents, so the line changed back and forth (29 Nov 2026).
     if (refreshLibrary) { scheduleLibraryTreeUpdate(QStringLiteral("documents")); }
     if (refreshLibrary && m_tabs && m_tabs->currentWidget() == m_summaryPage) {
         QTimer::singleShot(0, this, [this] { requestLibraryMonitoringInformation(); });
