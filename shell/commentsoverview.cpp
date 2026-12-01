@@ -9399,11 +9399,33 @@ QString CommentsOverview::createSourceFile(const QString &folder, const QString 
     return {};
 }
 
+// Windows calls the Trash the Recycle Bin (29 Nov 2026).
+static QString trashName()
+{
+#ifdef Q_OS_WIN
+    return i18nc("@item the Windows Recycle Bin, inside a sentence", "the Recycle Bin");
+#else
+    return i18nc("@item the Trash, inside a sentence", "the Trash");
+#endif
+}
+
+// Thoughts never erases a file the Trash refuses. On Windows that usually means the drive's Recycle Bin
+// is set to remove files immediately, which a user can check.
+static QString trashRefusedHint()
+{
+#ifdef Q_OS_WIN
+    return QLatin1Char(' ') + i18n("The Recycle Bin may be turned off for this drive.");
+#else
+    return {};
+#endif
+}
+
 // Moves a source file to the Trash, so it can be restored. Returns why it
 // could not, or an empty string.
 QString CommentsOverview::deleteSourceFile(const QString &path)
 {
-    if (!QFile::moveToTrash(path)) return i18n("“%1” could not be moved to the Trash.", QFileInfo(path).fileName());
+    if (!QFile::moveToTrash(path))
+        return i18n("“%1” could not be moved to %2, so it was kept.", QFileInfo(path).fileName(), trashName()) + trashRefusedHint();
     requestCatalogCheck(true);
     return {};
 }
@@ -9585,7 +9607,7 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
         connect(remove, &QAction::triggered, this, [this, absolute] {
             const QString name = QFileInfo(absolute).fileName();
             if (KMessageBox::warningContinueCancel(this,
-                                                   i18n("Move “%1” to the Trash?\n\nDocuments that use it may stop building. Sync removes it from the server too.", name),
+                                                   i18n("Move “%1” to %2?\n\nDocuments that use it may stop building. Sync removes it from the server too.", name, trashName()),
                                                    i18n("Delete Source File"), KStandardGuiItem::del())
                 != KMessageBox::Continue) return;
             const QString error = deleteSourceFile(absolute);
@@ -10536,8 +10558,8 @@ void CommentsOverview::deleteDocumentComponent(const QString &pdfPath, const QSt
         if (ids.contains(comment.id)) targets.append({pdfPath, comment.id, comment.page, -1});
     }
     if (KMessageBox::questionTwoActions(this,
-            i18np("Delete “%2” and its %1 associated comment?\n\nThe source file and all its agent proposals will be moved to Trash. Press Sync to publish the deletion and rebuild the PDF.",
-                  "Delete “%2” and its %1 associated comments?\n\nThe source file and all its agent proposals will be moved to Trash. Press Sync to publish the deletion and rebuild the PDF.", ids.size(), title),
+            i18np("Delete “%2” and its %1 associated comment?\n\nThe source file and all its agent proposals will be moved to %3. Press Sync to publish the deletion and rebuild the PDF.",
+                  "Delete “%2” and its %1 associated comments?\n\nThe source file and all its agent proposals will be moved to %3. Press Sync to publish the deletion and rebuild the PDF.", ids.size(), title, trashName()),
             i18n("Delete Document"), KGuiItem(i18n("Delete"), QStringLiteral("edit-delete")), KStandardGuiItem::cancel()) != KMessageBox::PrimaryAction) { return; }
     m_pendingDocumentRemoval = pending;
     if (!targets.isEmpty()) {
@@ -10584,20 +10606,20 @@ void CommentsOverview::finishDocumentRemoval()
     };
     QString trashedPath;
     if (!QFile::moveToTrash(sourcePath, &trashedPath)) {
-        KMessageBox::error(this, i18n("The document source could not be moved to Trash. The document was kept."));
+        KMessageBox::error(this, i18n("The document source could not be moved to %1. The document was kept.", trashName()) + trashRefusedHint());
         return;
     }
     if (hasOrder && !writeOrder(updatedOrder)) {
         const bool restored = QFile::rename(trashedPath, sourcePath);
         KMessageBox::error(this, restored ? i18n("The document order could not be saved. The document was kept.")
-                                         : i18n("The document order could not be saved. Its source is in Trash at %1.", trashedPath));
+                                         : i18n("The document order could not be saved. Its source is in %2 at %1.", trashedPath, trashName()));
         return;
     }
     const QString error = saveDocumentOptions(pending.projectRoot, options);
     if (!error.isEmpty()) {
         const bool orderRestored = !hasOrder || writeOrder(previousOrder);
         const bool restored = QFile::rename(trashedPath, sourcePath) && orderRestored;
-        KMessageBox::error(this, restored ? error : i18n("The document settings could not be saved. Its source is in Trash at %1.", trashedPath));
+        KMessageBox::error(this, restored ? error : i18n("The document settings could not be saved. Its source is in %2 at %1.", trashedPath, trashName()));
         return;
     }
     QList<TrackedCommentTarget> proposals;
