@@ -2165,6 +2165,8 @@ void Reviews::saveTreeState()
     const QModelIndex current = annotationModelIndex(m_view->currentIndex());
     m_reselectShownAgentProposal = !m_shownAgentProposalId.isEmpty() && current.data(AnnotationModel::ItemTypeRole).toInt() == AnnotationModel::AgentProposal
         && current.data(AnnotationModel::ItemIdRole).toString() == m_shownAgentProposalId;
+    m_currentItemTypeBeforeReset = current.data(AnnotationModel::ItemTypeRole).toInt();
+    m_currentItemIdBeforeReset = current.data(AnnotationModel::ItemIdRole).toString();
 }
 
 void Reviews::restoreTreeState()
@@ -2176,6 +2178,18 @@ void Reviews::restoreTreeState()
     // window stays the highlighted row.
     if (std::exchange(m_reselectShownAgentProposal, false) && !m_view->currentIndex().isValid()) {
         selectItem(AnnotationModel::AgentProposal, m_shownAgentProposalId, false);
+    }
+    // A highlighted comment stays highlighted too, e.g. across a save that reopened the PDF (part.cpp,
+    // swapSavedDocumentSilently), without moving the list or clearing its search. Not a review card: its
+    // row activates the card, which rebuildReviewCards clears on purpose.
+    const int type = std::exchange(m_currentItemTypeBeforeReset, 0);
+    const QString id = std::exchange(m_currentItemIdBeforeReset, {});
+    if (!m_view->currentIndex().isValid() && type == AnnotationModel::Comment && !id.isEmpty()) {
+        const QModelIndex source = sourceIndexForItem(type, id);
+        const QModelIndex viewIndex = source.isValid() ? m_authorProxy->mapFromSource(m_groupProxy->mapFromSource(m_filterProxy->mapFromSource(source))) : QModelIndex();
+        if (viewIndex.isValid() && !m_view->isRowHidden(viewIndex.row(), viewIndex.parent())) {
+            m_view->selectionModel()->setCurrentIndex(viewIndex, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        }
     }
 }
 
