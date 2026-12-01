@@ -1507,7 +1507,7 @@ void Part::setupViewerActions()
     QAction *updateAction = ac->addAction(QStringLiteral("update_from_fedora"));
     updateAction->setText(i18n("Sync"));
     updateAction->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh")));
-    updateAction->setToolTip(i18n("Publish local sources and lightweight changes, then fetch and activate the latest server state"));
+    updateAction->setToolTip(i18n("Send your changes to the server and get the changes from your other devices and shared projects"));
     connect(updateAction, &QAction::triggered, this, [this] {
         if (!url().isLocalFile()) {
             return;
