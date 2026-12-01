@@ -436,6 +436,7 @@ private Q_SLOTS:
     void manageDocuments(const QJsonObject &project);
     void showDocumentOrder(const QString &pdfPath, const QString &selectedId);
     void createLibraryProject();
+    void importLibraryPdfs(const QJsonObject &project, const QString &title);
     QString saveWebsiteImport(const QJsonObject &project, const QString &projectName, const QString &target, const QString &path, const QString &name, const QUrl &link = {});
     void importLibraryWebsite(const QJsonObject &project, const QString &projectName, const QString &target, const QString &link = {});
     void moveLibraryDocument(const QJsonObject &project, const QJsonObject &document);
