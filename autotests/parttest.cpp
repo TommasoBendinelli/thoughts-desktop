@@ -13651,7 +13651,9 @@ void PartTest::testLibraryStageUrlNormalizesAndActivationRebinds()
 {
     const QTemporaryDir docsRoot;
     QVERIFY(docsRoot.isValid());
-    QDir root(docsRoot.path());
+    // No symbolic link in the path (macOS's temporary folder has one: /var is /private/var), so the
+    // Library identity is verified at once on every platform, as in a real Library.
+    QDir root(QFileInfo(docsRoot.path()).canonicalFilePath());
     const QString oldRevision(64, QLatin1Char('a'));
     const QString newRevision(64, QLatin1Char('b'));
     const QString oldStage = root.filePath(QStringLiteral(".thoughts-library-stage-%1").arg(oldRevision));
@@ -13671,8 +13673,9 @@ void PartTest::testLibraryStageUrlNormalizesAndActivationRebinds()
     QVERIFY(QFile::copy(QDir(oldStage).filePath(QStringLiteral(".thoughts-library-index.json")), QDir(newStage).filePath(QStringLiteral(".thoughts-library-index.json"))));
 
     Part part(nullptr, QVariantList());
-    part.m_docsRenderRoot = docsRoot.path();
+    part.m_docsRenderRoot = root.path();
     QVERIFY(openDocument(&part, oldPdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
     QCOMPARE(part.url(), QUrl::fromLocalFile(stablePdf));
     QCOMPARE(part.m_document->currentDocument(), QUrl::fromLocalFile(stablePdf));
     const uint oldPageCount = part.pages();
@@ -13683,6 +13686,10 @@ void PartTest::testLibraryStageUrlNormalizesAndActivationRebinds()
     QVERIFY(linkDirectory(newStage, currentPdfs));
     QVERIFY(registerLibraryPdf(root.path(), stablePdf));
     QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection, Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+    // Since 19 Nov the version on screen stays, with the bar; Show Newest Version rebinds.
+    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(part.showNewestVersion());
+    QTRY_VERIFY(!part.keepsEarlierVersion());
 
     QVERIFY(part.m_document->isOpened());
     QCOMPARE(part.url(), QUrl::fromLocalFile(stablePdf));
@@ -15458,6 +15465,8 @@ void PartTest::testDocsPlainMarkupRemovesLegacyAnchorButRemainsVisible()
     QFile sidecar(sidecarPath);
     QVERIFY(sidecar.open(QIODevice::ReadOnly));
     const QJsonObject stored = QJsonDocument::fromJson(sidecar.readLine()).object();
+    // Windows cannot replace a file that is still open, and the edits below replace the sidecar.
+    sidecar.close();
     QCOMPARE(stored.value(QStringLiteral("id")).toString(), QStringLiteral("plain-markup"));
     QCOMPARE(stored.value(QStringLiteral("contents")).toString(), QStringLiteral("  \n \t"));
     QVERIFY(!stored.contains(QStringLiteral("anchor_id")));
@@ -18008,6 +18017,12 @@ void PartTest::testDocsHighlightedCommentWrapsSelectedTex()
     QFETCH(bool, writeProvenance);
     QFETCH(QString, layoutSourceId);
     QFETCH(bool, useCurrentPdfIdentity);
+#ifdef Q_OS_WIN
+    // The rows with an anchor kind run a POSIX shell script as synctex.
+    if (!expectedAnchorKind.isEmpty()) {
+        QSKIP("This row runs a POSIX shell script as synctex");
+    }
+#endif
 
     const QTemporaryDir docsRoot;
     QVERIFY(docsRoot.isValid());
@@ -18381,6 +18396,9 @@ void PartTest::testDocsNestedHighlightedAnchorsRemainDiscoverable()
 
 void PartTest::testDocsCommentSyncGeneratedParentFallback()
 {
+#ifdef Q_OS_WIN
+    QSKIP("This test runs a POSIX shell script as synctex");
+#endif
     const QTemporaryDir docsRoot;
     QVERIFY(docsRoot.isValid());
     QDir root(docsRoot.path());
@@ -19494,6 +19512,9 @@ void PartTest::testDocsCommentBatchRetainsAmbiguousMissingSource()
 
 void PartTest::testDocsCommentSyncTimeoutIsBounded()
 {
+#ifdef Q_OS_WIN
+    QSKIP("This test runs a POSIX shell script as synctex");
+#endif
     const QTemporaryDir docsRoot;
     QVERIFY(docsRoot.isValid());
     QDir root(docsRoot.path());
@@ -19787,7 +19808,8 @@ void PartTest::testDocsCommentSyncFailureAfterSaveKeepsSave()
     QVERIFY(QFileInfo::exists(pdfPath));
     QVERIFY(part.m_infoMessage->text().contains(QStringLiteral("PDF was saved")));
     QVERIFY(part.m_infoMessage->text().contains(QStringLiteral("could not read comment state")));
-    QVERIFY(part.m_infoMessage->text().contains(part.m_docsCommentSyncLogPath));
+    // The message writes the path the platform's way (backslashes on Windows).
+    QVERIFY(part.m_infoMessage->text().contains(QDir::toNativeSeparators(part.m_docsCommentSyncLogPath)));
 }
 
 void PartTest::testForwardPDF()
@@ -26874,6 +26896,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QFile unchangedSource(sourcePath);
     QVERIFY(unchangedSource.open(QIODevice::ReadOnly));
     QCOMPARE(unchangedSource.readAll(), sourceContents);
+    unchangedSource.close(); // Windows cannot replace an open file, and Accept below replaces it.
     model->setAgentProposals({sidebarEntry});
     QVERIFY(part.openAgentProposalReview(QStringLiteral("agent-edit-1")).value(QStringLiteral("opened")).toBool());
     QTest::mouseClick(acceptProposal, Qt::LeftButton);
@@ -26883,6 +26906,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QFile resolvedSource(sourcePath);
     QVERIFY(resolvedSource.open(QIODevice::ReadOnly));
     QCOMPARE(resolvedSource.readAll(), QByteArrayLiteral("Before New version after.\n"));
+    resolvedSource.close(); // Undo and the second Accept below replace it again.
     QCOMPARE(model->agentProposal(QStringLiteral("agent-edit-1")).id, QString());
     QFile unchangedPdf(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"));
     QVERIFY(unchangedPdf.open(QIODevice::ReadOnly));
