@@ -847,9 +847,10 @@ void MainShellTest::init()
     settings.sync();
 
     // Clean docdatas
-    const QList<QUrl> urls = {QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file1.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/tocreload.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/contents.epub"))};
+    // KDESRCDIR is "C:/..." on Windows, where "file://C:/..." reads C: as a host and the docdata stays.
+    const QList<QUrl> urls = {QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/tocreload.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/contents.epub"))};
 
     for (const QUrl &url : urls) {
         QFileInfo fileReadTest(url.toLocalFile());
@@ -950,6 +951,9 @@ void MainShellTest::testShell()
     // main.cpp), with or without tabs or -unique: no second process keeps running.
     if (!externalProcessPath.isEmpty() && !useTabs && !unique) {
         QSKIP("On Windows a second launch hands its files to the running Thoughts and exits");
+    }
+    if (expectPrintDialog || externalProcessExpectPrintDialog) {
+        QSKIP("On Windows QPrintDialog is the native PrintDlgEx dialog: no Qt widget to find, and offscreen no owner window");
     }
 #endif
 
@@ -3411,8 +3415,14 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     const int manageIndex = fileMenu->actions().indexOf(renderAction);
     QVERIFY(fileSyncIndex >= 0);
     QVERIFY(fileSyncIndex < overviewIndex);
+#ifdef Q_OS_MACOS
     QVERIFY(overviewIndex < logsIndex);
     QVERIFY(logsIndex < manageIndex);
+#else
+    // Elsewhere File lists the window's own Logs… (thoughts_logs), so Shell::removeMenuDuplicates takes the part's out.
+    QCOMPARE(logsIndex, -1);
+    QVERIFY(fileMenu->actions().contains(shell->actionCollection()->action(QStringLiteral("thoughts_logs"))));
+#endif
     QAction *mouseModeAction = firstPart->actionCollection()->action(QStringLiteral("mouse_selecttools"));
     QAction *areaSelectionAction = firstPart->actionCollection()->action(QStringLiteral("mouse_select"));
     QAction *textSelectionAction = firstPart->actionCollection()->action(QStringLiteral("mouse_textselect"));
@@ -7115,7 +7125,8 @@ void MainShellTest::testBuildSourceDiffDialog()
         QCOMPARE(tree->currentItem()->data(0, Qt::UserRole).toJsonObject().value(QStringLiteral("line")).toInt(), 257);
         bool enabled = false;
         for (auto *button : dialog->findChildren<QPushButton *>()) {
-            if (button->text() == QStringLiteral("Open diff in VS Code")) enabled = button->isEnabled();
+            // KXmlGui's KCheckAccelerators may already have given the label a mnemonic ("&Open diff...").
+            if (KLocalizedString::removeAcceleratorMarker(button->text()) == QStringLiteral("Open diff in VS Code")) enabled = button->isEnabled();
         }
         QVERIFY(enabled);
         if (qEnvironmentVariableIsSet("THOUGHTS_DIFF_TEST_SCREENSHOT")) dialog->grab().save(qEnvironmentVariable("THOUGHTS_DIFF_TEST_SCREENSHOT"));
@@ -7186,7 +7197,12 @@ void MainShellTest::testClosingShellWhileMergeEditorWaitsIsSilent()
     auto *process = new QProcess(shell);
     bool reported = false;
     connect(process, &QProcess::errorOccurred, shell, [&reported](QProcess::ProcessError) { reported = true; });
+#ifdef Q_OS_WIN
+    // No /bin/sleep on Windows; ping waits about a second between its 31 echoes.
+    process->start(QStringLiteral("ping"), {QStringLiteral("-n"), QStringLiteral("31"), QStringLiteral("127.0.0.1")});
+#else
     process->start(QStringLiteral("/bin/sleep"), {QStringLiteral("30")});
+#endif
     QVERIFY(process->waitForStarted());
     delete shell;
     QVERIFY(!reported);
@@ -17691,7 +17707,7 @@ void MainShellTest::testReviewNamesThePagesOfAMultiPageAnswer()
         auto *buttons = dialog->findChild<QDialogButtonBox *>();
         const auto actions = buttons->buttons();
         const bool previewHidden = std::none_of(actions.cbegin(), actions.cend(), [&](QAbstractButton *button) {
-            return button->text() == QStringLiteral("Preview Region") && button->isVisibleTo(dialog);
+            return KLocalizedString::removeAcceleratorMarker(button->text()) == QStringLiteral("Preview Region") && button->isVisibleTo(dialog);
         });
         dialog->findChild<QPlainTextEdit *>()->setPlainText(QStringLiteral("Spread over which pages?"));
         buttons->button(QDialogButtonBox::Ok)->click();

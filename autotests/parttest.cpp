@@ -983,12 +983,13 @@ void PartTest::init()
     QVERIFY(QDir(Thoughts::OutsidePdfComments::directory()).removeRecursively());
 
     // Clean docdatas
-    const QList<QUrl> urls = {QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file1.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file2.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/simple-multipage.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/tocreload.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/pdf_with_links.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/RequestFullScreen.pdf"))};
+    // KDESRCDIR is "C:/..." on Windows, where "file://C:/..." reads C: as a host and the docdata stays.
+    const QList<QUrl> urls = {QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file2.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/tocreload.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/pdf_with_links.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/RequestFullScreen.pdf"))};
 
     for (const QUrl &url : urls) {
         QFileInfo fileReadTest(url.toLocalFile());
@@ -20839,13 +20840,19 @@ void PartTest::testTOCSourceMenu()
         if (!dialog || !dialog->isVisible()) return;
         watcher.stop();
         inspectedInfo = true;
+        // A failed check returns from this lambda: close the modal dialog anyway, or showTOCInformation() never returns.
+        const auto closeDialog = qScopeGuard([dialog] {
+            if (dialog->isVisible()) dialog->reject();
+        });
+        // The dialog shows the path the way the platform writes it (backslashes on Windows).
+        const QString pdfPath = QDir::toNativeSeparators(part.url().toLocalFile());
         QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoHeading"))->text(), QStringLiteral("Selected section"));
         QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoPage"))->text(), QStringLiteral("2"));
         QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoPdfName"))->text(), QStringLiteral("simple-multipage.pdf"));
-        QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoPdfPath"))->text(), part.url().toLocalFile());
+        QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoPdfPath"))->text(), pdfPath);
         QVERIFY(!dialog->findChild<QLineEdit *>(QStringLiteral("tocInfoSourcePath")));
         dialog->findChild<QPushButton *>(QStringLiteral("tocInfoCopy"))->click();
-        QVERIFY(QApplication::clipboard()->text().contains(part.url().toLocalFile()));
+        QVERIFY(QApplication::clipboard()->text().contains(pdfPath));
         const QString screenshot = qEnvironmentVariable("THOUGHTS_TOC_INFO_SCREENSHOT");
         if (!screenshot.isEmpty()) QVERIFY(dialog->grab().save(screenshot));
         dialog->accept();
