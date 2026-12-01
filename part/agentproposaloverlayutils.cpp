@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 #include <QJsonObject>
+#include <algorithm>
 #include <QMap>
 #include <QStringList>
 
@@ -162,4 +163,19 @@ QList<Thoughts::AgentProposalOverlay> Thoughts::agentProposalOverlays(const QStr
         overlays.append({id, role, it.key().first, it.value(), AgentProposalOverlayStyle::Region, false, it.key().second});
     }
     return overlays;
+}
+
+QJsonArray Thoughts::changedAgentProposalPlaces(const QJsonArray &places)
+{
+    const auto changed = [](const QJsonValue &place) { return place.toObject().value(QStringLiteral("changed")).toBool(false); };
+    if (std::none_of(places.cbegin(), places.cend(), changed)) {
+        return places;
+    }
+    QJsonArray kept;
+    for (const QJsonValue &place : places) {
+        if (changed(place)) {
+            kept.append(place);
+        }
+    }
+    return kept;
 }

@@ -1,4 +1,5 @@
 #include "projectreadingcontext.h"
+#include "projectconfiguration.h"
 #include <QSettings>
 #include "projectreadinggeneration.h"
 #include "documentidentity.h"
@@ -23,9 +24,12 @@
 #include "noteattachment.h"
 #include "reviewcardfeedback.h"
 #include "documentfeedback.h"
+#include "readingoverlays.h"
 #include "feedbackversion.h"
 #include "thoughtsplatform.h"
 #include "thoughtsserveraddress.h"
+#include "libraryswitch.h"
+#include "thoughtshome.h"
 #include "sourcechangetracker.h"
 #include "thoughtignore.h"
 #include "core/htmlattachment.h"
@@ -1820,8 +1824,10 @@ QByteArray fileSha256(const QString &path)
 {
     // Status refreshes check every Library PDF, often twice. Rehash a file only
     // when its identity (inode, size, mtime, ctime) changed since it was hashed.
-    static QMutex mutex;
-    static QHash<QString, QByteArray> digests;
+    // Never destroyed: the detached Library cleanup thread may still hash a file
+    // while the app exits, after static objects are gone (crash on quit, 27 Nov 2026).
+    static QMutex &mutex = *new QMutex;
+    static QHash<QString, QByteArray> &digests = *new QHash<QString, QByteArray>;
     const QString identity = Thoughts::artifactFileIdentity(path);
     if (!identity.isEmpty()) {
         QMutexLocker lock(&mutex);
@@ -1839,8 +1845,9 @@ QByteArray fileSha256(const QString &path)
 // Parse a small state file once per version instead of once per caller.
 QJsonDocument cachedJsonFile(const QString &path)
 {
-    static QMutex mutex;
-    static QHash<QString, QPair<QString, QJsonDocument>> documents;
+    // Never destroyed, as fileSha256's cache: a detached worker may read while the app exits.
+    static QMutex &mutex = *new QMutex;
+    static QHash<QString, QPair<QString, QJsonDocument>> &documents = *new QHash<QString, QPair<QString, QJsonDocument>>;
     const QString identity = Thoughts::artifactFileIdentity(path);
     if (identity.isEmpty()) return {};
     {
@@ -3329,6 +3336,7 @@ void FedoraRepository::SyncCoordinator::begin(const QString &filename, bool chec
     blockedAuthoringPaths.clear();
     pendingAuthoringPaths.clear();
     providerErrors.clear();
+    refusedImports.clear();
     publishedSourceFrontier = -1;
     renderCheckedSourceFrontier = -1;
     discoveryReentries = 0;
@@ -3477,6 +3485,52 @@ FedoraRepository *FedoraRepository::instance(const QString &docsRoot)
     return repository;
 }
 
+namespace
+{
+// Canonical generation folder -> holds on it.
+QMutex &heldGenerationsMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+QHash<QString, int> &heldGenerations()
+{
+    static QHash<QString, int> held;
+    return held;
+}
+
+QString generationKey(const QString &directory)
+{
+    const QFileInfo info(directory);
+    const QString canonical = info.canonicalFilePath();
+    return QDir::cleanPath(canonical.isEmpty() ? info.absoluteFilePath() : canonical);
+}
+}
+
+void FedoraRepository::holdLibraryGeneration(const QString &directory)
+{
+    if (directory.isEmpty()) return;
+    const QMutexLocker locker(&heldGenerationsMutex());
+    ++heldGenerations()[generationKey(directory)];
+}
+
+void FedoraRepository::releaseLibraryGeneration(const QString &directory)
+{
+    if (directory.isEmpty()) return;
+    const QMutexLocker locker(&heldGenerationsMutex());
+    const QString key = generationKey(directory);
+    const auto found = heldGenerations().find(key);
+    if (found != heldGenerations().end() && --found.value() <= 0) heldGenerations().erase(found);
+}
+
+QSet<QString> FedoraRepository::heldLibraryGenerations()
+{
+    const QMutexLocker locker(&heldGenerationsMutex());
+    const QList<QString> keys = heldGenerations().keys();
+    return QSet<QString>(keys.cbegin(), keys.cend());
+}
+
 FedoraRepository::FedoraRepository(QString docsRoot, QObject *parent)
     : QObject(parent)
     , m_docsRoot(std::move(docsRoot))
@@ -3528,6 +3582,16 @@ FedoraRepository::FedoraRepository(QString docsRoot, QObject *parent)
     m_reviewProjections = reviewProjections(effectiveProjections());
     m_reviewProjectionsKnown = true;
     scheduleSourceCommentRefresh();
+    // A sign-in while a Sync ran: the new connection is used once that Sync is over.
+    connect(this, &FedoraRepository::manualSyncStateChanged, this, [this](ManualSyncState state) {
+        if (state != ManualSyncState::Running && m_serverConnectionReloadPending) {
+            QTimer::singleShot(0, this, [this] {
+                if (m_serverConnectionReloadPending) {
+                    reloadServerConnection();
+                }
+            });
+        }
+    });
     connect(this, &FedoraRepository::libraryChanged, this, [this] {
         completeLibraryBuildActivationIfReady();
         if (m_syncCoordinator.running() && m_syncCoordinator.phase == ManualSyncPhase::Library) {
@@ -3767,9 +3831,11 @@ static bool isCommentProjection(const QString &type)
 
 // Answer and document feedback tombstones are kept too: a deletion is sticky (an edit made
 // without seeing it must not bring the highlight back), and Undo writes the tombstone's revision + 1.
+// So are those of reading overlays: an overlay or mark the user deleted stays deleted.
 static bool keepsTombstones(const QString &type)
 {
-    return isCommentProjection(type) || type == Thoughts::ReviewCardFeedback::entityType() || type == Thoughts::DocumentFeedback::entityType();
+    return isCommentProjection(type) || type == Thoughts::ReviewCardFeedback::entityType() || type == Thoughts::DocumentFeedback::entityType()
+        || type == Thoughts::ReadingOverlays::entityType();
 }
 
 static bool isKeptTombstone(const QString &type, const QJsonObject &payload)
@@ -3912,6 +3978,9 @@ QJsonObject FedoraRepository::effectiveProjections(bool includeSourceJournals, b
             projections.insert(key, Thoughts::ReviewCardFeedback::merge(projections.value(key).toObject(), payload.toObject()));
         } else if (type == Thoughts::DocumentFeedback::entityType()) {
             projections.insert(key, Thoughts::DocumentFeedback::merge(projections.value(key).toObject(), payload.toObject()));
+        } else if (type == Thoughts::ReadingOverlays::entityType()) {
+            // The user's Delete Mark or Delete Overlay, unless the agent wrote a later revision.
+            projections.insert(key, Thoughts::ReadingOverlays::merge(projections.value(key).toObject(), payload.toObject()));
         } else if (payload.toObject().value(QStringLiteral("deleted")).toBool() && !isCommentProjection(type)) {
             projections.remove(key);
         } else {
@@ -4109,6 +4178,21 @@ bool FedoraRepository::enqueueAgentConversation(const QJsonObject &record, QStri
     return true;
 }
 
+bool FedoraRepository::enqueueReadingOverlay(const QJsonObject &record, QString *error)
+{
+    QString outboxDetails;
+    if (!ensureOutboxReady(&outboxDetails)) {
+        if (error) *error = outboxDetails.isEmpty() ? QStringLiteral("The local sync queue is not available.") : outboxDetails;
+        return false;
+    }
+    if (!Thoughts::ReadingOverlays::enqueue(*m_outbox, record, error)) {
+        return false;
+    }
+    schedulePendingChangesRefresh();
+    emitEffectiveProjections();
+    return true;
+}
+
 bool FedoraRepository::enqueueDocumentFeedback(const QJsonObject &record, QString *error)
 {
     QString outboxDetails;
@@ -4122,6 +4206,59 @@ bool FedoraRepository::enqueueDocumentFeedback(const QJsonObject &record, QStrin
     schedulePendingChangesRefresh();
     emitEffectiveProjections();
     return true;
+}
+
+QString FedoraRepository::feedbackSnapshotPath(const QString &sha256) const
+{
+    return validSha256(sha256) ? QDir(m_stateRoot).filePath(QStringLiteral("feedback-snapshots/") + sha256) : QString();
+}
+
+QString FedoraRepository::keepFeedbackSnapshot(const QByteArray &bytes, QString *error)
+{
+    const QString sha256 = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    const QString path = feedbackSnapshotPath(sha256);
+    if (bytes.isEmpty()) {
+        if (error) *error = QStringLiteral("The picture is empty.");
+        return {};
+    }
+    // Kept once: the same picture is the same object.
+    if (!feedbackSnapshot(sha256).isEmpty()) return sha256;
+    QSaveFile file(path);
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+        if (error) *error = QStringLiteral("The picture could not be saved on this computer.");
+        return {};
+    }
+    return sha256;
+}
+
+QByteArray FedoraRepository::feedbackSnapshot(const QString &sha256) const
+{
+    QFile file(feedbackSnapshotPath(sha256));
+    // A picture of a page, far below the server's object limit.
+    if (sha256.isEmpty() || !file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024 * 1024) return {};
+    const QByteArray bytes = file.readAll();
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) == sha256 ? bytes : QByteArray();
+}
+
+void FedoraRepository::fetchFeedbackSnapshot(const QString &sha256, QObject *context, std::function<void(bool found)> done)
+{
+    if (!feedbackSnapshot(sha256).isEmpty()) {
+        done(true);
+        return;
+    }
+    if (!validSha256(sha256) || !ensureClient()) {
+        done(false);
+        return;
+    }
+    // Without a Sync plan: the plain object download, which every authenticated client may use.
+    auto *reply = m_client->downloadObject(sha256.toLatin1());
+    connect(context, &QObject::destroyed, reply, &QNetworkReply::abort);
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    connect(reply, &QNetworkReply::finished, context, [this, reply, sha256, done] {
+        const QByteArray bytes = reply->error() == QNetworkReply::NoError ? reply->readAll() : QByteArray();
+        // Kept only as the object it names.
+        done(!bytes.isEmpty() && keepFeedbackSnapshot(bytes) == sha256);
+    });
 }
 
 bool FedoraRepository::enqueueReviewCardFeedback(const QJsonObject &record, QString *error)
@@ -5250,7 +5387,7 @@ void FedoraRepository::requestSourceConflictResolutionBundle(const QString &path
         return;
     }
     if (!ensureClient()) {
-        Q_EMIT sourceConflictResolutionBundleReady({}, QStringLiteral("The server is not configured or its credentials are unavailable."));
+        Q_EMIT sourceConflictResolutionBundleReady({}, Thoughts::ServerAddress::notSignedInMessage());
         return;
     }
 
@@ -5861,6 +5998,35 @@ bool FedoraRepository::captureCommentRecords(const QString &docsRoot, const QStr
     return true;
 }
 
+void FedoraRepository::reloadServerConnection()
+{
+    if (m_syncCoordinator.running()) {
+        // A Sync talks to one server from its start to its end.
+        m_serverConnectionReloadPending = true;
+        return;
+    }
+    m_serverConnectionReloadPending = false;
+    m_cachedToken.clear();
+    m_cachedSourcePublisherToken.clear();
+    m_tokenWithheld.clear();
+    m_sourcePublisherTokenWithheld.clear();
+    if (m_client) {
+        // Requests still under way (a held build poll, say) end on the client that sent them,
+        // into their own handlers; the next request goes with the new token.
+        m_retiredClients.push_back(std::move(m_client));
+    }
+    m_serverCapabilitiesFresh = false;
+    m_traceCapabilityKnown = false;
+    // At once, for work that follows on without asking for a client first; none while this
+    // computer has no token (signed out).
+    ensureClient();
+}
+
+bool FedoraRepository::serverConnectionReloadPending() const
+{
+    return m_serverConnectionReloadPending;
+}
+
 QByteArray FedoraRepository::bearerToken()
 {
     if (!m_cachedToken.isEmpty()) {
@@ -6030,6 +6196,7 @@ void FedoraRepository::exportProjectRevision(FedoraRepository *repository, const
             if (!output->open(QIODevice::WriteOnly)) { poll->deleteLater(); completed(false, output->errorString()); return; }
             auto hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
             auto written = std::make_shared<qint64>(0);
+            if (!repository->ensureClient()) { poll->deleteLater(); completed(false, QStringLiteral("This computer is not connected to the server.")); return; }
             auto *download = repository->m_client->downloadObject(digest.toLatin1());
             connect(poll, &QObject::destroyed, download, &QNetworkReply::abort);
             const auto drain = [download, output, hash, written, size] {
@@ -6047,11 +6214,18 @@ void FedoraRepository::exportProjectRevision(FedoraRepository *repository, const
             });
         });
     };
-    connect(poll, &QTimer::timeout, poll, [=] { if (!*busy) accept(repository->m_client->projectExport(requestId)); });
+    // This computer may sign out while the export runs.
+    const auto connected = [poll, repository, completed] {
+        if (repository->ensureClient()) return true;
+        poll->deleteLater();
+        completed(false, QStringLiteral("This computer is not connected to the server."));
+        return false;
+    };
+    connect(poll, &QTimer::timeout, poll, [=] { if (!*busy && connected()) accept(repository->m_client->projectExport(requestId)); });
     progress(QStringLiteral("Requesting project export…"));
     QJsonObject request {{QStringLiteral("request_id"), requestId}, {QStringLiteral("project_id"), id}, {QStringLiteral("reading_revision"), revision}};
     if (!documentIds.isEmpty()) request.insert(QStringLiteral("document_ids"), documentIds);
-    accept(repository->m_client->requestProjectExport(request));
+    if (connected()) accept(repository->m_client->requestProjectExport(request));
 }
 
 bool FedoraRepository::ensureClient()
@@ -6501,19 +6675,39 @@ void FedoraRepository::forgetServerSupport()
     m_documentFeedbackKindsSupport = -1;
     m_documentFeedbackDrawingSupport = -1;
     m_documentFeedbackTextSupport = -1;
+    m_documentFeedbackHtmlDrawingSupport = -1;
+    m_documentFeedbackPicturesSupport = -1;
     m_agentConversationsSupport = -1;
+    m_readingOverlaysSupport = -1;
     m_reviewTagScaleSupport = -1;
     m_reviewTagSectionSupport = -1;
     m_reviewTagPhaseSupport = -1;
 }
 
+void FedoraRepository::finishAcceptedSourcesPublication(bool ok, const QString &message)
+{
+    m_acceptedSourcesPublication = false;
+    Q_EMIT acceptedSourcesPublished(ok, message);
+    if (const auto deferred = std::exchange(m_manualSyncAfterAcceptedSources, std::nullopt)) {
+        QTimer::singleShot(0, this, [this, deferred] { beginManualSync(deferred->target, deferred->conditionalRenderCheck, deferred->traceId); });
+    }
+}
+
 void FedoraRepository::beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId)
 {
+    // The accepted proposals' files are on their way: the Sync starts when they arrived, so it
+    // never takes that publication of a few files for its own.
+    if (m_acceptedSourcesPublication) {
+        m_manualSyncAfterAcceptedSources = DeferredManualSync {target, conditionalRenderCheck, traceId};
+        return;
+    }
     m_clientReviewSourcesReady = false;
     m_clientReviewSourceReplacementReady = false;
     m_clientReviewCardMoveReady = false;
     forgetServerSupport();
     m_uploadedReviewSourceObjects.clear();
+    m_uploadedFeedbackSnapshots.clear();
+    m_missingFeedbackSnapshots.clear();
     if (m_syncCoordinator.running() || (!target.isEmpty() && !safePdfFilename(target))) {
         return;
     }
@@ -6550,6 +6744,14 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
     }
     m_activeReaderTransferPlanId.clear();
     m_syncCoordinator.begin(target, conditionalRenderCheck, m_activeTraceId);
+    // Signed in to another server or account: this Library is the previous one's until the next
+    // start sets it aside (libraryswitch.h). A Sync now would mix the two Libraries.
+    if (Thoughts::LibrarySwitch::pending() && QDir::cleanPath(m_docsRoot) == QDir::cleanPath(Thoughts::thoughtsHome())) {
+        failManualSync(QStringLiteral("You signed in to another server or account. Quit Thoughts and open it again: it then keeps this "
+                                      "computer's Library aside, and Sync downloads your Library."),
+                       QString(), QStringLiteral("needs_user"));
+        return;
+    }
     if (!QDir(QDir(m_docsRoot).filePath(QStringLiteral("reviews/source-transactions"))).entryList({QStringLiteral("*.json")}, QDir::Files).isEmpty()) {
         failManualSync(QStringLiteral("An interrupted review source edit needs recovery. Open Reviews before retrying Sync."), QString(), QStringLiteral("needs_user"));
         return;
@@ -6614,14 +6816,20 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
         }
         if (!m_tokenWithheld.isEmpty()) {
             // The address changed to another server: its token is needed, the old one stays here.
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+            failManualSync(Thoughts::ServerAddress::notSignedInMessage(),
+                           QStringLiteral("Its device token is for another server. Choose Sign In… to sign in to this one."), QStringLiteral("needs_user"));
+#else
             failManualSync(QStringLiteral("This computer's device token belongs to another server."), m_tokenWithheld);
+#endif
             return;
         }
-#ifdef Q_OS_WIN
-        failManualSync(QStringLiteral("The server is not configured or its credentials are unavailable."),
-                       QStringLiteral("Store this computer's device token with: %1").arg(Thoughts::Platform::storeSecretCommand(QStringLiteral("thoughts-server"), Thoughts::Platform::desktopDeviceAccount())));
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+        failManualSync(Thoughts::ServerAddress::notSignedInMessage(),
+                       QStringLiteral("Choose Sign In… and use your Thoughts username and password."), QStringLiteral("needs_user"));
 #else
-        failManualSync(QStringLiteral("The server is not configured or its credentials are unavailable."));
+        failManualSync(Thoughts::ServerAddress::notSignedInMessage(),
+                       QStringLiteral("Start Thoughts with THOUGHTS_TOKEN set to this computer's device token."), QStringLiteral("needs_user"));
 #endif
         return;
     }
@@ -6634,6 +6842,45 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
     // remote, here or on Fedora: Sync continues with the canonical sources
     // Fedora already knows about.
     continueManualSyncAfterOverleaf();
+}
+
+// Whether the server refused a queued PDF import for a reason sending it again cannot change: the
+// PDF cannot be read (a download that stopped part way) or has no pages, it is too large, or (the
+// standalone import step, which has no revisions) its name or identity is taken. A Project change
+// answers 409 also when the Project changed on another device: that one stays queued. Servers
+// before 29 Nov 2026 refused an unreadable PDF with a 409 naming it, recognised by its text.
+bool FedoraRepository::importRefusedForGood(int status, const QByteArray &body, bool importStep)
+{
+    const QJsonObject refusal = QJsonDocument::fromJson(body).object();
+    if (refusal.value(QStringLiteral("error_code")).toString() == QLatin1String("imported_pdf_invalid")) return true;
+    if (status == 413 || status == 422) return true;
+    if (status != 409) return false;
+    if (importStep) return true;
+    const QString detail = refusal.value(QStringLiteral("detail")).toString();
+    return detail.startsWith(QLatin1String("Imported PDF is invalid")) || detail.startsWith(QLatin1String("Imported PDF has no pages"));
+}
+
+// The server refused a queued PDF import for good (importRefusedForGood). Before 29 Nov 2026 it
+// stayed first in the queue and every later Sync failed on it, with no way to remove it in the app.
+// Now the import is taken back (LibraryProjectStore::cancelImport), the changes after it go on in
+// this Sync, and the Sync ends by naming the PDF and the server's reason.
+void FedoraRepository::dropRefusedImport(const QJsonObject &operation, const QString &reason)
+{
+    const QString name = operation.value(QStringLiteral("name")).toString().trimmed().isEmpty()
+        ? operation.value(QStringLiteral("filename")).toString() : operation.value(QStringLiteral("name")).toString().trimmed();
+    const QString cancelError = Thoughts::LibraryProjectStore(m_docsRoot).cancelImport(operation.value(QStringLiteral("operation_id")).toString());
+    m_projectSyncRunning = false;
+    schedulePendingChangesRefresh();
+    if (!cancelError.isEmpty()) {
+        failManualSync(QStringLiteral("The server refused the PDF \u201c%1\u201d, and it could not be taken out of the queue.").arg(name),
+                       reason + QLatin1Char('\n') + cancelError);
+        return;
+    }
+    qWarning().noquote() << QStringLiteral("Refused PDF import taken out of the queue: %1 (%2)").arg(name, reason);
+    m_syncCoordinator.refusedImports.append(
+        QStringLiteral("\u201c%1\u201d was not imported: %2 It was taken out of the queue; import a complete copy of the PDF to add it.")
+            .arg(name, reason.endsWith(QLatin1Char('.')) ? reason : reason + QLatin1Char('.')));
+    synchronizeLibraryProjects();
 }
 
 void FedoraRepository::synchronizeLibraryProjects()
@@ -6744,6 +6991,11 @@ void FedoraRepository::synchronizeLibraryProjects()
                                        .arg(operation.value(QStringLiteral("document_name")).toString()), error.details.isEmpty() ? error.summary : error.details);
                     return;
                 }
+                if (operation.value(QStringLiteral("action")).toString() == QLatin1String("import") && importRefusedForGood(status, body, false)) {
+                    reply->deleteLater();
+                    dropRefusedImport(operation, error.summary);
+                    return;
+                }
                 reply->deleteLater(); fail(error.summary + QLatin1Char('\n') + error.details); return;
             }
             const auto snapshot = QJsonDocument::fromJson(reply->readAll()).object(); reply->deleteLater();
@@ -6804,14 +7056,26 @@ void FedoraRepository::synchronizeLibraryProjects()
     file->setParent(upload);
     connect(upload, &QNetworkReply::finished, this, [this, upload, operation, digest, send, fail, active, folderImport, htmlImport] {
         if (!active()) { upload->deleteLater(); return; }
-        if (upload->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(upload); upload->deleteLater(); fail(error.summary); return; }
+        if (upload->error() != QNetworkReply::NoError) {
+            const int status = upload->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray body = upload->peek(upload->bytesAvailable());
+            const auto error = replyErrorInfo(upload); upload->deleteLater();
+            if (!folderImport && !htmlImport && importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+            fail(error.summary); return;
+        }
         upload->deleteLater();
         if (htmlImport) { send(); return; }
         if (folderImport) { emitSyncProgress(QStringLiteral("importing_folder"), 0, 0, QStringLiteral("Rendering imported folder")); send(); return; }
         auto *import = m_client->importLibraryPdf({{QStringLiteral("document_id"), operation.value(QStringLiteral("document_id"))}, {QStringLiteral("filename"), operation.value(QStringLiteral("filename"))}, {QStringLiteral("object_sha256"), digest}});
         connect(import, &QNetworkReply::finished, this, [this, import, operation, send, fail, active] {
             if (!active()) { import->deleteLater(); return; }
-            if (import->error() != QNetworkReply::NoError) { const auto error = replyErrorInfo(import); import->deleteLater(); fail(error.summary); return; }
+            if (import->error() != QNetworkReply::NoError) {
+                const int status = import->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QByteArray body = import->peek(import->bytesAvailable());
+                const auto error = replyErrorInfo(import); import->deleteLater();
+                if (importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+                fail(error.summary); return;
+            }
             const auto result = QJsonDocument::fromJson(import->readAll()).object();
             import->deleteLater();
             if (result.value(QStringLiteral("document_id")) != operation.value(QStringLiteral("document_id"))) { fail(QStringLiteral("The server returned a different document identifier.")); return; }
@@ -7257,10 +7521,15 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
     }
     const QJsonObject manifestIdentity = sourceManifestFileIdentity(m_sourceManifestPath, false, &trackerError);
     const bool checkedManifestMatches = sameSourceManifestFileMetadata(authoringFrontier.metadata.value(QStringLiteral("materialized_source_manifest")).toObject(), manifestIdentity);
-    const qint64 materialized = checkedManifestMatches ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) : -1;
+    // A folder a Project gained on another device is installed by the installer (it installs
+    // into every connected folder), but nothing else would make this Sync run it: the
+    // folders missing here are part of what it last checked (18 Nov: the math Project's folder).
+    const QJsonArray missingFolders = QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot));
+    const bool sameMissingFolders = authoringFrontier.metadata.value(QStringLiteral("materialized_missing_folders")).toArray() == missingFolders;
+    const qint64 materialized = checkedManifestMatches && sameMissingFolders ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) : -1;
     const bool sourceInventoryReady = sourceInventoryCoversLibrary(m_docsRoot, m_sourceManifestPath, m_syncCoordinator.isDocument() ? m_syncCoordinator.target : QString())
         && (checkedManifestMatches || sourceManifestPathIsProjectScoped(m_sourceManifestPath, &trackerError));
-    if (sourceInventoryReady && m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier && materialized < sourceFrontier) {
+    if (sourceInventoryReady && (m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier || !sameMissingFolders) && materialized < sourceFrontier) {
         startManualAuthoringReconciliation(sourceFrontier);
         return true;
     }
@@ -7661,6 +7930,9 @@ void FedoraRepository::startManualAuthoringReconciliation(qint64 through)
             }
             frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), manifest);
             frontier.metadata.insert(QStringLiteral("materialized_source_frontier"), checked);
+            // As this installation leaves them: one it installed is here now.
+            frontier.metadata.insert(QStringLiteral("materialized_missing_folders"),
+                                     QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot)));
             if (!error.isEmpty() || !store->setFrontier(frontier, &error)) {
                 failManualSync(QStringLiteral("The editable-source checkpoint could not be saved."), error);
                 return;
@@ -9168,9 +9440,11 @@ QList<QJsonObject> FedoraRepository::documentOperations(const QString &target, c
             (type == QLatin1String("voice_capture") && targetCaptures.contains(entityId))
             || (type == Thoughts::PdfLinkOverrides::entityType() && !targetDocumentId.isEmpty()
                 && payload.value(QStringLiteral("source_document_id")).toString() == targetDocumentId)
-            // Document feedback belongs to its anchor's document.
+            // Document feedback belongs to its anchor's document, a reading overlay to its document.
             || (type == Thoughts::DocumentFeedback::entityType() && !targetDocumentId.isEmpty()
-                && Thoughts::DocumentFeedback::documentIdOf(payload) == targetDocumentId);
+                && Thoughts::DocumentFeedback::documentIdOf(payload) == targetDocumentId)
+            || (type == Thoughts::ReadingOverlays::entityType() && !targetDocumentId.isEmpty()
+                && Thoughts::ReadingOverlays::documentIdOf(payload) == targetDocumentId);
         if (belongs && outboxKind.isEmpty()) {
             scoped.append(operation);
         }
@@ -9243,9 +9517,12 @@ bool FedoraRepository::applyDocumentSnapshot(const QJsonObject &snapshot)
              // The snapshot holds every current link override of the document.
              (type == Thoughts::PdfLinkOverrides::entityType() && !targetDocumentId.isEmpty()
               && payload.value(QStringLiteral("source_document_id")).toString() == targetDocumentId) ||
-             // ... and every current document feedback of the document (anchor.pdf.document_id).
+             // ... and every current document feedback of the document (anchor.pdf.document_id) ...
              (type == Thoughts::DocumentFeedback::entityType() && !targetDocumentId.isEmpty()
-              && Thoughts::DocumentFeedback::documentIdOf(payload) == targetDocumentId));
+              && Thoughts::DocumentFeedback::documentIdOf(payload) == targetDocumentId) ||
+             // ... and every current reading overlay of the document (document.document_id).
+             (type == Thoughts::ReadingOverlays::entityType() && !targetDocumentId.isEmpty()
+              && Thoughts::ReadingOverlays::documentIdOf(payload) == targetDocumentId));
         if (belongs && !isKeptTombstone(type, payload)) {
             iterator = projections.erase(iterator);
         } else {
@@ -9602,6 +9879,10 @@ void FedoraRepository::processNextManualLibraryMutation()
 
 void FedoraRepository::recoverManualDeviceSequence()
 {
+    if (!ensureClient()) {
+        failManualSync(Thoughts::ServerAddress::notSignedInMessage());
+        return;
+    }
     ++m_deviceSequenceRecoveryAttempts;
     m_uploading = true;
     emitSyncProgress(QStringLiteral("reconciling_device_sequence"), 0, 0, QStringLiteral("Reconciling the local sync sequence"));
@@ -9641,7 +9922,7 @@ bool FedoraRepository::retainAcknowledgedProjections(const QJsonArray &operation
         if ((!isCommentProjection(type) && type != QLatin1String("review_event") && type != QLatin1String("review_card")
              && type != QLatin1String("review_tag_groups") && type != Thoughts::PdfLinkOverrides::entityType()
              && type != Thoughts::ReviewCardFeedback::entityType() && type != Thoughts::DocumentFeedback::entityType()
-             && type != Thoughts::AgentConversations::entityType())
+             && type != Thoughts::ReadingOverlays::entityType() && type != Thoughts::AgentConversations::entityType())
             || !safeComponent(collection) || !safeComponent(entityId) || !operation.value(QStringLiteral("payload")).isObject()) {
             continue;
         }
@@ -9660,11 +9941,13 @@ bool FedoraRepository::retainAcknowledgedProjections(const QJsonArray &operation
         if (type == QLatin1String("review_card") && projections.contains(key)
             && projections.value(key).toObject().value(QStringLiteral("revision")).toInteger()
                 > payload.value(QStringLiteral("revision")).toInteger()) continue;
-        // Accepted feedback (tombstones included) goes through the server's merge rules.
-        if (type == Thoughts::ReviewCardFeedback::entityType() || type == Thoughts::DocumentFeedback::entityType()) {
+        // Accepted feedback and overlay edits (tombstones included) go through the server's merge rules.
+        if (type == Thoughts::ReviewCardFeedback::entityType() || type == Thoughts::DocumentFeedback::entityType()
+            || type == Thoughts::ReadingOverlays::entityType()) {
             const QJsonValue merged = type == Thoughts::DocumentFeedback::entityType()
                 ? Thoughts::DocumentFeedback::merge(projections.value(key).toObject(), payload)
-                : Thoughts::ReviewCardFeedback::merge(projections.value(key).toObject(), payload);
+                : type == Thoughts::ReadingOverlays::entityType() ? Thoughts::ReadingOverlays::merge(projections.value(key).toObject(), payload)
+                                                                   : Thoughts::ReviewCardFeedback::merge(projections.value(key).toObject(), payload);
             if (projections.value(key) != merged) {
                 projections.insert(key, merged);
                 changed = true;
@@ -9750,9 +10033,21 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
             if (!Thoughts::DocumentFeedback::kindOf(payload).isEmpty()) support = std::min(support, m_documentFeedbackKindsSupport);
             if (Thoughts::DocumentFeedback::isDrawing(payload)) support = std::min(support, m_documentFeedbackDrawingSupport);
             if (Thoughts::DocumentFeedback::isTextBox(payload)) support = std::min(support, m_documentFeedbackTextSupport);
+            if (Thoughts::DocumentFeedback::isAttachmentDrawing(payload)) {
+                support = std::min(support, m_documentFeedbackHtmlDrawingSupport);
+                // Its snapshot is neither on the server nor here: it waits, and the rest goes.
+                if (m_missingFeedbackSnapshots.contains(Thoughts::DocumentFeedback::snapshotSha256(payload))) support = 0;
+            }
+            // Pictures on a comment (§12): the same, for each picture.
+            if (Thoughts::DocumentFeedback::hasPictures(payload)) {
+                support = std::min(support, m_documentFeedbackPicturesSupport);
+                const QStringList pictures = Thoughts::DocumentFeedback::pictureSha256s(payload);
+                if (std::any_of(pictures.cbegin(), pictures.cend(), [this](const QString &sha256) { return m_missingFeedbackSnapshots.contains(sha256); })) support = 0;
+            }
             return support;
         }
         if (type == Thoughts::AgentConversations::entityType()) return m_agentConversationsSupport;
+        if (type == Thoughts::ReadingOverlays::entityType()) return m_readingOverlaysSupport;
         return 1;
     };
     if (std::all_of(operations.cbegin(), operations.cend(), [&](const QJsonObject &operation) { return support(operation) == 1; })) return false;
@@ -9776,7 +10071,10 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
         m_documentFeedbackKindsSupport = capabilities.contains(QJsonValue(Thoughts::DocumentFeedback::kindsCapability())) ? 1 : 0;
         m_documentFeedbackDrawingSupport = capabilities.contains(QJsonValue(Thoughts::DocumentFeedback::drawingCapability())) ? 1 : 0;
         m_documentFeedbackTextSupport = capabilities.contains(QJsonValue(Thoughts::DocumentFeedback::textCapability())) ? 1 : 0;
+        m_documentFeedbackHtmlDrawingSupport = capabilities.contains(QJsonValue(Thoughts::DocumentFeedback::htmlDrawingCapability())) ? 1 : 0;
+        m_documentFeedbackPicturesSupport = capabilities.contains(QJsonValue(Thoughts::DocumentFeedback::picturesCapability())) ? 1 : 0;
         m_agentConversationsSupport = capabilities.contains(QJsonValue(Thoughts::AgentConversations::capability())) ? 1 : 0;
+        m_readingOverlaysSupport = capabilities.contains(QJsonValue(Thoughts::ReadingOverlays::capability())) ? 1 : 0;
         m_reviewTagScaleSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_scales_v1"))) ? 1 : 0;
         m_reviewTagSectionSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_sections_v1"))) ? 1 : 0;
         m_reviewTagPhaseSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_phases_v1"))) ? 1 : 0;
@@ -9897,6 +10195,54 @@ void FedoraRepository::uploadNextManualBatch(const QList<QJsonObject> &operation
             return;
         }
     }
+    // A drawing in an HTML attachment is drawn on a snapshot of the page, and a comment may carry
+    // pictures (§12): objects the server keeps with the record, uploaded first, so the record never
+    // reaches the server before its pictures.
+    for (const auto &op : std::as_const(ordinaryOperations)) {
+        if (op.value(QStringLiteral("entity_type")).toString() != Thoughts::DocumentFeedback::entityType()) continue;
+        const QJsonObject payload = op.value(QStringLiteral("payload")).toObject();
+        QList<QJsonObject> objects;
+        if (Thoughts::DocumentFeedback::isAttachmentDrawing(payload)) objects.append(Thoughts::DocumentFeedback::snapshotOf(payload));
+        for (const QJsonValue &picture : Thoughts::DocumentFeedback::picturesOf(payload)) objects.append(picture.toObject());
+        const auto next = std::find_if(objects.cbegin(), objects.cend(), [this](const QJsonObject &object) {
+            const QString hash = object.value(QStringLiteral("object_sha256")).toString();
+            return validSha256(hash) && !m_uploadedFeedbackSnapshots.contains(hash);
+        });
+        if (next == objects.cend()) continue;
+        const QString hash = next->value(QStringLiteral("object_sha256")).toString();
+        const QByteArray mediaType = next->value(QStringLiteral("media_type")).toString().toLatin1();
+        m_uploading = true;
+        auto *head = m_client->objectMetadata(hash.toLatin1());
+        connect(head, &QNetworkReply::finished, this, [this, head, operations, hash, mediaType] {
+            const bool present = head->error() == QNetworkReply::NoError;
+            const int status = head->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            head->deleteLater();
+            if (present) { m_uploading = false; m_uploadedFeedbackSnapshots.insert(hash); uploadNextManualBatch(operations); return; }
+            if (status != 404) { m_uploading = false; failManualSync(QStringLiteral("Could not check a feedback picture on the server. Its feedback remains queued.")); return; }
+            const QByteArray bytes = feedbackSnapshot(hash);
+            if (bytes.isEmpty()) {
+                // Not on this computer any more either: its feedback waits for a later Sync.
+                m_uploading = false;
+                m_missingFeedbackSnapshots.insert(hash);
+                scheduleManualSyncAdvance();
+                return;
+            }
+            const QString item = QStringLiteral("feedback-snapshot:") + hash;
+            if (!planManualUpload(item, bytes.size())) { m_uploading = false; failManualSync(QStringLiteral("Invalid feedback picture transfer accounting.")); return; }
+            auto *upload = m_client->uploadObject(bytes, mediaType);
+            connect(upload, &QNetworkReply::uploadProgress, this, [this, item, size = bytes.size()](qint64 sent, qint64) { accountManualUploadProgress(item, qMin(sent, qint64(size))); });
+            connect(upload, &QNetworkReply::finished, this, [this, upload, operations, hash, item, size = bytes.size()] {
+                m_uploading = false;
+                const bool ok = upload->error() == QNetworkReply::NoError;
+                upload->deleteLater();
+                accountManualUploadProgress(item, ok ? size : 0, ok, !ok);
+                if (!ok) { failManualSync(QStringLiteral("A feedback picture could not be uploaded; its feedback remains queued.")); return; }
+                m_uploadedFeedbackSnapshots.insert(hash);
+                uploadNextManualBatch(operations);
+            });
+        });
+        return;
+    }
     ordinaryOperations = Thoughts::SyncClient::normalizedOperationsForUpload(ordinaryOperations);
     QJsonArray operationValues;
     for (const QJsonObject &operation : std::as_const(ordinaryOperations)) {
@@ -9969,12 +10315,14 @@ void FedoraRepository::uploadNextManualBatch(const QList<QJsonObject> &operation
         QJsonArray acceptedOperations;
         for (const QJsonObject &operation : ordinaryOperations) {
             const QString operationId = operation.value(QStringLiteral("operation_id")).toString();
-            // A superseded card, tag layout, link override, answer or document feedback or agent conversation lost to a newer one; keep the server's.
+            // A superseded card, tag layout, link override, answer or document feedback, reading overlay or agent conversation lost to a newer one;
+            // keep the server's.
             const QString entityType = operation.value(QStringLiteral("entity_type")).toString();
             if (disposition.acknowledged.contains(operationId) && !disposition.refused.contains(operationId)
                 && !((entityType == QLatin1String("review_card") || entityType == QLatin1String("review_tag_groups")
                       || entityType == Thoughts::PdfLinkOverrides::entityType() || entityType == Thoughts::ReviewCardFeedback::entityType()
-                      || entityType == Thoughts::DocumentFeedback::entityType() || entityType == Thoughts::AgentConversations::entityType())
+                      || entityType == Thoughts::DocumentFeedback::entityType() || entityType == Thoughts::ReadingOverlays::entityType()
+                      || entityType == Thoughts::AgentConversations::entityType())
                      && disposition.superseded.contains(operationId))) {
                 acceptedOperations.append(operation);
             }
@@ -10833,7 +11181,11 @@ void FedoraRepository::failManualSync(const QString &message, const QString &det
     if (!m_syncCoordinator.running()) {
         return;
     }
-    m_syncCoordinator.fail(message, details);
+    // PDFs this Sync took out of the queue (dropRefusedImport) are named also when it fails later.
+    QString allDetails = details;
+    for (const QString &refused : std::as_const(m_syncCoordinator.refusedImports))
+        if (!allDetails.contains(refused)) allDetails += (allDetails.isEmpty() ? QString() : QStringLiteral("\n")) + refused;
+    m_syncCoordinator.fail(message, allDetails);
     m_syncCoordinator.failureKind = !kind.isEmpty() ? kind : !replyKind.isEmpty() ? replyKind : QStringLiteral("bug");
     emitReaderTransferSnapshot(true);
     Q_EMIT manualSyncStateChanged(m_syncCoordinator.state, m_syncCoordinator.message, m_syncCoordinator.details);
@@ -10884,7 +11236,8 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
                 failedDocuments.append(value);
             }
         }
-        const bool allChangesSynced = m_syncCoordinator.blockedAuthoringPaths.isEmpty() && m_syncCoordinator.providerErrors.isEmpty();
+        const bool allChangesSynced = m_syncCoordinator.blockedAuthoringPaths.isEmpty() && m_syncCoordinator.providerErrors.isEmpty()
+            && m_syncCoordinator.refusedImports.isEmpty();
         emitReaderStepTiming(QStringLiteral("done"));
         m_readerPhaseClock.invalidate();
         QJsonObject completion {{QStringLiteral("failed_documents"), failedDocuments},
@@ -10900,8 +11253,15 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
     }
     const bool refreshRenderState = !m_syncCoordinator.isDocument() && !skipRenderStateRefresh;
     if (!m_syncCoordinator.blockedAuthoringPaths.isEmpty() || !m_syncCoordinator.providerErrors.isEmpty()) {
-        const QStringList problems = m_syncCoordinator.blockedAuthoringPaths + m_syncCoordinator.providerErrors;
+        const QStringList problems = m_syncCoordinator.refusedImports + m_syncCoordinator.blockedAuthoringPaths + m_syncCoordinator.providerErrors;
         failManualSync(QStringLiteral("Available updates were synchronized; some documents need attention."), problems.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
+        return;
+    }
+    if (!m_syncCoordinator.refusedImports.isEmpty()) {
+        // Everything else was synced; the refused PDFs are named (dropRefusedImport).
+        const int count = int(m_syncCoordinator.refusedImports.size());
+        failManualSync(count == 1 ? QStringLiteral("Synced, but one PDF was not imported.") : QStringLiteral("Synced, but %1 PDFs were not imported.").arg(count),
+                       m_syncCoordinator.refusedImports.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
         return;
     }
     // A PDF the server could not build does not undo a Sync whose changes arrived: the Sync
@@ -12012,6 +12372,9 @@ int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot,
         protectedDirectories.insert(QDir::cleanPath(QFileInfo(pending).absoluteFilePath()));
     }
 
+    // A reader tab still shows an earlier version from these (heldLibraryGenerations).
+    const QSet<QString> held = heldLibraryGenerations();
+
     static const QRegularExpression stageName(QStringLiteral("^\\.thoughts-library-stage-([0-9a-f]{64})$"));
     int removed = 0;
     const QDir root(docsRoot);
@@ -12021,7 +12384,8 @@ int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot,
         const QString directory = QDir::cleanPath(info.absoluteFilePath());
         // A recent directory may belong to a Sync that has not recorded its
         // pending generation yet.
-        if (!nameMatch.hasMatch() || protectedDirectories.contains(directory) || (minimumAgeSeconds > 0 && info.lastModified().toUTC() > newestRemovable)) {
+        if (!nameMatch.hasMatch() || protectedDirectories.contains(directory) || held.contains(generationKey(directory))
+            || (minimumAgeSeconds > 0 && info.lastModified().toUTC() > newestRemovable)) {
             continue;
         }
         QFile manifestFile(QDir(directory).filePath(QStringLiteral(".thoughts-generation.json")));
@@ -13367,6 +13731,10 @@ void FedoraRepository::downloadTargetedPublicationPdf()
         return;
     }
 
+    if (!ensureClient()) {
+        failTargetedBuildActivation(Thoughts::ServerAddress::notSignedInMessage(), target);
+        return;
+    }
     m_targetPdfDownloading = true;
     const QString requestedPlanId = m_targetReaderPlan.value(QStringLiteral("plan_id")).toString();
     QNetworkReply *reply = m_client->downloadObject(transferDigest, requestedPlanId.toLatin1());
@@ -13983,6 +14351,15 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
         applyTraceId(traceId);
     }
     QJsonObject state = readRepositoryState();
+    // A run of accepted proposals' files that was not finished (Thoughts quit meanwhile): this
+    // publication sends every changed source, those files too.
+    if (!m_publishingSources && state.contains(QStringLiteral("source_publication_paths"))) {
+        state.remove(QStringLiteral("source_publication_paths"));
+        if (!writeRepositoryState(state)) {
+            Q_EMIT connectionStateChanged(false, QStringLiteral("The source publication could not be journaled."));
+            return;
+        }
+    }
     if (!buildTarget.isEmpty() && buildActivity(buildTarget).value(QStringLiteral("active")).toBool()) {
         m_targetedBuildTarget = buildTarget;
         if (ensureClient()) {
@@ -14087,6 +14464,8 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
                          {QStringLiteral("status"), QStringLiteral("publishing")},
                          {QStringLiteral("started_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
                      });
+        // A Sync publishes every changed source.
+        state.remove(QStringLiteral("source_publication_paths"));
     }
     state.insert(QStringLiteral("source_publication_requested"), true);
     if (!buildTarget.isEmpty()) {
@@ -14101,6 +14480,79 @@ void FedoraRepository::publishSources(const QString &buildTarget, const QString 
             scheduleManualSyncAdvance();
         }
     }
+}
+
+bool FedoraRepository::publishAcceptedSources(const QStringList &paths, const QString &traceId)
+{
+    if (paths.isEmpty() || m_syncCoordinator.running() || m_publishingSources || m_acceptedSourcesPublication) {
+        return false;
+    }
+    QJsonObject state = readRepositoryState();
+    if (state.value(QStringLiteral("source_publication_requested")).toBool() || !deferredTargetedBuilds(state).isEmpty()) {
+        return false;
+    }
+    // Only sources the manifest manages; anything else is left to a Sync.
+    QSet<QString> managed;
+    {
+        QFile manifestFile(m_sourceManifestPath);
+        if (!manifestFile.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        const QJsonObject manifest = QJsonDocument::fromJson(manifestFile.readAll()).object();
+        for (const QJsonValue &project : manifest.value(QStringLiteral("projects")).toArray()) {
+            for (const QJsonValue &file : project.toObject().value(QStringLiteral("files")).toArray()) {
+                const QJsonObject entry = file.toObject();
+                if (entry.value(QStringLiteral("role")).toString() == QLatin1String("source")) {
+                    managed.insert(entry.value(QStringLiteral("path")).toString());
+                }
+            }
+        }
+    }
+    QStringList sorted = paths;
+    sorted.removeDuplicates();
+    sorted.sort();
+    for (const QString &path : std::as_const(sorted)) {
+        if (path.isEmpty() || QDir::isAbsolutePath(path) || QDir::cleanPath(path) != path || path.startsWith(QLatin1String("../")) || !managed.contains(path)) {
+            return false;
+        }
+    }
+    if (!traceId.isEmpty()) {
+        applyTraceId(traceId);
+    }
+    const QString runId = m_activeTraceId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : m_activeTraceId;
+    applyTraceId(runId);
+    const QString runDirectory = buildRunDirectory(runId);
+    QJsonArray command {sourcePublisherExecutable()};
+    for (const QString &argument : sourcePublicationArguments(QString(), QString(), sorted)) {
+        command.append(argument);
+    }
+    const QJsonObject request {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("submission_command"), command},
+        {QStringLiteral("accepted_paths"), QJsonArray::fromStringList(sorted)},
+    };
+    const QString requestPath = QDir(runDirectory).filePath(QStringLiteral("request.json"));
+    if (!writeJsonFile(requestPath, QJsonDocument(request).toJson(QJsonDocument::Indented))) {
+        return false;
+    }
+    QFile::setPermissions(requestPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    state.insert(QStringLiteral("source_publication_run"),
+                 QJsonObject {
+                     {QStringLiteral("run_id"), runId},
+                     {QStringLiteral("trace_id"), runId},
+                     {QStringLiteral("status"), QStringLiteral("publishing")},
+                     {QStringLiteral("started_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+                     {QStringLiteral("paths"), QJsonArray::fromStringList(sorted)},
+                 });
+    state.insert(QStringLiteral("source_publication_requested"), true);
+    state.insert(QStringLiteral("source_publication_paths"), QJsonArray::fromStringList(sorted));
+    if (!writeRepositoryState(state)) {
+        return false;
+    }
+    m_acceptedSourcesPublication = true;
+    startPendingSourcePublication();
+    // Not started (no credential, no publisher): it said why and acceptedSourcesPublished(false) followed.
+    return m_publishingSources;
 }
 
 void FedoraRepository::publishNewSourceDocument(const QString &project, const QString &buildTarget, const QString &traceId)
@@ -14772,7 +15224,7 @@ void FedoraRepository::refreshRenderStateAfterExplicitOperation()
     });
 }
 
-QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project) const
+QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project, const QStringList &paths) const
 {
     const QString manifest = m_sourceManifestPath;
     QStringList arguments {QStringLiteral("--root"),
@@ -14790,6 +15242,12 @@ QStringList FedoraRepository::sourcePublicationArguments(const QString &target, 
     }
     if (!project.isEmpty()) {
         arguments.append({QStringLiteral("--project"), project});
+    }
+    // Only these Library sources (publishAcceptedSources()).
+    if (target.isEmpty()) {
+        for (const QString &path : paths) {
+            arguments.append({QStringLiteral("--path"), path});
+        }
     }
     return arguments;
 }
@@ -14831,6 +15289,12 @@ void FedoraRepository::startPendingSourcePublication()
     }
     const QString requestedTarget = state.value(QStringLiteral("source_publication_build_target")).toString();
     const QString requestedProject = state.value(QStringLiteral("source_publication_project")).toString();
+    QStringList requestedPaths;
+    if (requestedTarget.isEmpty()) {
+        for (const QJsonValue &value : state.value(QStringLiteral("source_publication_paths")).toArray()) {
+            requestedPaths.append(value.toString());
+        }
+    }
     QJsonObject run = requestedTarget.isEmpty() ? state.value(QStringLiteral("source_publication_run")).toObject() : state.value(QStringLiteral("build_runs")).toObject().value(requestedTarget).toObject();
     if (run.isEmpty()) {
         const QString message =
@@ -14838,10 +15302,14 @@ void FedoraRepository::startPendingSourcePublication()
         state.remove(QStringLiteral("source_publication_requested"));
         state.remove(QStringLiteral("source_publication_build_target"));
         state.remove(QStringLiteral("source_publication_project"));
+        state.remove(QStringLiteral("source_publication_paths"));
         writeRepositoryState(state);
         Q_EMIT connectionStateChanged(false, message);
         if (m_syncCoordinator.running()) {
             failManualSync(message);
+        }
+        if (m_acceptedSourcesPublication) {
+            finishAcceptedSourcesPublication(false, message);
         }
         return;
     }
@@ -14871,6 +15339,7 @@ void FedoraRepository::startPendingSourcePublication()
         failedState.remove(QStringLiteral("source_publication_requested"));
         failedState.remove(QStringLiteral("source_publication_build_target"));
         failedState.remove(QStringLiteral("source_publication_project"));
+        failedState.remove(QStringLiteral("source_publication_paths"));
         const QJsonArray deferred = deferredTargetedBuilds(failedState);
         storeDeferredTargetedBuilds(failedState, {});
         QJsonObject statuses = failedState.value(QStringLiteral("render_statuses")).toObject();
@@ -14903,6 +15372,9 @@ void FedoraRepository::startPendingSourcePublication()
             }
         }
         Q_EMIT connectionStateChanged(false, message);
+        if (requestedTarget.isEmpty() && m_acceptedSourcesPublication) {
+            finishAcceptedSourcesPublication(false, message);
+        }
     };
     if (!requestedProject.isEmpty() && run.value(QStringLiteral("status")).toString() == QLatin1String("preparing")) {
         run.insert(QStringLiteral("status"), QStringLiteral("publishing"));
@@ -14933,7 +15405,7 @@ void FedoraRepository::startPendingSourcePublication()
     }
     process->setProcessEnvironment(environment);
     process->setProgram(executable);
-    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject);
+    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject, requestedPaths);
     process->setArguments(arguments);
     process->setProcessChannelMode(QProcess::SeparateChannels);
     const QString publicationLog = QDir(runDirectory).filePath(QStringLiteral("source-publication.log"));
@@ -14975,6 +15447,7 @@ void FedoraRepository::startPendingSourcePublication()
                 state.remove(QStringLiteral("source_publication_build_target"));
                 state.remove(QStringLiteral("source_publication_requested"));
                 state.remove(QStringLiteral("source_publication_project"));
+                state.remove(QStringLiteral("source_publication_paths"));
             }
             if (requestedTarget.isEmpty()) {
                 QJsonObject completedRun = state.value(QStringLiteral("source_publication_run")).toObject();
@@ -15011,12 +15484,24 @@ void FedoraRepository::startPendingSourcePublication()
                     if (m_syncCoordinator.running()) {
                         failManualSync(message, trackingError);
                     }
+                    if (m_acceptedSourcesPublication) {
+                        finishAcceptedSourcesPublication(false, message);
+                    }
                     process->deleteLater();
                     return;
                 }
                 if (m_syncCoordinator.running()) {
                     m_syncCoordinator.completeSourcePublication(QString());
                     m_syncCoordinator.sourceSnapshot.reset();
+                } else if (m_acceptedSourcesPublication) {
+                    // The accepted text is on the server: it brings the PDFs up to date by itself now,
+                    // as after a Sync, and this computer's PDF already shows that text.
+                    if (ensureClient()) {
+                        if (QNetworkReply *reply = m_client->renderCheck(QStringLiteral("all"), QUuid::createUuid().toString(QUuid::WithoutBraces))) {
+                            connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+                        }
+                    }
+                    finishAcceptedSourcesPublication(true, QString());
                 }
             }
             if (requestedTarget.isEmpty() && publishedSourceFrontier >= 0) {
@@ -15025,7 +15510,7 @@ void FedoraRepository::startPendingSourcePublication()
             Q_EMIT connectionStateChanged(true, QString());
             if (!requestedTarget.isEmpty()) {
                 if (!ensureClient()) {
-                    failPermanently(QStringLiteral("The server is not configured or its credentials are unavailable."));
+                    failPermanently(Thoughts::ServerAddress::notSignedInMessage());
                 } else {
                     pollBuilds();
                 }

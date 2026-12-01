@@ -1670,16 +1670,25 @@ struct FeedbackRequest {
     QDateTime since;
     bool includePages = true;
     QString imagesDir;
+    // Only starred feedback (true), only unstarred (false), or all (unset).
+    std::optional<bool> starred;
 };
 
 bool parseFeedbackRequest(const QJsonObject &request, FeedbackRequest *parsed, QString *problem)
 {
     QString since;
-    if (!onlyKeys(request, {QStringLiteral("since"), QStringLiteral("include_pages"), QStringLiteral("images_dir")}, problem)
+    if (!onlyKeys(request, {QStringLiteral("since"), QStringLiteral("include_pages"), QStringLiteral("images_dir"), QStringLiteral("starred")}, problem)
         || !optionalString(request, QStringLiteral("since"), &since, problem)
         || !optionalBool(request, QStringLiteral("include_pages"), &parsed->includePages, problem)
         || !optionalString(request, QStringLiteral("images_dir"), &parsed->imagesDir, problem))
         return false;
+    if (request.contains(QStringLiteral("starred"))) {
+        if (!request.value(QStringLiteral("starred")).isBool()) {
+            *problem = QStringLiteral("starred must be true (only starred feedback) or false (only feedback without a star).");
+            return false;
+        }
+        parsed->starred = request.value(QStringLiteral("starred")).toBool();
+    }
     if (!since.isEmpty()) {
         parsed->since = QDateTime::fromString(since, Qt::ISODateWithMs);
         if (!parsed->since.isValid()) {
@@ -1696,6 +1705,7 @@ QList<QJsonObject> listedFeedback(const Library &library, const FeedbackRequest 
     QList<QJsonObject> records;
     for (const QJsonObject &record : library.documentFeedback) {
         if (record.value(QStringLiteral("deleted")).toBool() || DocumentFeedback::kindOf(record) == DocumentFeedback::other()) continue;
+        if (request.starred && DocumentFeedback::isStarred(record) != *request.starred) continue;
         if (request.since.isValid()) {
             const QDateTime created = QDateTime::fromString(record.value(QStringLiteral("created_at")).toString(), Qt::ISODateWithMs);
             if (!created.isValid() || created < request.since) continue;
@@ -1768,6 +1778,21 @@ QJsonArray rounded(const QRectF &rect)
     return QJsonArray{round3(rect.x()), round3(rect.y()), round3(rect.width()), round3(rect.height())};
 }
 
+// The text of the page a drawing or a text box is on, across the page's width from a little above
+// it to a little below it: what it was drawn or written on.
+QString markAreaText(Poppler::Document *pdf, const QJsonObject &record)
+{
+    const QList<int> pages = feedbackPages(record);
+    const QRectF area = DocumentFeedback::pageMarkBounds(record);
+    if (!pdf || pages.isEmpty() || pages.first() > pdf->numPages() || area.isEmpty()) return {};
+    const std::unique_ptr<Poppler::Page> page = pdf->page(pages.first() - 1);
+    if (!page) return {};
+    const QSizeF size = page->pageSizeF();
+    constexpr double margin = 0.03;
+    const double top = std::max(0.0, area.top() - margin), bottom = std::min(1.0, area.bottom() + margin);
+    return page->text(QRectF(0.0, top * size.height(), size.width(), (bottom - top) * size.height())).simplified();
+}
+
 // A PNG of the page a drawing or a text box is on, with the strokes or the box drawn on it.
 QString writeMarkImage(Poppler::Document *pdf, const QJsonObject &record, const QString &folder)
 {
@@ -1833,6 +1858,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
                          {QStringLiteral("kind"), feedbackKind(record)},
                          {QStringLiteral("created_at"), record.value(QStringLiteral("created_at")).toString()},
                          {QStringLiteral("comment"), record.value(QStringLiteral("comment")).toString().trimmed()},
+                         {QStringLiteral("starred"), DocumentFeedback::isStarred(record)},
                          {QStringLiteral("document"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("name"), orNull(document.name)},
                                                                   {QStringLiteral("filename"), orNull(document.filename)},
                                                                   {QStringLiteral("project"), orNull(document.project)}}},
@@ -1846,6 +1872,13 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
         if (const QString updated = record.value(QStringLiteral("updated_at")).toString(); !updated.isEmpty()) item.insert(QStringLiteral("updated_at"), updated);
         if (DocumentFeedback::isAttachmentFeedback(record)) item.insert(QStringLiteral("view"), DocumentFeedback::attachmentView());
         if (DocumentFeedback::canResolve(record)) item.insert(QStringLiteral("resolved"), DocumentFeedback::isResolved(record));
+        if (DocumentFeedback::isAttachmentDrawing(record)) {
+            // Drawn on a snapshot of the page (document-feedback.md 10.1): its strokes and area are on that picture.
+            const QJsonObject snapshot = DocumentFeedback::snapshotOf(record);
+            item.insert(QStringLiteral("snapshot"), QJsonObject{{QStringLiteral("object_sha256"), snapshot.value(QStringLiteral("object_sha256"))},
+                                                                {QStringLiteral("width"), snapshot.value(QStringLiteral("width"))},
+                                                                {QStringLiteral("height"), snapshot.value(QStringLiteral("height"))}});
+        }
         if (DocumentFeedback::isDrawing(record)) {
             item.insert(QStringLiteral("strokes"), int(DocumentFeedback::strokesOf(record).size()));
             item.insert(QStringLiteral("area"), rounded(DocumentFeedback::strokeBounds(record)));
@@ -1867,7 +1900,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
     }
     // Each version is read once: the text of its pages with feedback, and the pictures of its marks.
     QJsonArray versions;
-    QHash<QString, QString> images;
+    QHash<QString, QString> images, areaTexts;
     const bool read = parsed.includePages || !parsed.imagesDir.isEmpty();
     for (const QString &version : versionsOf(records)) {
         QJsonObject entry{{QStringLiteral("pdf_sha256"), version}, {QStringLiteral("document_id"), documentOfVersion.value(version)}};
@@ -1892,6 +1925,11 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
                                                  {QStringLiteral("text"), pdfPage ? pdfPage->text(QRectF()).trimmed() : QString()}});
                     }
                     entry.insert(QStringLiteral("pages"), texts);
+                    // A drawing or a text box has no quote: the text around it on its page says what it is on.
+                    for (const QJsonObject &mark : marksOfVersion.value(version)) {
+                        const QString text = markAreaText(pdf.get(), mark);
+                        if (!text.isEmpty()) areaTexts.insert(mark.value(QStringLiteral("feedback_id")).toString(), text);
+                    }
                 }
                 if (!parsed.imagesDir.isEmpty()) {
                     for (const QJsonObject &mark : marksOfVersion.value(version)) {
@@ -1906,6 +1944,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
     QJsonArray feedback;
     for (QJsonObject item : std::as_const(items)) {
         if (const QString image = images.value(item.value(QStringLiteral("feedback_id")).toString()); !image.isEmpty()) item.insert(QStringLiteral("image"), image);
+        if (const QString text = areaTexts.value(item.value(QStringLiteral("feedback_id")).toString()); !text.isEmpty()) item.insert(QStringLiteral("area_text"), text);
         feedback.append(item);
     }
     return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("returned"), int(feedback.size())},

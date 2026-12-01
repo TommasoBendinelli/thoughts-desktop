@@ -7,7 +7,9 @@
 
 #include <KLocalizedString>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QEventLoop>
 #include <QMessageBox>
 #include <QProgressDialog>
@@ -18,19 +20,63 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QHelpEvent>
+#include <QIcon>
+#include <QKeyEvent>
+#include <QListWidget>
+#include <QMetaObject>
+#include <QPixmap>
+#include <QPolygonF>
+#include <QToolButton>
+#include <QToolTip>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QScrollArea>
 #include <QVBoxLayout>
+#include <numeric>
 #include <poppler-qt6.h>
 
 namespace Thoughts
 {
 namespace
 {
-struct Region { int page; QRectF rect; };
+struct Region { int page; QRectF rect; bool original = false; };
+
+// A bin, drawn: lid with its handle, a body narrowing to the bottom, two ribs.
+void paintBinGlyph(QPainter &painter, const QRectF &box, const QColor &ink) {
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    QPen pen(ink, std::max<qreal>(1.2, box.width() / 14));
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    painter.setPen(pen);
+    painter.setBrush(Qt::NoBrush);
+    const auto at = [&box](qreal x, qreal y) { return QPointF(box.left() + x * box.width(), box.top() + y * box.height()); };
+    painter.drawLine(at(.2, .27), at(.8, .27));
+    painter.drawPolyline(QPolygonF{at(.4, .27), at(.42, .16), at(.58, .16), at(.6, .27)});
+    painter.drawPolyline(QPolygonF{at(.27, .27), at(.32, .86), at(.68, .86), at(.73, .27)});
+    painter.drawLine(at(.44, .4), at(.45, .74));
+    painter.drawLine(at(.56, .4), at(.55, .74));
+    painter.restore();
+}
+
+// The bin as an icon, the same on every platform and theme.
+QIcon binIcon(const QPalette &palette) {
+    QIcon icon;
+    for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Disabled}) {
+        QPixmap pixmap(QSize(32, 32));
+        pixmap.setDevicePixelRatio(2);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        paintBinGlyph(painter, QRectF(0, 0, 16, 16), palette.color(group, QPalette::ButtonText));
+        painter.end();
+        icon.addPixmap(pixmap, group == QPalette::Disabled ? QIcon::Disabled : QIcon::Normal);
+    }
+    return icon;
+}
 
 class RegionCanvas : public QWidget
 {
@@ -38,15 +84,20 @@ public:
     explicit RegionCanvas(QWidget *parent) : QWidget(parent) {
         setObjectName(QStringLiteral("reviewCardRegionCanvas"));
         setMouseTracking(true);
+        setFocusPolicy(Qt::ClickFocus);
         setMinimumSize(340, 360);
         setAccessibleName(i18n("Answer areas in the PDF"));
     }
     QList<Region> areas;
+    QList<Region> removed; // the card's own areas, removed
+    bool reshaped = false; // an area added, moved or resized, or Whole document
     int page = 1;
     int selected = -1;
     bool edited = false;
     QImage image;
     std::function<void()> changed;
+    // The bin on the selected area (or Delete): the dialog asks first for the card's last part.
+    std::function<void(int)> removeRequested;
 
     QRectF pageBounds() const {
         QSizeF size = image.size();
@@ -57,14 +108,27 @@ public:
         const auto bounds = pageBounds();
         return QRectF(bounds.left() + rect.left() * bounds.width(), bounds.top() + rect.top() * bounds.height(), rect.width() * bounds.width(), rect.height() * bounds.height());
     }
-    void removeSelected() {
-        if (selected < 0 || selected >= areas.size()) return;
-        areas.removeAt(selected);
+    // The selected area's bin: beside its top-right corner, or inside that corner without room.
+    QRectF binRect() const {
+        if (!removeRequested || selected < 0 || selected >= areas.size() || areas[selected].page != page || image.isNull()) return {};
+        const QRectF box = displayRect(areas[selected].rect);
+        constexpr qreal size = 26;
+        QRectF bin(box.right() + 8, box.top(), size, size);
+        if (bin.right() > width() - 2) bin.moveTopLeft(QPointF(box.right() - size - 14, box.top() + 14));
+        return bin;
+    }
+    void removeArea(int index) {
+        if (index < 0 || index >= areas.size()) return;
+        if (areas[index].original) removed.append(areas[index]);
+        areas.removeAt(index);
         selected = -1;
+        binHovered = false;
+        unsetCursor();
         edited = true;
         update();
         if (changed) changed();
     }
+    void removeSelected() { removeArea(selected); }
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
@@ -84,8 +148,41 @@ protected:
                 for (const auto point : {box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()}) painter.drawRect(QRectF(point - QPointF(4, 4), QSizeF(8, 8)));
             }
         }
+        if (const QRectF bin = binRect(); !bin.isEmpty()) {
+            painter.save();
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(accent, 1.5));
+            painter.setBrush(binHovered ? accent : palette().color(QPalette::Base));
+            painter.drawRoundedRect(bin, 6, 6);
+            painter.restore();
+            paintBinGlyph(painter, bin.adjusted(4, 4, -4, -4), binHovered ? palette().color(QPalette::HighlightedText) : accent);
+        }
+    }
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ToolTip) {
+            auto *help = static_cast<QHelpEvent *>(event);
+            if (binRect().contains(help->pos())) QToolTip::showText(help->globalPos(), i18n("Remove this part of the card"), this);
+            else QToolTip::hideText();
+            return true;
+        }
+        return QWidget::event(event);
+    }
+    void keyPressEvent(QKeyEvent *event) override {
+        if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) && selected >= 0 && removeRequested) {
+            removeRequested(selected);
+            return;
+        }
+        QWidget::keyPressEvent(event);
+    }
+    void leaveEvent(QEvent *event) override {
+        if (binHovered) { binHovered = false; unsetCursor(); update(); }
+        QWidget::leaveEvent(event);
     }
     void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && binRect().contains(event->position())) {
+            removeRequested(selected);
+            return;
+        }
         if (event->button() != Qt::LeftButton || image.isNull() || !pageBounds().contains(event->position())) return;
         start = normalized(event->position());
         mode = 0;
@@ -109,7 +206,16 @@ protected:
         update();
     }
     void mouseMoveEvent(QMouseEvent *event) override {
-        if (!dragging) return;
+        if (!dragging) {
+            const bool over = binRect().contains(event->position());
+            if (over != binHovered) {
+                binHovered = over;
+                if (over) setCursor(Qt::PointingHandCursor);
+                else unsetCursor();
+                update();
+            }
+            return;
+        }
         const QPointF point = normalized(event->position());
         QRectF box = original;
         if (mode == 1) {
@@ -131,7 +237,10 @@ protected:
         if (box.width() < .003 || box.height() < .003) {
             if (adding) { areas.removeAt(selected); selected = -1; }
             else areas[selected].rect = original;
-        } else if (adding || box != original) edited = true;
+        } else if (adding || box != original) {
+            edited = true;
+            reshaped = true;
+        }
         update();
         if (changed) changed();
     }
@@ -142,6 +251,7 @@ private:
     }
     bool dragging = false;
     bool adding = false;
+    bool binHovered = false;
     int mode = 0;
     QPointF start;
     QRectF original;
@@ -160,14 +270,43 @@ protected:
 };
 }
 
+void fillReviewCardKindChoice(QComboBox *choice, const ReviewCard &card)
+{
+    if (!choice) return;
+    const QSignalBlocker blocker(choice);
+    choice->clear();
+    choice->addItem(i18n("Knowledge card"), ReviewKinds::knowledge());
+    choice->addItem(i18n("Project card"), ReviewKinds::project());
+    if (!card.kindProjectIds.isEmpty())
+        choice->addItem(card.projectsKind == ReviewKinds::project() ? i18n("As its Project (Project card)") : i18n("As its Project (Knowledge card)"),
+                        ReviewKinds::followProject());
+    choice->setToolTip(i18n("A knowledge card is material you study. A project card is about work in progress: it comes back at most a week after "
+                            "its latest answer, and at once when its passage changes."));
+    const QString initial = card.reviewKindSource == ReviewKinds::sourceProject() && !card.kindProjectIds.isEmpty() ? ReviewKinds::followProject()
+        : card.isProjectCard() ? ReviewKinds::project() : ReviewKinds::knowledge();
+    choice->setProperty("thoughtsInitialKind", initial);
+    choice->setCurrentIndex(qMax(0, choice->findData(initial)));
+}
+
+QString chosenReviewCardKind(const QComboBox *choice)
+{
+    if (!choice) return {};
+    const QString chosen = choice->currentData().toString();
+    return chosen != choice->property("thoughtsInitialKind").toString() ? chosen : QString();
+}
+
 struct ReviewCardEditor::Private {
     std::unique_ptr<Poppler::Document> pdf;
     QVariantList originalRegions;
     RegionCanvas *canvas = nullptr;
     QSpinBox *page = nullptr;
     QPlainTextEdit *question = nullptr;
+    QComboBox *kind = nullptr;
     QLabel *error = nullptr;
     QPushButton *save = nullptr;
+    QListWidget *parts = nullptr;
+    QList<QPair<int, QRectF>> shownParts; // what the parts list shows, to rebuild it only on change
+    bool removedCard = false;
 };
 
 ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPath, SaveHandler save, QWidget *parent)
@@ -187,7 +326,18 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
     d->question->setObjectName(QStringLiteral("reviewCardQuestion"));
     d->question->setMaximumHeight(90);
     layout->addWidget(d->question);
-    auto *hint = new QLabel(i18n("Drag an area to move it, drag a corner to resize it, or drag on the page to add an area."), this);
+    if (options.offerKind) {
+        // The card's kind, as in the review's Edit (the Cards list's menu no longer has it, 23 Nov 2026).
+        auto *kindRow = new QHBoxLayout;
+        kindRow->addWidget(new QLabel(i18n("Kind"), this));
+        d->kind = new QComboBox(this);
+        d->kind->setObjectName(QStringLiteral("reviewCardKind"));
+        fillReviewCardKindChoice(d->kind, card);
+        kindRow->addWidget(d->kind);
+        kindRow->addStretch();
+        layout->addLayout(kindRow);
+    }
+    auto *hint = new QLabel(i18n("Drag an area to move it, drag a corner to resize it, or drag on the page to add an area. The bin removes a part of the card."), this);
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *row = new QHBoxLayout;
@@ -203,15 +353,31 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
     zoom->addItem(QStringLiteral("200%"), 2.0);
     row->addWidget(zoom);
     row->addStretch();
-    auto *remove = new QPushButton(i18n("Remove selected area"), this);
+    auto *wholeDocument = new QPushButton(i18n("Whole document"), this);
+    wholeDocument->setObjectName(QStringLiteral("reviewCardWholeDocument"));
+    wholeDocument->setToolTip(i18n("One area on each page around its text, from below the title to the end of the document."));
+    row->addWidget(wholeDocument);
+    auto *remove = new QPushButton(binIcon(palette()), i18n("Remove Part"), this);
     remove->setObjectName(QStringLiteral("reviewCardRemoveArea"));
+    remove->setToolTip(i18n("Remove the selected part of the card (Delete)."));
     row->addWidget(remove);
     layout->addLayout(row);
     d->canvas = new RegionCanvas(this);
     auto *preview = new PreviewScrollArea(this);
     preview->setWidget(d->canvas);
     preview->setFrameShape(QFrame::NoFrame);
-    layout->addWidget(preview, 1);
+    // The card's parts beside the page: any part can be shown or removed from here, on any page.
+    auto *middle = new QHBoxLayout;
+    middle->addWidget(preview, 1);
+    auto *partsColumn = new QVBoxLayout;
+    partsColumn->addWidget(new QLabel(i18n("Parts"), this));
+    d->parts = new QListWidget(this);
+    d->parts->setObjectName(QStringLiteral("reviewCardParts"));
+    d->parts->setFixedWidth(180);
+    d->parts->setToolTip(i18n("The parts of the card's answer. Choose one to show it; its bin removes it."));
+    partsColumn->addWidget(d->parts, 1);
+    middle->addLayout(partsColumn);
+    layout->addLayout(middle, 1);
     connect(zoom, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, preview, zoom] {
         preview->zoom = zoom->currentData().toDouble();
         preview->fitCanvas();
@@ -232,6 +398,25 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
     d->save = buttons->button(QDialogButtonBox::Save);
     if (!options.saveText.isEmpty()) d->save->setText(options.saveText);
     d->save->setEnabled(false);
+    // Edit in VS Code: the card's source at its markers, edited by hand (30 Nov 2026).
+    if (options.editSource || !options.editSourceUnavailable.isEmpty()) {
+        auto *editSource = buttons->addButton(i18n("Edit in VS Code"), QDialogButtonBox::ActionRole);
+        editSource->setObjectName(QStringLiteral("reviewCardEditSource"));
+        editSource->setIcon(QIcon::fromTheme(QStringLiteral("document-edit")));
+        editSource->setEnabled(bool(options.editSource));
+        editSource->setToolTip(options.editSource
+            ? i18n("Open %1 in VS Code at this card's markers. Change the passage or move the markers there and save; the next Sync publishes it and rebuilds the PDF.",
+                   options.editSourceTarget)
+            : options.editSourceUnavailable);
+        connect(editSource, &QPushButton::clicked, this, [this, open = options.editSource, target = options.editSourceTarget] {
+            QString error;
+            if (!open(&error)) {
+                d->error->setText(error.isEmpty() ? i18n("VS Code could not be opened.") : error);
+                return;
+            }
+            d->error->setText(i18n("Opened %1 in VS Code. Save your changes there; the next Sync publishes them and rebuilds the PDF.", target));
+        });
+    }
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     QFile file(pdfPath);
@@ -255,7 +440,7 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
             if (number < 1 || number > d->pdf->numPages() || !validNormalizedReviewCoordinates(rect, 4)) {
                 d->error->setText(i18n("The answer location needs updating before it can be edited.")); return;
             }
-            d->canvas->areas.append({number, QRectF(QPointF(rect[0].toDouble(), rect[1].toDouble()), QPointF(rect[2].toDouble(), rect[3].toDouble()))});
+            d->canvas->areas.append({number, QRectF(QPointF(rect[0].toDouble(), rect[1].toDouble()), QPointF(rect[2].toDouble(), rect[3].toDouble())), true});
         }
     }
     QMap<int, QList<Okular::NormalizedRect>> pages;
@@ -272,12 +457,98 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
         const auto pdfPage = d->pdf->page(it.key() - 1);
         const auto size = pdfPage->pageSizeF();
         for (const auto &box : continuousReviewMaskBlocks(it.value(), size.height() / size.width()))
-            d->canvas->areas.append({it.key(), QRectF(QPointF(box.left, box.top), QPointF(box.right, box.bottom))});
+            d->canvas->areas.append({it.key(), QRectF(QPointF(box.left, box.top), QPointF(box.right, box.bottom)), true});
     }
-    const auto validate = [this, remove] {
+    // The bin on a part (on the page, in the parts list, Remove Part, Delete). The card's last part
+    // is never removed silently: without a part the card has no answer, so the editor asks whether
+    // to delete or retire the card instead.
+    const auto requestRemove = [this, removeCard = options.removeCard](int index) {
+        if (index < 0 || index >= d->canvas->areas.size()) return;
+        if (d->canvas->areas.size() > 1 || !removeCard) {
+            d->canvas->removeArea(index);
+            return;
+        }
+        QMessageBox box(QMessageBox::Question, i18n("Remove the Card?"),
+                        i18n("This is the card's last part. A card without a part has no answer, so removing it removes the card."), QMessageBox::NoButton, this);
+        box.setObjectName(QStringLiteral("reviewCardLastPart"));
+        box.setInformativeText(i18n("Delete Card deletes it and its review history for good. Retire Card stops reviewing it and keeps its history; "
+                                    "it can be restored to review later."));
+        auto *deleteCard = box.addButton(i18n("Delete Card"), QMessageBox::DestructiveRole);
+        deleteCard->setObjectName(QStringLiteral("reviewCardLastPartDelete"));
+        auto *retireCard = box.addButton(i18n("Retire Card"), QMessageBox::ActionRole);
+        retireCard->setObjectName(QStringLiteral("reviewCardLastPartRetire"));
+        auto *cancel = box.addButton(QMessageBox::Cancel);
+        cancel->setObjectName(QStringLiteral("reviewCardLastPartCancel"));
+        box.setDefaultButton(cancel);
+        box.exec();
+        if (box.clickedButton() != deleteCard && box.clickedButton() != retireCard) return;
+        QString error;
+        if (!removeCard(box.clickedButton() == retireCard, &error)) {
+            d->error->setText(error.isEmpty() ? i18n("The card could not be removed.") : error);
+            return;
+        }
+        d->removedCard = true;
+        accept();
+    };
+    d->canvas->removeRequested = requestRemove;
+    // The parts list: one row per part in reading order, rebuilt only when the parts change (a row's
+    // bin is queued, so no row is deleted while its click is handled).
+    const auto refreshParts = [this, requestRemove] {
+        QList<int> order(d->canvas->areas.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [this](int a, int b) {
+            const auto &x = d->canvas->areas[a], &y = d->canvas->areas[b];
+            return x.page != y.page ? x.page < y.page : x.rect.top() < y.rect.top();
+        });
+        QList<QPair<int, QRectF>> shown;
+        for (const int i : std::as_const(order)) shown.append({d->canvas->areas[i].page, d->canvas->areas[i].rect});
+        if (shown != d->shownParts) {
+            d->shownParts = shown;
+            const QSignalBlocker blocker(d->parts);
+            d->parts->clear();
+            QHash<int, int> onPage, seen;
+            for (const auto &part : std::as_const(shown)) ++onPage[part.first];
+            for (const auto &part : std::as_const(shown)) {
+                const int number = ++seen[part.first];
+                const QString label = onPage.value(part.first) > 1 ? i18n("Page %1, part %2", part.first, number) : i18n("Page %1", part.first);
+                auto *item = new QListWidgetItem(d->parts);
+                item->setData(Qt::UserRole, QVariant::fromValue(part.first));
+                item->setData(Qt::UserRole + 1, part.second);
+                item->setData(Qt::AccessibleTextRole, label);
+                auto *rowWidget = new QWidget(d->parts);
+                auto *rowLayout = new QHBoxLayout(rowWidget);
+                rowLayout->setContentsMargins(6, 1, 2, 1);
+                rowLayout->addWidget(new QLabel(label, rowWidget), 1);
+                auto *bin = new QToolButton(rowWidget);
+                bin->setObjectName(QStringLiteral("reviewCardRemovePart"));
+                bin->setIcon(binIcon(palette()));
+                bin->setAutoRaise(true);
+                bin->setToolTip(i18n("Remove this part of the card"));
+                bin->setAccessibleName(i18n("Remove %1", label));
+                connect(bin, &QToolButton::clicked, this, [this, requestRemove, part] {
+                    QMetaObject::invokeMethod(this, [this, requestRemove, part] {
+                        for (int i = 0; i < d->canvas->areas.size(); ++i)
+                            if (d->canvas->areas[i].page == part.first && d->canvas->areas[i].rect == part.second) { requestRemove(i); return; }
+                    }, Qt::QueuedConnection);
+                });
+                rowLayout->addWidget(bin);
+                item->setSizeHint(rowWidget->sizeHint());
+                d->parts->setItemWidget(item, rowWidget);
+            }
+        }
+        const QSignalBlocker blocker(d->parts);
+        d->parts->clearSelection();
+        const int selected = d->canvas->selected;
+        if (selected >= 0 && selected < d->canvas->areas.size()) {
+            const int row = int(shown.indexOf({d->canvas->areas[selected].page, d->canvas->areas[selected].rect}));
+            if (row >= 0) d->parts->setCurrentRow(row);
+        }
+    };
+    const auto validate = [this, remove, refreshParts] {
         const auto text = question();
         d->save->setEnabled(!d->canvas->image.isNull() && !text.isEmpty() && text.size() <= 500 && !regions().isEmpty());
         remove->setEnabled(d->canvas->selected >= 0);
+        refreshParts();
     };
     const auto showPage = [this, validate](int number) {
         d->canvas->page = number;
@@ -294,7 +565,30 @@ ReviewCardEditor::ReviewCardEditor(const ReviewCard &card, const QString &pdfPat
     connect(page, qOverload<int>(&QSpinBox::valueChanged), this, showPage);
     connect(d->question, &QPlainTextEdit::textChanged, this, validate);
     d->canvas->changed = validate;
-    connect(remove, &QPushButton::clicked, this, [this] { d->canvas->removeSelected(); });
+    connect(remove, &QPushButton::clicked, this, [this, requestRemove] { requestRemove(d->canvas->selected); });
+    connect(d->parts, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const int number = item->data(Qt::UserRole).toInt();
+        const QRectF rect = item->data(Qt::UserRole + 1).toRectF();
+        for (int i = 0; i < d->canvas->areas.size(); ++i)
+            if (d->canvas->areas[i].page == number && d->canvas->areas[i].rect == rect) { showArea(i); return; }
+    });
+    // The whole document: one area per page around its text, the title left visible.
+    connect(wholeDocument, &QPushButton::clicked, this, [this, page, showPage] {
+        if (!d->pdf) return;
+        const auto areas = wholeDocumentReviewAreas(d->pdf.get());
+        if (areas.isEmpty()) {
+            d->error->setText(i18n("No text was found in this PDF to cover."));
+            return;
+        }
+        d->canvas->areas.clear();
+        for (const auto &area : areas) d->canvas->areas.append({area.page, area.rect});
+        // New areas, which Save links (it used to keep the card's old ones: nothing marked them edited).
+        d->canvas->edited = true;
+        d->canvas->reshaped = true;
+        if (page->value() == areas.first().page) showPage(areas.first().page);
+        else page->setValue(areas.first().page);
+    });
     connect(buttons, &QDialogButtonBox::accepted, this, [this, save] {
         QString error;
         if (!save || !save(regions(), question(), d->pdf->numPages(), &error)) {
@@ -318,6 +612,7 @@ QVariantList ReviewCardEditor::areas() const {
     return result;
 }
 QString ReviewCardEditor::question() const { return d->question->toPlainText().trimmed(); }
+QString ReviewCardEditor::kind() const { return chosenReviewCardKind(d->kind); }
 void ReviewCardEditor::showArea(int index) {
     if (index < 0 || index >= d->canvas->areas.size() || !d->page) return;
     d->page->setValue(d->canvas->areas[index].page);
@@ -326,6 +621,23 @@ void ReviewCardEditor::showArea(int index) {
     if (d->canvas->changed) d->canvas->changed();
 }
 void ReviewCardEditor::setError(const QString &error) { d->error->setText(error); }
+QVariantList ReviewCardEditor::removedAreas() const {
+    QVariantList result;
+    for (const auto &area : d->canvas->removed) result.append(QVariantMap{{QStringLiteral("page"), area.page},
+        {QStringLiteral("rect"), QVariantList{area.rect.left(), area.rect.top(), area.rect.right(), area.rect.bottom()}}});
+    return result;
+}
+bool ReviewCardEditor::onlyRemoved() const { return !d->canvas->removed.isEmpty() && !d->canvas->reshaped; }
+bool ReviewCardEditor::removedCard() const { return d->removedCard; }
+
+namespace {
+ReviewSourceOpener &sourceOpener() {
+    static ReviewSourceOpener opener;
+    return opener;
+}
+}
+void setReviewSourceOpener(ReviewSourceOpener opener) { sourceOpener() = std::move(opener); }
+ReviewSourceOpener reviewSourceOpener() { return sourceOpener(); }
 
 QList<ReviewArea> reviewAreasFromRegions(const QVariantList &regions, const QList<ReviewArea> &textSelections) {
     QList<ReviewArea> areas;
@@ -534,7 +846,7 @@ bool chooseNewReviewCardAreas(QWidget *parent, const QString &docsRoot, const QS
 }
 
 bool editReviewCardAreas(QWidget *parent, ReviewStore &store, const QString &docsRoot, const ReviewCard &card,
-                         const QString &pdfPath, bool placeAgain) {
+                         const QString &pdfPath, bool placeAgain, bool wholeDocument, bool offerKind, const QString &sourceBundleRoot) {
     const QString pdfSha256 = fileSha256(pdfPath);
     if (pdfSha256.isEmpty()) {
         QMessageBox::warning(parent, i18n("Cannot Edit Review Card"), i18n("The card's PDF is unavailable: %1", pdfPath));
@@ -548,16 +860,84 @@ bool editReviewCardAreas(QWidget *parent, ReviewStore &store, const QString &doc
         options.saveText = i18n("Place Card");
         options.scopeText = i18n("Draw the card's answer areas on the current PDF. Each area marks its own passage of the source.");
     }
+    options.offerKind = offerKind;
     if (!samePdf) {
         // Regions of another build would point at the wrong text: start from an empty page.
         options.useAreas = true;
         options.page = card.page();
     }
-    const QString bundleRoot = defaultReviewSourceBundleRoot();
+    if (wholeDocument) {
+        const auto areas = wholeDocumentReviewAreas(pdfPath);
+        if (areas.isEmpty()) {
+            QMessageBox::warning(parent, i18n("Cannot Cover the Whole Document"), i18n("No text was found in the card's PDF."));
+            return false;
+        }
+        options.title = i18n("Cover the Whole Document");
+        options.scopeText = i18n("Every page's text below the title is the answer. Adjust an area if needed; the card's markers in the source move with them, and it keeps its reviews.");
+        options.useAreas = true;
+        options.areas.clear();
+        for (const auto &area : areas)
+            options.areas.append(QVariantMap{{QStringLiteral("page"), area.page},
+                                             {QStringLiteral("rect"), QVariantList{area.rect.left(), area.rect.top(), area.rect.right(), area.rect.bottom()}}});
+        options.page = areas.first().page;
+    }
+    // The note's source that holds the card's markers (its passages are in one file), for Edit in VS
+    // Code and for removing parts by their lines.
+    QString sourceId;
+    bool severalSources = false;
+    for (const auto &value : card.record.value(QStringLiteral("primary")).toObject().value(QStringLiteral("source_anchor")).toObject().value(QStringLiteral("segments")).toArray()) {
+        const QString file = value.toObject().value(QStringLiteral("source_file")).toString();
+        if (file.isEmpty()) continue;
+        if (!sourceId.isEmpty() && file != sourceId) severalSources = true;
+        if (sourceId.isEmpty()) sourceId = file;
+    }
+    const QString sourcePath = sourceId.isEmpty() ? QString() : QDir(docsRoot).filePath(sourceId);
+    if (sourceId.isEmpty()) {
+        options.editSourceUnavailable = i18n("This card is on a PDF without LaTeX or Markdown source, so there is no text to edit in VS Code. Change its areas here.");
+    } else if (!QFileInfo(sourcePath).isFile()) {
+        options.editSourceUnavailable = i18n("The card's source %1 is not on this computer yet. Sync, then try again.", sourceId);
+    } else if (const auto opener = reviewSourceOpener()) {
+        // At the card's start marker (the first line naming the card), else the file's start.
+        int line = 1;
+        QFile file(sourcePath);
+        if (file.open(QIODevice::ReadOnly)) {
+            const QByteArray id = card.id().toUtf8();
+            for (int number = 1; !file.atEnd(); ++number)
+                if (file.readLine().contains(id)) { line = number; break; }
+        }
+        options.editSourceTarget = i18n("%1, line %2", QFileInfo(sourcePath).fileName(), line);
+        options.editSource = [opener, sourcePath, line](QString *error) { return opener(sourcePath, line, error); };
+    }
+    // The last part removed: the card goes (or is retired) only once the user says so.
+    options.removeCard = [&store, id = card.id()](bool retire, QString *error) {
+        return retire ? store.retireCard(id, error) : store.setCardsDeleted({id}, true, QDateTime::currentDateTimeUtc(), error);
+    };
+    const QString bundleRoot = sourceBundleRoot.isEmpty() ? defaultReviewSourceBundleRoot() : sourceBundleRoot;
     ReviewCardEditor *self = nullptr;
     ReviewCardEditor editor(card, pdfPath, [&](const QVariantList &regions, const QString &question, int pageCount, QString *error) {
         if (!placeAgain && samePdf && sameRegions(regions, card.regions()))
             return store.updateCardAnswer(card, regions, question, pageCount, error);
+        // Parts only removed from a card marked in a note: its markers move off the removed parts'
+        // lines, and the kept parts are not linked again (the areas the server draws cut words,
+        // so linking them again was refused and no part could be removed).
+        if (!placeAgain && samePdf && self->onlyRemoved() && !sourceId.isEmpty()) {
+            if (severalSources) {
+                *error = i18n("This card's passages are in several files. Use Edit in VS Code to move its markers.");
+                return false;
+            }
+            const auto kept = reviewAreasFromRegions(self->areas());
+            const auto removed = reviewAreasFromRegions(self->removedAreas());
+            ReviewAnchorPlan plan;
+            if (!planReviewAreasWithProgress(self, [=, id = card.id()] {
+                    return planReviewPartRemoval(docsRoot, bundleRoot, pdfPath, pdfSha256, id, sourceId, kept, removed);
+                }, &plan)) {
+                *error = i18n("Removing the part was cancelled.");
+                return false;
+            }
+            if (plan.withoutSource) return store.updateCardAnswer(card, self->areas(), question, pageCount, error);
+            if (!plan.error.isEmpty()) { *error = plan.error; return false; }
+            return store.replaceCardAreas(card, pdfSha256, question, plan, error);
+        }
         const auto areas = reviewAreasFromRegions(self->areas());
         ReviewAnchorPlan plan;
         if (!planReviewAreasWithProgress(self, [=, id = card.id()] { return planReviewSourceAnchors(docsRoot, bundleRoot, pdfPath, pdfSha256, areas, id, true); }, &plan)) {
@@ -580,6 +960,12 @@ bool editReviewCardAreas(QWidget *parent, ReviewStore &store, const QString &doc
         return store.replaceCardAreas(card, pdfSha256, question, plan, error);
     }, options, parent);
     self = &editor;
-    return editor.exec() == QDialog::Accepted;
+    if (editor.exec() != QDialog::Accepted) return false;
+    if (editor.removedCard()) return true;
+    if (const QString kind = editor.kind(); !kind.isEmpty()) {
+        QString error;
+        if (!store.setCardKind(card.id(), kind, &error)) QMessageBox::warning(parent, i18n("Cannot Change the Card's Kind"), error);
+    }
+    return true;
 }
 }

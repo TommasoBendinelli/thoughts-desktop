@@ -1187,7 +1187,8 @@ void ReviewKnowledgeTest::documentFeedbackComesWithItsPage()
     DocumentFeedback::Stroke stroke{{QPointF(0.1, 0.1), QPointF(0.3, 0.2)}, QStringLiteral("#ff0000")};
     QJsonObject drawing = DocumentFeedback::createDrawing(1, {stroke}, documentId, current, QStringLiteral("mac-okular"), at("2026-10-11T09:00:00.000Z"));
     drawing.insert(QStringLiteral("comment"), QStringLiteral("axis missing"));
-    const QString drawn = add(drawing);
+    // Starred for the Mental Model.
+    const QString drawn = add(DocumentFeedback::withStar(drawing, true));
     // A comment never goes to agents, and a deleted record is gone.
     add(DocumentFeedback::withKind(DocumentFeedback::create(QStringLiteral("neutral"), QStringLiteral("note to self"), passage(QStringLiteral("score"), current),
                                                             QStringLiteral("mac-okular"), at("2026-10-11T10:00:00.000Z")),
@@ -1263,5 +1264,18 @@ void ReviewKnowledgeTest::documentFeedbackComesWithItsPage()
     QCOMPARE(documentFeedback(library, {{QStringLiteral("since"), QStringLiteral("yesterday")}}, versionPath).value(QStringLiteral("error_code")).toString(),
              QStringLiteral("invalid_request"));
     QCOMPARE(documentFeedback(library, {{QStringLiteral("limit"), 3}}, versionPath).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+
+    // Each item says whether it is starred; "starred" lists only those, or only the others.
+    QVERIFY(drew.value(QStringLiteral("starred")).toBool());
+    QVERIFY(!disliked.value(QStringLiteral("starred")).toBool(true));
+    QVERIFY2(drew.value(QStringLiteral("area_text")).toString().contains(QStringLiteral("one entry per query")), QJsonDocument(drew).toJson().constData());
+    QVERIFY(!disliked.contains(QStringLiteral("area_text")));
+    const QJsonObject starred = documentFeedback(library, {{QStringLiteral("starred"), true}, {QStringLiteral("include_pages"), false}}, versionPath);
+    QCOMPARE(starred.value(QStringLiteral("returned")).toInt(), 1);
+    QCOMPARE(starred.value(QStringLiteral("feedback")).toArray().at(0).toObject().value(QStringLiteral("feedback_id")).toString(), drawn);
+    QCOMPARE(documentFeedback(library, {{QStringLiteral("starred"), false}, {QStringLiteral("include_pages"), false}}, versionPath).value(QStringLiteral("returned")).toInt(), 2);
+    QCOMPARE(documentFeedbackVersions(library, {{QStringLiteral("starred"), true}}), QStringList{current});
+    QCOMPARE(documentFeedback(library, {{QStringLiteral("starred"), QStringLiteral("yes")}}, versionPath).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("invalid_request"));
 }
 

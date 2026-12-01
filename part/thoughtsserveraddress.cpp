@@ -13,6 +13,8 @@
 #include <QJsonObject>
 #include <QUrl>
 
+#include <atomic>
+
 namespace Thoughts::ServerAddress
 {
 
@@ -362,6 +364,21 @@ QByteArray storedToken(const QString &account, const QString &address, QString *
     return allowed ? token : QByteArray();
 }
 
+namespace
+{
+std::atomic<quint64> s_connectionGeneration {0};
+}
+
+quint64 connectionGeneration()
+{
+    return s_connectionGeneration.load();
+}
+
+void connectionChanged()
+{
+    ++s_connectionGeneration;
+}
+
 QString tokenWithheldMessage(const QString &account, const QString &issuedFor, const QString &address)
 {
     const QString target = origin(address);
@@ -371,6 +388,11 @@ QString tokenWithheldMessage(const QString &account, const QString &issuedFor, c
     // Server… asks for this computer's device token only.
     message += account == Thoughts::Platform::desktopDeviceAccount() ? QStringLiteral(", or enter it in Server… (Thoughts menu on macOS, File menu elsewhere).") : QStringLiteral(".");
     return message;
+}
+
+QString notSignedInMessage()
+{
+    return QStringLiteral("This computer is not signed in to the server.");
 }
 
 }

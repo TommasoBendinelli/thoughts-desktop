@@ -7,6 +7,8 @@
 #include <QPixmap>
 #include <QPointer>
 
+#include <optional>
+
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -71,7 +73,8 @@ private:
 
 // The phone's note screen on the Mac: the note's picture large with the drawing tools, the
 // comment, and Send. Two uses: a reply to an agent note (the drawing and comment are the
-// note's draft, kept in the Center until sent) and a page of a document sent to the agent.
+// note's draft, kept in the Center until sent) and a new note to an agent (New Note): the
+// reader's page on screen when there is one (the user may send without it), or words alone.
 class AgentNoteComposer : public QDialog
 {
     Q_OBJECT
@@ -86,6 +89,11 @@ public:
 
     QString noteId() const { return m_noteId; }
     bool isPage() const { return m_isPage; }
+    // A new note that still carries its page (false for words alone).
+    bool hasPage() const { return m_isPage && !m_page.image.isNull(); }
+    // The session a new note goes to; none: whoever answers the user's pages (the topic owners).
+    std::optional<AgentNotes::Recipient> recipient() const { return m_recipient; }
+    void setRecipient(const std::optional<AgentNotes::Recipient> &recipient);
     AgentNoteCanvas *canvas() const { return m_canvas; }
     AgentNotes::AnnotationDocument *document();
 
@@ -99,6 +107,9 @@ private:
     void updateControls();
     void fitCanvas();
     void send();
+    // New Note: send the words without the page.
+    void dropPage();
+    void updateTo();
 
     QPointer<AgentNotes::Center> m_center;
     QString m_noteId;
@@ -107,8 +118,12 @@ private:
     AgentNotes::Center::Page m_page;
     bool m_sending = false;
     bool m_syncingComment = false;
+    std::optional<AgentNotes::Recipient> m_recipient;
 
     QLineEdit *m_title = nullptr;
+    QToolButton *m_to = nullptr;
+    QWidget *m_tools = nullptr;
+    QToolButton *m_dropPage = nullptr;
     QScrollArea *m_scroll = nullptr;
     AgentNoteCanvas *m_canvas = nullptr;
     QToolButton *m_pen = nullptr;

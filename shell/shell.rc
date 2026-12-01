@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!DOCTYPE gui SYSTEM "kpartgui.dtd">
-<gui version="46" name="okular_shell" >
+<gui version="51" name="okular_shell" >
  <MenuBar>
   <Menu name="file" >
    <text>&amp;File</text>
@@ -8,9 +8,12 @@
    <DefineGroup append="print_merge" name="file_print" />
    <Action name="open_from_url" append="open_merge" />
    <Action name="render_linked_pdf" append="open_merge" />
+   <Action name="edit_source" append="open_merge" />
    <Action name="review_overview" append="open_merge" />
    <Action name="agent_notes" append="open_merge" />
    <Action name="copy_for_agent" append="open_merge" />
+   <Action name="send_to_agent" append="open_merge" />
+   <Action name="send_to_last_agent" append="open_merge" />
    <Action name="pdf_sync_details" />
    <Action name="thoughts_storage" />
    <Action name="thoughts_logs" />
@@ -28,6 +31,7 @@
   <Merge/>
   <Menu name="help">
    <text>&amp;Help</text>
+   <Action name="thoughts_report_problem" />
    <Action name="thoughts_check_updates" />
    <DefineGroup append="about_merge" name="about_merge" />
   </Menu>
@@ -41,12 +45,15 @@
   <Action name="mouse_draw"/>
   <Action name="mouse_text_box"/>
   <Action name="document_title"/>
+  <Action name="edit_source"/>
   <Spacer/>
   <Action name="go_document_back"/>
   <Action name="page_number"/>
   <Action name="go_document_forward"/>
   <Spacer/>
+  <Action name="view_zoom_out"/>
   <Action name="zoom_to"/>
+  <Action name="view_zoom_in"/>
   <Action name="pdf_library_status"/>
   <Action name="comments_overview"/>
   <Action name="review_overview"/>

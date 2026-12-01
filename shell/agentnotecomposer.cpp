@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "agentnotecomposer.h"
+#include "agentnoteswindow.h"
 
 #include <KLocalizedString>
 
@@ -9,6 +10,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -280,14 +282,55 @@ AgentNoteComposer::AgentNoteComposer(AgentNotes::Center *center, const AgentNote
     , m_page(page)
 {
     setObjectName(QStringLiteral("agentNotePageComposer"));
-    setWindowTitle(i18n("Send Page to Agent"));
+    // A page that already names its session (Ask About This: the overlay's) keeps it.
+    const bool chooseSession = !m_page.origin.contains(QStringLiteral("conversation_id"));
+    setWindowTitle(chooseSession ? i18n("New Note") : i18n("Send Page to Agent"));
     // One note ID for this page: sending it again after a failure is the same note.
     if (m_page.noteId.isEmpty()) m_page.noteId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_noteId = m_page.noteId;
     setUp(QString());
     m_title->setText(m_page.title);
     m_comment->setPlainText(m_page.message);
-    imageReady(m_page.image);
+    if (m_page.image.isNull()) {
+        dropPage();
+    } else {
+        imageReady(m_page.image);
+    }
+    if (!chooseSession && m_to) m_to->parentWidget()->hide();
+    QTimer::singleShot(0, this, [this] {
+        if (m_page.image.isNull()) m_comment->setFocus();
+    });
+}
+
+void AgentNoteComposer::setRecipient(const std::optional<AgentNotes::Recipient> &recipient)
+{
+    m_recipient = recipient;
+    updateTo();
+}
+
+void AgentNoteComposer::updateTo()
+{
+    if (!m_to) return;
+    m_to->setText(m_recipient ? m_recipient->label() : i18n("Whoever answers your pages"));
+    m_to->setToolTip(m_recipient ? QString()
+                                 : i18n("The agent that owns this document's topic answers, as for a page from the phone; else the agent that answers notes in general."));
+}
+
+void AgentNoteComposer::dropPage()
+{
+    if (!m_isPage) return;
+    m_page.image = QImage();
+    m_page.drawing = AnnotationDocument();
+    m_canvas->setDocument(nullptr);
+    m_canvas->setImage(QImage());
+    m_tools->hide();
+    m_scroll->hide();
+    // The words are the note now: the field takes the room the page had.
+    m_comment->setMinimumHeight(m_comment->fontMetrics().lineSpacing() * 4 + 14);
+    m_comment->setMaximumHeight(QWIDGETSIZE_MAX);
+    m_comment->setPlaceholderText(i18n("Your note to the agent"));
+    static_cast<QBoxLayout *>(layout())->setStretchFactor(m_comment, 1);
+    updateControls();
 }
 
 AnnotationDocument *AgentNoteComposer::document()
@@ -307,11 +350,40 @@ void AgentNoteComposer::setUp(const QString &heading)
     outer->setSpacing(8);
 
     if (m_isPage) {
+        // To: whoever answers the user's pages, or a session of Send to Agent's (its menu).
+        auto *toRow = new QWidget(this);
+        auto *toLayout = new QHBoxLayout(toRow);
+        toLayout->setContentsMargins(0, 0, 0, 0);
+        toLayout->addWidget(new QLabel(i18n("To:"), toRow));
+        m_to = new QToolButton(toRow);
+        m_to->setObjectName(QStringLiteral("agentNoteComposerTo"));
+        m_to->setPopupMode(QToolButton::InstantPopup);
+        m_to->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        auto *toMenu = new QMenu(m_to);
+        toMenu->setObjectName(QStringLiteral("agentNoteComposerToMenu"));
+        QAction *automatic = toMenu->addAction(i18n("Whoever answers your pages"));
+        automatic->setObjectName(QStringLiteral("agentNoteComposerToAutomatic"));
+        automatic->setCheckable(true);
+        connect(automatic, &QAction::triggered, this, [this] { setRecipient(std::nullopt); });
+        connect(toMenu, &QMenu::aboutToShow, this, [this, automatic] { automatic->setChecked(!m_recipient); });
+        // The sessions as Send to Agent lists them, in the app (AgentSessionList needs its Center).
+        if (AgentNotes::Center::instance()) {
+            QMenu *sessions = toMenu->addMenu(i18n("Session"));
+            sessions->setObjectName(QStringLiteral("agentNoteComposerToSessions"));
+            AgentSessionList::instance()->populate(sessions, [this](const AgentNotes::Recipient &session) { setRecipient(session); }, false);
+        }
+        m_to->setMenu(toMenu);
+        toLayout->addWidget(m_to);
+        toLayout->addStretch(1);
+        outer->addWidget(toRow);
+        updateTo();
+
         auto *row = new QHBoxLayout;
         row->addWidget(new QLabel(i18n("Title:"), this));
         m_title = new QLineEdit(this);
         m_title->setObjectName(QStringLiteral("agentNoteComposerTitle"));
         m_title->setMaxLength(200);
+        m_title->setPlaceholderText(i18n("Optional: the first line of your note"));
         row->addWidget(m_title, 1);
         outer->addLayout(row);
     } else if (!heading.isEmpty()) {
@@ -326,7 +398,9 @@ void AgentNoteComposer::setUp(const QString &heading)
     }
 
     // The phone's tools: pen, highlighter, eraser, numbered markers; undo, redo; and Clear.
-    auto *tools = new QHBoxLayout;
+    m_tools = new QWidget(this);
+    auto *tools = new QHBoxLayout(m_tools);
+    tools->setContentsMargins(0, 0, 0, 0);
     tools->setSpacing(2);
     m_pen = toolButton(QStringLiteral("agentNotePen"), QStringLiteral("draw-freehand"), i18n("Pen"), i18n("Draw in black"), this);
     m_highlighter = toolButton(QStringLiteral("agentNoteHighlighter"), QStringLiteral("draw-highlight"), i18n("Highlighter"), i18n("Mark broadly, see-through"), this);
@@ -348,7 +422,13 @@ void AgentNoteComposer::setUp(const QString &heading)
     tools->addWidget(m_redo);
     tools->addWidget(m_clear);
     tools->addStretch(1);
-    outer->addLayout(tools);
+    if (m_isPage) {
+        m_dropPage = toolButton(QStringLiteral("agentNoteDropPage"), QStringLiteral("edit-delete"), i18n("Without the Page"),
+                                i18n("Send your words alone, without the page"), this);
+        connect(m_dropPage, &QToolButton::clicked, this, &AgentNoteComposer::dropPage);
+        tools->addWidget(m_dropPage);
+    }
+    outer->addWidget(m_tools);
 
     m_scroll = new QScrollArea(this);
     m_scroll->setObjectName(QStringLiteral("agentNoteComposerScroll"));
@@ -363,7 +443,7 @@ void AgentNoteComposer::setUp(const QString &heading)
 
     m_comment = new QPlainTextEdit(this);
     m_comment->setObjectName(QStringLiteral("agentNoteComposerComment"));
-    m_comment->setPlaceholderText(m_isPage ? i18n("A comment for the agent (optional)") : i18n("Your reply to the agent (optional with a drawing)"));
+    m_comment->setPlaceholderText(m_isPage ? i18n("A comment for the agent (optional with the page)") : i18n("Your reply to the agent (optional with a drawing)"));
     m_comment->setTabChangesFocus(true);
     m_comment->setFixedHeight(m_comment->fontMetrics().lineSpacing() * 4 + 14);
     outer->addWidget(m_comment);
@@ -473,9 +553,11 @@ void AgentNoteComposer::updateControls()
     m_undo->setEnabled(ready && drawing->canUndo());
     m_redo->setEnabled(ready && drawing->canRedo());
     m_clear->setEnabled(ready && !drawing->isEmpty());
-    const bool hasContent = !drawing->isEmpty() || !m_comment->toPlainText().trimmed().isEmpty();
-    // A page goes as it is; a reply needs a drawing or a comment.
-    m_send->setEnabled(ready && !m_sending && (m_isPage || hasContent));
+    const bool words = !m_comment->toPlainText().trimmed().isEmpty();
+    const bool hasContent = !drawing->isEmpty() || words;
+    // A page goes as it is, words alone need words; a reply needs a drawing or a comment.
+    const bool sendable = m_isPage ? (hasPage() ? ready : words) : (ready && hasContent);
+    m_send->setEnabled(sendable && !m_sending);
 }
 
 void AgentNoteComposer::send()
@@ -498,7 +580,21 @@ void AgentNoteComposer::send()
     if (m_isPage) {
         m_page.title = m_title->text().trimmed().isEmpty() ? m_page.title : m_title->text().trimmed();
         m_page.message = m_comment->toPlainText();
-        m_center->sendPage(m_page, finished);
+        // Words alone without a title: their first line, as a phone list shows it.
+        if (m_page.title.trimmed().isEmpty()) {
+            const QString first = m_page.message.trimmed().section(QLatin1Char('\n'), 0, 0).simplified();
+            m_page.title = first.size() > 80 ? first.left(79) + QChar(0x2026) : first;
+        }
+        AgentNotes::Center::Page page = m_page;
+        const auto session = m_recipient;
+        if (session) {
+            AgentSessionList::preparePage(page, *session);
+            AgentSessionList::instance()->setLastSession(*session);
+        }
+        m_center->sendPage(page, [finished, page, session](bool ok, const QString &error) {
+            if (ok && session) AgentSessionList::instance()->pageSent(page, *session);
+            finished(ok, error);
+        });
     } else {
         m_center->sendReply(m_noteId, finished);
     }

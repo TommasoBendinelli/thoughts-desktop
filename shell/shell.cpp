@@ -25,7 +25,9 @@
 
 #include "shell.h"
 #include "../core/htmlattachment.h"
+#include "../core/htmllivepage.h"
 #include "agentdocumentdescription.h"
+#include "agentnotecomposer.h"
 #include "agentnotes.h"
 #include "agentnoteswindow.h"
 #include "agentproposalparser.h"
@@ -39,17 +41,28 @@
 #include <QtConcurrentRun>
 #include "developerlog.h"
 #include "developerlogdialog.h"
+#include "problemreportdialog.h"
+#include "sessionstarter.h"
+#include "wakersupervisor.h"
 #include "updatecheck.h"
+#include "visualstudiocode.h"
 #include "activeparttoolbarcontroller.h"
 #include "automaticsyncpolicy.h"
+#include "localchangesync.h"
 #include "thoughtscommandprotocol.h"
 #include "thoughtspagelink.h"
+#include "../part/pdfplacelink.h"
+#include "../part/readingoverlays.h"
+#include "../part/feedbackicon.h"
+#include "../part/reviewcardfeedback.h"
 
 #include <atomic>
+#include <limits>
 #include <optional>
 
 // qt/kde includes
 #include <KActionCollection>
+#include <KActionMenu>
 #include <KConfigGroup>
 #include <KGuiItem>
 #include <KIO/Global>
@@ -71,6 +84,7 @@
 #include <KWindowSystem>
 #include <KXMLGUIFactory>
 #include <QApplication>
+#include <QCheckBox>
 #include <QPixmapCache>
 #include <QElapsedTimer>
 #include <QClipboard>
@@ -121,6 +135,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QObject>
+#include <QAbstractButton>
 #include <QPainter>
 #include <QPainterPath>
 #include <QParallelAnimationGroup>
@@ -155,6 +170,8 @@
 #include <QToolButton>
 #include <QScrollArea>
 #include <QTreeWidget>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -163,6 +180,7 @@
 #include <poppler-qt6.h>
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <tuple>
 #include <QScopeGuard>
@@ -180,6 +198,8 @@
 #include "../part/feedbackversion.h"
 #include "../part/pdfversions.h"
 #include "../part/projectconfiguration.h"
+#include "../part/projectreadingcontext.h"
+#include "../core/busycursor.h"
 #include "documentsyncpresentation.h"
 #include "kdocumentviewer.h"
 #include "reviewfeedbackpanel.h"
@@ -194,6 +214,10 @@
 #include "syncoperationstate.h"
 #include "syncstatuslabels.h"
 #include "syncstatewatch.h"
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 static const char *shouldShowMenuBarComingFromFullScreen = "shouldShowMenuBarComingFromFullScreen";
 static const char *shouldShowToolBarComingFromFullScreen = "shouldShowToolBarComingFromFullScreen";
@@ -222,7 +246,8 @@ static QPointer<Thoughts::SyncStateWatch> s_remoteWorkWatch;
 static constexpr int AnnouncedWorkRetryMs = 2000;
 // A decision on a proposal made on this computer is sent by a Sync the app
 // starts by itself this long after the last decision.
-static constexpr int ProposalDecisionSyncDelayMs = 5 * 1000;
+// Accepting the proposals of a passage one by one goes out as one send.
+static constexpr int ProposalDecisionSyncDelayMs = 2 * 1000;
 // How often the app looks whether the Sync journal can be compacted, and how
 // long Thoughts must not have been the active application before it is.
 static constexpr int SyncJournalUpkeepIntervalMs = 60 * 1000;
@@ -230,6 +255,84 @@ static constexpr int SyncJournalCompactIdleMs = 2 * 60 * 1000;
 
 namespace
 {
+// A document tab's close button, instead of the style's (on macOS a red disc pushed against the
+// tab's edge): an × centred in a small circle that takes a grey wash of the text colour while the
+// pointer is on it, a stronger one while pressed. A click closes its tab, wherever the tab moved;
+// other buttons go to the tab bar (a middle click closes the tab there).
+class DocumentTabCloseButton : public QAbstractButton
+{
+public:
+    static constexpr int Size = 16;
+
+    explicit DocumentTabCloseButton(QTabBar *bar)
+        : QAbstractButton(bar)
+    {
+        setObjectName(QStringLiteral("documentTabCloseButton"));
+        setFocusPolicy(Qt::NoFocus);
+        setCursor(Qt::ArrowCursor);
+        setToolTip(i18n("Close Tab"));
+        setAccessibleName(i18n("Close Tab"));
+        setAttribute(Qt::WA_Hover);
+        setFixedSize(Size, Size);
+        connect(this, &QAbstractButton::clicked, this, [this, bar] {
+            for (int index = 0; index < bar->count(); ++index) {
+                if (bar->tabButton(index, QTabBar::RightSide) == this) {
+                    Q_EMIT bar->tabCloseRequested(index);
+                    return;
+                }
+            }
+        });
+    }
+
+    QSize sizeHint() const override
+    {
+        return QSize(Size, Size);
+    }
+    // The text colour of the theme the tabs are styled in (Shell::styleDocumentTabs); the
+    // palette's until then.
+    void setColour(const QColor &colour)
+    {
+        if (m_colour == colour) return;
+        m_colour = colour;
+        update();
+    }
+
+protected:
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverLeave) update();
+        return QAbstractButton::event(event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF area = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        const QPointF centre = area.center();
+        const QColor text = m_colour.isValid() ? m_colour : palette().color(QPalette::WindowText);
+        const bool hovered = underMouse() || isDown();
+        if (hovered) {
+            QColor wash = text;
+            wash.setAlphaF(isDown() ? 0.30 : 0.16);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(wash);
+            painter.drawEllipse(area);
+        }
+        QColor cross = text;
+        cross.setAlphaF(hovered ? 0.90 : 0.65);
+        QPen pen(cross, 1.4);
+        pen.setCapStyle(Qt::RoundCap);
+        painter.setPen(pen);
+        constexpr qreal arm = 3.5;
+        painter.drawLine(centre + QPointF(-arm, -arm), centre + QPointF(arm, arm));
+        painter.drawLine(centre + QPointF(-arm, arm), centre + QPointF(arm, -arm));
+    }
+
+private:
+    QColor m_colour;
+};
+
 // Document tabs share the bar evenly, like a web browser's: equal widths up
 // to a maximum, shrinking together as tabs are added. QTabBar's own layout
 // shrinks tabs in proportion to their titles, so a few long titles kept
@@ -244,8 +347,56 @@ public:
     }
     static constexpr int MaximumTabWidth = 240;
     static constexpr int MinimumTabWidth = 80;
+    // The tab's margins in the bar (Shell::styleDocumentTabs): what shows of a tab is inside them.
+    static constexpr int TabMarginTop = 3;
+    static constexpr int TabMarginBottom = 4;
+    static constexpr int TabMarginSide = 1;
+
+    // Where a tab's close button goes: centred between the top and the bottom of what shows of
+    // the tab, as far from its right end.
+    // The colour the close buttons draw in (the theme's text colour).
+    void setCloseButtonColour(const QColor &colour)
+    {
+        m_closeColour = colour;
+        for (int index = 0; index < count(); ++index) {
+            if (auto *button = dynamic_cast<DocumentTabCloseButton *>(tabButton(index, QTabBar::RightSide))) button->setColour(colour);
+        }
+    }
+
+    QRect closeButtonRect(int index) const
+    {
+        const QRect shown = tabRect(index).adjusted(TabMarginSide, TabMarginTop, -TabMarginSide, -TabMarginBottom);
+        const int size = DocumentTabCloseButton::Size;
+        const int inset = std::max(2, (shown.height() - size) / 2);
+        return QRect(shown.right() + 1 - inset - size, shown.top() + (shown.height() - size) / 2, size, size);
+    }
 
 protected:
+    // The title stops before the close button, where closeButtonRect() puts it (its inset is 3 px
+    // in a tab of the bar's height; the tab's own margin is outside it).
+    void initStyleOption(QStyleOptionTab *option, int tabIndex) const override
+    {
+        QTabBar::initStyleOption(option, tabIndex);
+        if (!option->rightButtonSize.isEmpty()) option->rightButtonSize = QSize(DocumentTabCloseButton::Size + 3 + TabMarginSide, DocumentTabCloseButton::Size);
+    }
+    // Our close button in place of the style's, on the right whatever side the style chose.
+    void tabInserted(int index) override
+    {
+        QTabBar::tabInserted(index);
+        for (const ButtonPosition side : {QTabBar::LeftSide, QTabBar::RightSide}) {
+            QWidget *styled = tabButton(index, side);
+            if (!styled || dynamic_cast<DocumentTabCloseButton *>(styled)) continue;
+            setTabButton(index, side, nullptr);
+            styled->deleteLater();
+        }
+        if (!dynamic_cast<DocumentTabCloseButton *>(tabButton(index, QTabBar::RightSide))) {
+            auto *button = new DocumentTabCloseButton(this);
+            button->setColour(m_closeColour);
+            setTabButton(index, QTabBar::RightSide, button);
+        }
+        placeCloseButtons();
+        showCloseButton(underMouse() ? tabAt(mapFromGlobal(QCursor::pos())) : -1);
+    }
     // A tab shows its close button only while the pointer is over it.
     void mouseMoveEvent(QMouseEvent *event) override
     {
@@ -260,7 +411,13 @@ protected:
     void tabLayoutChange() override
     {
         QTabBar::tabLayoutChange();
+        placeCloseButtons();
         showCloseButton(underMouse() ? tabAt(mapFromGlobal(QCursor::pos())) : -1);
+    }
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QTabBar::resizeEvent(event);
+        placeCloseButtons();
     }
     QSize tabSizeHint(int index) const override
     {
@@ -275,6 +432,13 @@ protected:
     }
 
 private:
+    // Where closeButtonRect() says, whatever place the style gave them.
+    void placeCloseButtons()
+    {
+        for (int index = 0; index < count(); ++index) {
+            if (QWidget *button = tabButton(index, QTabBar::RightSide)) button->setGeometry(closeButtonRect(index));
+        }
+    }
     void showCloseButton(int hovered)
     {
         for (int index = 0; index < count(); ++index) {
@@ -283,6 +447,8 @@ private:
             }
         }
     }
+
+    QColor m_closeColour;
 };
 
 class DocumentTabWidget : public QTabWidget
@@ -302,6 +468,24 @@ protected:
         tabBar()->setIconSize(tabBar()->iconSize());
     }
 };
+}
+
+// The KPart the shell makes its tabs from. A process that links okularpart, as mainshelltest does on Windows, has it
+// loaded already from its own folder; by name the plugin would load a second copy from the plugin folder (an installed
+// and perhaps older build) whose classes qobject_cast does not take for the linked ones. Use the copy that is loaded.
+static KPluginMetaData okularPartMetaData()
+{
+#ifdef Q_OS_WIN
+    if (HMODULE loaded = GetModuleHandleW(L"okularpart.dll")) {
+        wchar_t path[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(loaded, path, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) {
+            const KPluginMetaData metaData(QString::fromWCharArray(path, int(length)));
+            if (metaData.isValid()) return metaData;
+        }
+    }
+#endif
+    return KPluginMetaData(QStringLiteral("kf6/parts/okularpart"));
 }
 
 static QString compactMenuDetail(const QString &detail)
@@ -352,8 +536,17 @@ static QString syncInitiationControlLabel(const QString &control)
     if (control == QLatin1String("proposal_decision")) {
         return i18n("Automatic Sync after a proposal decision");
     }
+    if (control == QLatin1String("local_change")) {
+        return i18n("Automatic Sync after changes on this computer");
+    }
+    if (control == QLatin1String("review_draft_answered")) {
+        return i18n("Automatic Sync after a review answer on another device");
+    }
     if (control == QLatin1String("direct_sync_request")) {
         return i18n("Direct sync request");
+    }
+    if (control == QLatin1String("sign_in")) {
+        return i18n("Sync after signing in or changing the server");
     }
     return i18n("Older app or unknown control");
 }
@@ -363,6 +556,61 @@ static QString syncInitiationControlLabel(const QString &control)
 static Thoughts::SyncJournal *syncJournal()
 {
     return Thoughts::SyncJournal::instance();
+}
+
+// Help › Donate…: the author's GitHub Sponsors page (in place of KDE's own Donate, which goes to KDE).
+static QUrl thoughtsDonateUrl()
+{
+    return QUrl(QStringLiteral("https://github.com/sponsors/TommasoBendinelli"));
+}
+
+// Report a Problem… (problemreportdialog.h): the app's own logs, newest part first in each.
+static QList<Thoughts::ProblemReports::Log> problemReportLogs()
+{
+    using Thoughts::ProblemReports::fileTail;
+    using Thoughts::ProblemReports::Log;
+    QList<Log> logs;
+    // Sync runs: the newest 60 in short, the newest 5 with their events.
+    const QJsonArray runs = syncJournal()->recentOperations(false);
+    QString summaries;
+    QString history;
+    for (qsizetype index = 0; index < runs.size() && index < 60; ++index) {
+        const QJsonObject run = runs.at(index).toObject();
+        summaries += QString::fromUtf8(QJsonDocument(run).toJson(QJsonDocument::Compact)) + QLatin1Char('\n');
+        if (index < 5) {
+            history += QString::fromUtf8(QJsonDocument(syncJournal()->operationWithHistory(run.value(QStringLiteral("id")).toString())).toJson(QJsonDocument::Indented))
+                + QLatin1Char('\n');
+        }
+    }
+    if (!history.isEmpty()) logs.append({QStringLiteral("sync-latest-runs.json"), history.right(2 * 1024 * 1024)});
+    if (!summaries.isEmpty()) logs.append({QStringLiteral("sync-runs.jsonl"), summaries});
+    // The developer log: its current file, and the one before when the current one is short.
+    QString developer = fileTail(Thoughts::DeveloperLog::currentFile(), 2 * 1024 * 1024);
+    if (developer.size() < 1024 * 1024) {
+        const auto older = QDir(Thoughts::DeveloperLog::directory()).entryInfoList({QStringLiteral("developer-2*.jsonl")}, QDir::Files, QDir::Time);
+        if (!older.isEmpty()) developer = fileTail(older.first().absoluteFilePath(), 1024 * 1024) + developer;
+    }
+    if (!developer.isEmpty()) logs.append({QStringLiteral("developer.jsonl"), developer});
+    const QString freeze = Thoughts::DeveloperLog::latestFreezeReport();
+    if (!freeze.isEmpty() && QFileInfo(freeze).lastModified().secsTo(QDateTime::currentDateTime()) < 2 * 24 * 3600) {
+        logs.append({QFileInfo(freeze).fileName(), fileTail(freeze, 1024 * 1024)});
+    }
+    const QDir serverLogs(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/logs")));
+    for (const QFileInfo &file : serverLogs.entryInfoList({QStringLiteral("*.log")}, QDir::Files, QDir::Time)) {
+        logs.append({file.fileName(), fileTail(file.absoluteFilePath(), 512 * 1024)});
+    }
+    return logs;
+}
+
+static void showProblemReport(QWidget *window, const Thoughts::AppSignIn::Hooks &hooks)
+{
+    // The picture first: the dialog would cover the window.
+    const QImage picture = Thoughts::ProblemReports::grabWindow(window);
+    auto *dialog = new Thoughts::ProblemReportDialog(picture, problemReportLogs, hooks, window ? window->window() : nullptr);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
 }
 
 QJsonArray Shell::recentSyncOperationsWithHistory()
@@ -436,11 +684,26 @@ namespace
 // When Thoughts starts a Sync by itself (automaticsyncpolicy.h). One for the
 // process: the server is asked once for all windows.
 Thoughts::AutomaticSyncPolicy s_automaticSync;
+// When a change made on this computer starts one (localchangesync.h), for the
+// one outbox of the process. Its timer asks it when the Sync is due.
+Thoughts::LocalChangeSync s_localChangeSync;
+QPointer<QTimer> s_localChangeSyncTimer;
+
+// The operations a pending-changes snapshot counts as waiting to be sent, but
+// for the source files: the outbox. -1 when the snapshot knows nothing.
+int outboxOperations(const QJsonObject &snapshot)
+{
+    if (!snapshot.value(QStringLiteral("available")).toBool()) {
+        return -1;
+    }
+    return qMax(0, snapshot.value(QStringLiteral("total")).toInt() - snapshot.value(QStringLiteral("files")).toInt());
+}
 
 // Who started a Sync, from the control recorded with it.
 Thoughts::AutomaticSyncPolicy::Initiation automaticSyncInitiation(const QString &initiationControl)
 {
-    if (initiationControl == QLatin1String("remote_change") || initiationControl == QLatin1String("proposal_decision")) {
+    if (initiationControl == QLatin1String("remote_change") || initiationControl == QLatin1String("proposal_decision")
+        || initiationControl == QLatin1String("local_change") || initiationControl == QLatin1String("review_draft_answered")) {
         return Thoughts::AutomaticSyncPolicy::Initiation::Automatic;
     }
     if (initiationControl == QLatin1String("command_api") || initiationControl == QLatin1String("runtime_adoption")) {
@@ -1427,7 +1690,7 @@ static void removeNamedActions(QDomElement &container, const QString &name)
 
 static void installAuthoritativeMainToolbarConfig()
 {
-    constexpr int layoutVersion = 46;
+    constexpr int layoutVersion = 50;
     KConfigGroup migrationState = KSharedConfig::openConfig()->group(QStringLiteral("ThoughtsToolbar"));
     const int previousLayoutVersion = migrationState.readEntry(QStringLiteral("LayoutVersion"), 0);
     if (previousLayoutVersion >= layoutVersion) {
@@ -1668,6 +1931,46 @@ static void installAuthoritativeMainToolbarConfig()
             }
             // v46: the "A/B testing" button goes; the rating page it opened is no longer used.
             if (previousLayoutVersion < 46) removeNamedActions(toolbar, QStringLiteral("ab_testing"));
+            // v50: Zoom Out and Zoom In beside the zoom field (the zoom could only change
+            // through its dropdown).
+            if (previousLayoutVersion < 50) {
+                QDomElement zoom;
+                bool hasOut = false, hasIn = false;
+                for (QDomElement action = toolbar.firstChildElement(QStringLiteral("Action")); !action.isNull(); action = action.nextSiblingElement(QStringLiteral("Action"))) {
+                    const QString name = action.attribute(QStringLiteral("name"));
+                    if (name == QLatin1String("zoom_to")) zoom = action;
+                    if (name == QLatin1String("view_zoom_out")) hasOut = true;
+                    if (name == QLatin1String("view_zoom_in")) hasIn = true;
+                }
+                if (!zoom.isNull()) {
+                    if (!hasOut) {
+                        QDomElement out = document.createElement(QStringLiteral("Action"));
+                        out.setAttribute(QStringLiteral("name"), QStringLiteral("view_zoom_out"));
+                        toolbar.insertBefore(out, zoom);
+                    }
+                    if (!hasIn) {
+                        QDomElement in = document.createElement(QStringLiteral("Action"));
+                        in.setAttribute(QStringLiteral("name"), QStringLiteral("view_zoom_in"));
+                        toolbar.insertAfter(in, zoom);
+                    }
+                }
+            }
+            // v49: Edit Source in VS Code follows the document title (else it ends the bar).
+            if (previousLayoutVersion < 49) {
+                QDomElement after;
+                bool hasEdit = false;
+                for (QDomElement action = toolbar.firstChildElement(QStringLiteral("Action")); !action.isNull(); action = action.nextSiblingElement(QStringLiteral("Action"))) {
+                    const QString name = action.attribute(QStringLiteral("name"));
+                    if (name == QLatin1String("edit_source")) hasEdit = true;
+                    if (name == QLatin1String("document_title")) after = action;
+                }
+                if (!hasEdit) {
+                    QDomElement edit = document.createElement(QStringLiteral("Action"));
+                    edit.setAttribute(QStringLiteral("name"), QStringLiteral("edit_source"));
+                    if (after.isNull()) toolbar.appendChild(edit);
+                    else toolbar.insertAfter(edit, after);
+                }
+            }
         }
     }
     const QDomElement menuBar = document.documentElement().firstChildElement(QStringLiteral("MenuBar"));
@@ -1712,6 +2015,60 @@ static void installAuthoritativeMainToolbarConfig()
         }
         // v46: File > A/B testing goes with its button.
         if (previousLayoutVersion < 46) removeNamedActions(menu, QStringLiteral("ab_testing"));
+        // v47: File > Send to Agent…, after Copy for Agent.
+        if (previousLayoutVersion < 47) {
+            QDomElement after;
+            bool hasSend = false;
+            for (QDomElement action = menu.firstChildElement(QStringLiteral("Action")); !action.isNull(); action = action.nextSiblingElement(QStringLiteral("Action"))) {
+                const QString name = action.attribute(QStringLiteral("name"));
+                if (name == QLatin1String("send_to_agent")) hasSend = true;
+                if (name == QLatin1String("copy_for_agent")) after = action;
+            }
+            if (!hasSend) {
+                QDomElement send = document.createElement(QStringLiteral("Action"));
+                send.setAttribute(QStringLiteral("name"), QStringLiteral("send_to_agent"));
+                // Where Copy for Agent goes (in the open group, or at the end where v43 put it).
+                if (after.isNull() || after.hasAttribute(QStringLiteral("append")))
+                    send.setAttribute(QStringLiteral("append"), after.isNull() ? QStringLiteral("open_merge") : after.attribute(QStringLiteral("append")));
+                if (after.isNull()) menu.appendChild(send);
+                else menu.insertAfter(send, after);
+            }
+        }
+        // v49: File > Edit Source in VS Code, after Manage Current PDF.
+        if (previousLayoutVersion < 49) {
+            QDomElement after;
+            bool hasEdit = false;
+            for (QDomElement action = menu.firstChildElement(QStringLiteral("Action")); !action.isNull(); action = action.nextSiblingElement(QStringLiteral("Action"))) {
+                const QString name = action.attribute(QStringLiteral("name"));
+                if (name == QLatin1String("edit_source")) hasEdit = true;
+                if (name == QLatin1String("render_linked_pdf")) after = action;
+            }
+            if (!hasEdit) {
+                QDomElement edit = document.createElement(QStringLiteral("Action"));
+                edit.setAttribute(QStringLiteral("name"), QStringLiteral("edit_source"));
+                edit.setAttribute(QStringLiteral("append"), after.isNull() ? QStringLiteral("open_merge") : after.attribute(QStringLiteral("append"), QStringLiteral("open_merge")));
+                if (after.isNull()) menu.appendChild(edit);
+                else menu.insertAfter(edit, after);
+            }
+        }
+        // v48: File > Send to Agent is a submenu of the sessions; Send to Last Agent after it.
+        if (previousLayoutVersion < 48) {
+            QDomElement after;
+            bool hasLast = false;
+            for (QDomElement action = menu.firstChildElement(QStringLiteral("Action")); !action.isNull(); action = action.nextSiblingElement(QStringLiteral("Action"))) {
+                const QString name = action.attribute(QStringLiteral("name"));
+                if (name == QLatin1String("send_to_last_agent")) hasLast = true;
+                if (name == QLatin1String("send_to_agent")) after = action;
+            }
+            if (!hasLast) {
+                QDomElement last = document.createElement(QStringLiteral("Action"));
+                last.setAttribute(QStringLiteral("name"), QStringLiteral("send_to_last_agent"));
+                if (after.isNull() || after.hasAttribute(QStringLiteral("append")))
+                    last.setAttribute(QStringLiteral("append"), after.isNull() ? QStringLiteral("open_merge") : after.attribute(QStringLiteral("append")));
+                if (after.isNull()) menu.appendChild(last);
+                else menu.insertAfter(last, after);
+            }
+        }
         break;
     }
     document.documentElement().setAttribute(QStringLiteral("version"), QString::number(layoutVersion));
@@ -1802,9 +2159,11 @@ void Shell::migrateLegacyPdfLibraryActionConfig()
 // With @p moreAreas, the dialog also offers Add More Areas…, which accepts it and sets *moreAreas.
 // With @p onlySelection (a section card made from a selected heading), it also offers Hide Only the
 // Selection, which closes it, sets *onlySelection and returns the question typed so far.
+// With @p projectCard, the dialog offers Project card, ticked as *projectCard comes in (the kind
+// the document's Projects give), and leaves the choice there.
 static QString promptManualReviewQuestion(QWidget *parent, bool *accepted, int *firstDueDays, QDateTime *customFirstDueAt,
                                           const QString &initialQuestion = {}, const QString &instructionText = {}, bool *moreAreas = nullptr,
-                                          bool *onlySelection = nullptr)
+                                          bool *onlySelection = nullptr, bool *projectCard = nullptr)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(i18n("Add Review Card"));
@@ -1848,6 +2207,16 @@ static QString promptManualReviewQuestion(QWidget *parent, bool *accepted, int *
     customDue->setMinimumDateTime(QDateTime::currentDateTime().addSecs(60));
     customDue->setVisible(false);
     layout->addWidget(customDue);
+
+    QCheckBox *projectBox = nullptr;
+    if (projectCard) {
+        projectBox = new QCheckBox(i18n("Project card"), &dialog);
+        projectBox->setObjectName(QStringLiteral("ManualReviewProjectCard"));
+        projectBox->setChecked(*projectCard);
+        projectBox->setToolTip(i18n("About work in progress: it comes back within a week, and again soon when its passage changes. "
+                                    "Unticked, it is a knowledge card, spaced out as you learn it."));
+        layout->addWidget(projectBox);
+    }
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     QPushButton *addButton = buttons->button(QDialogButtonBox::Ok);
@@ -1901,8 +2270,32 @@ static QString promptManualReviewQuestion(QWidget *parent, bool *accepted, int *
         *accepted = wasAccepted;
     }
     if (wasAccepted && firstDueDays) *firstDueDays = dueChoice->currentData().toInt();
+    if (projectBox) *projectCard = projectBox->isChecked();
     if (wasAccepted && customFirstDueAt && dueChoice->currentData().toInt() == -1) *customFirstDueAt = customDue->dateTime().toUTC();
     return wasAccepted || (onlySelection && *onlySelection) ? editor->toPlainText().trimmed() : QString();
+}
+
+// Whether a new card of @p document gets the project kind from its Projects (review-card-kinds §4).
+static bool projectsGiveProjectCards(const QVariantMap &document)
+{
+    const QString documentId = document.value(QStringLiteral("document_id")).toString();
+    const QString stem = document.value(QStringLiteral("pdf_stem")).toString().isEmpty()
+        ? QFileInfo(document.value(QStringLiteral("pdf_path")).toString()).completeBaseName()
+        : document.value(QStringLiteral("pdf_stem")).toString();
+    const QJsonObject probe{{QStringLiteral("card_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                            {QStringLiteral("primary"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_document_id"), documentId},
+                                                                     {QStringLiteral("pdf_stem"), stem}}}};
+    return Thoughts::ReviewKinds::fold(probe, {}, Thoughts::ReviewKinds::catalogue(ShellUtils::docsRoot())).isProject();
+}
+
+// The kind ticked in Add Review Card, for the card just saved. Left as its Projects give it, the
+// card keeps following them; otherwise it is its own, as Make project/knowledge card records it.
+static QString recordChosenKind(Thoughts::ReviewStore &store, const QString &cardId, bool chosenProject, bool projectsProject)
+{
+    if (chosenProject == projectsProject) return {};
+    QString error;
+    store.setCardKind(cardId, chosenProject ? Thoughts::ReviewKinds::project() : Thoughts::ReviewKinds::knowledge(), &error);
+    return error;
 }
 
 #ifdef Q_OS_WIN
@@ -1955,31 +2348,19 @@ static VisualStudioCodeCli visualStudioCodeCli()
 }
 #endif
 
-static QString visualStudioCodeExecutable()
+// VS Code's command line and, on macOS, the app that can open a file without it.
+static Thoughts::VisualStudioCode::Launcher visualStudioCode()
 {
 #ifdef Q_OS_WIN
-    return visualStudioCodeCli().program;
+    return {visualStudioCodeCli().program, {}};
 #else
-    const QString pathExecutable = QStandardPaths::findExecutable(QStringLiteral("code"));
-    if (!pathExecutable.isEmpty()) {
-        return pathExecutable;
-    }
+    return Thoughts::VisualStudioCode::find();
+#endif
+}
 
-    const QStringList candidates {
-        QStringLiteral("/usr/local/bin/code"),
-        QStringLiteral("/opt/homebrew/bin/code"),
-#ifdef Q_OS_MACOS
-        QStringLiteral("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
-#endif
-    };
-    for (const QString &candidate : candidates) {
-        const QFileInfo info(candidate);
-        if (info.isFile() && info.isExecutable()) {
-            return info.absoluteFilePath();
-        }
-    }
-    return {};
-#endif
+static QString visualStudioCodeExecutable()
+{
+    return visualStudioCode().cli;
 }
 
 // Prepares process to run VS Code's command line with arguments.
@@ -2015,8 +2396,8 @@ static bool openSourceInVisualStudioCode(const QString &sourcePath, int line, QS
         return false;
     }
 
-    const QString executable = visualStudioCodeExecutable();
-    if (executable.isEmpty()) {
+    const Thoughts::VisualStudioCode::Launcher vscode = visualStudioCode();
+    if (!vscode.found()) {
         if (error) {
             *error = i18n("Visual Studio Code could not be found.");
         }
@@ -2026,13 +2407,18 @@ static bool openSourceInVisualStudioCode(const QString &sourcePath, int line, QS
     const QStringList arguments = line > 0
         ? QStringList {QStringLiteral("--goto"), QStringLiteral("%1:%2:1").arg(source.canonicalFilePath()).arg(line)}
         : QStringList {source.canonicalFilePath()};
-    if (!startVisualStudioCodeDetached(executable, arguments)) {
-        if (error) {
-            *error = i18n("Visual Studio Code could not be opened.");
-        }
-        return false;
+    if (!vscode.cli.isEmpty() && startVisualStudioCodeDetached(vscode.cli, arguments)) {
+        return true;
     }
-    return true;
+    // No command line, or it would not start: macOS still opens the file in the
+    // app, though at its start rather than at the line.
+    if (!vscode.bundleId.isEmpty() && Thoughts::VisualStudioCode::openWithApplication(vscode.bundleId, source.canonicalFilePath())) {
+        return true;
+    }
+    if (error) {
+        *error = i18n("Visual Studio Code could not be opened.");
+    }
+    return false;
 }
 
 // A conflict is reported by the publication that creates it; later Syncs
@@ -2524,6 +2910,8 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
     , m_isValid(true)
 {
     setObjectName(QStringLiteral("okular::Shell#"));
+    // Edit Review Card's Edit in VS Code opens the card's source as Open Source in VS Code does.
+    Thoughts::setReviewSourceOpener(openSourceInVisualStudioCode);
     startRemoteWorkWatch();
     startSyncJournalUpkeep();
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this] { styleMainToolBarActions(); });
@@ -2546,7 +2934,7 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
     // name which is a bad idea usually.. but it's alright in this
     // case since our Part is made for this Shell
 
-    const auto result = KPluginFactory::loadFactory(KPluginMetaData(QStringLiteral("kf6/parts/okularpart")));
+    const auto result = KPluginFactory::loadFactory(okularPartMetaData());
 
     if (!result) {
         // if we couldn't find our Part, we exit since the Shell by
@@ -2651,6 +3039,12 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
         setupActions();
         applyReaderIcons(actionCollection());
         m_activePartToolbar = std::make_unique<ActivePartToolbarController>(actionCollection(), firstPart->actionCollection());
+        // KXMLGUI builds the menus again whenever a part comes or goes, or the toolbars are configured.
+        connect(guiFactory(), &KXMLGUIFactory::makingChanges, this, [this](bool changing) {
+            if (!changing) {
+                removeMenuDuplicates();
+            }
+        });
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &QObject::deleteLater);
         // and integrate the part's GUI with the shell's
         setupGUI(Keys | ToolBar | Save);
@@ -2703,6 +3097,19 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
         }
         // Tests never poll on their own: under test mode only an explicit request reaches a server.
         if (!QStandardPaths::isTestModeEnabled()) agentNotes->start();
+        // The phone's Start a new study session starts an agent session on this computer.
+        if (!QStandardPaths::isTestModeEnabled()) Thoughts::SessionStarter::instance()->start();
+        // Send to Agent's "New session on this computer": the session started for it is sent to next.
+        static bool sessionStartsFollowed = false;
+        if (!std::exchange(sessionStartsFollowed, true) && !QStandardPaths::isTestModeEnabled()) {
+            connect(Thoughts::SessionStarter::instance(), &Thoughts::SessionStarter::sessionStarted, Thoughts::AgentSessionList::instance(),
+                    &Thoughts::AgentSessionList::sessionStarted);
+        }
+#ifdef Q_OS_WIN
+        // Windows has no reply waker of its own: the app runs it for this computer's Claude Code
+        // sessions (Mac and Linux keep the one the person installed).
+        if (!QStandardPaths::isTestModeEnabled()) Thoughts::WakerSupervisor::instance()->start();
+#endif
 
         // NOTE : apply default sidebar width only after calling setupGUI(...)
         resizeDocks({m_sidebar}, {200}, Qt::Horizontal);
@@ -3105,8 +3512,11 @@ bool Shell::eventFilter(QObject *obj, QEvent *event)
 {
     if (obj == toolBar(QStringLiteral("mainToolBar"))) {
         const QEvent::Type eventType = event->type();
+        if (eventType == QEvent::Resize) {
+            QMetaObject::invokeMethod(this, &Shell::fitZoomButtons, Qt::QueuedConnection);
+        }
         // The document title stands for the tab: its right-click menu is the tab's (Copy for agent,
-        // Copy project name…), not the toolbar's, also while the tab bar is hidden.
+        // Send to Agent…), not the toolbar's, also while the tab bar is hidden.
         if (eventType == QEvent::ContextMenu && m_documentTitle && m_documentTitle->isVisible() && m_tabWidget && m_tabWidget->currentIndex() >= 0) {
             const QPoint global = static_cast<QContextMenuEvent *>(event)->globalPos();
             if (m_documentTitle->rect().contains(m_documentTitle->mapFromGlobal(global))) {
@@ -3231,12 +3641,18 @@ void Shell::showOpenRecentMenu()
     m_recent->menu()->popup(QCursor::pos());
 }
 
-void Shell::copyTabForAgent(int tab)
+namespace
 {
-    if (tab < 0 || tab >= m_tabs.size()) return;
+std::optional<Thoughts::AgentNotesView::PageCapture> capturePdfPage(KParts::ReadOnlyPart *part, int page,
+                                                                    const std::function<QString(const QString &path, const QString &documentId)> &title);
+}
+
+QString Shell::agentTextOfTab(int tab)
+{
+    if (tab < 0 || tab >= m_tabs.size()) return {};
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
     const QUrl url = part ? part->url() : QUrl();
-    if (!url.isLocalFile()) return;
+    if (!url.isLocalFile()) return {};
     // The tab's complete document name, as Copy document name gives it.
     QString documentName = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
     // A page's tab: its document's name, as the document's tab gives it (the selection is the page's).
@@ -3253,12 +3669,41 @@ void Shell::copyTabForAgent(int tab)
     const QString root = ShellUtils::docsRoot();
     const QString pdfPath = url.toLocalFile();
     const QJsonArray projects = Thoughts::LibraryProjectStore(root).projects(false);
-    QString text = Thoughts::agentDocumentDescription(root, projects, pdfPath, documentName, selection);
     QJsonObject projections = m_appliedFedoraProjections;
     if (part) QMetaObject::invokeMethod(part, "effectiveFedoraProjections", Qt::DirectConnection, Q_RETURN_ARG(QJsonObject, projections));
     if (projections.isEmpty()) projections = m_appliedFedoraProjections;
+    // A page's tab: its document, then the page and what was given on this version of it.
+    if (isHtmlAttachmentTab(tab)) {
+        QVariantMap page;
+        if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, page));
+        const QString path = page.value(QStringLiteral("path")).toString();
+        QString text = Thoughts::agentDocumentDescription(root, projects, pdfPath, documentName, QString());
+        if (page.value(QStringLiteral("web")).toBool()) {
+            text += Thoughts::agentWebPageDescription(page.value(QStringLiteral("title")).toString(), page.value(QStringLiteral("web_url")).toString(), selection);
+        } else {
+            text += Thoughts::agentHtmlPageDescription(root, path, page.value(QStringLiteral("title")).toString(),
+                                                       page.value(QStringLiteral("page_state")).toMap().value(QStringLiteral("hash")).toString(), selection,
+                                                       page.value(QStringLiteral("live")).toBool() ? page.value(QStringLiteral("live_url")).toString() : QString());
+        }
+        const QString documentId = Thoughts::agentProjectDocument(projects, QFileInfo(pdfPath).fileName()).second.value(QStringLiteral("document_id")).toString();
+        if (!documentId.isEmpty() && !projections.isEmpty()) {
+            const Thoughts::ReviewStore store(root, [projections] { return projections; });
+            text += Thoughts::agentHtmlPageFeedback(store.documentFeedback(documentId), path, page.value(QStringLiteral("sha256")).toString());
+        }
+        return text;
+    }
+    QString text = Thoughts::agentDocumentDescription(root, projects, pdfPath, documentName, selection);
     const QString pdfSha256 = Thoughts::FeedbackVersion::cachedFileSha256(pdfPath);
-    if (!pdfSha256.isEmpty() && !projections.isEmpty()) {
+
+    // The version on screen: an earlier one while the tab keeps it (a newer one is ready), and
+    // what was given on it.
+    bool earlier = false;
+    QString shownPath = pdfPath;
+    if (part && QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, earlier)) && earlier)
+        QMetaObject::invokeMethod(part, "shownFilePath", Qt::DirectConnection, Q_RETURN_ARG(QString, shownPath));
+    const QString shownSha256 = earlier ? Thoughts::FeedbackVersion::cachedFileSha256(shownPath) : pdfSha256;
+    if (earlier) text += QStringLiteral("On screen: an earlier version of this PDF (a newer one is ready): %1\n").arg(shownPath);
+    if (!shownSha256.isEmpty() && !projections.isEmpty()) {
         const Thoughts::ReviewStore store(root, [projections] { return projections; });
         const QString stem = QFileInfo(pdfPath).completeBaseName();
         QList<Thoughts::ReviewCard> cards;
@@ -3269,10 +3714,348 @@ void Shell::copyTabForAgent(int tab)
                                        .second.value(QStringLiteral("document_id")).toString();
         const QList<QJsonObject> textFeedback = documentId.isEmpty() ? QList<QJsonObject>{} : store.documentFeedback(documentId);
         const QList<QJsonObject> answerFeedback = store.cardFeedback();
-        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), pdfSha256);
+        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), shownSha256);
         if (!feedback.isEmpty()) text += feedback;
     }
-    QApplication::clipboard()->setText(text);
+    return text;
+}
+
+void Shell::copyTabForAgent(int tab)
+{
+    const QString text = agentTextOfTab(tab);
+    if (!text.isEmpty()) QApplication::clipboard()->setText(text);
+}
+
+void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done)
+{
+    if (tab < 0 || tab >= m_tabs.size()) return;
+    const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
+    const QString label = session.label();
+    // Said where the user reads, never in a dialog: the reader's notice, or its warning.
+    const auto tell = [part, done](bool ok, const QString &notice) {
+        if (part) QMetaObject::invokeMethod(part, ok ? "noticeMessage" : "warningMessage", Qt::DirectConnection, Q_ARG(QString, notice), Q_ARG(int, -1));
+        if (done) done(ok, notice);
+    };
+    const bool htmlPage = isHtmlAttachmentTab(tab);
+    // A PDF's tab: the PDF page on screen. A page's tab: the HTML page as the tab shows it (below).
+    const auto capture = htmlPage ? std::nullopt
+                                  : capturePdfPage(part, 0, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    // Exactly what Copy for agent copies.
+    const QString text = agentTextOfTab(tab);
+    if ((!capture && !htmlPage) || text.isEmpty()) {
+        tell(false, i18n("Not sent to %1: only a page of a PDF on this computer, or an HTML page of one, can be sent.", label));
+        return;
+    }
+    // Copy for agent's text goes in the message, up to 60000 characters (agent-notes.md, "Copy for agent's text"):
+    // rather than a part of it, nothing.
+    if (text.toUcs4().size() > Thoughts::AgentNotes::MaxCopyForAgentCharacters) {
+        tell(false, i18n("Not sent to %1: what Copy for agent copies is %2 characters, a note takes at most %3. Copy for agent and paste it instead.", label,
+                         text.toUcs4().size(), Thoughts::AgentNotes::MaxCopyForAgentCharacters));
+        return;
+    }
+    if (htmlPage) {
+        sendHtmlPageTabToSession(tab, session, text, tell);
+        return;
+    }
+    const QImage image = capture->render ? capture->render(1600) : QImage();
+    if (image.isNull()) {
+        tell(false, i18n("Not sent to %1: the page could not be drawn.", label));
+        return;
+    }
+    Thoughts::AgentNotes::Center::Page page;
+    page.title = QStringLiteral("Copy for agent: %1 · page %2").arg(capture->documentName, QString::number(capture->page));
+    page.message = text;
+    page.verbatim = true;
+    page.documentId = capture->documentId;
+    page.documentFilename = capture->documentFilename;
+    page.documentName = capture->documentName;
+    page.page = capture->page;
+    page.pages = capture->pages;
+    page.image = image;
+    page.origin = QJsonObject{{QStringLiteral("copy_for_agent"), true}};
+    Thoughts::AgentSessionList::preparePage(page, session);
+    Thoughts::AgentSessionList::instance()->setLastSession(session);
+    Thoughts::AgentNotes::Center::instance()->sendPage(page, [tell, label, page, session](bool ok, const QString &error) {
+        if (ok) Thoughts::AgentSessionList::instance()->pageSent(page, session);
+        tell(ok, ok ? i18n("Sent to %1", label) : i18n("Not sent to %1: %2", label, error));
+    });
+}
+
+void Shell::sendHtmlPageTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, const QString &text,
+                                     const std::function<void(bool ok, const QString &notice)> &tell, const QString &titlePrefix, const QString &sentNotice)
+{
+    const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
+    const QString label = session.label();
+    const QString path = part->url().toLocalFile();
+    QVariantMap state;
+    QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, state));
+    QString pageTitle = state.value(QStringLiteral("title")).toString();
+    if (pageTitle.isEmpty()) QMetaObject::invokeMethod(part, "htmlAttachmentTitle", Qt::DirectConnection, Q_RETURN_ARG(QString, pageTitle));
+    if (pageTitle.isEmpty()) pageTitle = QFileInfo(state.value(QStringLiteral("path")).toString()).completeBaseName();
+    // The note is about the page's document, as a PDF page's is (its id, and its file name in current_pdfs).
+    const QString docsRoot = ShellUtils::docsRoot();
+    Thoughts::AgentNotes::Center::Page page;
+    page.documentId = Thoughts::DocumentIdentityStore(docsRoot).forFile(path).value(QStringLiteral("document_id")).toString();
+    if (QFileInfo(path).absolutePath() == QFileInfo(QDir(docsRoot).filePath(QStringLiteral("current_pdfs"))).absoluteFilePath())
+        page.documentFilename = QFileInfo(path).fileName();
+    page.documentName = readerDocumentTitle(part, path, page.documentId);
+    page.title = QStringLiteral("%1: %2 · %3").arg(titlePrefix, page.documentName, pageTitle);
+    page.message = text;
+    page.verbatim = true;
+    page.origin = QJsonObject{{QStringLiteral("copy_for_agent"), true}};
+    Thoughts::AgentSessionList::preparePage(page, session);
+    const QString sent = sentNotice.isEmpty() ? i18n("Sent to %1", label) : sentNotice;
+    // The page's picture comes from its web view, later (htmlAttachmentPictureReady).
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_htmlPagePictureRequests.insert(requestId, [page, session, label, tell, sent](const QImage &shown) mutable {
+        if (shown.isNull()) {
+            tell(false, i18n("Not sent to %1: the page could not be pictured.", label));
+            return;
+        }
+        // As wide as a PDF page's picture at most (the web view gives the screen's pixels).
+        page.image = shown.width() > 1600 ? shown.scaledToWidth(1600, Qt::SmoothTransformation) : shown;
+        page.image.setDevicePixelRatio(1.0);
+        Thoughts::AgentSessionList::instance()->setLastSession(session);
+        Thoughts::AgentNotes::Center::instance()->sendPage(page, [tell, label, sent, page, session](bool ok, const QString &error) {
+            if (ok) Thoughts::AgentSessionList::instance()->pageSent(page, session);
+            tell(ok, ok ? sent : i18n("Not sent to %1: %2", label, error));
+        });
+    });
+    connect(part, SIGNAL(htmlAttachmentPictureReady(QString,QImage)), this, SLOT(htmlAttachmentPictureReady(QString,QImage)), // clazy:exclude=old-style-connect
+            Qt::UniqueConnection);
+    bool asked = false;
+    QMetaObject::invokeMethod(part, "requestHtmlAttachmentPicture", Qt::DirectConnection, Q_RETURN_ARG(bool, asked), Q_ARG(QString, requestId));
+    if (!asked) {
+        m_htmlPagePictureRequests.remove(requestId);
+        tell(false, i18n("Not sent to %1: the page is not shown yet.", label));
+    }
+}
+
+void Shell::htmlAttachmentPictureReady(const QString &requestId, const QImage &picture)
+{
+    const auto done = m_htmlPagePictureRequests.take(requestId);
+    if (done) done(picture);
+}
+
+void Shell::sendTabToLastSession(int tab)
+{
+    QPointer<Shell> guard(this);
+    withLastAgentSession(tab, [guard, tab](const Thoughts::AgentNotes::Recipient &session) {
+        if (guard) guard->sendTabToSession(tab, session);
+    });
+}
+
+void Shell::withLastAgentSession(int tab, const std::function<void(const Thoughts::AgentNotes::Recipient &session)> &act)
+{
+    Thoughts::AgentSessionList *sessions = Thoughts::AgentSessionList::instance();
+    const QString last = sessions->lastSession();
+    if (!last.isEmpty()) {
+        // As listed now, else as it was when chosen.
+        Thoughts::AgentNotes::Recipient session = sessions->session(last).value_or(Thoughts::AgentNotes::Recipient{last, QString(), QString(), QString(), true, {}});
+        if (!sessions->session(last)) session.title = sessions->lastSessionLabel();
+        act(session);
+        return;
+    }
+    // None chosen yet: the sessions to choose from, where the reader is.
+    auto *picker = new QMenu(this);
+    picker->setObjectName(QStringLiteral("sendToAgentPicker"));
+    picker->setAttribute(Qt::WA_DeleteOnClose);
+    picker->setTitle(i18n("Send to Agent"));
+    QPointer<Shell> guard(this);
+    installProposalLoader();
+    sessions->populate(picker, act, true, [guard, tab]() { return guard ? guard->documentSourcesOfTab(tab) : Thoughts::AgentNotes::DocumentSources{}; });
+    QWidget *anchor = tab >= 0 && tab < m_tabs.size() && m_tabs.at(tab).part ? m_tabs.at(tab).part->widget() : static_cast<QWidget *>(this);
+    picker->popup(anchor->mapToGlobal(anchor->rect().center()));
+}
+
+namespace
+{
+// Below, with Ask About This.
+QImage washedReadingOverlayPage(const QImage &page, const QJsonArray &regions, const QColor &colour);
+}
+
+void Shell::askDocumentQuestion(const QJsonObject &request)
+{
+    const QPointer<KParts::ReadWritePart> part = qobject_cast<KParts::ReadWritePart *>(sender());
+    if (!part || request.value(QStringLiteral("question")).toString().trimmed().isEmpty()) return;
+    int tab = -1;
+    for (int index = 0; index < m_tabs.size(); ++index) {
+        if (m_tabs.at(index).part == part) tab = index;
+    }
+    if (tab < 0) return;
+    QPointer<Shell> guard(this);
+    withLastAgentSession(tab, [guard, part, request](const Thoughts::AgentNotes::Recipient &session) {
+        if (guard && part) guard->sendQuestionToSession(part, session, request);
+    });
+}
+
+void Shell::sendQuestionToSession(const QPointer<KParts::ReadWritePart> &part, const Thoughts::AgentNotes::Recipient &session, const QJsonObject &request)
+{
+    int tab = -1;
+    for (int index = 0; index < m_tabs.size(); ++index) {
+        if (m_tabs.at(index).part == part) tab = index;
+    }
+    if (tab < 0 || !part) return;
+    const QString label = session.label();
+    const QString question = request.value(QStringLiteral("question")).toString().trimmed();
+    // Said where the user reads; a question that did not go is offered again by the next Question….
+    const auto tell = [part, question](bool ok, const QString &notice) {
+        if (!part) return;
+        if (!ok) QMetaObject::invokeMethod(part, "keepUnsentQuestion", Qt::DirectConnection, Q_ARG(QString, question));
+        QMetaObject::invokeMethod(part, ok ? "noticeMessage" : "warningMessage", Qt::DirectConnection, Q_ARG(QString, ok ? notice : notice + QLatin1Char(' ') + i18n("Question… offers it again.")), Q_ARG(int, -1));
+    };
+    const QUrl url = part->url();
+    if (!url.isLocalFile()) {
+        tell(false, i18n("Not asked: only a passage of a PDF on this computer, or of an HTML page of one, can be asked about."));
+        return;
+    }
+    // The document as Copy for agent names it, without its feedback: the question alone.
+    QString documentName = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(isHtmlAttachmentTab(tab) ? std::max(0, findTabIndex(url)) : tab));
+    if (documentName.endsWith(QStringLiteral(" *"))) documentName.chop(2);
+    if (documentName.isEmpty()) documentName = url.fileName();
+    const QString root = ShellUtils::docsRoot();
+    const QJsonArray projects = Thoughts::LibraryProjectStore(root).projects(false);
+    QString description = Thoughts::agentDocumentDescription(root, projects, url.toLocalFile(), documentName, QString());
+    const QString quote = request.value(QStringLiteral("quote")).toString();
+    if (request.value(QStringLiteral("html")).toBool() || isHtmlAttachmentTab(tab)) {
+        if (!isHtmlAttachmentTab(tab)) {
+            tell(false, i18n("Not asked: the page is no longer shown."));
+            return;
+        }
+        QVariantMap shown;
+        QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shown));
+        if (shown.value(QStringLiteral("web")).toBool()) {
+            description += Thoughts::agentWebPageDescription(shown.value(QStringLiteral("title")).toString(), shown.value(QStringLiteral("web_url")).toString(), QString());
+        } else {
+            description += Thoughts::agentHtmlPageDescription(root, shown.value(QStringLiteral("path")).toString(), shown.value(QStringLiteral("title")).toString(),
+                                                              shown.value(QStringLiteral("page_state")).toMap().value(QStringLiteral("hash")).toString(), QString(),
+                                                              shown.value(QStringLiteral("live")).toBool() ? shown.value(QStringLiteral("live_url")).toString() : QString());
+        }
+        sendHtmlPageTabToSession(tab, session, Thoughts::agentQuestionText(description, 0, quote, question), tell, QStringLiteral("Question"), i18n("Asked %1", label));
+        return;
+    }
+    const int pageNumber = request.value(QStringLiteral("page")).toInt();
+    const auto capture = capturePdfPage(part, pageNumber, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    const QImage drawn = capture && capture->render ? capture->render(1600) : QImage();
+    if (!capture || drawn.isNull()) {
+        tell(false, i18n("Not asked %1: the page could not be drawn.", label));
+        return;
+    }
+    Thoughts::AgentNotes::Center::Page page;
+    page.title = QStringLiteral("Question: %1 · page %2").arg(capture->documentName, QString::number(capture->page));
+    page.message = Thoughts::agentQuestionText(description, capture->page, quote, question);
+    page.verbatim = true;
+    page.documentId = capture->documentId;
+    page.documentFilename = capture->documentFilename;
+    page.documentName = capture->documentName;
+    page.page = capture->page;
+    page.pages = capture->pages;
+    // The passage marked as the question's highlight is.
+    page.image = washedReadingOverlayPage(drawn, request.value(QStringLiteral("regions")).toArray(),
+                                          Thoughts::FeedbackIcon::colour(Thoughts::ReviewCardFeedback::neutral(), false));
+    page.origin = QJsonObject{{QStringLiteral("copy_for_agent"), true}};
+    Thoughts::AgentSessionList::preparePage(page, session);
+    Thoughts::AgentSessionList::instance()->setLastSession(session);
+    Thoughts::AgentNotes::Center::instance()->sendPage(page, [tell, label, page, session](bool ok, const QString &error) {
+        if (ok) Thoughts::AgentSessionList::instance()->pageSent(page, session);
+        tell(ok, ok ? i18n("Asked %1", label) : i18n("Not asked %1: %2", label, error));
+    });
+}
+
+void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab)
+{
+    QPointer<Shell> guard(this);
+    installProposalLoader();
+    // Asked for when the menu opens, not when it is made (a tab's menu, the File menu at start); in
+    // the order of the proposals on the document of the tab it is for (the one in front, for File).
+    Thoughts::AgentSessionList::instance()->populate(
+        menu,
+        [guard, tab](const Thoughts::AgentNotes::Recipient &session) {
+            if (guard && tab) guard->sendTabToSession(tab(), session);
+        },
+        false,
+        [guard, tab]() {
+            return guard && tab ? guard->documentSourcesOfTab(tab()) : Thoughts::AgentNotes::DocumentSources{};
+        });
+}
+
+Thoughts::AgentNotes::DocumentSources Shell::documentSourcesOfTab(int tab) const
+{
+    Thoughts::AgentNotes::DocumentSources document;
+    if (tab < 0 || tab >= m_tabs.size() || !m_tabs.at(tab).part) return document;
+    const QUrl url = m_tabs.at(tab).part->url();
+    if (!url.isLocalFile()) return document;
+    // The document's source (Library-relative), and every other document's.
+    const QString filename = url.fileName();
+    const QJsonArray projects = Thoughts::LibraryProjectStore(ShellUtils::docsRoot()).projects(false);
+    document.source = Thoughts::agentProjectDocument(projects, filename).second.value(QStringLiteral("source_file")).toString();
+    for (const QJsonValue &project : projects) {
+        for (const QJsonValue &value : project.toObject().value(QStringLiteral("documents")).toArray()) {
+            const QString source = value.toObject().value(QStringLiteral("source_file")).toString();
+            if (!source.isEmpty() && source != document.source) document.otherDocuments.insert(source);
+        }
+    }
+    return document;
+}
+
+QList<Thoughts::AgentNotes::ProposalAuthorship> Shell::readProposalAuthorship(const QString &storePath)
+{
+    // Every proposal the reader's records ever held: pending ones, and decided ones in the versions
+    // before they were decided (the record store keeps them). The newest version of each.
+    QList<Thoughts::AgentNotes::ProposalAuthorship> proposals;
+    if (!QFileInfo::exists(storePath)) return proposals;
+    const QString connection = QStringLiteral("proposal-authorship-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        database.setDatabaseName(storePath);
+        database.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=2000"));
+        if (database.open()) {
+            const QString prefix = QStringLiteral("proposal\nproposals\n");
+            QSqlQuery query(database);
+            query.prepare(QStringLiteral("SELECT key,payload FROM records WHERE substr(key,1,?)=? AND payload IS NOT NULL ORDER BY revision DESC"));
+            query.addBindValue(prefix.size());
+            query.addBindValue(prefix);
+            QSet<QString> seen;
+            if (query.exec()) {
+                while (query.next()) {
+                    const QString key = query.value(0).toString();
+                    if (seen.contains(key)) continue;
+                    seen.insert(key);
+                    const QJsonObject row = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+                    const QJsonObject snapshot = row.value(QStringLiteral("snapshot")).toObject();
+                    const QString conversation = snapshot.value(QStringLiteral("conversation_id")).toString().toLower();
+                    if (conversation.isEmpty()) continue;
+                    const QString source = row.value(QStringLiteral("source_file")).toString();
+                    proposals.append({conversation, source.isEmpty() ? snapshot.value(QStringLiteral("source_file")).toString() : source});
+                }
+            }
+            database.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return proposals;
+}
+
+void Shell::installProposalLoader()
+{
+    static bool installed = false;
+    if (std::exchange(installed, true)) return;
+    // Read off the main thread, one read at a time; the menus follow what comes (changed()).
+    static bool reading = false;
+    Thoughts::AgentSessionList *sessions = Thoughts::AgentSessionList::instance();
+    sessions->setProposalLoader([sessions = QPointer<Thoughts::AgentSessionList>(sessions)] {
+        if (reading || !sessions) return;
+        reading = true;
+        const QString store = QDir(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server")))
+                                  .filePath(QStringLiteral("repository-projections.sqlite"));
+        auto *watcher = new QFutureWatcher<QList<Thoughts::AgentNotes::ProposalAuthorship>>(sessions.data());
+        QObject::connect(watcher, &QFutureWatcherBase::finished, sessions.data(), [watcher, sessions] {
+            reading = false;
+            if (sessions) sessions->setProposals(watcher->result());
+            watcher->deleteLater();
+        });
+        watcher->setFuture(QtConcurrent::run([store] { return readProposalAuthorship(store); }));
+    });
 }
 
 void Shell::addTabContextMenuActions(QMenu *menu, int tab)
@@ -3280,7 +4063,6 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     if (!menu || tab < 0 || tab >= m_tabs.size()) {
         return;
     }
-
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
     const QPointer<QWidget> tabPage = m_tabWidget->widget(tab);
     const QUrl url = part->url();
@@ -3289,6 +4071,13 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         addHtmlAttachmentTabMenuActions(menu, tab);
         addTabWindowMenuActions(menu, tabPage);
         return;
+    }
+    // The source of the PDF in front, in the editor.
+    if (part && tab == m_tabWidget->currentIndex()) {
+        if (QAction *editSource = actionCollection()->action(QStringLiteral("edit_source"))) {
+            menu->addAction(editSource);
+            menu->addSeparator();
+        }
     }
 #ifdef Q_OS_WIN
     QAction *revealInFinderAction = menu->addAction(QIcon::fromTheme(QStringLiteral("document-open-folder")), i18n("Show in Explorer"));
@@ -3333,6 +4122,19 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
 #endif
     });
 
+    // A tab that keeps an earlier version: the newest, as the bar over the page offers it.
+    bool kept = false;
+    QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, kept));
+    if (kept) {
+        QAction *newest = new QAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Show Newest Version"), menu);
+        newest->setObjectName(QStringLiteral("showNewestVersionTabAction"));
+        connect(newest, &QAction::triggered, this, [part] {
+            if (part) QMetaObject::invokeMethod(part, "showNewestVersion", Qt::DirectConnection);
+        });
+        menu->insertAction(menu->actions().value(0), newest);
+        menu->insertSeparator(menu->actions().value(1));
+    }
+
     QAction *copyDocumentNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy document name"));
     copyDocumentNameAction->setObjectName(QStringLiteral("copyDocumentNameAction"));
     // QTabBar elides the visible label but keeps the complete document name in
@@ -3349,22 +4151,6 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     copyDocumentNameAction->setEnabled(!documentName.isEmpty());
     connect(copyDocumentNameAction, &QAction::triggered, this, [documentName]() {
         QApplication::clipboard()->setText(documentName);
-    });
-
-    // The Library project whose documents include this PDF, as the Library
-    // tree shows it; a PDF outside every project has none to copy.
-    const QString projectName = url.isLocalFile()
-        ? Thoughts::LibraryProjectStore::projectNameForPdf(Thoughts::LibraryProjectStore(ShellUtils::docsRoot()).projects(false), url.fileName())
-        : QString();
-    QAction *copyProjectNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy project name"));
-    copyProjectNameAction->setObjectName(QStringLiteral("copyProjectNameAction"));
-    copyProjectNameAction->setData(projectName);
-    copyProjectNameAction->setEnabled(!projectName.isEmpty());
-    if (projectName.isEmpty()) {
-        copyProjectNameAction->setToolTip(i18n("This document is not in a Library project."));
-    }
-    connect(copyProjectNameAction, &QAction::triggered, this, [projectName]() {
-        QApplication::clipboard()->setText(projectName);
     });
 
     // Only documents imported from a link know where they came from: by this
@@ -3385,6 +4171,13 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     copyForAgentAction->setObjectName(QStringLiteral("copyForAgentAction"));
     copyForAgentAction->setEnabled(url.isLocalFile());
     connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    // The same, with the page on screen, straight to a session (Send Page's composer, with "To:").
+    // The same, sent at once with the page on screen to the session clicked.
+    QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));
+    sendMenu->setObjectName(QStringLiteral("sendToAgentMenu"));
+    sendMenu->menuAction()->setObjectName(QStringLiteral("sendToAgentAction"));
+    sendMenu->menuAction()->setEnabled(url.isLocalFile());
+    if (url.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
 
     addTabWindowMenuActions(menu, tabPage);
     // PDF | HTML for this document (thoughts-html-view-SPEC.md), remembered per document.
@@ -3429,28 +4222,75 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
 {
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
     const QUrl pdf = part->url();
+    // A page that keeps its version while a newer one is ready: the newest, as the bar offers it.
+    bool keptPage = false;
+    if (part) QMetaObject::invokeMethod(part, "keepsEarlierPageVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, keptPage));
+    if (keptPage) {
+        QAction *newest = menu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Show Newest Version"));
+        newest->setObjectName(QStringLiteral("showNewestPageVersionTabAction"));
+        connect(newest, &QAction::triggered, this, [part] {
+            if (part) QMetaObject::invokeMethod(part, "showNewestPageVersion", Qt::DirectConnection);
+        });
+        menu->addSeparator();
+    }
     QAction *browserAction = menu->addAction(QIcon::fromTheme(QStringLiteral("internet-services")), i18n("Open in Browser"));
     browserAction->setObjectName(QStringLiteral("htmlPageOpenInBrowserAction"));
     connect(browserAction, &QAction::triggered, this, [part]() {
         if (part) QMetaObject::invokeMethod(part, "openHtmlAttachmentInBrowser", Qt::DirectConnection);
     });
-    // Its document's tab, opened again when it was closed.
-    QAction *documentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("application-pdf")), i18n("Show Document"));
-    documentAction->setObjectName(QStringLiteral("htmlPageShowDocumentAction"));
-    connect(documentAction, &QAction::triggered, this, [this, pdf]() {
-        const int document = findTabIndex(pdf);
-        if (document >= 0) {
-            setActiveTab(document);
-        } else {
-            openNewTab(pdf, QString());
-        }
-    });
+    // A web tab: its address, as the bar shows it.
+    if (isWebTab(tab)) {
+        QVariantMap shownPage;
+        if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shownPage));
+        const QString address = shownPage.value(QStringLiteral("web_url")).toString();
+        QAction *copyAddress = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Address"));
+        copyAddress->setObjectName(QStringLiteral("webTabCopyAddressAction"));
+        copyAddress->setEnabled(!address.isEmpty());
+        connect(copyAddress, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
+    }
+    // Its document's tab, opened again when it was closed (a web tab of no document has none).
+    if (!pdf.isEmpty()) {
+        QAction *documentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("application-pdf")), i18n("Show Document"));
+        documentAction->setObjectName(QStringLiteral("htmlPageShowDocumentAction"));
+        connect(documentAction, &QAction::triggered, this, [this, pdf]() {
+            const int document = findTabIndex(pdf);
+            if (document >= 0) {
+                setActiveTab(document);
+            } else {
+                openNewTab(pdf, QString());
+            }
+        });
+    }
     const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
     QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));
     copyNameAction->setObjectName(QStringLiteral("htmlPageCopyNameAction"));
     copyNameAction->setData(name);
     copyNameAction->setEnabled(!name.isEmpty());
     connect(copyNameAction, &QAction::triggered, this, [name]() { QApplication::clipboard()->setText(name); });
+    // Paste into Codex or Claude: the document, the page, and what was given on this version of it.
+    QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
+    copyForAgentAction->setObjectName(QStringLiteral("htmlPageCopyForAgentAction"));
+    copyForAgentAction->setEnabled(pdf.isLocalFile());
+    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    // The same, sent at once with the page as the tab shows it to the session clicked.
+    QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));
+    sendMenu->setObjectName(QStringLiteral("htmlPageSendToAgentMenu"));
+    sendMenu->menuAction()->setObjectName(QStringLiteral("htmlPageSendToAgentAction"));
+    sendMenu->menuAction()->setEnabled(pdf.isLocalFile());
+    if (pdf.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
+    // A snapshot of a live page (thoughts-server protocol/html-live-pages.md §3): the live page again.
+    QVariantMap page;
+    if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, page));
+    const QString snapshotOf = page.value(QStringLiteral("snapshot_of")).toString();
+    if (!snapshotOf.isEmpty()) {
+        QAction *liveAction = menu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Go Live Again"));
+        liveAction->setObjectName(QStringLiteral("htmlPageGoLiveAgainAction"));
+        liveAction->setToolTip(i18n("Show %1 live again instead of this snapshot", snapshotOf));
+        connect(liveAction, &QAction::triggered, this, [part]() {
+            bool done = false;
+            if (part) QMetaObject::invokeMethod(part, "goLiveAgain", Qt::DirectConnection, Q_RETURN_ARG(bool, done));
+        });
+    }
 }
 
 void Shell::closeOtherTabs(QWidget *tabPage)
@@ -3539,7 +4379,8 @@ void Shell::updateTabControls()
 
 void Shell::removeEmptyPlaceholderPart()
 {
-    if (m_tabs.size() != 1 || !m_tabs.constFirst().part->url().isEmpty()) {
+    // A web tab of no document has no document either, and is no placeholder.
+    if (m_tabs.size() != 1 || !m_tabs.constFirst().part->url().isEmpty() || isHtmlAttachmentTab(0)) {
         return;
     }
 
@@ -3853,7 +4694,8 @@ void Shell::openUrl(const QUrl &url, const QString &serializedOptions)
 
     const int activeTab = m_tabWidget->currentIndex();
     KParts::ReadWritePart *const activePart = m_tabs[activeTab].part;
-    if (!activePart->url().isEmpty()) {
+    // A page's tab (a web tab of no document too) is never reused for a document.
+    if (!activePart->url().isEmpty() || isHtmlAttachmentTab(activeTab)) {
         if (m_unique && !isHtmlAttachmentTab(activeTab)) {
             applyOptionsToPart(activePart, serializedOptions);
             activePart->openUrl(url);
@@ -3885,10 +4727,9 @@ void Shell::openUrl(const QUrl &url, const QString &serializedOptions)
             }
         }
     }
-
-    if (!isVisible() && hasOpenDocument() && s_commentsOverviewShell == this && s_commentsOverview && s_commentsOverview->isVisible()) {
-        s_commentsOverview->hide();
-    }
+    // The Library stays open behind the PDF it opened (27 Nov 2026): it used to be hidden
+    // whenever the PDF opened into a viewer window not on screen, which on Windows, where
+    // closed windows do not come back at the next start, was nearly every time.
 }
 
 void Shell::closeUrl()
@@ -4007,6 +4848,20 @@ void Shell::setupActions()
     connect(copyForAgentAction, &QAction::triggered, this, [this] {
         if (m_tabWidget) copyTabForAgent(m_tabWidget->currentIndex());
     });
+    // File > Send to Agent: Copy for agent's text and the page on screen, at once, to the session
+    // clicked; File > Send to Last Agent (⌘⇧A) to the one chosen last.
+    auto *sendToAgentMenu = new KActionMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"), this);
+    sendToAgentMenu->setPopupMode(QToolButton::InstantPopup);
+    sendToAgentMenu->menu()->setObjectName(QStringLiteral("sendToAgentFileMenu"));
+    actionCollection()->addAction(QStringLiteral("send_to_agent"), sendToAgentMenu);
+    fillSendToAgentMenu(sendToAgentMenu->menu(), [this] { return m_tabWidget ? m_tabWidget->currentIndex() : -1; });
+    auto *sendToLastAgentAction = actionCollection()->addAction(QStringLiteral("send_to_last_agent"));
+    sendToLastAgentAction->setText(i18n("Send to Last Agent"));
+    sendToLastAgentAction->setIcon(QIcon::fromTheme(QStringLiteral("document-send")));
+    actionCollection()->setDefaultShortcut(sendToLastAgentAction, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
+    connect(sendToLastAgentAction, &QAction::triggered, this, [this] {
+        if (m_tabWidget) sendTabToLastSession(m_tabWidget->currentIndex());
+    });
     auto *syncDetailsAction = actionCollection()->addAction(QStringLiteral("pdf_sync_details"));
     syncDetailsAction->setText(i18n("Sync details…"));
     syncDetailsAction->setIcon(QIcon::fromTheme(QStringLiteral("dialog-information")));
@@ -4021,6 +4876,11 @@ void Shell::setupActions()
     m_pdfSyncDetailMenuAction->setEnabled(false);
     m_pdfSyncNowMenuAction = m_pdfLibraryMenu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Sync now"));
     connect(m_pdfSyncNowMenuAction, &QAction::triggered, this, [this] { triggerFedoraSyncWithInitiationControl(QStringLiteral("pdf_toolbar_sync")); });
+    // Offered while the last Sync failed because this computer is not signed in.
+    m_pdfSignInMenuAction = m_pdfLibraryMenu->addAction(QIcon::fromTheme(QStringLiteral("user-identity")), i18n("Sign In…"));
+    m_pdfSignInMenuAction->setObjectName(QStringLiteral("pdf_sync_sign_in"));
+    m_pdfSignInMenuAction->setVisible(false);
+    connect(m_pdfSignInMenuAction, &QAction::triggered, this, [] { showSignIn(); });
     m_pdfLibraryMenu->addSeparator();
     m_pdfLibraryMenu->addSection(i18n("This PDF"));
     m_pdfStatusMenuAction = m_pdfLibraryMenu->addAction(QIcon::fromTheme(QStringLiteral("dialog-information")), i18n("Checking…"));
@@ -4055,6 +4915,14 @@ void Shell::setupActions()
     agentNotesAction->setIconText(i18n("Agent Notes"));
     actionCollection()->setDefaultShortcut(agentNotesAction, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
     connect(agentNotesAction, &QAction::triggered, this, [] { Shell::showAgentNotes(); });
+    // The source of the PDF in front, in the editor at once (25 Nov 2026: "there should be a button").
+    QAction *editSourceAction = actionCollection()->addAction(QStringLiteral("edit_source"));
+    editSourceAction->setText(i18n("Edit Source in VS Code"));
+    editSourceAction->setIconText(i18n("Edit"));
+    editSourceAction->setIcon(QIcon::fromTheme(QStringLiteral("document-edit")));
+    editSourceAction->setToolTip(i18n("Open this PDF's source in VS Code"));
+    actionCollection()->setDefaultShortcut(editSourceAction, QKeySequence(Qt::CTRL | Qt::Key_E));
+    connect(editSourceAction, &QAction::triggered, this, &Shell::editCurrentSource);
 
     auto *windowButtonsSpace = new QWidget;
     windowButtonsSpace->setFixedSize(68, 1);
@@ -4113,6 +4981,19 @@ void Shell::setupActions()
             return diagnostics;
         });
     });
+    auto *reportAction = actionCollection()->addAction(QStringLiteral("thoughts_report_problem"));
+    // One entry for bugs and ideas: KDE's own Report Bug… (bugs.kde.org) is hidden in setActiveTab(), as are its
+    // Donate and About KDE.
+    reportAction->setText(i18n("Report Bug/Feature…"));
+    reportAction->setIcon(QIcon::fromTheme(QStringLiteral("tools-report-bug")));
+    connect(reportAction, &QAction::triggered, this, [this] {
+        showProblemReport(this, commentsOverview() ? commentsOverview()->serverAccountHooks() : Thoughts::AppSignIn::Hooks());
+    });
+    auto *donateAction = actionCollection()->addAction(QStringLiteral("thoughts_donate"));
+    donateAction->setText(i18n("Donate…"));
+    donateAction->setIcon(QIcon::fromTheme(QStringLiteral("help-donate")));
+    donateAction->setData(thoughtsDonateUrl());
+    connect(donateAction, &QAction::triggered, this, [] { QDesktopServices::openUrl(thoughtsDonateUrl()); });
     if (Thoughts::Updates::available()) {
         auto *updatesAction = actionCollection()->addAction(QStringLiteral("thoughts_check_updates"));
         updatesAction->setText(i18n("Check for Updates…"));
@@ -6162,8 +7043,8 @@ void Shell::sourceConflictResolutionBundleReady(const QVariantMap &bundle, const
         }
     });
     connect(vscodeButton, &QPushButton::clicked, &dialog, [this, &dialog, bundle, baseContents, fedoraContents, macContents, mergedContents] {
-        const QString executable = visualStudioCodeExecutable();
-        if (executable.isEmpty()) {
+        const Thoughts::VisualStudioCode::Launcher vscode = visualStudioCode();
+        if (!vscode.found()) {
             KMessageBox::error(&dialog, i18n("Visual Studio Code could not be found."), i18n("Resolve Source Conflict"));
             return;
         }
@@ -6236,8 +7117,26 @@ void Shell::sourceConflictResolutionBundleReady(const QVariantMap &bundle, const
             }
             watcher->deleteLater();
         });
+        const auto opened = [this, &dialog, resultPath] {
+            dialog.accept();
+            KMessageBox::information(this,
+                                     i18n("%1 is a normal editable file. Use VS Code’s Accept Current, Accept Incoming, or Accept Both actions—or edit it manually—then remove every conflict marker and save. Thoughts checks the file each time you save it and submits it to the server as soon as it is complete.", QFileInfo(resultPath).fileName()),
+                                     i18n("Conflict File Opened"));
+        };
+        if (vscode.cli.isEmpty()) {
+            // Only the app is known (macOS without the command line): it opens the
+            // file, but nothing tells Thoughts when the editor closes, so saving a
+            // finished merge is what submits it.
+            if (!Thoughts::VisualStudioCode::openWithApplication(vscode.bundleId, resultPath)) {
+                watcher->deleteLater();
+                KMessageBox::error(&dialog, i18n("Visual Studio Code could not be opened."), i18n("Resolve Source Conflict"));
+                return;
+            }
+            opened();
+            return;
+        }
         auto *process = new QProcess(this);
-        configureVisualStudioCode(process, executable, {QStringLiteral("--wait"), QStringLiteral("--goto"), QStringLiteral("%1:1:1").arg(resultPath)});
+        configureVisualStudioCode(process, vscode.cli, {QStringLiteral("--wait"), QStringLiteral("--goto"), QStringLiteral("%1:1:1").arg(resultPath)});
         connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
             KMessageBox::error(this, i18n("Visual Studio Code could not be opened."), i18n("Resolve Source Conflict"));
             process->deleteLater();
@@ -6281,10 +7180,7 @@ void Shell::sourceConflictResolutionBundleReady(const QVariantMap &bundle, const
         if (!process->waitForStarted(3000)) {
             return;
         }
-        dialog.accept();
-        KMessageBox::information(this,
-                                 i18n("%1 is a normal editable file. Use VS Code’s Accept Current, Accept Incoming, or Accept Both actions—or edit it manually—then remove every conflict marker and save. Thoughts checks the file each time you save it and submits it to the server as soon as it is complete.", QFileInfo(resultPath).fileName()),
-                                 i18n("Conflict File Opened"));
+        opened();
     });
     dialog.exec();
 }
@@ -6566,6 +7462,18 @@ void Shell::showReviewOverview()
                 }
             }
         });
+        // Another device answered the card under review (protocol/review-drafts.md §4.2): a Sync
+        // brings that answer, and the review moves on. Under the rules of automatic Syncs: none
+        // while one runs (it brings the answer), while they wait after failures, or without a server.
+        connect(m_reviewOverview, &Thoughts::ReviewOverview::syncRequested, this, [this] {
+            if (Thoughts::ServerAddress::normalized(Thoughts::ServerAddress::configured()).isEmpty() || s_automaticSync.lastFailureNeedsUser()
+                || s_automaticSync.notBeforeMs() > QDateTime::currentMSecsSinceEpoch() || m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation()
+                || !m_activeBuildOperationId.isEmpty() || syncJournal()->compactionRunning()) {
+                Thoughts::DeveloperLog::record(QStringLiteral("sync.review_draft_answered.skipped"), {}, true);
+                return;
+            }
+            triggerFedoraSyncWithInitiationControl(QStringLiteral("review_draft_answered"));
+        });
         connect(m_reviewOverview, &Thoughts::ReviewOverview::reviewMaskInvertedChanged, this, [this](bool inverted) {
             for (const TabState &tab : std::as_const(m_tabs)) {
                 QMetaObject::invokeMethod(tab.part, "setReviewMaskInverted", Qt::DirectConnection, Q_ARG(bool, inverted));
@@ -6630,34 +7538,35 @@ void Shell::reviewSidebarReviewCard(const QString &cardId)
 
 void Shell::editSidebarReviewCard(const QString &cardId)
 {
-    QPointer<KParts::ReadWritePart> part = qobject_cast<KParts::ReadWritePart *>(sender());
+    editSidebarReviewCardAreas(qobject_cast<KParts::ReadWritePart *>(sender()), cardId, false);
+}
+
+// Cover the Whole Document… in the Cards list: the area editor opens with every page's text below
+// the title as the answer (wholeDocumentReviewAreas); saving moves the card's source markers there.
+void Shell::coverSidebarReviewCardDocument(const QString &cardId)
+{
+    editSidebarReviewCardAreas(qobject_cast<KParts::ReadWritePart *>(sender()), cardId, true);
+}
+
+void Shell::editSidebarReviewCardAreas(KParts::ReadWritePart *sourcePart, const QString &cardId, bool wholeDocument)
+{
+    QPointer<KParts::ReadWritePart> part = sourcePart;
     if (!part || !part->url().isLocalFile()) return;
     const QUrl url = part->url();
     Thoughts::ReviewStore store(ShellUtils::docsRoot(), [this] { return effectiveFedoraProjections(); });
     for (const auto &card : store.cards(nullptr, QFileInfo(url.toLocalFile()).completeBaseName())) {
         if (card.id() != cardId || card.schedule.deleted || card.pdfStem() != QFileInfo(url.toLocalFile()).completeBaseName()) continue;
         // On a document with editable source the edited areas move the card's source markers;
-        // a card the server could not place is placed again on this PDF.
+        // a card the server could not place is placed again on this PDF. Edit… also offers the
+        // card's kind (no longer in the Cards list's menu, 23 Nov 2026).
         if (!Thoughts::editReviewCardAreas(this, store, ShellUtils::docsRoot(), card, url.toLocalFile(),
-                                           Thoughts::reviewCardNeedsPlacingAgain(card))) return;
-        const auto projections = effectiveFedoraProjections();
-        for (const auto &tab : std::as_const(m_tabs)) refreshSidebarReviewCards(tab.part, projections);
+                                           Thoughts::reviewCardNeedsPlacingAgain(card), wholeDocument, !wholeDocument && card.isApproved())) return;
+        // The kind may have changed too, which the review queue follows.
+        refreshReviewCardsEverywhere();
         if (part) QMetaObject::invokeMethod(part, "focusSidebarReviewCard", Qt::DirectConnection, Q_ARG(QString, cardId));
-        if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
         return;
     }
     KMessageBox::error(this, i18n("This review card is no longer available."), i18n("Cannot Edit Review Card"));
-}
-
-void Shell::setSidebarReviewCardKind(const QString &cardId, const QString &kind)
-{
-    Thoughts::ReviewStore store(ShellUtils::docsRoot(), [this] { return effectiveFedoraProjections(); });
-    QString error;
-    if (!store.setCardKind(cardId, kind, &error)) {
-        KMessageBox::error(this, error, i18n("Cannot Change the Card's Kind"));
-        return;
-    }
-    refreshReviewCardsEverywhere();
 }
 
 // Retire card in the Cards list: out of review, history kept; Library › Restore to review brings a card back.
@@ -6776,9 +7685,12 @@ void Shell::createHtmlReviewCard(const QString &pdfPath, const QVariantMap &fiel
     bool accepted = false;
     int firstDueDays = 2;
     QDateTime customFirstDueAt;
+    const bool projectsProject = projectsGiveProjectCards(document);
+    bool projectCard = projectsProject;
     const QString selected = fields.value(QStringLiteral("selected_text")).toString().simplified();
     const QString question = promptManualReviewQuestion(this, &accepted, &firstDueDays, &customFirstDueAt, {},
-                                                        i18n("Answer: “%1”", selected.size() > 160 ? selected.left(157) + QStringLiteral("…") : selected));
+                                                        i18n("Answer: “%1”", selected.size() > 160 ? selected.left(157) + QStringLiteral("…") : selected),
+                                                        nullptr, nullptr, &projectCard);
     if (!accepted) return;
     QJsonObject html = QJsonObject::fromVariantMap(fields);
     for (const QString &key : {QStringLiteral("pdf_path"), QStringLiteral("pdf_stem"), QStringLiteral("pdf_sha256"), QStringLiteral("document_id"), QStringLiteral("selected_text")}) html.remove(key);
@@ -6792,6 +7704,8 @@ void Shell::createHtmlReviewCard(const QString &pdfPath, const QVariantMap &fiel
         KMessageBox::error(this, error, i18n("Add Review Card"));
         return;
     }
+    if (const QString kindError = recordChosenKind(store, card.id(), projectCard, projectsProject); !kindError.isEmpty())
+        KMessageBox::error(this, i18n("The card was added, but its kind could not be set: %1", kindError), i18n("Add Review Card"));
     if (m_reviewOverview) m_reviewOverview->reload();
     if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
     for (const auto &tab : std::as_const(m_tabs)) {
@@ -6846,8 +7760,9 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
         }
         areas.append({page, QRectF(QPointF(rect[0].toDouble(), rect[1].toDouble()), QPointF(rect[2].toDouble(), rect[3].toDouble())).normalized(), textSelection});
     }
+    // The version on screen: the published one, or an earlier one its tab keeps while a newer one is ready.
     const auto identity = document.isEmpty() ? QJsonObject()
-        : Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forFile(document.value(QStringLiteral("pdf_path")).toString(), document.value(QStringLiteral("pdf_sha256")).toString());
+        : Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forVersion(document.value(QStringLiteral("pdf_path")).toString(), document.value(QStringLiteral("pdf_sha256")).toString());
     if (identity.isEmpty() || areas.isEmpty()) {
         KMessageBox::error(this, i18n("The selected review-card area has no verified document identity."), i18n("Add Review Card"));
         return;
@@ -6872,7 +7787,9 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
     bool moreAreas = false;
     int firstDueDays = 2;
     QDateTime customFirstDueAt;
-    const QString question = promptManualReviewQuestion(this, &accepted, &firstDueDays, &customFirstDueAt, initialQuestion, {}, &moreAreas);
+    const bool projectsProject = projectsGiveProjectCards(document);
+    bool projectCard = projectsProject;
+    const QString question = promptManualReviewQuestion(this, &accepted, &firstDueDays, &customFirstDueAt, initialQuestion, {}, &moreAreas, nullptr, &projectCard);
     if (!accepted) {
         return;
     }
@@ -6883,8 +7800,9 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
     const QString hash = document.value(QStringLiteral("pdf_sha256")).toString();
     const Thoughts::ReviewArea firstArea = areas.constFirst();
     // Saves the card with its linked areas, or (by hand) with the first area and a failed link.
-    const auto finish = [this, document, path, hash, firstArea, firstDueDays, customFirstDueAt](const QString &cardQuestion, const Thoughts::ReviewAnchorPlan &plan,
-                                                                                                const QString &cardId, QString visual) {
+    const QPointer<QObject> cardPart(sourcePart);
+    const auto finish = [this, cardPart, document, path, hash, firstArea, firstDueDays, customFirstDueAt, projectCard, projectsProject](
+                            const QString &cardQuestion, const Thoughts::ReviewAnchorPlan &plan, const QString &cardId, QString visual) {
         const QJsonObject first = plan.regions.isEmpty() ? QJsonObject() : plan.regions.first().toObject();
         const int cardPage = first.isEmpty() ? firstArea.page : first.value(QStringLiteral("page")).toInt();
         const QVariantList cardRect = first.isEmpty()
@@ -6901,6 +7819,9 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
         if (!store.createManualCard(document, cardPage, cardRect, cardQuestion, visual, &card, &error, firstDueDays, customFirstDueAt, &plan, cardId)) {
             KMessageBox::error(this, error, i18n("Add Review Card")); return;
         }
+        const QString kindError = recordChosenKind(store, card.id(), projectCard, projectsProject);
+        // In the tab's Cards list at once, even while a Sync runs (it refreshes the lists only at its end).
+        if (auto *part = qobject_cast<KParts::ReadOnlyPart *>(cardPart.data())) refreshSidebarReviewCards(part, effectiveFedoraProjections());
         if (m_reviewOverview) m_reviewOverview->reload();
         if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
         QString message = firstDueDays == -1 ? i18n("The review card was added and is due %1.", QLocale().toString(customFirstDueAt.toLocalTime(), QLocale::ShortFormat))
@@ -6915,6 +7836,7 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
             message += QStringLiteral("\n\n") + i18n("Link pending: the server links the card to its source at the next Sync. It is not reviewed until then.");
         else if (plan.regions.size() > 1)
             message += QStringLiteral("\n\n") + i18np("Its answer area is linked to the source.", "Its %1 answer areas are linked to the source.", plan.regions.size());
+        if (!kindError.isEmpty()) message += QStringLiteral("\n\n") + i18n("Its kind could not be set: %1", kindError);
         KMessageBox::information(this, message, i18n("Review Card Added"));
     };
     // The area editor: the card is saved only once every area is linked (or placed by hand).
@@ -7005,7 +7927,7 @@ Shell::SectionCardOutcome Shell::offerSectionReviewCard(QObject *sourcePart, con
     const QString hash = document.value(QStringLiteral("pdf_sha256")).toString();
     const QString bundleRoot = document.value(QStringLiteral("source_bundle_root"), Thoughts::defaultReviewSourceBundleRoot()).toString();
     const QString cardId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QApplication::setOverrideCursor(Okular::busyCursor());
     const auto section = Thoughts::planReviewSectionCard(ShellUtils::docsRoot(), bundleRoot, path, hash, {page, rect, true}, cardId);
     QApplication::restoreOverrideCursor();
     if (!section.isHeading) {
@@ -7031,9 +7953,11 @@ Shell::SectionCardOutcome Shell::offerSectionReviewCard(QObject *sourcePart, con
     bool accepted = false, onlySelection = false;
     int firstDueDays = 2;
     QDateTime customFirstDueAt;
+    const bool projectsProject = projectsGiveProjectCards(document);
+    bool projectCard = projectsProject;
     const QString typed = promptManualReviewQuestion(this, &accepted, &firstDueDays, &customFirstDueAt, i18n("Explain “%1”.", section.title),
                                                      extent + QStringLiteral("\n\n") + i18n("Enter the question to show while the section is hidden. Its heading stays visible."),
-                                                     nullptr, requested ? nullptr : &onlySelection);
+                                                     nullptr, requested ? nullptr : &onlySelection, &projectCard);
     if (previewed && sourcePart) QMetaObject::invokeMethod(sourcePart, "clearReviewCardAreasPreview", Qt::DirectConnection);
     if (onlySelection) {
         if (question) *question = typed;
@@ -7056,6 +7980,9 @@ Shell::SectionCardOutcome Shell::offerSectionReviewCard(QObject *sourcePart, con
         KMessageBox::error(this, error, title);
         return SectionCardOutcome::Handled;
     }
+    const QString kindError = recordChosenKind(store, card.id(), projectCard, projectsProject);
+    // In the tab's Cards list at once, even while a Sync runs (it refreshes the lists only at its end).
+    if (auto *part = qobject_cast<KParts::ReadOnlyPart *>(sourcePart)) refreshSidebarReviewCards(part, effectiveFedoraProjections());
     if (m_reviewOverview) m_reviewOverview->reload();
     if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
     QString message = firstDueDays == -1 ? i18n("The review card was added and is due %1.", QLocale().toString(customFirstDueAt.toLocalTime(), QLocale::ShortFormat))
@@ -7064,6 +7991,7 @@ Shell::SectionCardOutcome Shell::offerSectionReviewCard(QObject *sourcePart, con
     message += QStringLiteral("\n\n") + i18n("It hides %1; its heading stays visible.", section.name());
     if (card.linkingState() == QLatin1String("linking_failed"))
         message += QStringLiteral("\n\n") + i18n("Linking failed: %1", card.linkingReason());
+    if (!kindError.isEmpty()) message += QStringLiteral("\n\n") + i18n("Its kind could not be set: %1", kindError);
     KMessageBox::information(this, message, i18n("Review Card Added"));
     return SectionCardOutcome::Handled;
 }
@@ -7107,6 +8035,13 @@ bool Shell::restoreReviewCard(const Thoughts::ReviewCard &card, QString *error)
 
 bool Shell::showReviewCardMask(KParts::ReadWritePart *part, const Thoughts::ReviewCard &card, bool navigate, QString *error)
 {
+    // A card is reviewed where it is placed, on the newest version of its PDF: a tab that keeps an
+    // earlier one on screen shows the newest first.
+    bool earlier = false;
+    if (QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, earlier)) && earlier) {
+        QMetaObject::invokeMethod(part, "clearReviewMask", Qt::DirectConnection);
+        QMetaObject::invokeMethod(part, "showNewestVersion", Qt::DirectConnection);
+    }
     // The card's answer feedback, drawn once its answer is revealed, with the feedback of the other
     // cards of its document found in its answer (from cards that still exist).
     QMetaObject::invokeMethod(part, "setReviewFeedbackHomeCards", Qt::DirectConnection,
@@ -7164,9 +8099,7 @@ void Shell::showReviewCardPdfWindow(bool restoreCardBrowser)
     if (restoreCardBrowser && s_commentsOverview) {
         s_commentsOverview->show();
     }
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
 }
 
 void Shell::clearReviewMasks()
@@ -7223,6 +8156,7 @@ void Shell::updateCommentsOverviewDocumentSyncPresentations()
         globalPendingChanges.insert(QStringLiteral("total"), 0);
     }
     m_globalPendingChangesSnapshot = QJsonObject::fromVariantMap(globalPendingChanges);
+    seedLocalChanges(m_globalPendingChangesSnapshot);
     updatePdfSyncStatus();
     if (!s_commentsOverview) {
         return;
@@ -7290,6 +8224,112 @@ void Shell::startCommentsOverviewSync()
     triggerFedoraSyncWithInitiationControl(QStringLiteral("comments_overview_sync"));
 }
 
+void Shell::removeMenuDuplicates()
+{
+    if (!m_activePartToolbar || !menuBar()) {
+        return;
+    }
+    std::function<void(QMenu *)> clean = [&](QMenu *menu) {
+        for (QAction *action : menu->actions()) {
+            if (m_activePartToolbar->isStandIn(action)) {
+                menu->removeAction(action);
+            } else if (action->menu() && !m_activePartToolbar->isStandIn(action->menu()->menuAction())) {
+                clean(action->menu());
+            }
+        }
+    };
+    QMenu *fileMenu = nullptr;
+    for (QAction *entry : menuBar()->actions()) {
+        if (QMenu *menu = entry->menu()) {
+            clean(menu);
+            if (menu->objectName() == QLatin1String("file")) {
+                fileMenu = menu;
+            }
+        }
+    }
+#ifndef Q_OS_MACOS
+    // The part's Logs… opens the same window as the window's own, which File lists with Server… (on
+    // macOS the window's own is in the Thoughts menu).
+    QAction *logs = actionCollection()->action(QStringLiteral("thoughts_logs"));
+    if (fileMenu && logs && fileMenu->actions().contains(logs)) {
+        for (QAction *action : fileMenu->actions()) {
+            if (action->objectName() == QLatin1String("sync_operations")) {
+                fileMenu->removeAction(action);
+            }
+        }
+    }
+#endif
+}
+
+void Shell::addLibraryMenuBar(Thoughts::CommentsOverview *overview)
+{
+    if (!overview || !overview->layout() || overview->findChild<QMenuBar *>(QStringLiteral("libraryMenuBar"))) {
+        return;
+    }
+    // An action of the window that serves the Library now, found when chosen: that window may change, and
+    // the Library window outlives any one of them.
+    const auto actionNamed = [](const QString &name) -> QAction * {
+        Shell *shell = shellForCommentsOverview();
+        if (!shell) {
+            return nullptr;
+        }
+        if (QAction *action = shell->actionCollection()->action(name)) {
+            return action;
+        }
+        for (const TabState &tab : std::as_const(shell->m_tabs)) {
+            if (tab.part) {
+                if (QAction *action = tab.part->actionCollection()->action(name)) {
+                    return action;
+                }
+            }
+        }
+        return nullptr;
+    };
+    auto *bar = new QMenuBar(overview);
+    bar->setObjectName(QStringLiteral("libraryMenuBar"));
+    const auto add = [&](QMenu *menu, const QString &name, const QString &text, const QString &icon) {
+        QAction *entry = menu->addAction(QIcon::fromTheme(icon), text);
+        entry->setObjectName(QStringLiteral("library_") + name);
+        connect(entry, &QAction::triggered, overview, [actionNamed, name] {
+            if (QAction *action = actionNamed(name)) {
+                action->trigger();
+            }
+        });
+        // Offered only while a window that can do it is there.
+        connect(menu, &QMenu::aboutToShow, entry, [entry, actionNamed, name] { entry->setEnabled(actionNamed(name) != nullptr); });
+    };
+    QMenu *file = bar->addMenu(i18n("&File"));
+    file->setObjectName(QStringLiteral("libraryFileMenu"));
+    add(file, QStringLiteral("thoughts_storage"), i18n("Server…"), QStringLiteral("network-server"));
+    add(file, QStringLiteral("thoughts_logs"), i18n("Logs…"), QStringLiteral("view-history"));
+    add(file, QStringLiteral("thoughts_developer_logs"), i18n("Developer logs…"), QStringLiteral("utilities-terminal"));
+    file->addSeparator();
+    add(file, KStandardAction::name(KStandardAction::Quit), i18n("&Quit"), QStringLiteral("application-exit"));
+    QMenu *settings = bar->addMenu(i18n("&Settings"));
+    settings->setObjectName(QStringLiteral("librarySettingsMenu"));
+    add(settings, KStandardAction::name(KStandardAction::Preferences), i18n("Configure Thoughts…"), QStringLiteral("configure"));
+    QMenu *help = bar->addMenu(i18n("&Help"));
+    help->setObjectName(QStringLiteral("libraryHelpMenu"));
+    if (Thoughts::Updates::available()) {
+        // Its dialogs belong to the Library window, which is the one on screen.
+        QAction *updates = help->addAction(QIcon::fromTheme(QStringLiteral("system-software-update")), i18n("Check for Updates…"));
+        updates->setObjectName(QStringLiteral("library_thoughts_check_updates"));
+        connect(updates, &QAction::triggered, overview, [overview] { Thoughts::Updates::checkInteractively(overview); });
+        help->addSeparator();
+    }
+    QAction *report = help->addAction(QIcon::fromTheme(QStringLiteral("tools-report-bug")), i18n("Report Bug/Feature…"));
+    report->setObjectName(QStringLiteral("library_thoughts_report_problem"));
+    // The picture is of the Library window, which is the one on screen.
+    connect(report, &QAction::triggered, overview, [overview] { showProblemReport(overview, overview->serverAccountHooks()); });
+    QAction *donate = help->addAction(QIcon::fromTheme(QStringLiteral("help-donate")), i18n("Donate…"));
+    donate->setObjectName(QStringLiteral("library_thoughts_donate"));
+    donate->setData(thoughtsDonateUrl());
+    connect(donate, &QAction::triggered, overview, [] { QDesktopServices::openUrl(thoughtsDonateUrl()); });
+    help->addSeparator();
+    add(help, KStandardAction::name(KStandardAction::AboutApp), i18n("About Thoughts"), QStringLiteral("help-about"));
+    overview->layout()->setMenuBar(bar);
+}
+
 Thoughts::CommentsOverview *Shell::commentsOverview()
 {
     if (s_commentsOverview) {
@@ -7325,6 +8365,9 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
             return QJsonObject();
         });
     s_commentsOverview = overview;
+#ifndef Q_OS_MACOS
+    addLibraryMenuBar(overview);
+#endif
     connect(overview, &Thoughts::CommentsOverview::noteAttachmentOpenRequested, overview, [overview](const QVariantMap &attachment) {
         if (Shell *shell = shellForCommentsOverview()) {
             if (KParts::ReadWritePart *part = shell->fedoraGatewayPart()) {
@@ -7349,6 +8392,8 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
         }
     });
     connect(overview, &Thoughts::CommentsOverview::agentNotesRequested, overview, [] { Shell::showAgentNotes(); });
+    connect(overview, &Thoughts::CommentsOverview::viewerRequested, overview, [] { Shell::showViewer(); });
+    connect(overview, &Thoughts::CommentsOverview::serverConnectionChanged, overview, [] { Shell::reconnectToServer(); });
     {
         Thoughts::AgentNotes::Center *agentNotes = Thoughts::AgentNotes::Center::instance();
         connect(agentNotes, &Thoughts::AgentNotes::Center::unreadCountChanged, overview, &Thoughts::CommentsOverview::setAgentNotesUnread);
@@ -7374,7 +8419,9 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
             shell->refreshCommentsOverviewDocumentSyncStates();
         }
     });
-    connect(overview, &Thoughts::CommentsOverview::agentProposalsDecidedLocally, overview, [] { proposalDecided(); });
+    connect(overview, &Thoughts::CommentsOverview::agentProposalsDecidedLocally, overview, [](const QString &action, const QStringList &paths) {
+        proposalDecided(action, paths);
+    });
     connect(overview, &Thoughts::CommentsOverview::agentProposalsResolveRequested, overview, [overview](const QString &bundleId, const QString &action, const QStringList &proposalIds) {
         QString operationId;
         QString error;
@@ -7462,6 +8509,26 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
             shell->openTrackedDocument(pdfPath);
         }
     });
+    // A web page from the Library: its PDF's tab, then the page in a tab beside it, as a link in
+    // the PDF opens it.
+    connect(overview, &Thoughts::CommentsOverview::htmlPageActivated, overview, [](const QString &pdfPath, const QString &pagePath) {
+        Shell *shell = shellForCommentsOverview(pdfPath);
+        if (!shell) return;
+        QString error;
+        KParts::ReadWritePart *part = shell->trackedCommentPart(pdfPath, true, &error);
+        if (!part) {
+            KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : shell, error);
+            return;
+        }
+        const int document = shell->findTabIndex(part);
+        int beside = document;
+        while (beside + 1 < shell->m_tabs.size() && shell->isHtmlAttachmentTab(beside + 1) && shell->m_tabs[beside + 1].part->url() == part->url()) ++beside;
+        if (!shell->showHtmlAttachmentTab(part->url(), {{QStringLiteral("path"), pagePath}}, beside)) {
+            KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : shell, i18n("This web page could not be opened."));
+            return;
+        }
+        shell->presentWindow();
+    });
     connect(overview, &Thoughts::CommentsOverview::documentPageActivated, overview, [](const QString &pdfPath, int page, const QString &documentId, const QString &displayTitle, const QString &projectId) {
         if (Shell *shell = shellForCommentsOverview(pdfPath)) {
             QString error;
@@ -7474,9 +8541,7 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
             if (page > 0) {
                 QMetaObject::invokeMethod(part, "goToPage", Qt::QueuedConnection, Q_ARG(uint, uint(page)));
             }
-            shell->show();
-            shell->raise();
-            shell->activateWindow();
+            shell->presentWindow();
         }
     });
     connect(overview, &Thoughts::CommentsOverview::librarySearchPageActivated, overview, [](const QString &pdfPath, int page, const QString &query) {
@@ -7492,9 +8557,7 @@ Thoughts::CommentsOverview *Shell::commentsOverview()
                 QMetaObject::invokeMethod(part, "goToPage", Qt::QueuedConnection, Q_ARG(uint, uint(page)));
             }
             QMetaObject::invokeMethod(part, "showLibrarySearch", Qt::QueuedConnection, Q_ARG(QString, query), Q_ARG(int, page));
-            shell->show();
-            shell->raise();
-            shell->activateWindow();
+            shell->presentWindow();
         }
     });
     connect(overview, &Thoughts::CommentsOverview::commentActivated, overview, [](const QString &pdfPath, const QString &annotationId, int page) {
@@ -7849,14 +8912,22 @@ void Shell::refreshSidebarReviewCards(KParts::ReadOnlyPart *part, const QJsonObj
         QMetaObject::invokeMethod(part, "setSidebarReviewCards", Qt::DirectConnection, Q_ARG(QJsonArray, cards));
         return;
     }
-    const QList<Thoughts::ReviewCard> documentCards = store.cards(nullptr, stem);
+    // A Project read as one PDF shows the cards of each of its documents, on that document's pages
+    // there (Reviews::rebuildReviewCards places them); a PDF shows its own.
+    QStringList stems{stem};
+    if (const auto reading = Thoughts::ProjectReadingContext::load(part->url().toLocalFile())) {
+        stems.clear();
+        for (const auto &document : reading->documents) stems.append(document.stem());
+    }
+    QList<Thoughts::ReviewCard> documentCards;
+    for (const QString &documentStem : std::as_const(stems)) documentCards += store.cards(nullptr, documentStem);
     // Each card's schedule rides along, read from the cards already folded here. Which of them the
     // review queue takes is activeCards()' rule; the tab compares the cards with its own PDF.
     QSet<QString> active;
     for (const auto &card : store.activeOf(documentCards, nullptr, false)) active.insert(card.id());
     std::optional<QSet<QString>> unpublished;
     for (const auto &card : documentCards) {
-        if (card.pdfStem() == stem && !card.schedule.deleted
+        if (stems.contains(card.pdfStem()) && !card.schedule.deleted
             && (card.isApproved() || card.status() == QLatin1String("candidate") || card.status() == QLatin1String("needs_reanchor"))) {
             const bool queued = active.contains(card.id());
             bool unpublishedCard = false;
@@ -7928,14 +8999,22 @@ void Shell::attachDocumentHistory(KParts::ReadOnlyPart *part)
         if (guardedPart) QMetaObject::invokeMethod(guardedPart, "showPassageRegions", Qt::QueuedConnection, Q_ARG(QVariantList, regions));
     });
     connect(panel, &Thoughts::ReviewFeedbackPanel::versionRequested, this, [this, panel, libraryPdf](const QString &sha256, const QDateTime &firstAt, const QVariantList &regions) {
-        // The Library's current version: its own tab, its review mask kept.
-        if (QFileInfo(libraryPdf).isFile() && Thoughts::FeedbackVersion::cachedFileSha256(libraryPdf) == sha256) {
+        // The Library's current version, or the earlier one its tab keeps on screen while a newer
+        // one is ready: its own tab, its review mask kept (the current version shown there).
+        const bool current = QFileInfo(libraryPdf).isFile() && Thoughts::FeedbackVersion::cachedFileSha256(libraryPdf) == sha256;
+        const int libraryTab = findTabIndex(QUrl::fromLocalFile(QFileInfo(libraryPdf).absoluteFilePath()));
+        bool kept = false;
+        QString keptPath;
+        if (libraryTab >= 0 && QMetaObject::invokeMethod(m_tabs.at(libraryTab).part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, kept)) && kept)
+            QMetaObject::invokeMethod(m_tabs.at(libraryTab).part, "shownFilePath", Qt::DirectConnection, Q_RETURN_ARG(QString, keptPath));
+        if (current || (kept && Thoughts::FeedbackVersion::cachedFileSha256(keptPath) == sha256)) {
             QString error;
             KParts::ReadWritePart *part = trackedCommentPart(libraryPdf, true, &error);
             if (!part) {
                 KMessageBox::error(this, error.isEmpty() ? i18n("The PDF could not be opened.") : error, i18n("Cannot Open Version"));
                 return;
             }
+            if (current) QMetaObject::invokeMethod(part, "showNewestVersion", Qt::DirectConnection);
             if (!regions.isEmpty()) QMetaObject::invokeMethod(part, "showPassageRegions", Qt::QueuedConnection, Q_ARG(QVariantList, regions));
             showReviewCardPdfWindow(false);
             return;
@@ -7970,8 +9049,15 @@ void Shell::updateDocumentHistory(KParts::ReadOnlyPart *part, Thoughts::ReviewFe
                                   documentId.isEmpty() ? QList<QJsonObject>() : Thoughts::DocumentFeedback::recordsOfDocument(effectiveFedoraProjections(), documentId),
                                   Thoughts::keptDocumentVersions(ShellUtils::docsRoot(), QFileInfo(libraryPdf).fileName()),
                                   QFileInfo(libraryPdf).isFile() ? Thoughts::FeedbackVersion::cachedFileSha256(libraryPdf) : QString(), libraryPdf);
-    // The version of this tab: the Library's, else the earlier one it holds (named by its SHA-256).
-    const QString shownSha256 = pdfPath == libraryPdf ? QString() : QFileInfo(pdfPath).completeBaseName();
+    // The version of this tab: the Library's, else the earlier one it holds (named by its SHA-256),
+    // or the earlier one a Library tab keeps on screen while a newer one is ready.
+    QString shownSha256 = pdfPath == libraryPdf ? QString() : QFileInfo(pdfPath).completeBaseName();
+    bool earlier = false;
+    if (shownSha256.isEmpty() && QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, earlier)) && earlier) {
+        QString shownPath;
+        QMetaObject::invokeMethod(part, "shownFilePath", Qt::DirectConnection, Q_RETURN_ARG(QString, shownPath));
+        shownSha256 = Thoughts::FeedbackVersion::cachedFileSha256(shownPath);
+    }
     for (auto &version : versions) version.shown = shownSha256.isEmpty() ? version.current : version.sha256 == shownSha256;
     QSet<QString> cards;
     int feedback = 0;
@@ -8038,6 +9124,8 @@ void Shell::applyCommentsOverviewPendingChanges()
     if (pendingTotal >= 0) {
         knownPendingTotal = pendingTotal;
     }
+    // An operation added to the outbox is sent by a Sync of its own.
+    observeLocalChanges(m_globalPendingChangesSnapshot);
     updatePdfSyncStatus();
     updateCommentsOverviewDocumentSyncPresentations();
 }
@@ -8111,7 +9199,11 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
             if (s_commentsOverview) {
                 s_commentsOverview->reload();
             }
-            proposalDecided();
+            QStringList decidedPaths {request.value(QStringLiteral("source")).toString()};
+            for (const QJsonValue &other : result.value(QStringLiteral("other_sources")).toArray()) {
+                decidedPaths.append(other.toObject().value(QStringLiteral("source")).toString());
+            }
+            proposalDecided(request.value(QStringLiteral("action")).toString(), decidedPaths);
         }
         return result;
     }
@@ -8612,7 +9704,7 @@ QJsonObject Shell::todoCommand(const QString &command, const QJsonObject &reques
     if (command == QLatin1String("list-todos")) {
         // Nothing at all is no synced state, which must not read as an empty To-dos list.
         if (projections.isEmpty()) {
-            return Thoughts::syncCommandError(QStringLiteral("not_configured"), QStringLiteral("Thoughts has no synced data on this Mac yet. Sync, then try again."));
+            return Thoughts::syncCommandError(QStringLiteral("not_configured"), QStringLiteral("Thoughts has no synced data on this computer yet. Sync, then try again."));
         }
         return Thoughts::TodoCommands::list(projections, request, now.date());
     }
@@ -8711,6 +9803,11 @@ bool Shell::setActiveManualSyncOperation(const QString &operationId, const QStri
         return false;
     }
     s_automaticSync.syncStarted(automaticSyncInitiation(initiationControl));
+    // Any Sync sends what waits in the outbox.
+    s_localChangeSync.syncStarted();
+    if (s_localChangeSyncTimer) {
+        s_localChangeSyncTimer->stop();
+    }
     refreshAutomaticSyncNotice();
     return true;
 }
@@ -8811,13 +9908,50 @@ QPointer<QTimer> s_proposalDecisionSyncTimer;
 bool s_proposalDecisionSyncWanted = false;
 // ProposalDecisionSyncDelayMs, shorter in tests.
 int s_proposalDecisionSyncDelayMs = ProposalDecisionSyncDelayMs;
+// The files of the accepted proposals waiting to be sent alone, relative to the
+// Library folder; s_proposalDecisionNeedsSync when one of the decisions needs a Sync
+// (a rejection or an undo changes the PDF, and an unknown file is left to a Sync).
+QSet<QString> s_acceptedDecisionPaths;
+bool s_proposalDecisionNeedsSync = false;
+
+// A decided file as the publisher names it: relative to the Library folder; empty when outside it.
+QString librarySourcePath(const QString &path)
+{
+    const QString root = QFileInfo(ShellUtils::docsRoot()).canonicalFilePath();
+    if (root.isEmpty() || path.isEmpty()) {
+        return {};
+    }
+    const QString absolute = QFileInfo(QDir::isAbsolutePath(path) ? path : QDir(root).filePath(path)).canonicalFilePath();
+    if (absolute.isEmpty()) {
+        return {};
+    }
+    const QString relative = QDir(root).relativeFilePath(absolute);
+    if (relative.isEmpty() || relative == QLatin1String("..") || relative.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(relative)) {
+        return {};
+    }
+    return relative;
+}
 }
 
 // The user accepted or rejected a proposal on this computer, or undid that.
-// A Sync sends it by itself ProposalDecisionSyncDelayMs after the last such
-// decision, so a run of decisions goes as one Sync.
-void Shell::proposalDecided()
+// It is sent by itself ProposalDecisionSyncDelayMs after the last such decision,
+// so a run of decisions goes as one: accepted proposals' files alone (the PDF
+// shows their text already), anything else with a Sync (user, 28 Nov 2026: a
+// whole Sync for an Accept "is a bit stupid").
+void Shell::proposalDecided(const QString &action, const QStringList &sourcePaths)
 {
+    bool alone = action == QLatin1String("accept") && !sourcePaths.isEmpty();
+    for (const QString &path : sourcePaths) {
+        const QString relative = librarySourcePath(path);
+        if (relative.isEmpty()) {
+            alone = false;
+        } else if (alone) {
+            s_acceptedDecisionPaths.insert(relative);
+        }
+    }
+    if (!alone) {
+        s_proposalDecisionNeedsSync = true;
+    }
     // A change the user made on this computer: automatic Syncs wait no longer.
     s_automaticSync.localChange();
     refreshAutomaticSyncNotice();
@@ -8830,6 +9964,32 @@ void Shell::proposalDecided()
     s_proposalDecisionSyncTimer->start(s_proposalDecisionSyncDelayMs);
 }
 
+void Shell::readerProposalDecided(const QString &action, const QStringList &sourcePaths)
+{
+    proposalDecided(action, sourcePaths);
+}
+
+void Shell::acceptedSourcesPublished(bool ok, const QString &message)
+{
+    Q_UNUSED(message)
+    if (!ok) {
+        // Still saved on this computer: a Sync sends it, with whatever else waits.
+        proposalDecided();
+    }
+    updateCommentsOverviewDocumentSyncPresentations();
+    updatePdfSyncStatus();
+}
+
+QStringList Shell::pendingAcceptedDecisionPaths()
+{
+    if (s_proposalDecisionNeedsSync) {
+        return {};
+    }
+    QStringList paths(s_acceptedDecisionPaths.cbegin(), s_acceptedDecisionPaths.cend());
+    paths.sort();
+    return paths;
+}
+
 void Shell::startProposalDecisionSync()
 {
     if (!s_proposalDecisionSyncWanted) {
@@ -8840,6 +10000,8 @@ void Shell::startProposalDecisionSync()
     // decision stays saved on this computer and goes with the user's next Sync.
     if (Thoughts::ServerAddress::normalized(Thoughts::ServerAddress::configured()).isEmpty() || s_automaticSync.lastFailureNeedsUser()) {
         s_proposalDecisionSyncWanted = false;
+        s_acceptedDecisionPaths.clear();
+        s_proposalDecisionNeedsSync = false;
         return;
     }
     Shell *first = nullptr;
@@ -8853,6 +10015,8 @@ void Shell::startProposalDecisionSync()
     }
     if (!first || !first->fedoraGatewayPart()) {
         s_proposalDecisionSyncWanted = false;
+        s_acceptedDecisionPaths.clear();
+        s_proposalDecisionNeedsSync = false;
         return;
     }
     // Never while a Sync or a build runs: one follows when it has ended. And an
@@ -8863,6 +10027,17 @@ void Shell::startProposalDecisionSync()
         return;
     }
     s_proposalDecisionSyncWanted = false;
+    const QStringList alone = pendingAcceptedDecisionPaths();
+    s_acceptedDecisionPaths.clear();
+    s_proposalDecisionNeedsSync = false;
+    if (!alone.isEmpty()) {
+        bool started = false;
+        QMetaObject::invokeMethod(first->fedoraGatewayPart(), "publishAcceptedFedoraSources", Qt::DirectConnection, Q_RETURN_ARG(bool, started),
+                                  Q_ARG(QStringList, alone), Q_ARG(QString, QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        if (started) {
+            return;
+        }
+    }
     first->triggerFedoraSyncWithInitiationControl(QStringLiteral("proposal_decision"));
 }
 
@@ -8870,8 +10045,130 @@ void Shell::resetProposalDecisionSyncForTesting(int delayMs)
 {
     s_proposalDecisionSyncDelayMs = delayMs > 0 ? delayMs : ProposalDecisionSyncDelayMs;
     s_proposalDecisionSyncWanted = false;
+    s_acceptedDecisionPaths.clear();
+    s_proposalDecisionNeedsSync = false;
     if (s_proposalDecisionSyncTimer) {
         s_proposalDecisionSyncTimer->stop();
+    }
+}
+
+// The outbox as a pending-changes snapshot shows it. Likes, dislikes, comments,
+// review answers, cards, to-dos and the rest made on this computer go out with a
+// Sync the app starts by itself, quietMs after the last one, at most
+// maximumWaitMs after the first (localchangesync.h).
+void Shell::observeLocalChanges(const QJsonObject &snapshot)
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!s_localChangeSync.outboxChanged(outboxOperations(snapshot), snapshot.value(QStringLiteral("latest_timestamp")).toString(), now)) {
+        return;
+    }
+    const qint64 due = s_localChangeSync.dueAtMs();
+    // Every further change of a burst only in a verbose log.
+    Thoughts::DeveloperLog::record(QStringLiteral("sync.local_change.scheduled"),
+                                   {{QStringLiteral("operations"), s_localChangeSync.operations()},
+                                    {QStringLiteral("changes"), s_localChangeSync.changes()},
+                                    {QStringLiteral("delay_ms"), due - now},
+                                    {QStringLiteral("burst_ms"), now - s_localChangeSync.firstChangeMs()}},
+                                   s_localChangeSync.changes() > 1);
+    armLocalChangeSync(due);
+}
+
+// What the outbox holds before its first change, read without a snapshot
+// having been relayed: without it, the first change would be the first known
+// state and send nothing.
+void Shell::seedLocalChanges(const QJsonObject &snapshot)
+{
+    if (s_localChangeSync.operations() < 0) {
+        observeLocalChanges(snapshot);
+    }
+}
+
+void Shell::armLocalChangeSync(qint64 atMs)
+{
+    if (!s_localChangeSyncTimer) {
+        s_localChangeSyncTimer = new QTimer(qApp);
+        s_localChangeSyncTimer->setSingleShot(true);
+        s_localChangeSyncTimer->setTimerType(Qt::PreciseTimer);
+        QObject::connect(s_localChangeSyncTimer, &QTimer::timeout, qApp, [] { startLocalChangeSync(); });
+    }
+    const qint64 delay = qBound(qint64(0), atMs - QDateTime::currentMSecsSinceEpoch(), qint64(std::numeric_limits<int>::max()));
+    s_localChangeSyncTimer->start(int(delay));
+}
+
+void Shell::startLocalChangeSync()
+{
+    Shell *first = nullptr;
+    // Not while the journal is rewritten either: the start would wait for the rewrite.
+    bool busy = syncJournal()->compactionRunning();
+    const auto windows = KMainWindow::memberList();
+    for (KMainWindow *window : windows) {
+        if (auto *shell = qobject_cast<Shell *>(window)) {
+            first = first ? first : shell;
+            busy = busy || shell->m_fedoraManualSyncState == 1 || shell->hasProcessManualSyncOperation() || !shell->m_activeBuildOperationId.isEmpty();
+        }
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const Thoughts::LocalChangeSync::Conditions conditions {busy, s_automaticSync.notBeforeMs(), s_automaticSync.lastFailureNeedsUser(),
+                                                            !Thoughts::ServerAddress::normalized(Thoughts::ServerAddress::configured()).isEmpty()};
+    const QJsonObject burst {{QStringLiteral("operations"), s_localChangeSync.operations()},
+                             {QStringLiteral("changes"), s_localChangeSync.changes()},
+                             {QStringLiteral("waited_ms"), now - s_localChangeSync.firstChangeMs()},
+                             {QStringLiteral("quiet_ms"), now - s_localChangeSync.lastChangeMs()},
+                             {QStringLiteral("only_during_syncs"), s_localChangeSync.onlyDuringSyncs()}};
+    const bool due = s_localChangeSync.wanted() && now >= s_localChangeSync.dueAtMs();
+    qint64 next = 0;
+    switch (s_localChangeSync.decide(now, conditions, &next)) {
+    case Thoughts::LocalChangeSync::Decision::Later:
+        if (due) {
+            QJsonObject deferred = burst;
+            deferred.insert(QStringLiteral("reason"), conditions.busy || s_localChangeSync.syncRunning() ? QStringLiteral("busy") : QStringLiteral("waiting_after_failures"));
+            deferred.insert(QStringLiteral("retry_ms"), next - now);
+            Thoughts::DeveloperLog::record(QStringLiteral("sync.local_change.deferred"), deferred, true);
+        }
+        // The wait after failures is over at notBeforeMs; its notice goes a little later.
+        armLocalChangeSync(next == conditions.notBeforeMs ? next + 500 : next);
+        return;
+    case Thoughts::LocalChangeSync::Decision::NothingToSend:
+        return;
+    case Thoughts::LocalChangeSync::Decision::HeldBack:
+    case Thoughts::LocalChangeSync::Decision::OnlyDuringSyncs: {
+        // The changes stay saved here and go with the next Sync.
+        QJsonObject held = burst;
+        held.insert(QStringLiteral("reason"),
+                    !conditions.serverConfigured         ? QStringLiteral("no_server")
+                        : conditions.lastFailureNeedsUser ? QStringLiteral("failure_needs_user")
+                                                          : QStringLiteral("changes_only_during_syncs"));
+        held.insert(QStringLiteral("chain"), s_localChangeSync.chain());
+        Thoughts::DeveloperLog::record(QStringLiteral("sync.local_change.held"), held);
+        return;
+    }
+    case Thoughts::LocalChangeSync::Decision::Start:
+        break;
+    }
+    if (!first || !first->fedoraGatewayPart()) {
+        s_localChangeSync.forget();
+        return;
+    }
+    Thoughts::DeveloperLog::record(QStringLiteral("sync.local_change.started"), burst);
+    first->triggerFedoraSyncWithInitiationControl(QStringLiteral("local_change"));
+    if (s_localChangeSync.wanted()) {
+        // Another Sync took the place in between: ask again.
+        armLocalChangeSync(now + s_localChangeSync.delays().busyRetryMs);
+    }
+}
+
+void Shell::resetLocalChangeSyncForTesting(int quietMs, int maximumWaitMs)
+{
+    Thoughts::LocalChangeSync::Delays delays;
+    if (quietMs > 0) {
+        delays.quietMs = quietMs;
+        delays.maximumWaitMs = maximumWaitMs > 0 ? maximumWaitMs : 4 * quietMs;
+        delays.afterSyncMs = quietMs / 3;
+        delays.busyRetryMs = quietMs / 3;
+    }
+    s_localChangeSync = Thoughts::LocalChangeSync(delays);
+    if (s_localChangeSyncTimer) {
+        s_localChangeSyncTimer->stop();
     }
 }
 
@@ -8883,6 +10180,11 @@ void Shell::automaticSyncEnded(bool success, const QVariantMap &manualSync)
     if (s_proposalDecisionSyncWanted && s_proposalDecisionSyncTimer) {
         // The decisions made while this Sync ran go with one of their own.
         s_proposalDecisionSyncTimer->start(s_proposalDecisionSyncDelayMs);
+    }
+    // So do the changes made on this computer meanwhile, if some still wait.
+    s_localChangeSync.syncEnded(QDateTime::currentMSecsSinceEpoch());
+    if (s_localChangeSync.wanted()) {
+        armLocalChangeSync(s_localChangeSync.dueAtMs());
     }
     // A Sync reads and verifies most of what the caches keep: record their size after each.
     recordCacheSizes();
@@ -9352,7 +10654,36 @@ void Shell::openPageLink(const QUrl &url)
 {
     Shell *shell = shellForCommentsOverview();
     QWidget *parent = QApplication::activeWindow() ? QApplication::activeWindow() : static_cast<QWidget *>(shell);
-    const std::optional<Thoughts::PageLink> link = Thoughts::parsePageLink(url);
+    // An agent's reading overlay (reading-overlays.md §3.1 open_url, §4): the document, with the
+    // Overlay tab on that overlay.
+    if (const std::optional<Thoughts::OverlayLink> overlay = Thoughts::parseOverlayLink(url)) {
+        const QString path = Thoughts::pageLinkDocumentPath(ShellUtils::docsRoot(), overlay->documentId);
+        Shell *destination = path.isEmpty() ? nullptr : shellForCommentsOverview(path);
+        if (!destination) {
+            KMessageBox::error(parent, Thoughts::pageLinkDocumentMissingMessage(), i18n("Open Reading Overlay"));
+            return;
+        }
+        QString error;
+        KParts::ReadWritePart *part = destination->trackedCommentPart(path, true, &error);
+        if (!part) {
+            KMessageBox::error(parent, error, i18n("Open Reading Overlay"));
+            return;
+        }
+        destination->selectReaderTitle(part, overlay->documentId, QString(), QString());
+        if (destination->isMinimized()) destination->showNormal();
+        else destination->show();
+        destination->raise();
+        destination->activateWindow();
+        // Once the reader knows the PDF's Library identity; an overlay not synced yet waits for Sync.
+        QMetaObject::invokeMethod(part, "showReadingOverlay", Qt::QueuedConnection, Q_ARG(QString, overlay->overlayId));
+        return;
+    }
+    // A thoughts:// link exactly as the phone reads it; the server's "Open in Thoughts" page of
+    // a document (an https link of this computer's server) leniently.
+    std::optional<Thoughts::PageLink> link = Thoughts::parsePageLink(url);
+    if (!link && !Thoughts::isPageLinkUrl(url)) {
+        link = Thoughts::serverPageLink(url, Thoughts::ownServerOrigins());
+    }
     if (!link) {
         KMessageBox::error(parent, Thoughts::pageLinkInvalidMessage(), i18n("Open Page Link"));
         return;
@@ -9376,7 +10707,9 @@ void Shell::openPageLink(const QUrl &url)
         KMessageBox::error(parent, error, i18n("Open Page Link"));
         return;
     }
-    const Thoughts::PageLinkOpening opening = Thoughts::pageLinkOpening(link->targetPage(), int(pages), currentVersion != link->version);
+    // A server page without a version means the current one.
+    const bool versionChanged = !link->version.isEmpty() && currentVersion != link->version;
+    const Thoughts::PageLinkOpening opening = Thoughts::pageLinkOpening(link->targetPage(), int(pages), versionChanged);
     QMetaObject::invokeMethod(part, "goToPage", Qt::DirectConnection, Q_ARG(uint, uint(opening.page)));
     destination->selectReaderTitle(part, link->documentId, QString(), QString());
     if (destination->isMinimized()) {
@@ -9409,41 +10742,118 @@ QString Shell::agentNoteDocumentPath(const QString &documentId, const QString &f
     return path;
 }
 
+bool Shell::openPdfPlaceLink(const QString &href)
+{
+    // A Library PDF page, as the note tool writes it and the phone opens it (0-based page), and
+    // maybe a place on it.
+    const std::optional<Thoughts::PdfPlaceLink> link = Thoughts::parsePdfPlaceLink(href);
+    if (!link) return false;
+    QWidget *parent = QApplication::activeWindow();
+    const QString path = agentNoteDocumentPath(QString(), link->filename, nullptr);
+    Shell *shell = path.isEmpty() ? nullptr : shellForCommentsOverview(path);
+    if (!shell) {
+        KMessageBox::information(parent, i18n("“%1” is not in this computer's Library yet. Sync, then click the link again.", link->filename), i18n("Open Link"));
+        return true;
+    }
+    QString error;
+    KParts::ReadWritePart *part = shell->trackedCommentPart(path, true, &error);
+    uint pages = 0;
+    if (!part || !QMetaObject::invokeMethod(part, "pages", Qt::DirectConnection, Q_RETURN_ARG(uint, pages)) || !pages) {
+        KMessageBox::error(parent, error.isEmpty() ? i18n("The PDF could not be opened: %1", QDir::toNativeSeparators(path)) : error, i18n("Open Link"));
+        return true;
+    }
+    // goToPage counts from 1.
+    QMetaObject::invokeMethod(part, "goToPage", Qt::DirectConnection, Q_ARG(uint, uint(std::min<qint64>(link->page, pages - 1) + 1)));
+    const QString documentId = Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forFile(path).value(QStringLiteral("document_id")).toString();
+    shell->selectReaderTitle(part, documentId, QString(), QString());
+    if (shell->isMinimized()) shell->showNormal();
+    else shell->show();
+    shell->raise();
+    shell->activateWindow();
+    // The place once the window shows the PDF at its size, which decides how far to scroll (for
+    // a page alone: its top, without an earlier link's mark).
+    QMetaObject::invokeMethod(part, "showPdfPlace", Qt::QueuedConnection, Q_ARG(QString, href));
+    return true;
+}
+
+void Shell::openReaderPdfPlaceLink(const QString &href)
+{
+    if (!openPdfPlaceLink(href)) KMessageBox::error(this, i18n("Thoughts cannot open this link: %1", href), i18n("Open Link"));
+}
+
 void Shell::openAgentNoteLink(const QString &href)
 {
     QWidget *parent = QApplication::activeWindow();
-    // A Library PDF page, as the note tool writes it and the phone opens it (0-based page).
-    static const QRegularExpression pdfLink(QStringLiteral(R"(^thoughts-pdf-link:([A-Za-z0-9][A-Za-z0-9_.-]*\.pdf)\?page=([0-9]{1,6})$)"));
-    if (const QRegularExpressionMatch match = pdfLink.match(href); match.hasMatch()) {
-        const QString filename = match.captured(1);
-        const QString path = agentNoteDocumentPath(QString(), filename, nullptr);
-        Shell *shell = path.isEmpty() ? nullptr : shellForCommentsOverview(path);
-        if (!shell) {
-            KMessageBox::information(parent, i18n("“%1” is not in this Mac's Library yet. Sync, then click the link again.", filename), i18n("Open Link"));
-            return;
-        }
-        QString error;
-        KParts::ReadWritePart *part = shell->trackedCommentPart(path, true, &error);
-        uint pages = 0;
-        if (!part || !QMetaObject::invokeMethod(part, "pages", Qt::DirectConnection, Q_RETURN_ARG(uint, pages)) || !pages) {
-            KMessageBox::error(parent, error.isEmpty() ? i18n("The PDF could not be opened: %1", QDir::toNativeSeparators(path)) : error, i18n("Open Link"));
-            return;
-        }
-        QMetaObject::invokeMethod(part, "goToPage", Qt::DirectConnection, Q_ARG(uint, uint(std::min<qint64>(match.captured(2).toLongLong(), pages - 1))));
-        const QString documentId = Thoughts::DocumentIdentityStore(ShellUtils::docsRoot()).forFile(path).value(QStringLiteral("document_id")).toString();
-        shell->selectReaderTitle(part, documentId, QString(), QString());
-        if (shell->isMinimized()) shell->showNormal();
-        else shell->show();
-        shell->raise();
-        shell->activateWindow();
+    if (openPdfPlaceLink(href)) return;
+    const QUrl url(href);
+    // This computer's server's "Open in Thoughts" page of a document: the document, here. So is a
+    // reading overlay's link (an agent's note says where its overlay is).
+    if (Thoughts::serverPageLink(url, Thoughts::ownServerOrigins()) || Thoughts::parseOverlayLink(url)) {
+        openPageLink(url);
         return;
     }
-    const QUrl url(href);
     if ((url.scheme() == QLatin1String("https") || url.scheme() == QLatin1String("http")) && url.isValid()) {
+        // In Thoughts, at the passage a text fragment names (25 Nov 2026); the browser where
+        // there is no web view.
+        if (openWebPage(url)) return;
         if (!QDesktopServices::openUrl(url)) KMessageBox::error(parent, i18n("The link could not be opened: %1", href), i18n("Open Link"));
         return;
     }
     KMessageBox::error(parent, i18n("Thoughts cannot open this link: %1", href), i18n("Open Link"));
+}
+
+bool Shell::openWebPage(const QUrl &url)
+{
+    // A web tab of no document (an agent note is none) in the reader window, after its tab in front.
+    Shell *shell = shellForCommentsOverview();
+    if (!shell || !shell->m_isValid) return false;
+    if (!shell->openWebTab(url, QUrl(), shell->m_tabWidget->currentIndex())) return false;
+    shell->presentWindow();
+    return true;
+}
+
+bool Shell::isWebTab(int tab) const
+{
+    return isHtmlAttachmentTab(tab) && Thoughts::LivePage::isWebPagePath(m_tabs[tab].part->property(HTML_ATTACHMENT_TAB_PROPERTY).toString());
+}
+
+KParts::ReadWritePart *Shell::openWebTab(const QUrl &address, const QUrl &pdf, int besideTab)
+{
+    const QString path = Thoughts::LivePage::webPagePath(address);
+    if (path.isEmpty() || m_tabs.isEmpty()) return nullptr;
+    // The web view is the live pages' (in the PDF part).
+    bool available = false;
+    QMetaObject::invokeMethod(m_tabs.constFirst().part, "webTabsAvailable", Qt::DirectConnection, Q_RETURN_ARG(bool, available));
+    if (!available) return nullptr;
+    return showHtmlAttachmentTab(pdf, {{QStringLiteral("path"), path}, {QStringLiteral("address"), address.toString(QUrl::FullyEncoded)}}, besideTab);
+}
+
+void Shell::openWebTabOfPart(const QUrl &address)
+{
+    const int source = findTabIndex(sender());
+    if (source < 0) return;
+    KParts::ReadWritePart *const sourcePart = m_tabs[source].part;
+    // After the document's tab and the page tabs already opened from it, as a browser opens links.
+    int beside = source;
+    while (beside + 1 < m_tabs.size() && isHtmlAttachmentTab(beside + 1) && m_tabs[beside + 1].part->url() == sourcePart->url()) ++beside;
+    KParts::ReadWritePart *const part = openWebTab(address, sourcePart->url(), beside);
+    if (!part) {
+        // No web view after all: the browser, as without one.
+        QDesktopServices::openUrl(address);
+        return;
+    }
+    if (part != sourcePart) {
+        for (const char *name : {"thoughtsTitleDocumentId", "thoughtsTitleProjectId", "thoughtsTitleFallback", "thoughtsTitleUrl", "thoughtsTitlePdfId"}) {
+            if (!part->property(name).isValid()) part->setProperty(name, sourcePart->property(name));
+        }
+        refreshReaderTabTitles();
+    }
+}
+
+void Shell::webTabTitleChanged()
+{
+    refreshReaderTabTitles();
+    scheduleOpenSessionSave();
 }
 
 void Shell::openAgentNoteDocument(const QString &documentId, const QString &path)
@@ -9457,9 +10867,7 @@ void Shell::openAgentNoteDocument(const QString &documentId, const QString &path
         return;
     }
     shell->selectReaderTitle(part, documentId, QString(), QString());
-    shell->show();
-    shell->raise();
-    shell->activateWindow();
+    shell->presentWindow();
 }
 
 namespace
@@ -9471,6 +10879,151 @@ QList<Thoughts::AgentNotes::LibraryDocument> agentNotesLibrary()
     if (!file.open(QIODevice::ReadOnly)) return {};
     return Thoughts::AgentNotes::libraryDocuments(QJsonDocument::fromJson(file.readAll()).object());
 }
+
+// Page @p page (1-based; 0: the one on screen) of the PDF in @p part, to send to the agent as Send
+// Page to Agent sends it (a local PDF only: Poppler draws it), named by @p title.
+std::optional<Thoughts::AgentNotesView::PageCapture> capturePdfPage(KParts::ReadOnlyPart *part, int page,
+                                                                    const std::function<QString(const QString &path, const QString &documentId)> &title)
+{
+    if (!part || !part->url().isLocalFile()) return std::nullopt;
+    const QString path = part->url().toLocalFile();
+    if (!path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) || !QFileInfo(path).isFile()) return std::nullopt;
+    uint current = 0;
+    uint pages = 0;
+    QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, current));
+    QMetaObject::invokeMethod(part, "pages", Qt::DirectConnection, Q_RETURN_ARG(uint, pages));
+    if (page > 0) current = uint(page);
+    if (current == 0 || pages == 0 || current > pages) return std::nullopt;
+    Thoughts::AgentNotesView::PageCapture capture;
+    capture.page = int(current);
+    capture.pages = int(pages);
+    const QString docsRoot = ShellUtils::docsRoot();
+    capture.documentId = Thoughts::DocumentIdentityStore(docsRoot).forFile(path).value(QStringLiteral("document_id")).toString();
+    if (QFileInfo(path).absolutePath() == QFileInfo(QDir(docsRoot).filePath(QStringLiteral("current_pdfs"))).absoluteFilePath()) {
+        capture.documentFilename = QFileInfo(path).fileName();
+    }
+    capture.documentName = title ? title(path, capture.documentId) : QFileInfo(path).completeBaseName();
+    const int index = capture.page - 1;
+    capture.render = [path, index](int width) -> QImage {
+        std::unique_ptr<Poppler::Document> document = Poppler::Document::load(path);
+        if (!document || document->isLocked()) return {};
+        document->setRenderHint(Poppler::Document::Antialiasing);
+        document->setRenderHint(Poppler::Document::TextAntialiasing);
+        std::unique_ptr<Poppler::Page> page = document->page(index);
+        if (!page) return {};
+        const QSizeF points = page->pageSizeF();
+        const double dpi = points.width() > 0 ? width * 72.0 / points.width() : 144.0;
+        return page->renderToImage(dpi, dpi);
+    };
+    return capture;
+}
+
+// Ask About This (reading-overlays.md §4): each region of the mark on the page (normalized
+// [left, top, right, bottom]) washed in its kind's colour at alpha 0.35 and outlined 2 px opaque.
+QImage washedReadingOverlayPage(const QImage &page, const QJsonArray &regions, const QColor &colour)
+{
+    QImage image = page.convertToFormat(QImage::Format_RGB32);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QColor wash = colour;
+    wash.setAlphaF(0.35);
+    QColor outline = colour;
+    outline.setAlpha(255);
+    for (const QJsonValue &value : regions) {
+        const QJsonArray rect = value.toArray();
+        if (rect.size() != 4) continue;
+        const QRectF shown(QPointF(rect.at(0).toDouble() * image.width(), rect.at(1).toDouble() * image.height()),
+                           QPointF(rect.at(2).toDouble() * image.width(), rect.at(3).toDouble() * image.height()));
+        if (shown.isEmpty()) continue;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(wash);
+        painter.drawRect(shown);
+        // The line on the rectangle's edge, 1 px inside and 1 px outside it.
+        painter.setPen(QPen(outline, 2.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(shown);
+    }
+    return image;
+}
+}
+
+QString Shell::readerDocumentTitle(KParts::ReadOnlyPart *part, const QString &path, const QString &documentId)
+{
+    Shell *shell = shellForCommentsOverview(path);
+    return shell && shell->m_readerDisplayTitles && part ? shell->m_readerDisplayTitles->title(part->url(), documentId, QString(), QFileInfo(path).completeBaseName())
+                                                         : QFileInfo(path).completeBaseName();
+}
+
+void Shell::askAboutReadingOverlayMark(const QJsonObject &request)
+{
+    auto *part = qobject_cast<KParts::ReadOnlyPart *>(sender());
+    const QJsonObject record = request.value(QStringLiteral("overlay")).toObject();
+    const QJsonObject mark = request.value(QStringLiteral("mark")).toObject();
+    const int pageNumber = request.value(QStringLiteral("page")).toInt();
+    if (record.isEmpty() || mark.isEmpty() || pageNumber < 1) return;
+    // The mark's page, as Send Page to Agent sends the page on screen.
+    const auto capture = capturePdfPage(part, pageNumber, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    if (!capture) {
+        QMessageBox::information(this, i18n("Ask About This"), i18n("Only a page of a PDF on this computer can be sent to an agent."));
+        return;
+    }
+    const QImage drawn = capture->render ? capture->render(1600) : QImage();
+    if (drawn.isNull()) {
+        QMessageBox::warning(this, i18n("Ask About This"), i18n("The page could not be drawn."));
+        return;
+    }
+    const auto question = Thoughts::ReadingOverlays::question(record, mark, capture->documentName, capture->page, request.value(QStringLiteral("question")).toString());
+    Thoughts::AgentNotes::Center::Page page;
+    page.title = question.title;
+    page.message = question.message;
+    page.origin = question.origin;
+    // As Send Page names the document; a PDF the Library does not know by its file is the overlay's.
+    page.documentId = capture->documentId.isEmpty() ? Thoughts::ReadingOverlays::documentIdOf(record) : capture->documentId;
+    page.documentFilename = capture->documentFilename;
+    page.documentName = capture->documentName;
+    page.page = capture->page;
+    page.pages = capture->pages;
+    page.image = washedReadingOverlayPage(drawn, request.value(QStringLiteral("regions")).toArray(), QColor(request.value(QStringLiteral("colour")).toString()));
+    // The same confirmation as Send Page: the page, the title and the message to look at first.
+    auto *composer = new Thoughts::AgentNoteComposer(Thoughts::AgentNotes::Center::instance(), page, this);
+    composer->setAttribute(Qt::WA_DeleteOnClose);
+    composer->show();
+}
+
+void Shell::loadReadingOverlayMarkNote(const QString &noteId)
+{
+    QPointer<QObject> part(sender());
+    if (!part || noteId.isEmpty()) return;
+    const auto answer = [part, noteId](const QImage &image) {
+        if (part) QMetaObject::invokeMethod(part, "setReadingOverlayMarkNoteImage", Q_ARG(QString, noteId), Q_ARG(QImage, image));
+    };
+    Thoughts::AgentNotes::Center *center = Thoughts::AgentNotes::Center::instance();
+    center->fetchNote(noteId, [answer, center, part](const std::optional<Thoughts::AgentNotes::Note> &note, const QString &) {
+        if (!part) return;
+        if (!note || note->imageUrl.isEmpty()) {
+            answer({});
+            return;
+        }
+        center->client()->image(note->imageUrl, note->imageSha256, note->mediaType, part, [answer](const QImage &image, const QString &) { answer(image); });
+    });
+}
+
+void Shell::openReadingOverlayMarkNote(const QString &noteId)
+{
+    if (noteId.isEmpty()) return;
+    Thoughts::AgentNotes::Center *center = Thoughts::AgentNotes::Center::instance();
+    // Kept from the popup's picture: shown at once, brought up to date (its replies) meanwhile.
+    const bool known = center->note(noteId).has_value();
+    if (known) showAgentNotes(noteId);
+    QPointer<Shell> guard(this);
+    center->fetchNote(noteId, [guard, noteId, known](const std::optional<Thoughts::AgentNotes::Note> &note, const QString &error) {
+        if (known) return;
+        if (note) {
+            showAgentNotes(noteId);
+            return;
+        }
+        if (guard) QMessageBox::warning(guard, i18n("Open Agent Note"), i18n("The note could not be opened: %1", error));
+    });
 }
 
 Thoughts::AgentNotesView *Shell::createAgentNotesView(bool sidebar, KParts::ReadOnlyPart *readerPart)
@@ -9483,39 +11036,7 @@ Thoughts::AgentNotesView *Shell::createAgentNotesView(bool sidebar, KParts::Read
     const auto openCard = [](const QString &cardId) { Shell::showReviewCardInLibrary(cardId); };
     // The page on screen in a reader, to send to the agent (a local PDF only: Poppler draws it).
     const auto capturePage = [](KParts::ReadOnlyPart *part) -> std::optional<Thoughts::AgentNotesView::PageCapture> {
-        if (!part || !part->url().isLocalFile()) return std::nullopt;
-        const QString path = part->url().toLocalFile();
-        if (!path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) || !QFileInfo(path).isFile()) return std::nullopt;
-        uint current = 0;
-        uint pages = 0;
-        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, current));
-        QMetaObject::invokeMethod(part, "pages", Qt::DirectConnection, Q_RETURN_ARG(uint, pages));
-        if (current == 0 || pages == 0) return std::nullopt;
-        Thoughts::AgentNotesView::PageCapture capture;
-        capture.page = int(current);
-        capture.pages = int(pages);
-        const QString docsRoot = ShellUtils::docsRoot();
-        capture.documentId = Thoughts::DocumentIdentityStore(docsRoot).forFile(path).value(QStringLiteral("document_id")).toString();
-        if (QFileInfo(path).absolutePath() == QFileInfo(QDir(docsRoot).filePath(QStringLiteral("current_pdfs"))).absoluteFilePath()) {
-            capture.documentFilename = QFileInfo(path).fileName();
-        }
-        Shell *shell = shellForCommentsOverview(path);
-        capture.documentName = shell && shell->m_readerDisplayTitles
-            ? shell->m_readerDisplayTitles->title(part->url(), capture.documentId, QString(), QFileInfo(path).completeBaseName())
-            : QFileInfo(path).completeBaseName();
-        const int index = capture.page - 1;
-        capture.render = [path, index](int width) -> QImage {
-            std::unique_ptr<Poppler::Document> document = Poppler::Document::load(path);
-            if (!document || document->isLocked()) return {};
-            document->setRenderHint(Poppler::Document::Antialiasing);
-            document->setRenderHint(Poppler::Document::TextAntialiasing);
-            std::unique_ptr<Poppler::Page> page = document->page(index);
-            if (!page) return {};
-            const QSizeF points = page->pageSizeF();
-            const double dpi = points.width() > 0 ? width * 72.0 / points.width() : 144.0;
-            return page->renderToImage(dpi, dpi);
-        };
-        return capture;
+        return capturePdfPage(part, 0, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
     };
     Thoughts::AgentNotes::Center *center = Thoughts::AgentNotes::Center::instance();
     if (!sidebar) {
@@ -9692,6 +11213,28 @@ void Shell::openCommentChatGpt(const QString &url)
     }
 }
 
+QString Shell::currentSourcePath() const
+{
+    const int tab = m_tabWidget ? m_tabWidget->currentIndex() : -1;
+    const QString relative = documentSourcesOfTab(tab).source;
+    if (relative.isEmpty()) {
+        return {};
+    }
+    return QDir(ShellUtils::docsRoot()).filePath(relative);
+}
+
+void Shell::editCurrentSource()
+{
+    const QString source = currentSourcePath();
+    if (source.isEmpty() || !QFileInfo(source).isFile()) {
+        KMessageBox::information(this, source.isEmpty() ? i18n("This PDF has no LaTeX or Markdown source in the Library.")
+                                                         : i18n("The source “%1” is not on this computer yet. Sync, then try again.", QDir::toNativeSeparators(source)),
+                                 i18n("Edit Source"));
+        return;
+    }
+    openCommentSource(source, 1);
+}
+
 void Shell::openCommentSource(const QString &sourcePath, int line)
 {
     QString error;
@@ -9801,12 +11344,14 @@ void Shell::openSourceComparison(const QString &sourcePath, int line, const QStr
 void Shell::recordPartDeveloperEvent(const QString &event, const QJsonObject &metadata)
 {
     // Only the reader's own timing events; identifiers are salted like other ids.
-    if (!event.startsWith(QLatin1String("proposal.")) && !event.startsWith(QLatin1String("read_aloud."))) {
+    if (!event.startsWith(QLatin1String("proposal.")) && !event.startsWith(QLatin1String("read_aloud.")) && !event.startsWith(QLatin1String("comment.open."))) {
         return;
     }
     QJsonObject data = metadata;
-    if (data.contains(QStringLiteral("proposal_id"))) {
-        data.insert(QStringLiteral("proposal_id"), Thoughts::DeveloperLog::documentId(data.value(QStringLiteral("proposal_id")).toString()));
+    for (const QString &key : {QStringLiteral("proposal_id"), QStringLiteral("comment_id")}) {
+        if (data.contains(key)) {
+            data.insert(key, Thoughts::DeveloperLog::documentId(data.value(key).toString()));
+        }
     }
     Thoughts::DeveloperLog::record(event, data);
 }
@@ -10251,6 +11796,73 @@ void Shell::showCommentsOverviewOnStartup()
     }
 }
 
+void Shell::offerSignInOnStartup()
+{
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    if (QStandardPaths::isTestModeEnabled() || qEnvironmentVariableIsSet("THOUGHTS_TOKEN")) {
+        return;
+    }
+    const QString address = Thoughts::ServerAddress::configured();
+    if (!Thoughts::ServerAddress::storedToken(Thoughts::Platform::desktopDeviceAccount(), address).isEmpty()) {
+        return;
+    }
+    // Once the Library is on screen.
+    QTimer::singleShot(0, qApp, [] {
+        showSignIn();
+    });
+#else
+    // No secret store keeps the tokens here: THOUGHTS_TOKEN connects this computer.
+#endif
+}
+
+void Shell::showSignIn(const std::optional<Thoughts::AppSignIn::ConnectLink> &link)
+{
+    if (Shell *shell = shellForCommentsOverview()) {
+        shell->showCommentsOverview(true);
+    }
+    commentsOverview()->showSignIn(link);
+}
+
+void Shell::reconnectToServer()
+{
+    // The app's own requests (agent notes, the held question whether the server has work) read
+    // the server and the token again on their next request.
+    Thoughts::ServerAddress::connectionChanged();
+    syncAfterServerChange();
+}
+
+void Shell::syncAfterServerChange(int attempts)
+{
+    Shell *shell = shellForCommentsOverview();
+    if (!shell) {
+        return;
+    }
+    // A Sync talks to one server from start to end: the new connection waits for it.
+    const bool busy = shell->m_fedoraManualSyncState == 1 || shell->hasProcessManualSyncOperation() || !shell->m_activeBuildOperationId.isEmpty();
+    if (busy) {
+        if (attempts < 900) {
+            QTimer::singleShot(1000, qApp, [attempts] {
+                syncAfterServerChange(attempts + 1);
+            });
+        }
+        return;
+    }
+    // The repository lives in the document part, a plugin with its own copy of the server
+    // address code: it reads the new server and tokens when asked here.
+    for (const TabState &tab : std::as_const(shell->m_tabs)) {
+        bool waits = false;
+        if (tab.part && QMetaObject::invokeMethod(tab.part, "reloadServerConnection", Qt::DirectConnection, Q_RETURN_ARG(bool, waits))) {
+            break;
+        }
+    }
+    // Signed out, or a server without a token here yet: nothing to connect with.
+    const QString address = Thoughts::ServerAddress::configured();
+    if (Thoughts::AppSignIn::readToken({}, Thoughts::Platform::desktopDeviceAccount(), address).isEmpty()) {
+        return;
+    }
+    shell->triggerFedoraSyncWithInitiationControl(QStringLiteral("sign_in"));
+}
+
 void Shell::showWindowOnReactivation()
 {
     // Closing the Library hides its PDF window too, so Thoughts keeps running with nothing on screen.
@@ -10264,9 +11876,7 @@ void Shell::showWindowOnReactivation()
     for (KMainWindow *window : KMainWindow::memberList()) {
         auto *shell = qobject_cast<Shell *>(window);
         if (shell && shell->hasOpenDocument()) {
-            shell->show();
-            shell->raise();
-            shell->activateWindow();
+            shell->presentWindow();
             return;
         }
     }
@@ -10288,7 +11898,13 @@ KParts::ReadWritePart *Shell::trackedCommentPart(const QString &pdfPath, bool al
     const QUrl url = QUrl::fromLocalFile(pdfInfo.absoluteFilePath());
     int tab = findTabIndex(url);
     if (tab >= 0) {
-        setActiveTab(tab);
+        // The tab on screen keeps its window as it is. Rebuilding the menus, toolbar and sidebar
+        // for it again took ~150 ms, twice for each opening from the Library and once more for
+        // every attempt while the PDF's proposals were read.
+        const bool shown = tab == m_tabWidget->currentIndex() && factory() && factory()->clients().contains(m_tabs.at(tab).part);
+        if (!shown) {
+            setActiveTab(tab);
+        }
     } else if (allowOpen) {
         const int activeTab = m_tabWidget->currentIndex();
         if (activeTab >= 0 && activeTab < m_tabs.size() && m_tabs.at(activeTab).part->url().isEmpty()) {
@@ -10308,6 +11924,19 @@ KParts::ReadWritePart *Shell::trackedCommentPart(const QString &pdfPath, bool al
     return m_tabs.at(tab).part;
 }
 
+void Shell::presentWindow()
+{
+    // raise() and activateWindow() leave a window minimized to the Dock where it is: the Library's
+    // double-click then seemed to do nothing (25 Nov 2026).
+    if (isMinimized()) {
+        showNormal();
+    } else {
+        show();
+    }
+    raise();
+    activateWindow();
+}
+
 void Shell::openTrackedDocument(const QString &pdfPath)
 {
     QString error;
@@ -10315,25 +11944,36 @@ void Shell::openTrackedDocument(const QString &pdfPath)
         KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error);
         return;
     }
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
+}
+
+KParts::ReadWritePart *Shell::trackedOpenPart(const QString &kind, const QString &pdfPath, QString *error)
+{
+    // Developer log: finding the document's tab, or opening it, as one step of the Library's
+    // opening of a comment or proposal (reader.tab.activated has the window rebuild alone).
+    QElapsedTimer tab;
+    tab.start();
+    const bool documentWasOpen = findTabIndex(QUrl::fromLocalFile(QFileInfo(pdfPath).absoluteFilePath())) >= 0;
+    KParts::ReadWritePart *part = trackedCommentPart(pdfPath, true, error);
+    m_trackedOpenTabMs = tab.elapsed();
+    Thoughts::DeveloperLog::record(kind + QStringLiteral(".open.tab_ready"), {{QStringLiteral("duration_ms"), m_trackedOpenTabMs},
+        {QStringLiteral("document_was_open"), documentWasOpen}, {QStringLiteral("ok"), part != nullptr}});
+    return part;
 }
 
 void Shell::openTrackedComment(const QString &pdfPath, const QString &annotationId, int page)
 {
+    m_trackedOpenClock.start();
     Thoughts::DeveloperLog::record(QStringLiteral("comment.open.requested"), {{QStringLiteral("document_id"), Thoughts::DeveloperLog::documentId(pdfPath)},
         {QStringLiteral("comment_id"), Thoughts::DeveloperLog::documentId(annotationId)}, {QStringLiteral("page"), page}});
     QString error;
-    KParts::ReadWritePart *part = trackedCommentPart(pdfPath, true, &error);
+    KParts::ReadWritePart *part = trackedOpenPart(QStringLiteral("comment"), pdfPath, &error);
     if (!part) {
         KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error);
         return;
     }
 
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
     const quint64 requestGeneration = ++m_trackedCommentOpenGeneration;
     tryOpenTrackedComment(pdfPath, annotationId, page, requestGeneration, 0);
 }
@@ -10345,9 +11985,7 @@ void Shell::openTrackedFeedback(const QString &pdfPath, const QString &feedbackI
         KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error);
         return;
     }
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
     tryOpenTrackedFeedback(pdfPath, feedbackId, ++m_trackedCommentOpenGeneration, 0);
 }
 
@@ -10369,31 +12007,33 @@ void Shell::tryOpenTrackedFeedback(const QString &pdfPath, const QString &feedba
 
 void Shell::openTrackedLogicalComment(const QString &pdfPath, const QString &commentId, int page, const QVariantMap &location)
 {
+    m_trackedOpenClock.start();
+    Thoughts::DeveloperLog::record(QStringLiteral("comment.open.requested"), {{QStringLiteral("document_id"), Thoughts::DeveloperLog::documentId(pdfPath)},
+        {QStringLiteral("comment_id"), Thoughts::DeveloperLog::documentId(commentId)}, {QStringLiteral("page"), page}, {QStringLiteral("logical_location"), true}});
     QString error;
-    KParts::ReadWritePart *part = trackedCommentPart(pdfPath, true, &error);
+    KParts::ReadWritePart *part = trackedOpenPart(QStringLiteral("comment"), pdfPath, &error);
     if (!part) {
         KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error);
         return;
     }
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
     const quint64 requestGeneration = ++m_trackedCommentOpenGeneration;
     tryOpenTrackedLogicalComment(pdfPath, commentId, page, location, requestGeneration, 0);
 }
 
 void Shell::openTrackedAgentProposal(const QString &pdfPath, const QString &proposalId, const QString &sourcePath, int sourceLine)
 {
+    m_trackedOpenClock.start();
+    Thoughts::DeveloperLog::record(QStringLiteral("proposal.open.requested"), {{QStringLiteral("document_id"), Thoughts::DeveloperLog::documentId(pdfPath)},
+        {QStringLiteral("proposal_id"), Thoughts::DeveloperLog::documentId(proposalId)}, {QStringLiteral("source_line"), sourceLine}});
     QString error;
-    KParts::ReadWritePart *part = trackedCommentPart(pdfPath, true, &error);
+    KParts::ReadWritePart *part = trackedOpenPart(QStringLiteral("proposal"), pdfPath, &error);
     if (!part) {
         KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error.isEmpty() ? i18n("The proposal review could not be opened in the PDF.") : error);
         return;
     }
 
-    show();
-    raise();
-    activateWindow();
+    presentWindow();
     const quint64 requestGeneration = ++m_trackedCommentOpenGeneration;
     tryOpenTrackedAgentProposal(pdfPath, proposalId, sourcePath, sourceLine, requestGeneration, 0);
 }
@@ -10418,7 +12058,8 @@ void Shell::tryOpenTrackedComment(const QString &pdfPath, const QString &annotat
     const bool invoked = QMetaObject::invokeMethod(part, "openReviewAnnotation", Qt::DirectConnection, Q_RETURN_ARG(bool, opened), Q_ARG(QString, annotationId), Q_ARG(int, page));
     if (invoked && opened) {
         Thoughts::DeveloperLog::record(QStringLiteral("comment.open.accepted"), {{QStringLiteral("comment_id"), Thoughts::DeveloperLog::documentId(annotationId)},
-            {QStringLiteral("attempt"), attempt}, {QStringLiteral("request_generation"), qint64(requestGeneration)}});
+            {QStringLiteral("attempt"), attempt}, {QStringLiteral("request_generation"), qint64(requestGeneration)},
+            {QStringLiteral("duration_ms"), m_trackedOpenClock.elapsed()}, {QStringLiteral("tab_ms"), m_trackedOpenTabMs}});
         return;
     }
     Thoughts::DeveloperLog::record(QStringLiteral("comment.open.retry"), {{QStringLiteral("comment_id"), Thoughts::DeveloperLog::documentId(annotationId)},
@@ -10450,6 +12091,9 @@ void Shell::tryOpenTrackedLogicalComment(const QString &pdfPath, const QString &
         QVariantMap result;
         const bool invoked = QMetaObject::invokeMethod(part, "openLogicalCommentLocation", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, result), Q_ARG(QString, commentId), Q_ARG(int, page), Q_ARG(QVariantMap, location));
         if (invoked && result.value(QStringLiteral("opened")).toBool()) {
+            Thoughts::DeveloperLog::record(QStringLiteral("comment.open.accepted"), {{QStringLiteral("comment_id"), Thoughts::DeveloperLog::documentId(commentId)},
+                {QStringLiteral("attempt"), attempt}, {QStringLiteral("request_generation"), qint64(requestGeneration)}, {QStringLiteral("logical_location"), true},
+                {QStringLiteral("duration_ms"), m_trackedOpenClock.elapsed()}, {QStringLiteral("tab_ms"), m_trackedOpenTabMs}});
             return;
         }
         error = invoked ? result.value(QStringLiteral("error")).toString() : i18n("The logical comment navigator is unavailable.");
@@ -10477,14 +12121,20 @@ void Shell::tryOpenTrackedAgentProposal(const QString &pdfPath, const QString &p
         QVariantMap result;
         const bool invoked = QMetaObject::invokeMethod(part, "openAgentProposalReview", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, result), Q_ARG(QString, proposalId), Q_ARG(QString, sourcePath), Q_ARG(int, sourceLine));
         if (invoked && result.value(QStringLiteral("opened")).toBool()) {
+            Thoughts::DeveloperLog::record(QStringLiteral("proposal.open.accepted"), {{QStringLiteral("proposal_id"), Thoughts::DeveloperLog::documentId(proposalId)},
+                {QStringLiteral("attempt"), attempt}, {QStringLiteral("request_generation"), qint64(requestGeneration)},
+                {QStringLiteral("duration_ms"), m_trackedOpenClock.elapsed()}, {QStringLiteral("tab_ms"), m_trackedOpenTabMs}});
             return;
         }
-        if (invoked && result.value(QStringLiteral("pending")).toBool() && attempt < 40) {
-            QTimer::singleShot(50, this, [this, pdfPath, proposalId, sourcePath, sourceLine, requestGeneration, attempt] { tryOpenTrackedAgentProposal(pdfPath, proposalId, sourcePath, sourceLine, requestGeneration, attempt + 1); });
+        // The PDF's proposals are still being read: asked again soon (each attempt is cheap now).
+        if (invoked && result.value(QStringLiteral("pending")).toBool() && attempt < 100) {
+            QTimer::singleShot(20, this, [this, pdfPath, proposalId, sourcePath, sourceLine, requestGeneration, attempt] { tryOpenTrackedAgentProposal(pdfPath, proposalId, sourcePath, sourceLine, requestGeneration, attempt + 1); });
             return;
         }
         error = result.value(QStringLiteral("error")).toString();
     }
+    Thoughts::DeveloperLog::record(QStringLiteral("proposal.open.failed"), {{QStringLiteral("proposal_id"), Thoughts::DeveloperLog::documentId(proposalId)},
+        {QStringLiteral("attempt"), attempt}, {QStringLiteral("document_open"), part != nullptr}, {QStringLiteral("duration_ms"), m_trackedOpenClock.elapsed()}});
     KMessageBox::error(s_commentsOverview ? static_cast<QWidget *>(s_commentsOverview.data()) : this, error.isEmpty() ? i18n("The proposal review could not be opened in %1.", QFileInfo(pdfPath).fileName()) : error);
 }
 
@@ -10716,6 +12366,233 @@ void Shell::redoTrackedCommentChange(const QString &pdfPath)
 void Shell::redoTrackedCommentChanges(const QList<Thoughts::TrackedCommentTarget> &targets)
 {
     runCommentDeletionHistory(targets, false);
+}
+
+namespace
+{
+// The windows, tabs and pages open now, kept so that the next start opens them again (Configure
+// Thoughts › Reopen the documents that were open when Thoughts last closed). Written shortly after
+// any change and every few seconds, and when the application is asked to quit, before its windows
+// close; a window the person closes leaves it. A quit, an update or a crash keeps it.
+const QString openSessionConfig = QStringLiteral("thoughts-open-tabsrc");
+// The documents of the reader window the person closed last, for the Library's Viewer.
+const QString closedWindowGroup = QStringLiteral("Closed Window");
+
+// The open windows' groups ("Window N"), in order.
+QStringList openSessionWindowGroups(const KConfig &config)
+{
+    QStringList groups = config.groupList().filter(QRegularExpression(QStringLiteral("^Window \\d+$")));
+    std::sort(groups.begin(), groups.end(), [](const QString &a, const QString &b) { return a.mid(7).toInt() < b.mid(7).toInt(); });
+    return groups;
+}
+bool s_openSessionFrozen = false;  // quitting, or reopening: nothing is written
+
+class OpenSessionQuitWatcher : public QObject
+{
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == QCoreApplication::instance() && event->type() == QEvent::Quit && !s_openSessionFrozen) {
+            Shell::saveOpenSession();
+            s_openSessionFrozen = true;
+        }
+        return false;
+    }
+};
+
+void watchOpenSession()
+{
+    static bool installed = false;
+    if (installed || !QCoreApplication::instance()) return;
+    installed = true;
+    QCoreApplication::instance()->installEventFilter(new OpenSessionQuitWatcher);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, [] { s_openSessionFrozen = true; });
+    // The pages people read on: written every 15 s when they changed.
+    auto *periodic = new QTimer(qApp);
+    periodic->setInterval(15000);
+    QObject::connect(periodic, &QTimer::timeout, qApp, [] { Shell::saveOpenSession(); });
+    periodic->start();
+}
+}
+
+void Shell::scheduleOpenSessionSave()
+{
+    watchOpenSession();
+    static QTimer *debounce = nullptr;
+    if (!debounce) {
+        debounce = new QTimer(qApp);
+        debounce->setSingleShot(true);
+        debounce->setInterval(500);
+        QObject::connect(debounce, &QTimer::timeout, qApp, [] { Shell::saveOpenSession(); });
+    }
+    debounce->start();
+}
+
+bool Shell::writeOpenWindow(KConfigGroup &group) const
+{
+    QStringList urls, documentIds, projectIds, titles, pages, currentPages;
+    int active = 0;
+    for (int tab = 0; tab < m_tabs.size(); ++tab) {
+        KParts::ReadWritePart *part = m_tabs.at(tab).part;
+        if (!part || part->url().isEmpty()) continue;
+        if (tab == m_tabWidget->currentIndex()) active = urls.size();
+        uint page = 0;
+        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, page));
+        urls.append(part->url().url());
+        documentIds.append(part->property("thoughtsTitleDocumentId").toString());
+        projectIds.append(part->property("thoughtsTitleProjectId").toString());
+        titles.append(part->property("thoughtsTitleFallback").toString());
+        pages.append(part->property(HTML_ATTACHMENT_TAB_PROPERTY).toString());
+        currentPages.append(QString::number(page));
+    }
+    if (urls.isEmpty()) {
+        return false;
+    }
+    group.writePathEntry(SESSION_URL_KEY, urls);
+    group.writeEntry(SESSION_TAB_KEY, active);
+    group.writeEntry(SESSION_HTML_PAGES_KEY, pages);
+    group.writeEntry("TitleDocumentIds", documentIds);
+    group.writeEntry("TitleProjectIds", projectIds);
+    group.writeEntry("DisplayTitles", titles);
+    group.writeEntry("CurrentPages", currentPages);
+    return true;
+}
+
+void Shell::saveOpenSession()
+{
+    if (s_openSessionFrozen || QCoreApplication::closingDown()) {
+        return;
+    }
+    KConfig config(openSessionConfig, KConfig::SimpleConfig);
+    // The window closed last (closedWindowGroup) stays: only the open ones are rewritten.
+    for (const QString &group : openSessionWindowGroups(config)) config.deleteGroup(group);
+    int index = 0;
+    for (KMainWindow *mainWindow : KMainWindow::memberList()) {
+        auto *shell = qobject_cast<Shell *>(mainWindow);
+        if (!shell || !shell->m_isValid || shell->m_windowClosing) continue;
+        KConfigGroup group(&config, QStringLiteral("Window %1").arg(index));
+        if (shell->writeOpenWindow(group)) {
+            ++index;
+        }
+    }
+    config.sync();
+}
+
+bool Shell::reopenLastSession()
+{
+    watchOpenSession();
+    // The setting is the part's (Configure Thoughts): any window's part answers.
+    bool enabled = false;
+    for (KMainWindow *mainWindow : KMainWindow::memberList()) {
+        auto *shell = qobject_cast<Shell *>(mainWindow);
+        if (shell && shell->m_isValid && !shell->m_tabs.isEmpty() && shell->m_tabs.constFirst().part) {
+            QMetaObject::invokeMethod(shell->m_tabs.constFirst().part, "reopenLastSessionEnabled", Qt::DirectConnection, Q_RETURN_ARG(bool, enabled));
+            break;
+        }
+    }
+    if (!enabled) {
+        return false;
+    }
+    const KConfig config(openSessionConfig, KConfig::SimpleConfig);
+    return reopenSessionGroups(config, openSessionWindowGroups(config));
+}
+
+bool Shell::reopenSessionGroups(const KConfig &config, const QStringList &groups)
+{
+    if (groups.isEmpty()) {
+        return false;
+    }
+    watchOpenSession();
+    s_openSessionFrozen = true;
+    const auto unfreeze = qScopeGuard([] {
+        s_openSessionFrozen = false;
+        scheduleOpenSessionSave();
+    });
+    // The empty window the start made takes the first one.
+    Shell *empty = nullptr;
+    for (KMainWindow *mainWindow : KMainWindow::memberList()) {
+        auto *shell = qobject_cast<Shell *>(mainWindow);
+        if (shell && shell->m_isValid && !shell->m_windowClosing && !shell->hasOpenDocument()) {
+            empty = shell;
+            break;
+        }
+    }
+    bool reopened = false;
+    for (const QString &name : std::as_const(groups)) {
+        const KConfigGroup saved = config.group(name);
+        // Only what is still there: a file removed since would open an error.
+        const QStringList urls = saved.readPathEntry(SESSION_URL_KEY, QStringList());
+        KConfig memory(QString(), KConfig::SimpleConfig);
+        KConfigGroup group(&memory, QStringLiteral("Window"));
+        QStringList keptUrls, documentIds, projectIds, titles, pages, currentPages;
+        for (int i = 0; i < urls.size(); ++i) {
+            const QUrl url(urls.at(i));
+            if (url.isLocalFile() && !QFileInfo::exists(url.toLocalFile())) continue;
+            keptUrls.append(urls.at(i));
+            documentIds.append(saved.readEntry("TitleDocumentIds", QStringList()).value(i));
+            projectIds.append(saved.readEntry("TitleProjectIds", QStringList()).value(i));
+            titles.append(saved.readEntry("DisplayTitles", QStringList()).value(i));
+            pages.append(saved.readEntry(SESSION_HTML_PAGES_KEY, QStringList()).value(i));
+            currentPages.append(saved.readEntry("CurrentPages", QStringList()).value(i));
+        }
+        if (keptUrls.isEmpty()) continue;
+        group.writePathEntry(SESSION_URL_KEY, keptUrls);
+        group.writeEntry(SESSION_TAB_KEY, std::min<int>(saved.readEntry(SESSION_TAB_KEY, 0), keptUrls.size() - 1));
+        group.writeEntry(SESSION_HTML_PAGES_KEY, pages);
+        group.writeEntry("TitleDocumentIds", documentIds);
+        group.writeEntry("TitleProjectIds", projectIds);
+        group.writeEntry("DisplayTitles", titles);
+        Shell *shell = std::exchange(empty, nullptr);
+        if (!shell) {
+            shell = new Shell();
+            if (!shell->isValid()) continue;
+        }
+        shell->show();
+        shell->readProperties(group);
+        // Each document at the page it was on.
+        for (int i = 0; i < keptUrls.size(); ++i) {
+            const uint page = currentPages.value(i).toUInt();
+            const int tab = pages.value(i).isEmpty() ? shell->findTabIndex(QUrl(keptUrls.at(i))) : -1;
+            if (page > 0 && tab >= 0 && shell->m_tabs.at(tab).part) {
+                QMetaObject::invokeMethod(shell->m_tabs.at(tab).part, "goToPage", Qt::QueuedConnection, Q_ARG(uint, page));
+            }
+        }
+        reopened = reopened || shell->hasOpenDocument();
+    }
+    return reopened;
+}
+
+void Shell::showViewer()
+{
+    const auto withDocuments = [] {
+        QList<Shell *> shells;
+        for (KMainWindow *mainWindow : KMainWindow::memberList()) {
+            auto *shell = qobject_cast<Shell *>(mainWindow);
+            if (shell && shell->m_isValid && !shell->m_windowClosing && shell->hasOpenDocument()) shells.append(shell);
+        }
+        // The one the Library used last ends in front.
+        if (s_commentsOverviewShell && shells.removeOne(s_commentsOverviewShell.data())) shells.append(s_commentsOverviewShell.data());
+        return shells;
+    };
+    QList<Shell *> shells = withDocuments();
+    if (shells.isEmpty()) {
+        // None open (the Library alone at start, or every reader closed): what was open when
+        // Thoughts last closed, else the window the person closed last. Asked for here, so
+        // whatever Configure Thoughts says about reopening at start.
+        const KConfig config(openSessionConfig, KConfig::SimpleConfig);
+        if (!reopenSessionGroups(config, openSessionWindowGroups(config)) && config.hasGroup(closedWindowGroup)) {
+            reopenSessionGroups(config, {closedWindowGroup});
+        }
+        shells = withDocuments();
+    }
+    if (shells.isEmpty()) {
+        if (Shell *shell = shellForCommentsOverview()) {
+            shells.append(shell);
+        }
+    }
+    for (Shell *shell : std::as_const(shells)) {
+        shell->presentWindow();
+    }
 }
 
 void Shell::saveProperties(KConfigGroup &group)
@@ -10974,20 +12851,39 @@ void Shell::refreshReaderTabTitles()
                 part->property("thoughtsTitleProjectId").toString(), fallback)
             : fallback.isEmpty() ? part->url().fileName() : fallback;
         if (isHtmlAttachmentTab(index)) {
-            // A page's tab: the page, from its document.
+            // A page's tab: the page, from its document. A web tab: its page's title, else its host.
+            const QString path = part->property(HTML_ATTACHMENT_TAB_PROPERTY).toString();
+            const bool web = Thoughts::LivePage::isWebPagePath(path);
             QString page;
             QMetaObject::invokeMethod(part, "htmlAttachmentTitle", Qt::DirectConnection, Q_RETURN_ARG(QString, page));
-            if (page.isEmpty()) page = QFileInfo(part->property(HTML_ATTACHMENT_TAB_PROPERTY).toString()).completeBaseName();
+            if (page.isEmpty()) page = web ? QUrl(path).host() : QFileInfo(path).completeBaseName();
             m_tabWidget->setTabText(index, page);
-            m_tabWidget->setTabToolTip(index, title.isEmpty() ? page : i18nc("tab tooltip: page title, document title", "%1\nA page of %2", page, title));
+            const QString address = QUrl(path).toDisplayString();
+            QString tip = web ? (part->url().isEmpty() ? i18nc("tab tooltip: page title, address", "%1\n%2", page, address)
+                                                       : i18nc("tab tooltip: page title, address, document title", "%1\n%2\nOpened from %3", page, address, title))
+                : title.isEmpty() ? page
+                                  : i18nc("tab tooltip: page title, document title", "%1\nA page of %2", page, title);
+            bool keptPage = false;
+            QMetaObject::invokeMethod(part, "keepsEarlierPageVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, keptPage));
+            if (keptPage) tip += QLatin1Char('\n') + i18n("A newer version is ready — click the bar or choose Show Newest Version");
+            m_tabWidget->setTabToolTip(index, tip);
+            m_tabWidget->setTabIcon(index, readerTabIcon(index));
             if (index == m_tabWidget->currentIndex()) KParts::MainWindow::setCaption(page, false);
             continue;
         }
         const QString label = title + (part->isModified() && !title.isEmpty() ? QStringLiteral(" *") : QString());
         m_tabWidget->setTabText(index, label);
-        m_tabWidget->setTabToolTip(index, title);
+        bool kept = false;
+        QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, kept));
+        m_tabWidget->setTabToolTip(index, kept ? i18nc("tab tooltip: document title", "%1\nA newer version is ready — click the bar or choose Show Newest Version", title) : title);
+        m_tabWidget->setTabIcon(index, readerTabIcon(index));
         if (index == m_tabWidget->currentIndex()) KParts::MainWindow::setCaption(title, part->isModified());
     }
+}
+
+void Shell::refreshTabVersionMarks()
+{
+    refreshReaderTabTitles();
 }
 
 void Shell::setCaption(const QString &caption)
@@ -11080,6 +12976,21 @@ bool Shell::queryClose()
             return false;
         }
     }
+    // Closed by the person (not by quitting): left out of the documents reopened at the next start,
+    // and kept as the window closed last, which the Library's Viewer brings back.
+    if (!s_openSessionFrozen && !QCoreApplication::closingDown() && m_isValid) {
+        KConfig config(openSessionConfig, KConfig::SimpleConfig);
+        KConfig memory(QString(), KConfig::SimpleConfig);
+        KConfigGroup closing(&memory, closedWindowGroup);
+        if (writeOpenWindow(closing)) {
+            config.deleteGroup(closedWindowGroup);
+            KConfigGroup kept(&config, closedWindowGroup);
+            closing.copyTo(&kept);
+            config.sync();
+        }
+    }
+    m_windowClosing = true;
+    scheduleOpenSessionSave();
     return true;
 }
 
@@ -11090,8 +13001,16 @@ void Shell::setActiveTab(int tab)
     if (m_activatingTab == tab) {
         return;
     }
+    scheduleOpenSessionSave();
     const int previousActivation = std::exchange(m_activatingTab, tab);
     const auto finishActivation = qScopeGuard([this, previousActivation] { m_activatingTab = previousActivation; });
+    // Developer log: each rebuild of the window for a tab (menus, toolbar, sidebar).
+    QElapsedTimer activation;
+    activation.start();
+    const auto recordActivation = qScopeGuard([&activation, tab, this] {
+        Thoughts::DeveloperLog::record(QStringLiteral("reader.tab.activated"), {{QStringLiteral("tab"), tab}, {QStringLiteral("tabs"), int(m_tabs.size())},
+            {QStringLiteral("duration_ms"), activation.elapsed()}});
+    });
     KToolBar *mainToolBar = toolBar(QStringLiteral("mainToolBar"));
     if (mainToolBar) {
         mainToolBar->installEventFilter(this);
@@ -11104,11 +13023,31 @@ void Shell::setActiveTab(int tab)
 
     m_tabWidget->setCurrentIndex(tab);
 
+    // KMainWindow::applyMainWindowSettings(), inside createGUI(), gives focus
+    // back at its end to the widget that had it at its start, through a plain
+    // pointer. A widget deleted in between left that pointer dangling and
+    // Thoughts crashed (18 Nov: History, open an earlier version; the History
+    // panel rebuilds its rows when it is shown again). So no widget has focus
+    // during the rebuild; afterwards it goes back, if it still exists in the
+    // tab now shown, or to that tab's document.
+    QWidget *const partWidget = m_tabs[tab].part->widget();
+    const QPointer<QWidget> focused = QApplication::focusWidget();
+    if (focused) {
+        focused->clearFocus();
+    }
+
     // NOTE : createGUI(...) breaks the visibility of the sidebar, so we need
     // to save and restore it
     const bool isSidebarVisible = m_sidebar->isVisible();
     createGUI(m_tabs[tab].part);
     m_sidebar->setVisible(isSidebarVisible);
+    if (!QApplication::focusWidget()) {
+        if (focused && partWidget && partWidget->isAncestorOf(focused) && focused->isVisible()) {
+            focused->setFocus(Qt::OtherFocusReason);
+        } else if (partWidget && partWidget->isVisible()) {
+            partWidget->setFocus(Qt::OtherFocusReason);
+        }
+    }
 
     QAction *openFromUrlAction = actionCollection()->action(QStringLiteral("open_from_url"));
     QMenu *fileMenu = factory() ? qobject_cast<QMenu *>(factory()->container(QStringLiteral("file"), nullptr)) : nullptr;
@@ -11122,6 +13061,26 @@ void Shell::setActiveTab(int tab)
             }
         }
     }
+    QMenu *helpMenu = factory() ? qobject_cast<QMenu *>(factory()->container(QStringLiteral("help"), nullptr)) : nullptr;
+    if (QAction *report = actionCollection()->action(QStringLiteral("thoughts_report_problem")); helpMenu && report && !helpMenu->actions().contains(report)) {
+        helpMenu->insertAction(helpMenu->actions().value(0), report);
+    }
+    if (QAction *report = actionCollection()->action(QStringLiteral("thoughts_report_problem")),
+        *donate = actionCollection()->action(QStringLiteral("thoughts_donate"));
+        helpMenu && report && donate && !helpMenu->actions().contains(donate)) {
+        const QList<QAction *> helpActions = helpMenu->actions();
+        const int reportIndex = helpActions.indexOf(report);
+        helpMenu->insertAction(reportIndex >= 0 ? helpActions.value(reportIndex + 1) : nullptr, donate);
+    }
+    // KHelpMenu's Report Bug… (KDE's bug tracker), Donate (to KDE) and About KDE: Thoughts has its own
+    // Report Bug/Feature… and Donate…, and About Thoughts.
+    for (const QString &name : {QStringLiteral("help_report_bug"), QStringLiteral("help_donate"), QStringLiteral("help_about_kde")}) {
+        if (QAction *kdeAction = actionCollection()->action(name)) {
+            kdeAction->setVisible(false);
+            kdeAction->setEnabled(false);
+        }
+    }
+    removeMenuDuplicates();
     if (fileMenu && openFromUrlAction) {
         fileMenu->removeAction(openFromUrlAction);
         QAction *const fileOpenAction = actionCollection()->action(KStandardAction::name(KStandardAction::Open));
@@ -11307,6 +13266,29 @@ void Shell::scheduleMainToolBarMaterialization()
     });
 }
 
+void Shell::fitZoomButtons()
+{
+    // Zoom Out and Zoom In give way first when the bar is short of room: the zoom field does the
+    // same, and the Library's buttons after them stay on the bar.
+    KToolBar *bar = toolBar(QStringLiteral("mainToolBar"));
+    if (!bar) return;
+    QList<QAction *> buttons;
+    int hidden = 0;
+    for (QAction *action : bar->actions()) {
+        if (action->objectName() != QLatin1String("view_zoom_in") && action->objectName() != QLatin1String("view_zoom_out")) continue;
+        buttons.append(action);
+        if (!action->isVisible()) {
+            QWidget *widget = bar->widgetForAction(action);
+            hidden += (widget ? widget->sizeHint().width() : bar->iconSize().width() + 8) + bar->layout()->spacing();
+        }
+    }
+    if (buttons.isEmpty()) return;
+    const bool room = bar->sizeHint().width() + hidden <= bar->width();
+    for (QAction *action : std::as_const(buttons)) {
+        if (action->isVisible() != room) action->setVisible(room);
+    }
+}
+
 void Shell::styleMainToolBarActions()
 {
     KToolBar *mainToolBar = toolBar(QStringLiteral("mainToolBar"));
@@ -11374,12 +13356,16 @@ void Shell::styleDocumentTabs()
     // Part of the bar above: the same surface, and the chosen tab only a soft wash.
     const QString style = QStringLiteral(
         "QTabBar { background: %1; border-bottom: 1px solid %2; }"
-        "QTabBar::tab { border: 0; border-radius: 6px; padding: 3px 8px; margin: 3px 1px 4px 1px; background: transparent; color: %3; }"
+        "QTabBar::tab { border: 0; border-radius: 6px; padding: 3px 8px; margin: %6px %7px %8px %7px; background: transparent; color: %3; }"
         "QTabBar::tab:selected { background: %4; color: palette(text); }"
-        "QTabBar::tab:hover:!selected { background: %5; }").arg(chrome(colors).name(), wash(colors, 30), wash(colors, 150), wash(colors, 20), wash(colors, 10));
+        "QTabBar::tab:hover:!selected { background: %5; }")
+                              .arg(chrome(colors).name(), wash(colors, 30), wash(colors, 150), wash(colors, 20), wash(colors, 10),
+                                   QString::number(DocumentTabBar::TabMarginTop), QString::number(DocumentTabBar::TabMarginSide), QString::number(DocumentTabBar::TabMarginBottom));
     if (m_tabWidget->tabBar()->styleSheet() != style) {
         m_tabWidget->tabBar()->setStyleSheet(style);
     }
+    // The close buttons in the theme's text colour (a style sheet keeps the bar's own palette).
+    if (auto *bar = dynamic_cast<DocumentTabBar *>(m_tabWidget->tabBar())) bar->setCloseButtonColour(colors.color(QPalette::WindowText));
 }
 
 void Shell::updateDocumentTitle()
@@ -11533,6 +13519,7 @@ void Shell::updatePdfSyncStatus()
         m_globalPendingChangesSnapshot = pendingChanges.isEmpty()
             ? QJsonObject {{QStringLiteral("available"), false}, {QStringLiteral("total"), 0}}
             : QJsonObject::fromVariantMap(pendingChanges);
+        seedLocalChanges(m_globalPendingChangesSnapshot);
     }
 
     const QJsonObject operation = latestGlobalSyncOperationSummary();
@@ -11585,6 +13572,11 @@ void Shell::updatePdfSyncStatus()
     m_pdfSyncDetailMenuAction->setVisible(!detail.isEmpty());
     m_pdfSyncNowMenuAction->setText(failed ? i18n("Try again") : i18n("Sync now"));
     m_pdfSyncNowMenuAction->setEnabled(!running);
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    if (m_pdfSignInMenuAction) {
+        m_pdfSignInMenuAction->setVisible(failed && Thoughts::syncOperationFailureMessage(operation).startsWith(Thoughts::ServerAddress::notSignedInMessage()));
+    }
+#endif
     m_pdfBuildStatusText = label;
     m_pdfBuildStatusAccessibleName = i18n("Sync with the server. %1", summary);
     m_pdfLibraryWidgetAction->setToolTip(QStringLiteral("%1 (%2)").arg(m_pdfBuildStatusAccessibleName, m_pdfLibraryWidgetAction->shortcut().toString(QKeySequence::NativeText)));
@@ -11693,6 +13685,7 @@ bool Shell::closeTabInternal(int tab, bool promptToSave)
     const bool closeSuccess = part->closeUrl(promptToSave);
     if (closeSuccess) {
         forgetNavigationHistory(part);
+        scheduleOpenSessionSave();
     }
     if (closeSuccess && m_tabs.count() > 1) {
         if (part->factory()) {
@@ -11869,6 +13862,12 @@ void Shell::openDocumentLink(const QUrl &linkUrl, const QString &destination, co
     }
 }
 
+void Shell::openReaderPageLink(const QUrl &url)
+{
+    // Like a thoughts:// page link: the Library PDF in the window that tracks it, at the page.
+    openPageLink(url);
+}
+
 bool Shell::isHtmlAttachmentTab(int tab) const
 {
     return tab >= 0 && tab < m_tabs.size() && m_tabs[tab].part && !m_tabs[tab].part->property(HTML_ATTACHMENT_TAB_PROPERTY).toString().isEmpty();
@@ -11911,7 +13910,9 @@ void Shell::openHtmlAttachmentTab(const QJsonObject &request)
 KParts::ReadWritePart *Shell::showHtmlAttachmentTab(const QUrl &pdf, const QJsonObject &request, int besideTab)
 {
     const QString path = request.value(QStringLiteral("path")).toString();
-    if (path.isEmpty() || !pdf.isLocalFile()) {
+    // A web tab of no document is only ever made for a link just followed (or Undo Close Tab).
+    const bool web = Thoughts::LivePage::isWebPagePath(path);
+    if (path.isEmpty() || (!pdf.isLocalFile() && !(web && pdf.isEmpty() && request.contains(QStringLiteral("address"))))) {
         return nullptr;
     }
     const int existing = findHtmlAttachmentTab(pdf, path);
@@ -11933,7 +13934,7 @@ KParts::ReadWritePart *Shell::showHtmlAttachmentTab(const QUrl &pdf, const QJson
     {
         const QSignalBlocker blocker(m_tabWidget);
         m_tabs.insert(index, TabState(part));
-        m_tabWidget->insertTab(index, part->widget(), QFileInfo(path).completeBaseName());
+        m_tabWidget->insertTab(index, part->widget(), web ? QUrl(path).host() : QFileInfo(path).completeBaseName());
     }
     connectPart(part);
     m_centralStackedWidget->setCurrentWidget(m_tabWidget);
@@ -12044,7 +14045,18 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(urlsDropped(QList<QUrl>)), this, SLOT(handleDroppedUrls(QList<QUrl>)));                                                                                                           // clazy:exclude=old-style-connect
     connect(part, SIGNAL(maxRecentItemsChanged(int)), this, SLOT(triggerUpdateRecentItems(int)));                                                                                                          // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenDocumentLink(QUrl, QString, QString)), this, SLOT(openDocumentLink(QUrl, QString, QString))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestOpenPageLink(QUrl)), this, SLOT(openReaderPageLink(QUrl))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestOpenPdfPlaceLink(QString)), this, SLOT(openReaderPdfPlaceLink(QString))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestAskAboutReadingOverlayMark(QJsonObject)), this, SLOT(askAboutReadingOverlayMark(QJsonObject)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestAskDocumentQuestion(QJsonObject)), this, SLOT(askDocumentQuestion(QJsonObject)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestReadingOverlayMarkNote(QString)), this, SLOT(loadReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestOpenAgentNote(QString)), this, SLOT(openReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    // A dot on the tab while it keeps an earlier version (a newer one is ready). Queued: a Part
+    // stops keeping it when it closes, also while it is destroyed.
+    connect(part, SIGNAL(keptVersionChanged(bool)), this, SLOT(refreshTabVersionMarks()), Qt::QueuedConnection); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestHtmlAttachmentTab(QJsonObject)), this, SLOT(openHtmlAttachmentTab(QJsonObject))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestWebTab(QUrl)), this, SLOT(openWebTabOfPart(QUrl))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(htmlAttachmentTitleChanged()), this, SLOT(webTabTitleChanged())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestCloseHtmlAttachmentTab()), this, SLOT(closeHtmlAttachmentTab())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenDocumentFeedback(QString, QString)), this, SLOT(openTrackedFeedback(QString, QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(navigationViewportChanged(bool)), this, SLOT(recordNavigationViewport(bool))); // clazy:exclude=old-style-connect
@@ -12079,6 +14091,8 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
             SIGNAL(agentProposalResolutionStatusChanged(QString, QStringList, QString, QString, QString)),
             this,
             SLOT(updateCommentsOverviewAgentProposalResolution(QString, QStringList, QString, QString, QString))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(agentProposalsDecidedLocally(QString, QStringList)), this, SLOT(readerProposalDecided(QString, QStringList))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(fedoraAcceptedSourcesPublished(bool, QString)), this, SLOT(acceptedSourcesPublished(bool, QString))); // clazy:exclude=old-style-connect
     connect(part, &KParts::ReadOnlyPart::urlChanged, this, [this, part](const QUrl &) {
         schedulePdfLibraryPartRefresh(part);
         refreshReaderTabTitles();
@@ -12097,10 +14111,10 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(requestSectionReviewCard(QString, int, QVariantList)), this, SLOT(createSectionReviewCard(QString, int, QVariantList))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestHtmlReviewCard(QString, QVariantMap)), this, SLOT(createHtmlReviewCard(QString, QVariantMap))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestEditReviewCard(QString)), this, SLOT(editSidebarReviewCard(QString))); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestWholeDocumentReviewCard(QString)), this, SLOT(coverSidebarReviewCardDocument(QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenReviewCard(QString)), this, SLOT(openSidebarReviewCard(QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestReviewReviewCard(QString)), this, SLOT(reviewSidebarReviewCard(QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestMergeReviewCards(QStringList)), this, SLOT(mergeSidebarReviewCards(QStringList))); // clazy:exclude=old-style-connect
-    connect(part, SIGNAL(requestReviewCardKind(QString,QString)), this, SLOT(setSidebarReviewCardKind(QString,QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestRetireReviewCards(QStringList)), this, SLOT(retireSidebarReviewCards(QStringList))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestDeleteReviewCards(QStringList)), this, SLOT(deleteSidebarReviewCards(QStringList))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOutlineDocumentActions(QMenu*, QString, int, QString)), this, SLOT(addOutlineDocumentActions(QMenu*, QString, int, QString))); // clazy:exclude=old-style-connect
@@ -12180,6 +14194,11 @@ void Shell::undoCloseTab()
 
     // A page's tab again, next to its document's when that is open.
     if (!page.isEmpty()) {
+        // A web tab of no document: its address again.
+        if (lastTabUrl.isEmpty() && Thoughts::LivePage::isWebPagePath(page)) {
+            openWebTab(QUrl(page), QUrl(), m_tabWidget->currentIndex());
+            return;
+        }
         showHtmlAttachmentTab(lastTabUrl, {{QStringLiteral("path"), page}}, findTabIndex(lastTabUrl));
         return;
     }
@@ -12190,11 +14209,51 @@ void Shell::setTabIcon(const QMimeType &mimeType)
 {
     int i = findTabIndex(sender());
     if (i != -1) {
-        // Tabs are pills with their title alone where the window has merged its title bar. A
-        // page's tab shows a page, whatever its document is.
-        const QString icon = isHtmlAttachmentTab(i) ? QStringLiteral("text-html") : mimeType.iconName();
-        m_tabWidget->setTabIcon(i, Thoughts::ReaderChrome::mergesTitleBar() ? QIcon() : QIcon::fromTheme(icon));
+        m_tabs[i].part->setProperty("thoughtsTabMimeIcon", mimeType.iconName());
+        m_tabWidget->setTabIcon(i, readerTabIcon(i));
     }
+}
+
+QIcon Shell::keptVersionTabIcon()
+{
+    // Never destroyed: a pixmap outlives no QGuiApplication.
+    static const QIcon *icon = [] {
+        auto *dot = new QIcon;
+        for (const int side : {16, 32}) {
+            QPixmap pixmap(side, side);
+            pixmap.fill(Qt::transparent);
+            QPainter painter(&pixmap);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(Qt::NoPen);
+            // The blue of the system's accent, as the unread dots of the lists.
+            painter.setBrush(QColor(10, 132, 255));
+            painter.drawEllipse(QRectF(side * 0.25, side * 0.25, side * 0.5, side * 0.5));
+            painter.end();
+            dot->addPixmap(pixmap);
+        }
+        return dot;
+    }();
+    return *icon;
+}
+
+QIcon Shell::readerTabIcon(int tab) const
+{
+    if (tab < 0 || tab >= m_tabs.size() || !m_tabs.at(tab).part) return {};
+    KParts::ReadWritePart *part = m_tabs.at(tab).part;
+    // A page's tab shows a page, whatever its document is, and no version of the PDF: the dot
+    // when the page keeps its version while Sync brought a newer one.
+    if (isHtmlAttachmentTab(tab)) {
+        bool keptPage = false;
+        QMetaObject::invokeMethod(part, "keepsEarlierPageVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, keptPage));
+        if (keptPage) return keptVersionTabIcon();
+        return Thoughts::ReaderChrome::mergesTitleBar() ? QIcon() : QIcon::fromTheme(isWebTab(tab) ? QStringLiteral("internet-web-browser") : QStringLiteral("text-html"));
+    }
+    bool kept = false;
+    QMetaObject::invokeMethod(part, "keepsEarlierVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, kept));
+    if (kept) return keptVersionTabIcon();
+    // Tabs are pills with their title alone where the window has merged its title bar.
+    const QString icon = part->property("thoughtsTabMimeIcon").toString();
+    return Thoughts::ReaderChrome::mergesTitleBar() || icon.isEmpty() ? QIcon() : QIcon::fromTheme(icon);
 }
 
 int Shell::findTabIndex(QObject *sender) const

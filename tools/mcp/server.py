@@ -507,6 +507,10 @@ async def create_proposal(
     In Markdown the document links are relative paths: other.md#source-label:label (same
     folder), ../../docs-<folder>/path.md#source-label:label (another folder) and pdfKey.pdf#anchor
     (bare Library filename: a PDF of any Project); no fragment = document start.
+    Never link a Library document by the Thoughts server's web page for it
+    (\\href{https://<server>/open/document/<id>?page=N}{text} or the Markdown link to it): it opens
+    a browser, so it is refused (reason server_page_link) with the Thoughts link in suggestion.
+    \\SourceLink / \\CrossSourceLink take the label document-start for a note's start.
     A link that would not resolve fails the call with error_code invalid_link; links lists each
     one with reason, message and, when known, suggestion (e.g. the \\PdfLink with the PDF's
     Library filename). Nothing is written; fix the text and call again with a new request_id.
@@ -1224,15 +1228,17 @@ def reply_result(note_id: str, entry: dict | None, waited: float) -> CallToolRes
         return tool_result(result, is_error=False)
     result = {**entry, "status": "replied", "strokes": agent_notes.stroke_summary(entry.get("strokes_path"), entry.get("stroke_count"))}
     extra = []
-    path = Path(entry["image_path"])
-    size = path.stat().st_size if path.is_file() else 0
+    # None for a reply of words alone to a page without a picture.
+    path = Path(entry["image_path"]) if entry.get("image_path") else None
+    size = path.stat().st_size if path and path.is_file() else 0
     if 0 < size <= MAX_INLINE_IMAGE:
         extra.append(ImageContent(type="image", data=base64.b64encode(path.read_bytes()).decode("ascii"),
                                   mimeType=entry.get("media_type") or "image/png"))
         result["image_included"] = True
     else:
         result["image_included"] = False
-        result["image_note"] = f"The annotated image is {size} bytes, over 4 MB; open image_path to look at it."
+        if path is not None:
+            result["image_note"] = f"The annotated image is {size} bytes, over 4 MB; open image_path to look at it."
     # The picture the user sent with the reply (the glasses camera): what their words are about.
     photo = Path(entry["photo_path"]) if entry.get("photo_path") else None
     if photo is not None:
@@ -1249,6 +1255,7 @@ def reply_result(note_id: str, entry: dict | None, waited: float) -> CallToolRes
 @mcp.tool(annotations=ToolAnnotations(title="Get a page the phone sent", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 async def get_note(note_id: NoteId) -> CallToolResult:
     """A page the user sent: in study mode the phone (or the Thoughts app on the Mac) sends the PDF page on screen, marked up or as it is.
+    A page from the desktop's New Note may be words alone: then image_path is null and the message is all of it.
 
     The thoughts-watch-replies monitor announces each page of a topic this conversation owns as a PAGE
     line. Returns its title, the user's comment (message), document_id, document_filename,

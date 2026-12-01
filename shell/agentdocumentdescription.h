@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStringList>
+#include <QUrl>
 
 namespace Thoughts
 {
@@ -92,6 +93,60 @@ inline QString agentDocumentDescription(const QString &docsRoot, const QJsonArra
     }
     const QString documentId = document.value(QStringLiteral("document_id")).toString();
     if (!documentId.isEmpty()) lines.append(QStringLiteral("Document ID: %1").arg(documentId));
+    QString selection = selectedText;
+    selection.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    selection = selection.trimmed();
+    if (!selection.isEmpty()) lines.append(QStringLiteral("Selected text: \"%1\"").arg(selection));
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+// Ask Agent (a question on a passage; questions are asked, never kept, since 27 Nov 2026): after
+// the document's description (and an HTML page's), the passage, the question as typed and what to
+// do with it. @p page is the PDF page of the passage (0: an HTML page's passage). A long passage
+// is cut to its first 600 characters.
+inline QString agentQuestionText(const QString &description, int page, const QString &quote, const QString &question)
+{
+    QString passage = quote;
+    passage.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    passage = passage.trimmed();
+    if (passage.size() > 600) passage = passage.left(600).trimmed() + QStringLiteral("…");
+    QStringList lines;
+    lines.append(page > 0 ? QStringLiteral("My question (page %1) about \"%2\":").arg(page).arg(passage) : QStringLiteral("My question about \"%1\":").arg(passage));
+    lines.append(question.trimmed());
+    lines.append(QStringLiteral("Answer my question with an agent note on this document. It is a question, not a change request: make no proposals unless I ask."));
+    return description + lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+// "Copy for agent" on a web tab, after the description of the document whose link opened it: the
+// web page (its title, its address now) and the text selected in it. Its feedback names its
+// address as its page path.
+inline QString agentWebPageDescription(const QString &title, const QString &address, const QString &selectedText)
+{
+    QStringList lines{QStringLiteral("Web page: \"%1\"").arg(title.isEmpty() ? QUrl(address).host() : title)};
+    lines.append(QStringLiteral("Address: %1 (a link of the document opened it in Thoughts; loaded from the network on this device, not kept in the Library)").arg(address));
+    QString selection = selectedText;
+    selection.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    selection = selection.trimmed();
+    if (!selection.isEmpty()) lines.append(QStringLiteral("Selected text: \"%1\"").arg(selection));
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+// "Copy for agent" on an HTML page's tab, after its document's description: the page (its title,
+// its source in the Library, the part of it on screen) and the text selected in it. A live page
+// (thoughts-server protocol/html-live-pages.md, @p liveAddress) says so and gives its address: what
+// it shows comes from there, and its source is only the stub that names it.
+inline QString agentHtmlPageDescription(const QString &docsRoot, const QString &path, const QString &title, const QString &hash, const QString &selectedText,
+                                        const QString &liveAddress = QString())
+{
+    QStringList lines{QStringLiteral("HTML page: \"%1\"").arg(title.isEmpty() ? QFileInfo(path).fileName() : title)};
+    if (!liveAddress.isEmpty()) {
+        lines.append(QStringLiteral("Live page: it shows %1 as that address serves it now (loaded from the network on this device), not HTML kept in the Library.")
+                         .arg(liveAddress));
+    }
+    const QString source = QDir(docsRoot).filePath(path);
+    lines.append(QStringLiteral("Page source: %1%2").arg(QFileInfo::exists(source) ? source : path,
+                                                         liveAddress.isEmpty() ? QString() : QStringLiteral("  (the live page's stub; a snapshot or add_html_page with replace makes it an embedded page)")));
+    if (!hash.isEmpty() && hash != QLatin1String("#")) lines.append(QStringLiteral("Part of the page on screen: %1").arg(hash));
     QString selection = selectedText;
     selection.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
     selection = selection.trimmed();
