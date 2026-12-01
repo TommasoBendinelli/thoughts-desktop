@@ -185,6 +185,7 @@ private Q_SLOTS:
     void severalAreasOnTwoPagesMarkOneSegmentEach();
     void removingAPartOfAMarkedCardMovesItsMarkers();
     void rectangleAroundFloatMarksTheWholeEnvironment();
+    void areaOverTikzFiguresMarksTheWholePage();
     void unmappableAreaIsRefusedAndNothingIsWritten();
     void placingAgainMovesTheCardsMarkers();
     void editingACardWhoseSourceChangedSinceItWasPlaced();
@@ -214,6 +215,7 @@ private Q_SLOTS:
     void wordOnTwoNearbyLinesIsPlacedByTheAreasText();
     void mathAreaIsPlacedByItsProse();
     void figureLabelsInAnAreaAreSkipped();
+    void tikzDrawingsAreSkippedByTheTextPlacement();
     void typographicQuotesMatchTheirTexSpelling();
     void retiredTexLinkTargetsAreNotText();
     void repeatedTextIsNotPlaced();
@@ -5425,6 +5427,90 @@ void ReviewStoreTest::rectangleAroundFloatMarksTheWholeEnvironment()
     QVERIFY2(noFloat.error.contains(QStringLiteral("Kilo")), qPrintable(noFloat.error));
 }
 
+// A note page with two TikZ figures, each a centre and minipage around the drawing and a
+// \captionof (1 December: the whole page was refused as "not one continuous passage"). The
+// drawing commands print no words, so the build maps none of their lines; nor does \bigskip
+// or \begin{minipage}.
+const QByteArray tikzNote(
+    "\\documentclass{article}\n"                                                       // 1
+    "\\begin{document}\n"                                                              // 2
+    "{\\centering\\LARGE\\bfseries Notes on the lens\\par}\n"                         // 3
+    "\\bigskip\n"                                                                      // 4
+    "\n"                                                                               // 5
+    "These are our notes on the lens.\n"                                               // 6
+    "\\section{What the lens reads}\\SourceLabel{sec:reads}\n"                       // 7
+    "The lens reads the stream (Figure~\\ref{fig:block}).\\begin{center}\n"           // 8
+    "\\begin{minipage}{\\linewidth}\n"                                                 // 9
+    "\\centering\n"                                                                    // 10
+    "\\begin{tikzpicture}\n"                                                           // 11
+    "\\draw[very thick,->] (0,4.6) -- (0,-0.6);\n"                                    // 12
+    "\\node[above] at (0,4.6) {\\small block};\n"                                     // 13
+    "\\node[box,draw=grayM] (att) at (2.6,3.3) {attention};\n"                        // 14
+    "\\draw[->,grayM,thick] (att.south) |- (0,2.5);\n"                                // 15
+    "\\fill[blueM] (0,0) circle (0.09);\n"                                            // 16
+    "\\end{tikzpicture}\n"                                                             // 17
+    "\\captionof{figure}{One transformer block on the stream.}\\label{fig:block}\n"   // 18
+    "\\end{minipage}\n"                                                                // 19
+    "\\end{center}\n"                                                                  // 20
+    "With two numbers per vector, the lens reads the sum.\n"                           // 21
+    "\n"                                                                               // 22
+    "\\section{From the logit lens}\n"                                                 // 23
+    "At the end of the model, the unembedding gives scores.\n"                         // 24
+    "\\begin{center}\n"                                                                // 25
+    "\\begin{minipage}{\\linewidth}\n"                                                 // 26
+    "\\centering\n"                                                                    // 27
+    "\\begin{tikzpicture}\n"                                                           // 28
+    "\\node[box,very thick] (a) at (0,0) {activation};\n"                             // 29
+    "\\draw[->,thick] (a) -- (3,0);\n"                                                 // 30
+    "\\end{tikzpicture}\n"                                                             // 31
+    "\\captionof{figure}{A middle-layer activation reaches the words.}\n"             // 32
+    "\\end{minipage}\n"                                                                // 33
+    "\\end{center}\n"                                                                  // 34
+    "\n"                                                                               // 35
+    "\\section{The lens on a toy model}\n"                                             // 36
+    "Take a model that holds two numbers.\n"                                           // 37
+    "\\end{document}\n");
+const QList<QList<LinkedDocument::Line>> tikzNotePages {
+    {{QStringLiteral("Notes on the lens"), 3, 60}, {QStringLiteral("These are our notes on the lens."), 6, 100},
+     {QStringLiteral("1 What the lens reads"), 7, 140}, {QStringLiteral("The lens reads the stream (Figure 1)."), 8, 170},
+     {QStringLiteral("block"), 13, 200}, {QStringLiteral("attention"), 14, 230},
+     {QStringLiteral("Figure 1: One transformer block on the stream."), 18, 300},
+     {QStringLiteral("With two numbers per vector, the lens reads the sum."), 21, 340},
+     {QStringLiteral("2 From the logit lens"), 23, 380}, {QStringLiteral("At the end of the model, the unembedding gives scores."), 24, 410},
+     {QStringLiteral("activation"), 29, 450}, {QStringLiteral("Figure 2: A middle-layer activation reaches the words."), 32, 500}},
+    {{QStringLiteral("3 The lens on a toy model"), 36, 90}, {QStringLiteral("Take a model that holds two numbers."), 37, 130}}};
+
+void ReviewStoreTest::areaOverTikzFiguresMarksTheWholePage()
+{
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), tikzNote, tikzNotePages));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The whole page: the passage runs from the title to the end of the second figure's centre.
+    const auto page = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 30 / 842.0), QPointF(1.0, 520 / 842.0))}}, id);
+    QVERIFY2(page.error.isEmpty(), qPrintable(page.error));
+    QCOMPARE(page.replacement, markReviewSourceRanges(doc.sourceId, tikzNote, {{3, 34}}, id).replacement);
+    // A rectangle around the second figure, drawing and caption, takes its centre whole.
+    const auto figure = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 430 / 842.0), QPointF(1.0, 515 / 842.0))}}, id);
+    QVERIFY2(figure.error.isEmpty(), qPrintable(figure.error));
+    QCOMPARE(figure.replacement, markReviewSourceRanges(doc.sourceId, tikzNote, {{25, 34}}, id).replacement);
+
+    // A float TeX set on the next page is no part of the paragraphs around its source: its
+    // caption is not in the area, so the area still covers two separate passages.
+    const QByteArray floated("\\documentclass{article}\n\\begin{document}\nAlpha bravo charlie delta.\n\\begin{figure}[t]\n\\centering\n"
+                             "\\begin{tikzpicture}\n\\draw (0,0) -- (1,1);\n\\end{tikzpicture}\n\\caption{Kilo lima mike.}\n\\end{figure}\n"
+                             "Echo foxtrot golf hotel.\n\\end{document}\n");
+    QTemporaryDir other;
+    LinkedDocument floatDoc;
+    QVERIFY(floatDoc.build(other.path(), floated, {{{QStringLiteral("Alpha bravo charlie delta."), 3, 100}, {QStringLiteral("Echo foxtrot golf hotel."), 11, 130}},
+        {{QStringLiteral("Figure 1: Kilo lima mike."), 9, 200}}}));
+    const auto apart = planReviewSourceAnchors(other.path(), floatDoc.bundle, floatDoc.pdfPath, floatDoc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 70 / 842.0), QPointF(1.0, 140 / 842.0))}}, id);
+    QCOMPARE(apart.error, QStringLiteral("A card must contain one continuous source passage. Create separate cards for separated passages."));
+}
+
 void ReviewStoreTest::unmappableAreaIsRefusedAndNothingIsWritten()
 {
     QTemporaryDir dir;
@@ -7228,6 +7314,22 @@ void ReviewStoreTest::figureLabelsInAnAreaAreSkipped()
     QByteArray noPicture = source;
     noPicture.replace("\\includegraphics[width=0.75\\linewidth]{agent-figures/math-e-compound}\n", "");
     QCOMPARE(locateReviewTextInSource(path, noPicture, area).first, 0);
+}
+
+void ReviewStoreTest::tikzDrawingsAreSkippedByTheTextPlacement()
+{
+    // The same page placed by its text (the source changed since the build): the drawing's
+    // commands and options are no text of the PDF, and its labels no text of the source.
+    const QString path = QStringLiteral("docs-concepts/tex/source/lens.tex");
+    const QStringList area = pdfWords(QStringLiteral(
+        "The lens reads the stream (Figure 1). block attention Figure 1: One transformer block on the stream. "
+        "With two numbers per vector, the lens reads the sum."));
+    const auto placed = locateReviewTextInSource(path, tikzNote, area);
+    QCOMPARE(placed.first, 8);
+    QCOMPARE(placed.last, 21);
+    QVERIFY(!placed.ambiguous);
+    // Words that are in neither still refuse it.
+    QCOMPARE(locateReviewTextInSource(path, tikzNote, area + pdfWords(QStringLiteral("Something nobody ever wrote here."))).first, 0);
 }
 
 void ReviewStoreTest::typographicQuotesMatchTheirTexSpelling()

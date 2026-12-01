@@ -644,7 +644,7 @@ ReviewAnchorPlan planReviewSourceAnchor(const QString &docsRoot, const QString &
 namespace {
 // Floats are typeset away from their source position and hold content (drawings, generated
 // tables) that maps to no authored line, so an area around one stands for all of it.
-struct FloatEnvironment { int begin = 0, end = 0; };
+struct FloatEnvironment { int begin = 0, end = 0; QString name; };
 QList<FloatEnvironment> texFloatEnvironments(const QByteArray &source) {
     static const QSet<QString> floats{QStringLiteral("table"), QStringLiteral("table*"), QStringLiteral("figure"), QStringLiteral("figure*"),
         QStringLiteral("algorithm"), QStringLiteral("wrapfigure"), QStringLiteral("wraptable"), QStringLiteral("sidewaystable"),
@@ -705,13 +705,23 @@ QList<FloatEnvironment> texEnvironments(const QByteArray &source) {
             }
             for (int i = int(open.size()) - 1; i >= 0; --i) {
                 if (open[i].first != name) continue;
-                if (open[i].second < index + 1) found.append({open[i].second, index + 1});
+                if (open[i].second < index + 1) found.append({open[i].second, index + 1, name});
                 open.erase(open.begin() + i, open.end());
                 break;
             }
         }
     }
     return found;
+}
+// Environments whose lines draw a picture (TikZ, LaTeX's picture): shapes and their labels, no
+// text of the passage, so no word of the PDF maps to most of their lines.
+bool texPictureEnvironment(QStringView name) {
+    return name == u"tikzpicture" || name == u"picture" || name == u"pgfpicture";
+}
+// Environments a card's passage may start or end inside (markTexRanges' plain context), and
+// display math, which it does not track.
+bool texPassageEnvironment(QStringView name) {
+    return name == u"document" || name == u"itemize" || name == u"enumerate" || name == u"description" || name == u"\\[";
 }
 // The smallest float environment around every line, or {0, 0}.
 FloatEnvironment enclosingFloat(const QList<FloatEnvironment> &floats, const QList<int> &lines) {
@@ -857,8 +867,9 @@ constexpr int gapSlackLetters = 12;
 constexpr int edgeSlackLetters = 3;
 
 // The rendered letters and digits of a TeX or Markdown source, NFKD-decomposed and case-folded:
-// command names, comments, card markers and the arguments of commands that print nothing
-// (\label, \cite, link targets, ...) are left out. Math is kept but flagged, because its PDF
+// command names, comments, card markers, the arguments of commands that print nothing
+// (\label, \cite, link targets, ...) and drawings typed in the source (a tikzpicture's commands
+// and labels) are left out. Math is kept but flagged, because its PDF
 // text (Xi,Yi∈{0,1} for \(X_i, Y_i \in \{0,1\}\)) has the same letters in an unknown order.
 struct SourceLetters {
     QString text;
@@ -960,6 +971,12 @@ SourceLetters sourceLetters(const QString &path, const QString &text) {
                         else closeDisplay(i, environment);
                     }
                     i = close + 1;
+                    // A drawing typed in the source (TikZ): its commands and options print
+                    // shapes, and its labels are drawn text, as for \includegraphics.
+                    if (tex && name == QLatin1String("begin") && texPictureEnvironment(environment)) {
+                        const int end = text.indexOf(QStringLiteral("\\end{%1}").arg(environment), i);
+                        i = end < 0 ? n : end;
+                    }
                 } else if (const int count = silent.value(name)) {
                     for (int argument = 0; argument < count; ++argument) {
                         int at = skipBlanks(i);
@@ -1132,7 +1149,9 @@ ReviewTextPlacement locateReviewTextInSource(const QString &path, const QByteArr
         const auto pictureBetween = [&s](int from, int to) {
             if (from <= 0 || to <= from || to >= s.offset.size()) return false;
             const int begin = s.offset[from - 1], end = s.offset[to];
-            return QStringView(s.text).mid(begin, end - begin).contains(u"\\includegraphics");
+            const auto between = QStringView(s.text).mid(begin, end - begin);
+            return between.contains(u"\\includegraphics") || between.contains(u"\\begin{tikzpicture}")
+                || between.contains(u"\\begin{picture}") || between.contains(u"\\begin{pgfpicture}");
         };
         // Each node is an occurrence of a piece, with the starts of the chains reaching it.
         struct Node { int at = 0; QList<int> origins; };
@@ -1623,10 +1642,45 @@ ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString 
                 return {};
             }
             lines.first = lines.lines.first(); lines.last = lines.lines.last();
-            const auto sourceLines = textOf(file).split('\n');
+            const bool tex = file.endsWith(QLatin1String(".tex"), Qt::CaseInsensitive);
+            const QByteArray text = textOf(file);
+            const auto sourceLines = text.split('\n');
+            const auto environments = tex ? texEnvironments(text) : QList<FloatEnvironment>{};
+            const auto floats = tex ? texFloatEnvironments(text) : QList<FloatEnvironment>{};
+            // A passage cannot start or end inside a figure's centre or minipage, or inside a
+            // drawing: an edge in one grows to take it whole. Its lines are checked below.
+            for (bool grown = true; grown;) {
+                grown = false;
+                for (const auto &environment : environments) {
+                    if (texPassageEnvironment(environment.name)) continue;
+                    if ((environment.begin < lines.first && lines.first <= environment.end)
+                        || (environment.begin <= lines.last && lines.last < environment.end)) {
+                        lines.first = std::min(lines.first, environment.begin);
+                        lines.last = std::max(lines.last, environment.end);
+                        grown = true;
+                    }
+                }
+            }
+            const auto showsWords = [&lines](const FloatEnvironment &environment) {
+                return std::any_of(lines.lines.cbegin(), lines.lines.cend(),
+                                   [&environment](int line) { return environment.begin <= line && line <= environment.end; });
+            };
+            // A line no word of the area maps to that is still part of what the area shows: one
+            // that prints no text (\bigskip, \begin{center}, \centering, \label{...}), or one of a
+            // drawing the passage holds whole (TikZ commands draw shapes; only labels map). Not in
+            // a float none of the area's words are in: TeX may have set it on another page.
+            const auto shownWithoutWords = [&](int line) {
+                if (!tex) return false;
+                for (const auto &environment : floats)
+                    if (environment.begin <= line && line <= environment.end && !showsWords(environment)) return false;
+                for (const auto &environment : environments)
+                    if (texPictureEnvironment(environment.name) && environment.begin <= line && line <= environment.end
+                        && lines.first <= environment.begin && environment.end <= lines.last) return true;
+                return sourceLetters(file, QString::fromUtf8(sourceLines[line - 1])).letters.isEmpty();
+            };
             for (int line = lines.first; line <= lines.last; ++line) {
                 if (line < 1 || line > sourceLines.size()) return QStringLiteral("The source line range is invalid.");
-                if (!lines.lines.contains(line) && !ignorableSourceLine(sourceLines[line - 1], file.endsWith(QLatin1String(".tex"), Qt::CaseInsensitive)))
+                if (!lines.lines.contains(line) && !ignorableSourceLine(sourceLines[line - 1], tex) && !shownWithoutWords(line))
                     return areas.size() > 1
                         ? QStringLiteral("The area covers separate source passages. Draw one area for each passage.")
                         : QStringLiteral("A card must contain one continuous source passage. Create separate cards for separated passages.");
