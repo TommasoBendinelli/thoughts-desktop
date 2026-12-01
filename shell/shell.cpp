@@ -7826,12 +7826,14 @@ void Shell::createManualReviewCardAreas(const QString &pdfPath, const QVariantLi
         if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
         QString message = firstDueDays == -1 ? i18n("The review card was added and is due %1.", QLocale().toString(customFirstDueAt.toLocalTime(), QLocale::ShortFormat))
             : firstDueDays == 0 ? i18n("The review card was added and is due now.")
-            : i18n("The review card was added and is due in %1 days.", firstDueDays);
+            : i18np("The review card was added and is due in 1 day.", "The review card was added and is due in %1 days.", firstDueDays);
         if (card.linkingState() == QLatin1String("linking_failed"))
             message += QStringLiteral("\n\n") + i18n("Linking failed: %1", card.linkingReason())
                 + QStringLiteral("\n\n") + i18n("Open this card in the card browser and choose Edit placement to place its markers by hand.");
-        else if (card.linkingState() == QLatin1String("pdf_without_source"))
-            message += QStringLiteral("\n\n") + i18n("PDF without source location");
+        else if (card.linkingState() == QLatin1String("pdf_without_source")) {
+            // A card on an imported PDF: its answer is the area marked on the page, so there is nothing to
+            // report ("PDF without source location" read like a problem, 29 Nov 2026).
+        }
         else if (card.linkingState() == QLatin1String("pending_server_link"))
             message += QStringLiteral("\n\n") + i18n("Link pending: the server links the card to its source at the next Sync. It is not reviewed until then.");
         else if (plan.regions.size() > 1)
@@ -7987,7 +7989,7 @@ Shell::SectionCardOutcome Shell::offerSectionReviewCard(QObject *sourcePart, con
     if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
     QString message = firstDueDays == -1 ? i18n("The review card was added and is due %1.", QLocale().toString(customFirstDueAt.toLocalTime(), QLocale::ShortFormat))
         : firstDueDays == 0 ? i18n("The review card was added and is due now.")
-        : i18n("The review card was added and is due in %1 days.", firstDueDays);
+        : i18np("The review card was added and is due in 1 day.", "The review card was added and is due in %1 days.", firstDueDays);
     message += QStringLiteral("\n\n") + i18n("It hides %1; its heading stays visible.", section.name());
     if (card.linkingState() == QLatin1String("linking_failed"))
         message += QStringLiteral("\n\n") + i18n("Linking failed: %1", card.linkingReason());

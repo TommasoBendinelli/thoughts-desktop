@@ -11948,7 +11948,7 @@ void MainShellTest::testCardBrowserFiltersByType()
     auto *type = cards.m_browseTypeFilter;
     QStringList labels;
     for (int i = 0; i < type->count(); ++i) labels << type->itemText(i);
-    QCOMPARE(labels, QStringList({QStringLiteral("All types"), QStringLiteral("Linked to source (1)"), QStringLiteral("PDF only (1)"),
+    QCOMPARE(labels, QStringList({QStringLiteral("All types"), QStringLiteral("Linked to source (1)"), QStringLiteral("On the PDF (1)"),
                                   QStringLiteral("Linking pending (1)"), QStringLiteral("Link problem (1)")}));
     QCOMPARE(cards.m_visibleBrowseCards.size(), 4);
     for (const QString &kind : {QStringLiteral("linked"), QStringLiteral("pdf"), QStringLiteral("pending")}) {
@@ -18049,7 +18049,7 @@ void MainShellTest::testReviewSourceLinkStatusAndManualRepair()
     pdfOnly.card.record = record;
     pdfOnly.card.record.insert(QStringLiteral("source_link"),QJsonObject{{QStringLiteral("state"),QStringLiteral("pdf_without_source")}});
     cards.showBrowseCard(&pdfOnly);
-    QVERIFY(cards.m_browseDetails->toPlainText().contains(QStringLiteral("PDF without source location")));
+    QVERIFY(cards.m_browseDetails->toPlainText().contains(QStringLiteral("On the PDF (it has no source file)")));
     QVERIFY(!cards.m_browseSourceButton->isVisible());
 }
 

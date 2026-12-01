@@ -2483,7 +2483,7 @@ BrowserCardStatus browserCardStatus(const ReviewBrowserCard &item)
 QString browserCardStatusLabel(const ReviewBrowserCard &item)
 {
     switch (browserCardStatus(item)) {
-    case BrowserCardStatus::PdfOnly: return i18n("PDF only");
+    case BrowserCardStatus::PdfOnly: return i18n("On the PDF");
     case BrowserCardStatus::WholeDocument: return i18n("Whole document");
     case BrowserCardStatus::LinkRemoved: return i18n("Link removed");
     case BrowserCardStatus::SourceUnavailable: return i18n("Source unavailable");
@@ -2818,7 +2818,8 @@ QString cardHistoryHtml(const ReviewCard &card, const QList<ReviewTags::TagGroup
     // A retired card says so first: it is not reviewed until it is restored.
     const QString retired = card.schedule.retired ? QStringLiteral("<p><b>%1</b></p>").arg(retiredLabel(card).toHtmlEscaped()) : QString();
     return retired + QStringLiteral("<p>%1</p>")
-        .arg(i18n("%1 reviews · %2 lapses", card.schedule.reviewCount, card.schedule.lapseCount).toHtmlEscaped())
+        .arg(QString(i18np("%1 review", "%1 reviews", card.schedule.reviewCount) + QStringLiteral(" · ")
+                     + i18np("%1 lapse", "%1 lapses", card.schedule.lapseCount)).toHtmlEscaped())
         + (items.isEmpty() ? QStringLiteral("<p>%1</p>").arg(i18n("No history").toHtmlEscaped()) : QStringLiteral("<ol>%1</ol>").arg(items.join(QString())));
 }
 
@@ -3160,7 +3161,7 @@ QString cardDetailsHtml(const ReviewBrowserCard &item, const QString &docsRoot, 
     // A card may mark several passages (one per answer area); all are listed in locations.
     QString linking;
     if (state == QLatin1String("marker_removal_pending")) linking = i18n("Marker removal pending");
-    else if (state == QLatin1String("pdf_without_source")) linking = i18n("PDF without source location");
+    else if (state == QLatin1String("pdf_without_source")) linking = i18n("On the PDF (it has no source file)");
     else if (locationState == QLatin1String("ambiguous"))
         linking = locations.isEmpty() ? i18n("Error: Card found at multiple source locations.")
             : i18n("Error: Card found at multiple source locations: %1", locations);
@@ -3938,7 +3939,7 @@ void ReviewCardsWidget::buildUi()
     for (const auto &filter : filtersByMark) m_browseStateFilter->addItem(filter.first, filter.second);
     m_browseTypeFilter = new QComboBox(this);
     m_browseTypeFilter->setObjectName(QStringLiteral("reviewBrowseTypeFilter"));
-    m_browseTypeFilter->setToolTip(i18n("Whether a card is linked to its source, attached to the PDF only, or still being linked"));
+    m_browseTypeFilter->setToolTip(i18n("Whether a card is linked to its source file, marked on the PDF only, or still being linked"));
     for (const QString &type : {QStringLiteral("all"), QStringLiteral("linked"), QStringLiteral("pdf"), QStringLiteral("pending"), QStringLiteral("problem")})
         m_browseTypeFilter->addItem(QString(), type);
     m_browseStateFilter->setCurrentIndex(m_browseStateFilter->findData(QStringLiteral("all")));
@@ -4693,7 +4694,7 @@ void ReviewCardsWidget::refreshBrowseTypeCounts(const QString &selectedDocument)
         ++types[browserCardType(item)];
     }
     const QHash<QString, QString> typeLabels{{QStringLiteral("all"), i18n("All types")}, {QStringLiteral("linked"), i18n("Linked to source")},
-        {QStringLiteral("pdf"), i18n("PDF only")}, {QStringLiteral("pending"), i18n("Linking pending")}, {QStringLiteral("problem"), i18n("Link problem")}};
+        {QStringLiteral("pdf"), i18n("On the PDF")}, {QStringLiteral("pending"), i18n("Linking pending")}, {QStringLiteral("problem"), i18n("Link problem")}};
     for (int index = 0; index < m_browseTypeFilter->count(); ++index) {
         const QString type = m_browseTypeFilter->itemData(index).toString();
         const QString label = type == QLatin1String("all") ? typeLabels.value(type)
