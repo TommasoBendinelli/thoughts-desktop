@@ -552,6 +552,7 @@ private Q_SLOTS:
     void sendToAgentRecipients();
     void sendToAgentSessionMenu();
     void sendToAgentNewSessionHere();
+    void sendToAgentNewCodexAndAntigravityChatsHere();
     void sendToAgentRanking();
     void sendToAgentRankedMenu();
     void copyForAgentMessageGoesAsItIs();
@@ -2659,6 +2660,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         // Nothing fetched yet: listing, then the sessions, also into the open menu.
         AgentSessionList sessions(&center);
         sessions.setClaudeFinder([] { return QString(); });  // no Claude Code here (this computer's own may be)
+        sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
         QMenu menu;
         std::optional<Recipient> clicked;
         sessions.populate(&menu, [&clicked](const Recipient &session) { clicked = session; });
@@ -2690,6 +2692,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         server.wakersSupported = false;
         AgentSessionList sessions(&center);
         sessions.setClaudeFinder([] { return QString(); });  // no Claude Code here (this computer's own may be)
+        sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
         QMenu menu;
         sessions.populate(&menu, [](const Recipient &) {});
         QCOMPARE(menu.actions().size(), 6);
@@ -2706,6 +2709,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         QSettings().remove(QStringLiteral("AgentNotes/SendToSessions"));
         AgentSessionList sessions(&center);
         sessions.setClaudeFinder([] { return QString(); });  // no Claude Code here (this computer's own may be)
+        sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
         QMenu menu;
         sessions.populate(&menu, [](const Recipient &) {});
         menu.popup(QPoint(10, 10));
@@ -2728,6 +2732,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         server.capabilities = {QStringLiteral("server_agents_v1")};
         AgentSessionList sessions(&center);
         sessions.setClaudeFinder([] { return QString(); });  // no Claude Code here (this computer's own may be)
+        sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
         QMenu menu;
         std::optional<Recipient> clicked;
         const auto send = [&clicked](const Recipient &session) { clicked = session; };
@@ -2775,6 +2780,75 @@ void AgentNotesTest::sendToAgentSessionMenu()
 // Send to Agent's and Ask Agent's "New session on this computer" (27 Nov 2026), while Claude Code is
 // here: after the sessions there are, a page that starts a new session on this computer only
 // (where "one_computer", this computer's id), whose session is sent to next once it started.
+void AgentNotesTest::sendToAgentNewCodexAndAntigravityChatsHere()
+{
+    FakeServer server;
+    server.wakers = testWakers();
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    const auto forget = [] {
+        QSettings settings;
+        for (const QString &key : {QStringLiteral("AgentNotes/SendToSessions"), QStringLiteral("AgentNotes/SendToSession"), QStringLiteral("AgentNotes/SendToSessionLabel"),
+                                   QStringLiteral("AgentNotes/ServerAgents"), QStringLiteral("AgentNotes/ServerSession")})
+            settings.remove(key);
+    };
+    forget();
+    const auto restore = qScopeGuard(forget);
+    AgentSessionList sessions(&center);
+    sessions.setClaudeFinder([] { return QStringLiteral("/opt/tools/bin/claude"); });
+    QSet<QString> here {QStringLiteral("codex"), QStringLiteral("antigravity")};
+    sessions.setAgentFinder([&here](const QString &agent) { return here.contains(agent); });
+    QVERIFY(sessions.agentHere(QStringLiteral("codex")) && sessions.agentHere(QStringLiteral("antigravity")));
+    QMenu menu;
+    std::optional<Recipient> clicked;
+    const auto send = [&clicked](const Recipient &session) { clicked = session; };
+    sessions.populate(&menu, send);
+    QVERIFY(waitFor([&] { return !sessions.isRefreshing() && !sessions.sessions().isEmpty(); }));
+    sessions.populate(&menu, send, false);
+    // Each app's new chat, with this computer's new Claude Code session last.
+    const QStringList entries = menuEntries(menu);
+    QCOMPARE(entries.mid(entries.size() - 4), QStringList({QStringLiteral("---"), QStringLiteral("New Codex chat on this computer"),
+                                                          QStringLiteral("New Antigravity chat on this computer"), QStringLiteral("New session on this computer")}));
+    for (const auto &[name, agent] : {std::pair<QString, QString>(QStringLiteral("sendToAgentComputerNewCodex"), QStringLiteral("codex")),
+                                      std::pair<QString, QString>(QStringLiteral("sendToAgentComputerNewAntigravity"), QStringLiteral("antigravity"))}) {
+        QAction *action = menu.findChild<QAction *>(name);
+        QVERIFY2(action, qPrintable(name));
+        clicked.reset();
+        action->trigger();
+        QVERIFY(clicked && AgentSessionList::isNewComputerSession(clicked->sessionId));
+        QCOMPARE(AgentSessionList::newSessionAgent(clicked->sessionId), agent);
+        // Its page: a new chat's start for this computer only, with that app.
+        Center::Page page;
+        page.message = QStringLiteral("What Copy for agent copies");
+        page.origin = QJsonObject{{QStringLiteral("conversation_id"), QStringLiteral("s1")}};
+        AgentSessionList::preparePage(page, *clicked);
+        QVERIFY(page.origin.value(QStringLiteral("start_session")).toBool());
+        QCOMPARE(page.origin.value(QStringLiteral("where")).toString(), QStringLiteral("one_computer"));
+        QCOMPARE(page.origin.value(QStringLiteral("agent")).toString(), agent);
+        QVERIFY(!page.origin.contains(QStringLiteral("conversation_id")));
+        // It never becomes the last session itself; the chat started for it does.
+        sessions.setLastSession(sessions.sessions().constFirst());
+        sessions.setLastSession(*clicked);
+        QCOMPARE(sessions.lastSession(), QStringLiteral("s1"));
+        sessions.pageSent(page, *clicked);
+        sessions.sessionStarted(page.noteId, QStringLiteral("0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"), QStringLiteral("Thoughts session · 2 Dec 17:00"));
+        QCOMPARE(sessions.lastSession(), QStringLiteral("0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"));
+        QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
+    }
+    QCOMPARE(AgentSessionList::newSessionAgent(AgentSessionList::newComputerSession().sessionId), QStringLiteral("claude"));
+    QVERIFY(!AgentSessionList::isNewComputerSession(QStringLiteral("this-computer:newer")));
+
+    // Without them here (looked for again at each refresh), not offered.
+    here.clear();
+    sessions.refresh();
+    QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
+    sessions.populate(&menu, send, false);
+    QVERIFY(!menu.findChild<QAction *>(QStringLiteral("sendToAgentComputerNewCodex")));
+    QVERIFY(!menu.findChild<QAction *>(QStringLiteral("sendToAgentComputerNewAntigravity")));
+    QCOMPARE(menuEntries(menu).constLast(), QStringLiteral("New session on this computer"));
+}
+
 void AgentNotesTest::sendToAgentNewSessionHere()
 {
     FakeServer server;
@@ -2793,6 +2867,7 @@ void AgentNotesTest::sendToAgentNewSessionHere()
     AgentSessionList sessions(&center);
     QString claude = QStringLiteral("/opt/tools/bin/claude");
     sessions.setClaudeFinder([&claude] { return claude; });
+    sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
     QVERIFY(sessions.claudeHere());
     QMenu menu;
     std::optional<Recipient> clicked;
@@ -2966,6 +3041,7 @@ void AgentNotesTest::sendToAgentRankedMenu()
     const auto restore = qScopeGuard(forget);
     AgentSessionList sessions(&center);
     sessions.setClaudeFinder([] { return QString(); });  // no Claude Code here (this computer's own may be)
+    sessions.setAgentFinder([](const QString &) { return false; });  // nor Codex or Antigravity
     int loads = 0;
     sessions.setProposalLoader([&loads] { ++loads; });
     const DocumentSources paper{QStringLiteral("docs-paper/main.tex"), {}};

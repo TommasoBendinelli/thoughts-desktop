@@ -241,6 +241,19 @@ exit 2
 )";
 
 // Codex: login status, and exec, which reads its prompt from standard input and names its thread.
+// Antigravity's language server: agentapi new-conversation answers with the new chat's id.
+const char fakeAntigravityScript[] = R"(#!/bin/sh
+dir="$FAKE_AGENT_DIR"
+printf '%s\0' "$@" > "$dir/argv-$$"
+printf '%s %s' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" > "$dir/env-$$"
+echo "$$ $1" >> "$dir/calls"
+if [ "$1 $2" = "agentapi new-conversation" ]; then
+    echo '{"response":{"newConversation":{"prompt":"x","conversationId":"0190a000-0000-4000-8000-00000000000b"}}}'
+    exit 0
+fi
+exit 2
+)";
+
 const char fakeCodexScript[] = R"(#!/bin/sh
 dir="$FAKE_AGENT_DIR"
 printf '%s\0' "$@" > "$dir/argv-$$"
@@ -293,6 +306,8 @@ private Q_SLOTS:
     void questionNotHereDeclinesForGood();
     void startsCodexSession();
     void startsSessionAskedForOnThisComputer();
+    void startsAntigravityChatAskedForOnThisComputer();
+    void antigravityNotOpenIsExplained();
     void pagesForAnotherComputerOrTheServerStartNothing();
 
 private:
@@ -883,6 +898,79 @@ void SessionStarterTest::startsSessionAskedForOnThisComputer()
     QCOMPARE(started.at(0).at(2).toString(), arguments.at(2));
 }
 
+void SessionStarterTest::startsAntigravityChatAskedForOnThisComputer()
+{
+#ifdef Q_OS_WIN
+    QSKIP("The fake language server is a shell script.");
+#endif
+    const QDir root(m_dir->path());
+    const QString server = root.filePath(QStringLiteral("bin/language_server"));
+    {
+        QFile file(server);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(fakeAntigravityScript);
+    }
+    QVERIFY(QFile::setPermissions(server, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    const QString data = root.filePath(QStringLiteral("antigravity"));
+    QVERIFY(QDir().mkpath(QDir(data).filePath(QStringLiteral("daemon"))));
+    {
+        // The running app: this test's own process stands for it.
+        QFile hub(QDir(data).filePath(QStringLiteral("daemon/hub_4242.json")));
+        QVERIFY(hub.open(QIODevice::WriteOnly));
+        hub.write(QJsonDocument(QJsonObject{{QStringLiteral("pid"), QCoreApplication::applicationPid()}, {QStringLiteral("httpPort"), 4242},
+                                            {QStringLiteral("csrfToken"), QStringLiteral("test-csrf")}}).toJson());
+    }
+    SessionStarter::Options settings = options();
+    settings.antigravityServer = server;
+    settings.antigravityDataFolder = data;
+    settings.computerId = QStringLiteral("0b5c9a1e-here");
+    Fixture fixture = start(settings);
+    QSignalSpy started(fixture.starter.get(), &SessionStarter::sessionStarted);
+    FakeServer &fake = *fixture.server;
+    const QString text = QStringLiteral("Copy for agent: Notes · page 2\nThe selection and its feedback.");
+    fake.addPage(pageRecord(QStringLiteral("page-antigravity"), 8, QDateTime::currentDateTimeUtc(), text,
+                            {{QStringLiteral("where"), QStringLiteral("one_computer")}, {QStringLiteral("computer"), QStringLiteral("0b5c9a1e-here")},
+                             {QStringLiteral("agent"), QStringLiteral("antigravity")}}));
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.finished->size(), 1, 20000);
+    QCOMPARE(fixture.finished->at(0).at(1).toString(), QStringLiteral("started"));
+    const QString call = callOf(QStringLiteral("agentapi"));
+    const QStringList arguments = argv(call);
+    QCOMPARE(arguments.size(), 4);
+    QCOMPARE(arguments.mid(0, 2), QStringList({QStringLiteral("agentapi"), QStringLiteral("new-conversation")}));
+    QVERIFY2(arguments.at(2).startsWith(QStringLiteral("--title=Thoughts session · ")), qPrintable(arguments.at(2)));
+    QVERIFY(arguments.at(3).contains(QStringLiteral("$ANTIGRAVITY_CONVERSATION_ID")));
+    QVERIFY(arguments.at(3).endsWith(QStringLiteral("]\n\n") + text));
+    QFile environment(QDir(m_agents).filePath(QStringLiteral("env-") + call));
+    QVERIFY(environment.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(environment.readAll()), QStringLiteral("127.0.0.1:4242 test-csrf"));
+    QCOMPARE(fake.claimBodies.size(), 1);
+    QCOMPARE(fake.claimBodies.at(0).value(QStringLiteral("conversation_id")).toString(), QStringLiteral("0190a000-0000-4000-8000-00000000000b"));
+    QCOMPARE(fake.notes.size(), 1);
+    QVERIFY(fake.notes.at(0).value(QStringLiteral("message")).toString().contains(QStringLiteral("Antigravity chat")));
+    QCOMPARE(fake.notes.at(0).value(QStringLiteral("origin")).toObject().value(QStringLiteral("session_agent")).toString(), QStringLiteral("antigravity"));
+    QCOMPARE(started.size(), 1);
+    QCOMPARE(started.at(0).at(1).toString(), QStringLiteral("0190a000-0000-4000-8000-00000000000b"));
+}
+
+void SessionStarterTest::antigravityNotOpenIsExplained()
+{
+    const QDir root(m_dir->path());
+    SessionStarter::Options settings = options();
+    settings.antigravityServer = m_codex;  // an executable stands for the language server; no hub file: not open
+    settings.antigravityDataFolder = root.filePath(QStringLiteral("antigravity"));
+    settings.computerId = QStringLiteral("0b5c9a1e-here");
+    Fixture fixture = start(settings);
+    FakeServer &fake = *fixture.server;
+    fake.addPage(pageRecord(QStringLiteral("page-closed"), 8, QDateTime::currentDateTimeUtc(), QStringLiteral("Hello"),
+                            {{QStringLiteral("where"), QStringLiteral("one_computer")}, {QStringLiteral("computer"), QStringLiteral("0b5c9a1e-here")},
+                             {QStringLiteral("agent"), QStringLiteral("antigravity")}}));
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.finished->size(), 1, 20000);
+    QCOMPARE(fixture.finished->at(0).at(1).toString(), QStringLiteral("not_running"));
+    QVERIFY(calls().isEmpty());
+    QCOMPARE(fake.notes.size(), 1);
+    QVERIFY(fake.notes.at(0).value(QStringLiteral("message")).toString().contains(QStringLiteral("Antigravity is not open")));
+}
+
 // A page for another computer's new session, or the server's, is left to it: not even its
 // handling is asked for.
 void SessionStarterTest::pagesForAnotherComputerOrTheServerStartNothing()
@@ -1001,7 +1089,7 @@ void SessionStarterTest::startsCodexSession()
     QCOMPARE(server.notes.size(), 1);
     const QString message = server.notes.at(0).value(QStringLiteral("message")).toString();
     QVERIFY2(message.contains(QStringLiteral("with Codex")), qPrintable(message));
-    QVERIFY(message.contains(QStringLiteral("not kept listening for replies yet")));
+    QVERIFY(message.contains(QStringLiteral("your replies to them come back to it")));
     QVERIFY(message.contains(QStringLiteral("codex resume 0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee")));
     const QJsonObject origin = server.notes.at(0).value(QStringLiteral("origin")).toObject();
     QCOMPARE(origin.value(QStringLiteral("kind")).toString(), QStringLiteral("session_started"));

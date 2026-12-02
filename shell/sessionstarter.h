@@ -38,9 +38,27 @@ class QTimer;
 // sessions only for where "computer"), and the server too (it starts those with where "server").
 namespace Thoughts::SessionStarts
 {
-enum class Agent { Claude, Codex };
-// "Claude Code", "Codex".
+enum class Agent { Claude, Codex, Antigravity };
+// "Claude Code", "Codex", "Antigravity".
 QString agentName(Agent agent);
+// "claude", "codex", "antigravity": a page's origin.agent.
+QString agentKey(Agent agent);
+
+// Antigravity (Google's agent app) on this computer: its language server, whose agentapi starts a
+// chat in the running app, and where the running app says it listens (daemon/hub_<port>.json under
+// its data folder: {pid, httpPort, csrfToken}). Empty, or nullopt, when it is not installed or not
+// running.
+QString antigravityServer();
+QString antigravityDataFolder();
+struct AntigravityService {
+    QString address;  // 127.0.0.1:<port>
+    QString token;
+};
+std::optional<AntigravityService> antigravityService(const QString &dataFolder, const std::function<bool(qint64)> &running);
+// agentapi new-conversation --title=<name> <prompt>
+QStringList antigravityArguments(const QString &name, const QString &prompt);
+// The conversation id agentapi new-conversation answered with, or empty.
+QString antigravityConversationId(const QByteArray &output);
 
 // Pages older than this when they reach this computer are never acted on.
 constexpr int MaxPageAgeSeconds = 15 * 60;
@@ -161,6 +179,8 @@ public:
         // Set (tests): this executable only, never a search; a missing file counts as not installed.
         QString claudeExecutable;
         QString codexExecutable;
+        QString antigravityServer;
+        QString antigravityDataFolder;
         // Set (tests): this choice instead of the setting, and the question's answers change it here.
         std::optional<AgentSessions::PhoneStart> consent;
         // Now, in UTC; unset: the system clock.
@@ -228,13 +248,15 @@ private:
     void launchCodex(const JobPointer &job);
     void startCodexSession(const JobPointer &job);
     void waitForCodexThread(const JobPointer &job, int waitedMs);
+    void launchAntigravity(const JobPointer &job);
     void claim(const JobPointer &job);
     void withdraw(const JobPointer &job);
     void tellStarted(const JobPointer &job);
     void tellNotStarted(const JobPointer &job, const QString &outcome, const QString &title, const QString &message);
     void sendNote(const JobPointer &job, const QString &title, const QString &message, const QJsonObject &origin, const QString &outcome);
     void finish(const JobPointer &job, const QString &outcome, const QString &detail = {});
-    void run(const QString &program, const QStringList &arguments, const QString &directory, int timeoutMs, std::function<void(const RunResult &)> done);
+    void run(const QString &program, const QStringList &arguments, const QString &directory, int timeoutMs, std::function<void(const RunResult &)> done,
+             const QProcessEnvironment &environment = {});
 
     AgentSessions::PhoneStart choice() const;
     void setChoice(AgentSessions::PhoneStart choice);

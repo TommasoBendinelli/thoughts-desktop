@@ -264,6 +264,7 @@ if(BUILD_DESKTOP)
     )
 
     ecm_add_test(agentnotestest.cpp ../shell/agentnotes.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/developerlog.cpp ../shell/serverlink.cpp
+        ../shell/sessionstarter.cpp ../shell/commentcodexlauncher.cpp
         TEST_NAME "agentnotestest"
         LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n KF6::ConfigCore thoughtsplatform thoughtsclaudecode
     )

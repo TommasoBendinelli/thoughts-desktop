@@ -58,7 +58,61 @@ bool isExecutableFile(const QString &path)
 
 QString agentName(Agent agent)
 {
-    return agent == Agent::Codex ? QStringLiteral("Codex") : QStringLiteral("Claude Code");
+    return agent == Agent::Codex ? QStringLiteral("Codex") : agent == Agent::Antigravity ? QStringLiteral("Antigravity") : QStringLiteral("Claude Code");
+}
+
+QString agentKey(Agent agent)
+{
+    return agent == Agent::Codex ? QStringLiteral("codex") : agent == Agent::Antigravity ? QStringLiteral("antigravity") : QStringLiteral("claude");
+}
+
+QString antigravityServer()
+{
+#ifdef Q_OS_MACOS
+    for (const QString &candidate : {QStringLiteral("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+                                     QDir::home().filePath(QStringLiteral("Applications/Antigravity.app/Contents/Resources/bin/language_server"))}) {
+        if (QFileInfo(candidate).isExecutable()) return candidate;
+    }
+#endif
+    return {};
+}
+
+QString antigravityDataFolder()
+{
+    return QDir::home().filePath(QStringLiteral(".gemini/antigravity"));
+}
+
+std::optional<AntigravityService> antigravityService(const QString &dataFolder, const std::function<bool(qint64)> &running)
+{
+    const QDir daemon(QDir(dataFolder).filePath(QStringLiteral("daemon")));
+    std::optional<AntigravityService> newest;
+    QDateTime newestTime;
+    for (const QFileInfo &file : daemon.entryInfoList({QStringLiteral("hub_*.json")}, QDir::Files)) {
+        QFile hub(file.absoluteFilePath());
+        if (!hub.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject entry = QJsonDocument::fromJson(hub.readAll()).object();
+        const qint64 pid = entry.value(QLatin1String("pid")).toInteger();
+        const int port = entry.value(QLatin1String("httpPort")).toInt();
+        const QString token = entry.value(QLatin1String("csrfToken")).toString();
+        if (pid <= 0 || port <= 0 || token.isEmpty() || !running(pid)) continue;
+        if (newest && file.lastModified() <= newestTime) continue;
+        newest = AntigravityService {QStringLiteral("127.0.0.1:%1").arg(port), token};
+        newestTime = file.lastModified();
+    }
+    return newest;
+}
+
+QStringList antigravityArguments(const QString &name, const QString &prompt)
+{
+    return {QStringLiteral("agentapi"), QStringLiteral("new-conversation"), QStringLiteral("--title=") + name, prompt};
+}
+
+QString antigravityConversationId(const QByteArray &output)
+{
+    const QJsonObject answer = QJsonDocument::fromJson(output).object();
+    const QString id = answer.value(QLatin1String("response")).toObject().value(QLatin1String("newConversation")).toObject().value(QLatin1String("conversationId")).toString();
+    static const QRegularExpression uuid(QStringLiteral("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"));
+    return uuid.match(id).hasMatch() ? id : QString();
 }
 
 PageDecision decidePage(const AgentNotes::Note &page, const QDateTime &nowUtc, const QSet<QString> &handled, const QString &computerId)
@@ -108,6 +162,8 @@ PageDecision decidePage(const AgentNotes::Note &page, const QDateTime &nowUtc, c
         decision.agent = Agent::Claude;
     } else if (agent == QLatin1String("codex")) {
         decision.agent = Agent::Codex;
+    } else if (agent == QLatin1String("antigravity")) {
+        decision.agent = Agent::Antigravity;
     } else {
         decision.why = QStringLiteral("an agent this computer cannot start: %1").arg(agent.left(40));
         return decision;
@@ -162,6 +218,9 @@ QString promptHeader(Agent agent, const QString &computer, const QDateTime &loca
                                      .arg(computer, QLocale::c().toString(local, QStringLiteral("HH:mm")), pageId);
     if (agent == Agent::Codex) {
         header += QStringLiteral(" You run non-interactively (codex exec): nobody answers questions here, so answer the owner with Thoughts notes.");
+    } else if (agent == Agent::Antigravity) {
+        header += QStringLiteral(" Pass conversation_id (the value of $ANTIGRAVITY_CONVERSATION_ID in your terminal) to the Thoughts tools, so the "
+                                 "owner's replies to your notes come back to this chat.");
     }
     return header + QLatin1Char(']');
 }
@@ -660,6 +719,7 @@ void SessionStarter::launch(const JobPointer &job)
         return;
     }
     if (job->agent == Agent::Codex) launchCodex(job);
+    else if (job->agent == Agent::Antigravity) launchAntigravity(job);
     else launchClaude(job);
 }
 
@@ -855,6 +915,41 @@ void SessionStarter::waitForCodexThread(const JobPointer &job, int waitedMs)
     QTimer::singleShot(250, this, [this, job, waitedMs] { waitForCodexThread(job, waitedMs + 250); });
 }
 
+void SessionStarter::launchAntigravity(const JobPointer &job)
+{
+    // A chat of the running app, made by its own agentapi: the app runs it, and lists it.
+    job->executable = !m_options.antigravityServer.isEmpty() ? (isExecutableFile(m_options.antigravityServer) ? m_options.antigravityServer : QString())
+                                                             : antigravityServer();
+    if (job->executable.isEmpty()) {
+        tellNotStarted(job, QStringLiteral("not_installed"), i18n("Antigravity is not on %1", computer()),
+                       i18n("Thoughts on %1 could not find Antigravity, so no chat started there.", computer()));
+        return;
+    }
+    const QString data = m_options.antigravityDataFolder.isEmpty() ? antigravityDataFolder() : m_options.antigravityDataFolder;
+    const auto service = antigravityService(data, [](qint64 pid) { return Platform::processIsRunning(QString::number(pid)); });
+    if (!service) {
+        tellNotStarted(job, QStringLiteral("not_running"), i18n("Antigravity is not open on %1", computer()),
+                       i18n("Thoughts on %1 could not start an Antigravity chat because Antigravity is not open there. Open Antigravity, then send again.",
+                            computer()));
+        return;
+    }
+    QProcessEnvironment environment = agentEnvironment(job->executable);
+    environment.insert(QStringLiteral("ANTIGRAVITY_LS_ADDRESS"), service->address);
+    environment.insert(QStringLiteral("ANTIGRAVITY_CSRF_TOKEN"), service->token);
+    const QString prompt = promptHeader(Agent::Antigravity, computer(), job->startedAt, job->pageId, job->askedHere) + QStringLiteral("\n\n") + job->prompt;
+    run(job->executable, antigravityArguments(job->name, prompt), job->folder, m_options.processTimeoutMs, [this, job](const RunResult &result) {
+        job->sessionId = result.exitCode == 0 ? antigravityConversationId(result.output) : QString();
+        if (job->sessionId.isEmpty()) {
+            const QByteArray said = QByteArray(result.errors + result.output).trimmed();
+            tellNotStarted(job, QStringLiteral("failed"), i18n("No Antigravity chat started on %1", computer()),
+                           i18n("Antigravity on %1 did not start the chat: %2", computer(), said.isEmpty() ? i18n("it said nothing") : tail(said)));
+            return;
+        }
+        DeveloperLog::record(QStringLiteral("session_starter.antigravity_started"), {});
+        claim(job);
+    }, environment);
+}
+
 // ---------------------------------------------------------------- claiming and telling the owner
 
 void SessionStarter::claim(const JobPointer &job)
@@ -906,10 +1001,14 @@ void SessionStarter::tellStarted(const JobPointer &job)
     const QString where = QDir::toNativeSeparators(job->folder);
     QString message;
     if (job->agent == Agent::Codex) {
-        message = i18n("“%1” started on %2 at %3 with Codex (codex exec, your own sign-in), in %4. It answers your prompt with notes, but it is not kept "
-                       "listening for replies yet: replies to its notes go to whatever answers replies that no session takes. Its output: %5.",
+        message = i18n("“%1” started on %2 at %3 with Codex (codex exec, your own sign-in), in %4. It answers your prompt with notes; where the reply waker "
+                       "runs, your replies to them come back to it. Its output: %5.",
                        job->name, computer(), time, where, QDir::toNativeSeparators(job->outputPath));
         if (!job->sessionId.isEmpty()) message += QLatin1Char(' ') + i18n("To continue it on %1: codex resume %2", computer(), job->sessionId);
+    } else if (job->agent == Agent::Antigravity) {
+        message = i18n("“%1” started on %2 at %3 as an Antigravity chat, with what you sent from Thoughts. It answers with notes, and Antigravity lists it "
+                       "under that name.",
+                       job->name, computer(), time);
     } else if (job->askedHere) {
         message = i18n("“%1” started on %2 at %3 with Claude Code (your own sign-in), in %4, with what you sent from Thoughts. It answers with notes, "
                        "and Send to Agent and Ask Agent send to it next. To see it on %2: claude attach %5",
@@ -919,12 +1018,12 @@ void SessionStarter::tellStarted(const JobPointer &job)
                        "To see it on %2: claude attach %5",
                        job->name, computer(), time, where, job->shortId);
     }
-    if (job->agent == Agent::Claude) Q_EMIT sessionStarted(job->pageId, job->sessionId, job->name);
+    if (!job->sessionId.isEmpty()) Q_EMIT sessionStarted(job->pageId, job->sessionId, job->name);
     QJsonObject origin {{QStringLiteral("agent"), QStringLiteral("thoughts-desktop")},
                         {QStringLiteral("kind"), QStringLiteral("session_started")},
                         {QStringLiteral("machine"), computer()},
                         {QStringLiteral("item_id"), job->pageId},
-                        {QStringLiteral("session_agent"), job->agent == Agent::Codex ? QStringLiteral("codex") : QStringLiteral("claude")},
+                        {QStringLiteral("session_agent"), agentKey(job->agent)},
                         {QStringLiteral("conversation_id"), job->sessionId.isEmpty() ? QJsonValue() : QJsonValue(job->sessionId)}};
     sendNote(job, job->askedHere ? i18n("Session started") : i18n("Study session started"), message, origin, QStringLiteral("started"));
 }
@@ -966,7 +1065,8 @@ void SessionStarter::finish(const JobPointer &job, const QString &outcome, const
 
 // ---------------------------------------------------------------- processes
 
-void SessionStarter::run(const QString &program, const QStringList &arguments, const QString &directory, int timeoutMs, std::function<void(const RunResult &)> done)
+void SessionStarter::run(const QString &program, const QStringList &arguments, const QString &directory, int timeoutMs, std::function<void(const RunResult &)> done,
+                         const QProcessEnvironment &environment)
 {
     struct State {
         RunResult result;
@@ -977,7 +1077,7 @@ void SessionStarter::run(const QString &program, const QStringList &arguments, c
     process->setProgram(program);
     process->setArguments(arguments);
     if (!directory.isEmpty()) process->setWorkingDirectory(directory);
-    process->setProcessEnvironment(agentEnvironment(program));
+    process->setProcessEnvironment(environment.isEmpty() ? agentEnvironment(program) : environment);
     process->setStandardInputFile(QProcess::nullDevice());
     auto *timer = new QTimer(process);
     timer->setSingleShot(true);

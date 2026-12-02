@@ -383,12 +383,20 @@ public:
     // SessionStarter starts Claude Code with the page's text as its first prompt, and that session
     // becomes the last session (sessionStarted). It is never the last session itself, so Send to
     // Last Agent and Ask Agent do not start one session after another.
-    static AgentNotes::Recipient newComputerSession();
+    // Also a new Codex chat or Antigravity chat on this computer (2 Dec 2026), offered while that app
+    // is here: the same start with agent "codex" or "antigravity".
+    static AgentNotes::Recipient newComputerSession(const QString &agent = QStringLiteral("claude"));
     static bool isNewComputerSession(const QString &sessionId);
+    // "claude", "codex" or "antigravity" for a new session on this computer.
+    static QString newSessionAgent(const QString &sessionId);
     // Whether Claude Code is on this computer, as last looked (each refresh() looks again).
     bool claudeHere() const { return m_claudeHere; }
+    // Whether Codex or Antigravity is (@p agent "codex", "antigravity"), as last looked.
+    bool agentHere(const QString &agent) const { return agent == QLatin1String("codex") ? m_codexHere : agent == QLatin1String("antigravity") && m_antigravityHere; }
     // Tests: how claude is found (empty: not here); unset, ClaudeCode::find().
     void setClaudeFinder(std::function<QString()> find);
+    // Tests: whether Codex and Antigravity are here; unset, their command line and language server are looked for.
+    void setAgentFinder(std::function<bool(const QString &agent)> find);
     // @p page's origin for @p session: its conversation (it is woken, or the server session
     // resumes), a new server session's start (origin start_session and where "server"), or a new
     // session's start on this computer.
@@ -421,6 +429,10 @@ private:
     bool m_capabilitiesAsked = false;
     std::function<QString()> m_findClaude;
     bool m_claudeHere = false;
+    std::function<bool(const QString &)> m_findAgent;
+    bool m_codexHere = false;
+    bool m_antigravityHere = false;
+    void lookForAgents();
     // Pages sent from here as "New session on this computer", until their session started.
     QSet<QString> m_startsSentHere;
 };

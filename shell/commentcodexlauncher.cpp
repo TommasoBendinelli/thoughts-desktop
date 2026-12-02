@@ -180,6 +180,14 @@ QString CommentCodexLauncher::findCodexExecutable(const QString &preferred)
         QDir::home().filePath(QStringLiteral(".local/bin/codex.exe")),
     });
 #endif
+#ifdef Q_OS_MACOS
+    // The Codex app's own command line, which the app keeps up to date: an npm install left behind
+    // may not know the model the app's configuration names (2 Dec 2026).
+    candidates.append({
+        QStringLiteral("/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        QDir::home().filePath(QStringLiteral("Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")),
+    });
+#endif
     candidates.append({
         QDir::home().filePath(QStringLiteral(".npm-global/bin/codex")),
         QDir::home().filePath(QStringLiteral(".local/bin/codex")),
