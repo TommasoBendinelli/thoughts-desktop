@@ -3031,6 +3031,34 @@ bool Internal::pendingProjectFileDeclaresUnbuiltDefaultFolderDocument(const QStr
     return false;
 }
 
+QStringList Internal::acceptedSourcesScopeTargets(const QStringList &paths, const QHash<QString, QStringList> &affectedByPath,
+                                                  const QHash<QString, QString> &projectsByTarget)
+{
+    QStringList targets;
+    QString project;
+    for (const QString &path : paths) {
+        const QStringList affected = affectedByPath.value(path);
+        if (affected.isEmpty()) {
+            return {};
+        }
+        for (const QString &target : affected) {
+            const QString owner = projectsByTarget.value(target);
+            if (!safePdfFilename(target) || owner.isEmpty() || (!project.isEmpty() && owner != project)) {
+                return {};
+            }
+            project = owner;
+            if (!targets.contains(target)) {
+                targets.append(target);
+            }
+        }
+    }
+    std::sort(targets.begin(), targets.end(), [](const QString &left, const QString &right) {
+        const int folded = left.compare(right, Qt::CaseInsensitive);
+        return folded == 0 ? left < right : folded < 0;
+    });
+    return targets;
+}
+
 Internal::SourcePublicationDecision Internal::sourcePublicationDecision(bool trackerAvailable,
                                                                         bool trackerAuthoritative,
                                                                         bool manifestMatches,
@@ -14522,8 +14550,26 @@ bool FedoraRepository::publishAcceptedSources(const QStringList &paths, const QS
     const QString runId = m_activeTraceId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : m_activeTraceId;
     applyTraceId(runId);
     const QString runDirectory = buildRunDirectory(runId);
+    // The PDFs these files affect, as recorded by the last accepted publication (the Sync scopes
+    // its own publication of them so): the publisher then inspects their build inputs alone, not
+    // every PDF of the Library (35 to 100 s for one accepted file, 2 Dec 2026).
+    QStringList scopeTargets;
+    {
+        QString trackerError;
+        if (Thoughts::DesktopSyncStore *const store = desktopSyncStore(&trackerError)) {
+            QHash<QString, QStringList> affectedByPath;
+            for (const Thoughts::DesktopTrackedPath &baseline : store->baselines(&trackerError)) {
+                if (sorted.contains(baseline.path)) {
+                    affectedByPath.insert(baseline.path, baseline.affectedTargets);
+                }
+            }
+            if (trackerError.isEmpty()) {
+                scopeTargets = Internal::acceptedSourcesScopeTargets(sorted, affectedByPath, sourceManifestProjectsByTarget(m_sourceManifestPath));
+            }
+        }
+    }
     QJsonArray command {sourcePublisherExecutable()};
-    for (const QString &argument : sourcePublicationArguments(QString(), QString(), sorted)) {
+    for (const QString &argument : sourcePublicationArguments(QString(), QString(), sorted, scopeTargets)) {
         command.append(argument);
     }
     const QJsonObject request {
@@ -14543,6 +14589,7 @@ bool FedoraRepository::publishAcceptedSources(const QStringList &paths, const QS
                      {QStringLiteral("status"), QStringLiteral("publishing")},
                      {QStringLiteral("started_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
                      {QStringLiteral("paths"), QJsonArray::fromStringList(sorted)},
+                     {QStringLiteral("scope_targets"), QJsonArray::fromStringList(scopeTargets)},
                  });
     state.insert(QStringLiteral("source_publication_requested"), true);
     state.insert(QStringLiteral("source_publication_paths"), QJsonArray::fromStringList(sorted));
@@ -15224,7 +15271,8 @@ void FedoraRepository::refreshRenderStateAfterExplicitOperation()
     });
 }
 
-QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project, const QStringList &paths) const
+QStringList FedoraRepository::sourcePublicationArguments(const QString &target, const QString &project, const QStringList &paths,
+                                                         const QStringList &scopeTargets) const
 {
     const QString manifest = m_sourceManifestPath;
     QStringList arguments {QStringLiteral("--root"),
@@ -15243,10 +15291,17 @@ QStringList FedoraRepository::sourcePublicationArguments(const QString &target, 
     if (!project.isEmpty()) {
         arguments.append({QStringLiteral("--project"), project});
     }
-    // Only these Library sources (publishAcceptedSources()).
+    // Only these Library sources (publishAcceptedSources()), and only the build inputs of the PDFs
+    // they affect: without a scope the publisher inspects every PDF of the Library.
     if (target.isEmpty()) {
         for (const QString &path : paths) {
             arguments.append({QStringLiteral("--path"), path});
+        }
+        if (!paths.isEmpty() && !scopeTargets.isEmpty()) {
+            arguments.append({QStringLiteral("--scope-target"), scopeTargets.first()});
+            for (qsizetype index = 1; index < scopeTargets.size(); ++index) {
+                arguments.append({QStringLiteral("--also-scope-target"), scopeTargets.at(index)});
+            }
         }
     }
     return arguments;
@@ -15405,7 +15460,14 @@ void FedoraRepository::startPendingSourcePublication()
     }
     process->setProcessEnvironment(environment);
     process->setProgram(executable);
-    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject, requestedPaths);
+    // publishAcceptedSources()'s scope, kept with its own run: never another publication's.
+    QStringList requestedScopeTargets;
+    if (requestedTarget.isEmpty() && !requestedPaths.isEmpty()) {
+        for (const QJsonValue &value : run.value(QStringLiteral("scope_targets")).toArray()) {
+            if (safePdfFilename(value.toString())) requestedScopeTargets.append(value.toString());
+        }
+    }
+    const QStringList arguments = sourcePublicationArguments(requestedTarget, requestedProject, requestedPaths, requestedScopeTargets);
     process->setArguments(arguments);
     process->setProcessChannelMode(QProcess::SeparateChannels);
     const QString publicationLog = QDir(runDirectory).filePath(QStringLiteral("source-publication.log"));
@@ -15429,7 +15491,8 @@ void FedoraRepository::startPendingSourcePublication()
     connect(process, &QProcess::readyReadStandardError, this, [consumeSourcePublisherStderr] { consumeSourcePublisherStderr(false); });
     m_publishingSources = true;
     emitSyncProgress(QStringLiteral("uploading"), 0, 0, QStringLiteral("Publishing sources"));
-    connect(process, &QProcess::finished, this, [this, process, requestedTarget, runDirectory, publicationLog, failPermanently, consumeSourcePublisherStderr](int exitCode, QProcess::ExitStatus status) {
+    connect(process, &QProcess::finished, this, [this, process, requestedTarget, requestedScopeTargets, runDirectory, publicationLog, failPermanently,
+                                                  consumeSourcePublisherStderr](int exitCode, QProcess::ExitStatus status) {
         m_publishingSources = false;
         consumeSourcePublisherStderr(true);
         appendLogFile(publicationLog, QStringLiteral("[%1] Source publication command finished with exit code %2.\n").arg(QDateTime::currentDateTime().toString(Qt::ISODateWithMs)).arg(exitCode).toUtf8());
@@ -15479,7 +15542,8 @@ void FedoraRepository::startPendingSourcePublication()
             }
             if (requestedTarget.isEmpty()) {
                 QString trackingError;
-                if (!acceptDesktopSourcePublication(publication, QString(), &trackingError)) {
+                // A scoped run covers only its PDFs' build inputs: the others keep their last accepted ones.
+                if (!acceptDesktopSourcePublicationForTargets(publication, requestedScopeTargets, &trackingError)) {
                     const QString message = QStringLiteral("The published source baseline could not be recorded safely.");
                     if (m_syncCoordinator.running()) {
                         failManualSync(message, trackingError);

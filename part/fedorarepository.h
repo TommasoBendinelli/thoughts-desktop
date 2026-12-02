@@ -97,6 +97,12 @@ OKULARPART_EXPORT QJsonObject publicationIdentityForBuild(const QString &target,
 OKULARPART_EXPORT QString operationTraceIdForBuildRun(const QJsonObject &run, const QString &fallback);
 OKULARPART_EXPORT QString authoritativeBuildStatus(const QJsonObject &build);
 OKULARPART_EXPORT bool sourceManifestIsProjectScoped(const QByteArray &contents);
+// The PDFs whose build inputs publishAcceptedSources() inspects for @p paths: every PDF any of them
+// is recorded as affecting (@p affectedByPath, as a Sync scopes their publication), when all belong
+// to one source Project (@p projectsByTarget). Empty, so every registered PDF is inspected, when a
+// path has no record or the PDFs span Projects.
+OKULARPART_EXPORT QStringList acceptedSourcesScopeTargets(const QStringList &paths, const QHash<QString, QStringList> &affectedByPath,
+                                                          const QHash<QString, QString> &projectsByTarget);
 OKULARPART_EXPORT SourcePublicationDecision sourcePublicationDecision(bool trackerAvailable,
                                                                       bool trackerAuthoritative,
                                                                       bool manifestMatches,
@@ -582,7 +588,8 @@ private:
     // The publisher's "source_tree_verified": this Sync's own publication is all that
     // changed on the server since the installer's check, which then holds through it.
     Q_INVOKABLE void noteVerifiedSourcePublication(const QJsonObject &publication);
-    OKULARPART_EXPORT QStringList sourcePublicationArguments(const QString &target, const QString &project = QString(), const QStringList &paths = {}) const;
+    OKULARPART_EXPORT QStringList sourcePublicationArguments(const QString &target, const QString &project = QString(), const QStringList &paths = {},
+                                                             const QStringList &scopeTargets = {}) const;
     QString buildRunDirectory(const QString &runId) const;
     Q_INVOKABLE bool applyChangePage(const QJsonObject &page, qint64 expectedCursor);
     Q_INVOKABLE bool applyProjectionSnapshot(const QJsonObject &snapshot);

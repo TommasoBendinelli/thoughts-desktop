@@ -6464,6 +6464,32 @@ void PartTest::testAcceptedSourcesPublication()
     QCOMPARE(scoped.count(QStringLiteral("--path")), 2);
     QVERIFY(scoped.join(QLatin1Char('\n')).endsWith(QStringLiteral("--path\na.tex\n--path\nb.tex")));
     QVERIFY(!repository->sourcePublicationArguments(QStringLiteral("paper.pdf"), QString(), {QStringLiteral("a.tex")}).contains(QStringLiteral("--path")));
+    // With the PDFs the files affect, only their build inputs are inspected (2 Dec 2026: every PDF of
+    // the Library was, 35 to 100 s per accepted file); without files, no scope.
+    const QStringList narrowed = repository->sourcePublicationArguments(QString(), QString(), {QStringLiteral("a.tex")},
+                                                                        {QStringLiteral("a.pdf"), QStringLiteral("b.pdf"), QStringLiteral("c.pdf")});
+    QVERIFY(narrowed.join(QLatin1Char('\n')).endsWith(
+        QStringLiteral("--path\na.tex\n--scope-target\na.pdf\n--also-scope-target\nb.pdf\n--also-scope-target\nc.pdf")));
+    QVERIFY(!repository->sourcePublicationArguments(QString(), QString(), {}, {QStringLiteral("a.pdf")}).contains(QStringLiteral("--scope-target")));
+    QVERIFY(!repository->sourcePublicationArguments(QStringLiteral("paper.pdf"), QString(), {QStringLiteral("a.tex")}, {QStringLiteral("a.pdf")})
+                 .contains(QStringLiteral("--scope-target")));
+
+    // Which PDFs: every PDF the files are recorded as affecting, of one Project; otherwise none
+    // (every PDF is inspected, as before).
+    const QHash<QString, QString> owners {{QStringLiteral("paper_a.pdf"), QStringLiteral("docs-paper")},
+                                          {QStringLiteral("Paper_b.pdf"), QStringLiteral("docs-paper")},
+                                          {QStringLiteral("notes_c.pdf"), QStringLiteral("docs-notes")}};
+    const QHash<QString, QStringList> affected {{QStringLiteral("docs-paper/tex/source/a.tex"), {QStringLiteral("paper_a.pdf")}},
+                                                {QStringLiteral("docs-paper/tex/source/b.tex"), {QStringLiteral("paper_a.pdf"), QStringLiteral("Paper_b.pdf")}},
+                                                {QStringLiteral("docs-notes/tex/source/c.tex"), {QStringLiteral("notes_c.pdf")}},
+                                                {QStringLiteral("docs-paper/tex/source/d.tex"), {QStringLiteral("unknown.pdf")}}};
+    using Internal::acceptedSourcesScopeTargets;
+    QCOMPARE(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/a.tex")}, affected, owners), QStringList {QStringLiteral("paper_a.pdf")});
+    QCOMPARE(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/b.tex"), QStringLiteral("docs-paper/tex/source/a.tex")}, affected, owners),
+             QStringList({QStringLiteral("paper_a.pdf"), QStringLiteral("Paper_b.pdf")}));
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/a.tex"), QStringLiteral("docs-notes/tex/source/c.tex")}, affected, owners).isEmpty());
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/new.tex")}, affected, owners).isEmpty());
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/d.tex")}, affected, owners).isEmpty());
 
     // Refused, and nothing recorded: no file, a file the manifest does not manage as a source,
     // a path outside the Library.
