@@ -7,6 +7,7 @@
 #include "agentproposalwindow.h"
 #include "agentconversationopener.h"
 #include "proposalprovenance.h"
+#include "proposalworddiff.h"
 #include "settings.h"
 
 #include <KConfigGroup>
@@ -23,15 +24,18 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QButtonGroup>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QTextBlock>
+#include <QTextBrowser>
 #include <QTextCursor>
 #include <QTextOption>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
-#include <QVector>
 
 #include <algorithm>
 
@@ -58,51 +62,37 @@ protected:
     }
 };
 
-static QStringList proposalTextLines(QString text)
+// The readable comparison: rich text, read-only, with Copy and Select All like the fields above.
+class ProposalTextBrowser : public QTextBrowser
 {
-    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    if (text.isEmpty()) {
-        return {};
-    }
-    QStringList lines = text.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
-    if (text.endsWith(QLatin1Char('\n')) && !lines.isEmpty() && lines.constLast().isEmpty()) {
-        lines.removeLast();
-    }
-    return lines;
-}
+public:
+    using QTextBrowser::QTextBrowser;
 
-static QString proposalLineDiff(const QString &beforeText, const QString &afterText)
+protected:
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride) {
+            const auto *key = static_cast<QKeyEvent *>(event);
+            if (key->matches(QKeySequence::Copy) || key->matches(QKeySequence::SelectAll)) {
+                event->accept();
+                return true;
+            }
+        }
+        return QTextBrowser::event(event);
+    }
+};
+
+static QString diffViewName(AgentProposalWindow::DiffView view)
 {
-    const QStringList before = proposalTextLines(beforeText);
-    const QStringList after = proposalTextLines(afterText);
-    const int beforeCount = before.size();
-    const int afterCount = after.size();
-    QVector<QVector<int>> common(beforeCount + 1, QVector<int>(afterCount + 1));
-    for (int beforeIndex = beforeCount - 1; beforeIndex >= 0; --beforeIndex) {
-        for (int afterIndex = afterCount - 1; afterIndex >= 0; --afterIndex) {
-            common[beforeIndex][afterIndex] = before.at(beforeIndex) == after.at(afterIndex)
-                ? common.at(beforeIndex + 1).at(afterIndex + 1) + 1
-                : std::max(common.at(beforeIndex + 1).at(afterIndex), common.at(beforeIndex).at(afterIndex + 1));
-        }
+    switch (view) {
+    case AgentProposalWindow::DiffView::SideBySide:
+        return QStringLiteral("sideBySide");
+    case AgentProposalWindow::DiffView::Latex:
+        return QStringLiteral("latex");
+    case AgentProposalWindow::DiffView::Inline:
+        break;
     }
-
-    QStringList diff;
-    int beforeIndex = 0;
-    int afterIndex = 0;
-    while (beforeIndex < beforeCount || afterIndex < afterCount) {
-        if (beforeIndex < beforeCount && afterIndex < afterCount && before.at(beforeIndex) == after.at(afterIndex)) {
-            ++beforeIndex;
-            ++afterIndex;
-        } else if (beforeIndex < beforeCount && (afterIndex == afterCount || common.at(beforeIndex + 1).at(afterIndex) >= common.at(beforeIndex).at(afterIndex + 1))) {
-            diff.append(QStringLiteral("- ") + before.at(beforeIndex));
-            ++beforeIndex;
-        } else {
-            diff.append(QStringLiteral("+ ") + after.at(afterIndex));
-            ++afterIndex;
-        }
-    }
-    return diff.isEmpty() ? i18n("No line changes.") : diff.join(QLatin1Char('\n'));
+    return QStringLiteral("inline");
 }
 
 AgentProposalWindow::AgentProposalWindow(QWidget *parent)
@@ -162,12 +152,49 @@ AgentProposalWindow::AgentProposalWindow(QWidget *parent)
     m_motivation = addField(i18n("Motivation"), QStringLiteral("agentProposalMotivation"), 40);
     m_motivation->setMaximumHeight(80);
 
+    auto *diffHeader = new QHBoxLayout;
+    diffHeader->setContentsMargins(0, 0, 0, 0);
+    diffHeader->setSpacing(2);
     auto *diffTitle = new QLabel(i18n("Source change"), this);
     QFont diffTitleFont = diffTitle->font();
     diffTitleFont.setBold(true);
     diffTitle->setFont(diffTitleFont);
-    layout->addWidget(diffTitle);
-    m_diff = new ProposalTextEdit(this);
+    diffHeader->addWidget(diffTitle);
+    diffHeader->addStretch(1);
+    auto *viewGroup = new QButtonGroup(this);
+    const auto addViewButton = [&](const QString &text, const QString &objectName, const QString &toolTip) {
+        auto *button = new QToolButton(this);
+        button->setObjectName(objectName);
+        button->setText(text);
+        button->setToolTip(toolTip);
+        button->setCheckable(true);
+        button->setAutoRaise(true);
+        button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        viewGroup->addButton(button);
+        diffHeader->addWidget(button);
+        return button;
+    };
+    m_viewInline = addViewButton(i18nc("@option:radio how a proposal's change is shown", "Inline"), QStringLiteral("agentProposalViewInline"),
+                                 i18n("Removed and added words in one text"));
+    m_viewSideBySide = addViewButton(i18nc("@option:radio how a proposal's change is shown", "Side by side"), QStringLiteral("agentProposalViewSideBySide"),
+                                     i18n("The current text beside the proposed text"));
+    m_viewLatex = addViewButton(i18nc("@option:radio how a proposal's change is shown", "LaTeX"), QStringLiteral("agentProposalViewLatex"),
+                                i18n("The LaTeX source lines that change"));
+    layout->addLayout(diffHeader);
+
+    m_diffViews = new QStackedWidget(this);
+    m_diffViews->setObjectName(QStringLiteral("agentProposalDiffViews"));
+    m_wordDiff = new ProposalTextBrowser(m_diffViews);
+    m_wordDiff->setObjectName(QStringLiteral("agentProposalWordDiff"));
+    m_wordDiff->setOpenLinks(false);
+    m_wordDiff->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    m_wordDiff->setMinimumHeight(72);
+    m_wordDiff->setTabChangesFocus(true);
+    // Words wrap where they may; a long key or address wraps anywhere rather than widening the text.
+    m_wordDiff->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    m_wordDiff->document()->setDocumentMargin(6);
+    m_diffViews->addWidget(m_wordDiff);
+    m_diff = new ProposalTextEdit(m_diffViews);
     m_diff->setObjectName(QStringLiteral("agentProposalDiff"));
     m_diff->setReadOnly(true);
     m_diff->setMinimumHeight(72);
@@ -175,7 +202,19 @@ AgentProposalWindow::AgentProposalWindow(QWidget *parent)
     m_diff->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_diff->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     m_diff->setTabChangesFocus(true);
-    layout->addWidget(m_diff, 3);
+    m_diffViews->addWidget(m_diff);
+    layout->addWidget(m_diffViews, 3);
+    connect(m_viewInline, &QToolButton::clicked, this, [this] { setDiffView(DiffView::Inline); });
+    connect(m_viewSideBySide, &QToolButton::clicked, this, [this] { setDiffView(DiffView::SideBySide); });
+    connect(m_viewLatex, &QToolButton::clicked, this, [this] { setDiffView(DiffView::Latex); });
+    const QString rememberedView = KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).readEntry("View", QString());
+    m_diffView = rememberedView == diffViewName(DiffView::SideBySide) ? DiffView::SideBySide
+        : rememberedView == diffViewName(DiffView::Latex)             ? DiffView::Latex
+                                                                      : DiffView::Inline;
+    m_viewInline->setChecked(m_diffView == DiffView::Inline);
+    m_viewSideBySide->setChecked(m_diffView == DiffView::SideBySide);
+    m_viewLatex->setChecked(m_diffView == DiffView::Latex);
+    m_diffViews->setCurrentWidget(m_diffView == DiffView::Latex ? static_cast<QWidget *>(m_diff) : m_wordDiff);
 
     m_locationIndicator = new QWidget(this);
     m_locationIndicator->setObjectName(QStringLiteral("agentProposalLocationIndicator"));
@@ -257,9 +296,11 @@ void AgentProposalWindow::setProposal(const AgentProposalSidebarEntry &proposal)
     m_openConversation->setToolTip(m_conversationUrl.isEmpty() ? i18n("No link to the conversation that created this proposal is recorded.")
                                    : codex ? i18n("Open the Codex conversation that created this proposal.")
                                            : i18n("Open the Claude conversation that created this proposal."));
-    m_diff->setPlainText(proposalLineDiff(proposal.before, proposal.after));
+    m_diff->setPlainText(Thoughts::proposalLineDiff(proposal.before, proposal.after));
+    m_pairs = Thoughts::proposalSentencePairs(proposal.before, proposal.after);
     setLocationUnavailable(false);
     updateDiffFormatting();
+    renderWordDiff();
     m_accept->setText(proposal.after.trimmed().isEmpty() ? i18n("Accept Removal") : i18n("Accept Edit"));
     if (proposal.resolutionError.isEmpty()) {
         m_status->clear();
@@ -326,8 +367,34 @@ QString AgentProposalWindow::proposalId() const
     return m_proposal.id;
 }
 
+void AgentProposalWindow::setDiffView(DiffView view)
+{
+    m_diffView = view;
+    m_viewInline->setChecked(view == DiffView::Inline);
+    m_viewSideBySide->setChecked(view == DiffView::SideBySide);
+    m_viewLatex->setChecked(view == DiffView::Latex);
+    m_diffViews->setCurrentWidget(view == DiffView::Latex ? static_cast<QWidget *>(m_diff) : m_wordDiff);
+    renderWordDiff();
+    KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).writeEntry("View", diffViewName(view));
+}
+
+AgentProposalWindow::DiffView AgentProposalWindow::diffView() const
+{
+    return m_diffView;
+}
+
+void AgentProposalWindow::renderWordDiff(bool keepScrollPosition)
+{
+    // Side by side only when asked for; the LaTeX view keeps the readable text ready behind it.
+    const Thoughts::ProposalDiffLayout layout = m_diffView == DiffView::SideBySide ? Thoughts::ProposalDiffLayout::SideBySide : Thoughts::ProposalDiffLayout::Inline;
+    const int position = m_wordDiff->verticalScrollBar()->value();
+    m_wordDiff->setHtml(Thoughts::proposalWordDiffHtml(m_pairs, layout, m_wordDiff->palette(), m_wordDiff->font()));
+    m_wordDiff->verticalScrollBar()->setValue(keepScrollPosition ? position : 0);
+}
+
 void AgentProposalWindow::updateDiffFormatting()
 {
+    const Thoughts::ProposalDiffColors colors = Thoughts::ProposalDiffColors::forPalette(m_diff->palette());
     QList<QTextEdit::ExtraSelection> selections;
     for (QTextBlock block = m_diff->document()->firstBlock(); block.isValid(); block = block.next()) {
         const QString text = block.text();
@@ -338,17 +405,37 @@ void AgentProposalWindow::updateDiffFormatting()
         selection.cursor = QTextCursor(block);
         selection.cursor.select(QTextCursor::BlockUnderCursor);
         if (text.startsWith(QLatin1Char('-'))) {
-            selection.format.setForeground(QColor(145, 25, 25));
-            selection.format.setBackground(QColor(255, 228, 228));
+            selection.format.setForeground(colors.removedText);
+            selection.format.setBackground(colors.removedBackground);
         } else {
-            selection.format.setForeground(QColor(20, 105, 45));
-            selection.format.setBackground(QColor(224, 247, 231));
+            selection.format.setForeground(colors.addedText);
+            selection.format.setBackground(colors.addedBackground);
         }
         selection.format.setProperty(QTextFormat::FullWidthSelection, true);
         selections.append(selection);
     }
     m_diff->setExtraSelections(selections);
     m_diff->moveCursor(QTextCursor::Start);
+}
+
+void AgentProposalWindow::changeEvent(QEvent *event)
+{
+    QFrame::changeEvent(event);
+    // Light or dark: the marks follow the palette. Once the children have it too (a parent hears of
+    // a new palette before its children get it), and once for several changes.
+    const QEvent::Type type = event->type();
+    if (m_wordDiff && m_diff && !m_restylePending
+        && (type == QEvent::PaletteChange || type == QEvent::ApplicationPaletteChange || type == QEvent::StyleChange)) {
+        m_restylePending = true;
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                m_restylePending = false;
+                updateDiffFormatting();
+                renderWordDiff(true);
+            },
+            Qt::QueuedConnection);
+    }
 }
 
 void AgentProposalWindow::closeEvent(QCloseEvent *event)

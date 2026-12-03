@@ -69,6 +69,7 @@
 #include "../part/agentpromptsettings.h"
 #include "../part/agentsessionsettings.h"
 #include "../part/agentproposalwindow.h"
+#include "../part/proposalworddiff.h"
 #include "../part/presentationwidget.h"
 #include "../part/side_reviews.h"
 #include "../part/ktreeviewsearchline.h"
@@ -134,6 +135,8 @@
 #include <QScopeGuard>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QTextBrowser>
+#include <QTextTable>
 #include <QSemaphore>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -883,6 +886,9 @@ private Q_SLOTS:
     void testAgentProposalAcceptLatency();
     void testAgentProposalQuickDecisions();
     void testAgentProposalWindowGoesBesideItsPassage();
+    void testAgentProposalWordDiffPairs();
+    void testAgentProposalWordDiffReadableLatex();
+    void testAgentProposalWindowWordView();
     void testOpenedProposalShowsWithItsMarkupOff();
     void testAgentProposalActivationTiming();
     void testAgentProposalHoverActions();
@@ -26720,6 +26726,12 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QVERIFY(proposalDiff);
     QCOMPARE(proposalDiff->toPlainText(), QStringLiteral("- Old version\n+ New version"));
     QCOMPARE(proposalDiff->extraSelections().size(), 2);
+    // Shown first: the readable comparison, the LaTeX lines one click away.
+    auto *proposalWordDiff = proposalWindow->findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff"));
+    QVERIFY(proposalWordDiff);
+    QVERIFY(proposalWordDiff->isVisible());
+    QVERIFY(!proposalDiff->isVisible());
+    QCOMPARE(proposalWordDiff->toPlainText(), QStringLiteral("Old New version"));
     // Only the source change is shown: no rendered Before/After comparison (removed 2026-10-18).
     QVERIFY(!proposalWindow->findChild<QTabWidget *>(QStringLiteral("agentProposalTabs")));
     QVERIFY(!proposalWindow->findChild<QLabel *>(QStringLiteral("agentProposalBeforePreview")));
@@ -26732,6 +26744,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QTRY_VERIFY(!overlayReloaded.isEmpty());
     QCOMPARE(proposalWindow->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalMotivation"))->toPlainText(), modifiedEntry.motivation);
     QCOMPARE(proposalDiff->toPlainText(), QStringLiteral("- Old version\n+ Replacement edited directly in TeX"));
+    QCOMPARE(proposalWordDiff->toPlainText(), QStringLiteral("Old version Replacement edited directly in TeX"));
     model->setAgentProposals({});
     QVERIFY(QMetaObject::invokeMethod(part.m_reviewsWidget, "agentProposalsChanged", Qt::DirectConnection));
     QVERIFY(!proposalWindow->isVisible());
@@ -27275,6 +27288,266 @@ void PartTest::testAgentProposalWindowGoesBesideItsPassage()
     window->close();
     AgentProposalWindow next(nullptr);
     QCOMPARE(next.size(), QSize(520, 420));
+}
+
+// 3 Dec: the Agent Edit Proposal window showed only the LaTeX lines that differ, red and green,
+// which is hard to read when a proposal rewords long sentences. It pairs each run of changed
+// lines (agents write a sentence per line, so n sentences → m) and marks only the words that
+// change; unchanged lines stay as they are.
+void PartTest::testAgentProposalWordDiffPairs()
+{
+    using Thoughts::proposalPiecesText;
+    using Thoughts::proposalSentencePairs;
+    // One word in a long sentence: one pair, that word marked, nothing else.
+    const QString sentence = QStringLiteral(
+        "The benchmark contains 1{,}204 tasks drawn from %1 domains, and each task has a held-out reference solution written by a domain expert.");
+    QList<Thoughts::ProposalSentencePair> pairs = proposalSentencePairs(sentence.arg(QStringLiteral("nine")), sentence.arg(QStringLiteral("ten")));
+    QCOMPARE(pairs.size(), 1);
+    QVERIFY(pairs.at(0).changed);
+    QVERIFY(!pairs.at(0).markupOnly);
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from [-nine-] {+ten+} domains, and each task has a held-out reference solution written by a "
+                            "domain expert."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).beforePieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from [-nine-] domains, and each task has a held-out reference solution written by a domain expert."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).afterPieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from {+ten+} domains, and each task has a held-out reference solution written by a domain expert."));
+
+    // Two sentences merged into one: one pair, 2 → 1, between unchanged lines.
+    pairs = proposalSentencePairs(QStringLiteral("Unchanged opening sentence.\n"
+                                                 "All agents are evaluated under the same submission modes, file layout, and scoring procedure.\n"
+                                                 "Detailed information about the agent profiles and package versions is provided in \\Cref{app:agents}.\n"
+                                                 "Unchanged closing sentence.\n"),
+                                  QStringLiteral("Unchanged opening sentence.\n"
+                                                 "All agents are evaluated under the same submission modes, file layout, and scoring procedure (\\Cref{app:agents}).\n"
+                                                 "Unchanged closing sentence.\n"));
+    QCOMPARE(pairs.size(), 3);
+    QVERIFY(!pairs.at(0).changed);
+    QCOMPARE(pairs.at(0).afterLines, QStringList {QStringLiteral("Unchanged opening sentence.")});
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces), QStringLiteral("Unchanged opening sentence."));
+    QVERIFY(pairs.at(1).changed);
+    QCOMPARE(pairs.at(1).beforeLines.size(), 2);
+    QCOMPARE(pairs.at(1).afterLines.size(), 1);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces),
+             QStringLiteral("All agents are evaluated under the same submission modes, file layout, and scoring procedure[-. Detailed information about the agent "
+                            "profiles and package versions is provided in-] {+(+}⟨app:agents⟩{+)+}."));
+    QVERIFY(!pairs.at(2).changed);
+
+    // Sentences removed, a sentence added: one side of the pair is empty.
+    pairs = proposalSentencePairs(QStringLiteral("Kept sentence.\nRemoved sentence one.\nRemoved sentence two."), QStringLiteral("Kept sentence."));
+    QCOMPARE(pairs.size(), 2);
+    QCOMPARE(pairs.at(1).afterLines, QStringList());
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("[-Removed sentence one. Removed sentence two.-]"));
+    QVERIFY(pairs.at(1).afterPieces.isEmpty());
+    pairs = proposalSentencePairs(QStringLiteral("Kept sentence."), QStringLiteral("Kept sentence.\nA new sentence about \\texttt{model-a}."));
+    QCOMPARE(pairs.size(), 2);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("{+A new sentence about `model-a`.+}"));
+
+    // A rewritten sentence reads as removed, then added: a lone common "the" is not kept apart.
+    pairs = proposalSentencePairs(QStringLiteral("Results are reported for the training split of the data."),
+                                  QStringLiteral("We also report numbers on the held-out split of the benchmark."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces),
+             QStringLiteral("[-Results are reported for the training-] {+We also report numbers on the held-out+} split of the [-data-] {+benchmark+}."));
+
+    // A paragraph break taken out is a change too; a changed label alone changes nothing a reader sees.
+    pairs = proposalSentencePairs(QStringLiteral("First paragraph.\n\nSecond paragraph."), QStringLiteral("First paragraph.\nSecond paragraph."));
+    QCOMPARE(pairs.size(), 3);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("[-¶-]"));
+    QVERIFY(!pairs.at(1).markupOnly);
+    pairs = proposalSentencePairs(QStringLiteral("A sentence.\\label{sec:a}"), QStringLiteral("A sentence.\\label{sec:b}"));
+    QCOMPARE(pairs.size(), 1);
+    QVERIFY(pairs.at(0).changed);
+    QVERIFY(pairs.at(0).markupOnly);
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces), QStringLiteral("A sentence."));
+
+    // No change at all; the LaTeX view keeps its line diff.
+    pairs = proposalSentencePairs(QStringLiteral("Same.\nText."), QStringLiteral("Same.\nText."));
+    QCOMPARE(pairs.size(), 2);
+    QVERIFY(!pairs.at(0).changed && !pairs.at(1).changed);
+    QCOMPARE(Thoughts::proposalLineDiff(QStringLiteral("Unchanged first line\nOld changed line\nUnchanged final line"),
+                                        QStringLiteral("Unchanged first line\nNew changed line\nUnchanged final line")),
+             QStringLiteral("- Old changed line\n+ New changed line"));
+    QCOMPARE(Thoughts::proposalLineDiff(QStringLiteral("Same"), QStringLiteral("Same\n")), QStringLiteral("No line changes."));
+}
+
+// 3 Dec: the comparison shows a proposal's text as a reader sees it, not as LaTeX: formatting
+// applied, ~ a space, \allowbreak and \label gone; references and unknown macros as chips with
+// their keys (not resolved to the numbers the PDF prints), math kept as source.
+void PartTest::testAgentProposalWordDiffReadableLatex()
+{
+    using Thoughts::ProposalTextToken;
+    const auto readable = [](const QString &latex) {
+        QList<Thoughts::ProposalTextPiece> pieces;
+        for (const ProposalTextToken &token : Thoughts::readableProposalTokens(latex)) {
+            pieces.append({Thoughts::ProposalTextPiece::Same, token});
+        }
+        return Thoughts::proposalPiecesText(pieces);
+    };
+    const auto find = [](const QList<ProposalTextToken> &tokens, const QString &text) {
+        const auto found = std::find_if(tokens.cbegin(), tokens.cend(), [&](const ProposalTextToken &token) { return token.text == text; });
+        return found == tokens.cend() ? ProposalTextToken {ProposalTextToken::Punctuation, QStringLiteral("(missing)")} : *found;
+    };
+
+    // Code stays whole (gpt-5.5), a citation is one chip with its keys.
+    const QString pairing = QStringLiteral("Specifically, we pair \\texttt{gpt-5.5} and \\texttt{model-b-4.6} with two scaffolds~\\cite{alpha2026,beta2025}.");
+    QCOMPARE(readable(pairing), QStringLiteral("Specifically, we pair `gpt-5.5` and `model-b-4.6` with two scaffolds ⟨[alpha2026, beta2025]⟩."));
+    const QList<ProposalTextToken> tokens = Thoughts::readableProposalTokens(pairing);
+    QCOMPARE(find(tokens, QStringLiteral("gpt-5.5")).kind, ProposalTextToken::Code);
+    QCOMPARE(find(tokens, QStringLiteral("[alpha2026, beta2025]")).kind, ProposalTextToken::Reference);
+    QCOMPARE(find(tokens, QStringLiteral("Specifically")).kind, ProposalTextToken::Word);
+    QCOMPARE(find(tokens, QStringLiteral(",")).kind, ProposalTextToken::Punctuation);
+
+    // \emph and \textit italic, \textbf bold.
+    const QList<ProposalTextToken> styled = Thoughts::readableProposalTokens(QStringLiteral("\\emph{Only} \\textbf{bold} and \\textit{slanted} words, \\texttt{high} effort."));
+    QVERIFY(find(styled, QStringLiteral("Only")).italic);
+    QVERIFY(find(styled, QStringLiteral("bold")).bold);
+    QVERIFY(find(styled, QStringLiteral("slanted")).italic);
+    QVERIFY(!find(styled, QStringLiteral("words")).italic && !find(styled, QStringLiteral("words")).bold);
+    QCOMPARE(find(styled, QStringLiteral("high")).kind, ProposalTextToken::Code);
+
+    // References and unknown macros with arguments: chips, not expanded.
+    QCOMPARE(readable(QStringLiteral("See \\Cref{app:runtime}, \\ref{fig:a} and \\ExtApp{app:x}{C}; also \\cite[Sec.~2]{gamma2024}.")),
+             QStringLiteral("See ⟨app:runtime⟩, ⟨fig:a⟩ and ⟨ExtApp app:x · C⟩; also ⟨[gamma2024, Sec. 2]⟩."));
+
+    // Spacing and invisible markup; dashes, percent signs, math as source, comments.
+    QCOMPARE(readable(QStringLiteral("All\\allowbreak{} of 50\\% runs --- not 3--4 --- use $x^2 + y$ and \\(z\\).\\label{sec:x}\\vspace{2pt} % a note")),
+             QStringLiteral("All of 50% runs — not 3–4 — use $x^2 + y$ and \\(z\\). % a note"));
+    const QList<ProposalTextToken> math = Thoughts::readableProposalTokens(QStringLiteral("use $x^2 + y$ here % a note"));
+    QCOMPARE(find(math, QStringLiteral("$x^2 + y$")).kind, ProposalTextToken::Math);
+    QCOMPARE(find(math, QStringLiteral("% a note")).kind, ProposalTextToken::Comment);
+
+    // Accents, quotes; a hyphenated word is one word, a full stop is apart.
+    QCOMPARE(readable(QStringLiteral("G\\\"odel's \\'{e}cole, ``quoted'' and infrastructure-related procedure.")),
+             QStringLiteral("Gödel's école, “quoted” and infrastructure-related procedure."));
+    const QList<ProposalTextToken> words = Thoughts::readableProposalTokens(QStringLiteral("infrastructure-related procedure."));
+    QCOMPARE(words.size(), 3);
+    QCOMPARE(words.at(0).text, QStringLiteral("infrastructure-related"));
+    QCOMPARE(words.at(2).kind, ProposalTextToken::Punctuation);
+
+    // Unbalanced braces (a passage cut out of a longer group) still read.
+    QCOMPARE(readable(QStringLiteral("end of a footnote} and \\textbf{start of")), QStringLiteral("end of a footnote and start of"));
+}
+
+// 3 Dec: the window shows the readable comparison first (Inline: the window is narrow), Side by
+// side on request, and LaTeX for today's line diff; the choice is kept for the next window. The
+// marks follow a light or dark palette.
+void PartTest::testAgentProposalWindowWordView()
+{
+    KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View");
+    const auto forgetView = qScopeGuard([] { KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View"); });
+    const QString sentence = QStringLiteral(
+        "The benchmark contains 1{,}204 tasks drawn from %1 domains, and each task has a held-out reference solution written by a domain expert.");
+    AgentProposalSidebarEntry entry;
+    entry.id = QStringLiteral("word-view");
+    entry.motivation = QStringLiteral("Correct the number of domains.");
+    entry.before = sentence.arg(QStringLiteral("nine"));
+    entry.after = sentence.arg(QStringLiteral("ten"));
+    AgentProposalWindow window(nullptr);
+    window.setProposal(entry);
+    window.show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping GUI interaction checks");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto *words = window.findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff"));
+    auto *latex = window.findChild<QPlainTextEdit *>(QStringLiteral("agentProposalDiff"));
+    auto *inlineView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewInline"));
+    auto *sideBySideView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewSideBySide"));
+    auto *latexView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"));
+    QVERIFY(words && latex && inlineView && sideBySideView && latexView);
+    QVERIFY(window.findChild<QStackedWidget *>(QStringLiteral("agentProposalDiffViews")));
+
+    // The struck-through and the added text of the document, and the backgrounds they have.
+    struct Marks {
+        QString removed;
+        QString added;
+        QColor removedBackground;
+        QColor addedBackground;
+    };
+    const auto marks = [](const QTextDocument *document, const Thoughts::ProposalDiffColors &colors) {
+        Marks found;
+        for (QTextBlock block = document->begin(); block.isValid(); block = block.next()) {
+            for (auto fragment = block.begin(); !fragment.atEnd(); ++fragment) {
+                const QTextCharFormat format = fragment.fragment().charFormat();
+                if (format.fontStrikeOut()) {
+                    found.removed += fragment.fragment().text();
+                    found.removedBackground = format.background().color();
+                } else if (format.background().style() != Qt::NoBrush && format.background().color() == colors.addedBackground) {
+                    found.added += fragment.fragment().text();
+                    found.addedBackground = format.background().color();
+                }
+            }
+        }
+        return found;
+    };
+
+    // Inline first: only "nine" struck through on red, only "ten" on green.
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::Inline);
+    QVERIFY(inlineView->isChecked());
+    QVERIFY(words->isVisible());
+    QVERIFY(!latex->isVisible());
+    QVERIFY(words->isReadOnly());
+    QCOMPARE(words->toPlainText(),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from nine ten domains, and each task has a held-out reference solution written by a domain expert."));
+    const Thoughts::ProposalDiffColors light = Thoughts::ProposalDiffColors::forPalette(words->palette());
+    Marks found = marks(words->document(), light);
+    QCOMPARE(found.removed, QStringLiteral("nine"));
+    QCOMPARE(found.added, QStringLiteral("ten"));
+    QCOMPARE(found.removedBackground, light.removedBackground);
+
+    // Side by side: the current text beside the proposed one.
+    sideBySideView->click();
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::SideBySide);
+    QVERIFY(sideBySideView->isChecked() && !inlineView->isChecked());
+    QVERIFY(words->isVisible());
+    QTextTable *table = nullptr;
+    for (QTextFrame *frame : words->document()->rootFrame()->childFrames()) {
+        table = table ? table : qobject_cast<QTextTable *>(frame);
+    }
+    QVERIFY(table);
+    QCOMPARE(table->columns(), 2);
+    QCOMPARE(table->rows(), 2);
+    const auto cellText = [table](int row, int column) {
+        const QTextTableCell cell = table->cellAt(row, column);
+        QTextCursor cursor = cell.firstCursorPosition();
+        cursor.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+        return cursor.selectedText();
+    };
+    QCOMPARE(cellText(0, 0), QStringLiteral("Current"));
+    QCOMPARE(cellText(0, 1), QStringLiteral("Proposed"));
+    QVERIFY(cellText(1, 0).contains(QStringLiteral("drawn from nine domains")));
+    QVERIFY(cellText(1, 1).contains(QStringLiteral("drawn from ten domains")));
+    found = marks(words->document(), light);
+    QCOMPARE(found.removed, QStringLiteral("nine"));
+    QCOMPARE(found.added, QStringLiteral("ten"));
+
+    // LaTeX: today's line diff, and the choice is kept for the next window.
+    latexView->click();
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::Latex);
+    QVERIFY(latex->isVisible());
+    QVERIFY(!words->isVisible());
+    QCOMPARE(latex->toPlainText(), QStringLiteral("- ") + entry.before + QStringLiteral("\n+ ") + entry.after);
+    QCOMPARE(latex->extraSelections().size(), 2);
+    {
+        AgentProposalWindow next(nullptr);
+        QCOMPARE(next.diffView(), AgentProposalWindow::DiffView::Latex);
+        QVERIFY(next.findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"))->isChecked());
+    }
+
+    // Dark: the marks take the dark colours.
+    inlineView->click();
+    QVERIFY(words->isVisible());
+    QPalette dark = window.palette();
+    dark.setColor(QPalette::Base, QColor(30, 30, 30));
+    dark.setColor(QPalette::Window, QColor(40, 40, 40));
+    dark.setColor(QPalette::Text, QColor(230, 230, 230));
+    dark.setColor(QPalette::WindowText, QColor(230, 230, 230));
+    window.setPalette(dark);
+    const Thoughts::ProposalDiffColors darkColors = Thoughts::ProposalDiffColors::forPalette(dark);
+    QVERIFY(darkColors.removedBackground != light.removedBackground);
+    QTRY_COMPARE(marks(words->document(), darkColors).removedBackground, darkColors.removedBackground);
+    QCOMPARE(marks(words->document(), darkColors).added, QStringLiteral("ten"));
+    QCOMPARE(latex->extraSelections().constFirst().format.background().color(), darkColors.removedBackground);
 }
 
 // 19 Nov: an opened proposal no longer highlighted what changed. The
@@ -28435,8 +28708,10 @@ void PartTest::testAgentProposalCopyUsesFocusedField()
     auto *window = part.m_pageView->findChild<QFrame *>(QStringLiteral("AgentProposalWindow"));
     QVERIFY(window);
     simulateMouseSelection(width * 0.12, height * 0.052, width * 0.70, height * 0.052, part.m_pageView->viewport());
-    for (const QString &name : {QStringLiteral("agentProposalMotivation"), QStringLiteral("agentProposalDiff")}) {
-        auto *field = window->findChild<QPlainTextEdit *>(name);
+    KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View");
+    const auto forgetView = qScopeGuard([] { KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View"); });
+    // The motivation, the readable comparison, then the LaTeX lines once chosen.
+    const auto checkField = [&](auto *field) {
         QVERIFY(field);
         window->activateWindow();
         field->setFocus();
@@ -28461,7 +28736,16 @@ void PartTest::testAgentProposalCopyUsesFocusedField()
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("sentinel"));
         QTest::keyClicks(field, QStringLiteral("must not edit"));
         QCOMPARE(field->toPlainText(), original);
-    }
+    };
+    checkField(window->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalMotivation")));
+    QVERIFY(!QTest::currentTestFailed());
+    checkField(window->findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff")));
+    QVERIFY(!QTest::currentTestFailed());
+    auto *latexView = window->findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"));
+    QVERIFY(latexView);
+    latexView->click();
+    checkField(window->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalDiff")));
+    QVERIFY(!QTest::currentTestFailed());
     window->hide();
     part.widget()->activateWindow();
     part.m_pageView->setFocus();

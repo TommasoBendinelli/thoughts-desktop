@@ -700,6 +700,7 @@ if(BUILD_DESKTOP)
     part/agentproposalhoverbar.cpp
     part/agentproposaloverlayutils.cpp
     part/agentproposalwindow.cpp
+    part/proposalworddiff.cpp
     part/annotationactionhandler.cpp
     part/annotwindow.cpp
     part/annotationmodel.cpp
