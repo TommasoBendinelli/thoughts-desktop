@@ -76,6 +76,8 @@ mcp = FastMCP(
     "List, add and change the user's to-dos with list_todos, add_todo and edit_todo, when they ask. "
     "Create Library projects with create_project and add PDFs to them with import_pdf; never write files under .thoughts/projects or a thoughts-project.json yourself, "
     "because a hand-made project is never created on the server and its PDFs are never uploaded. "
+    "When the user tells you to apply or accept your proposals yourself, accept them with accept_proposals, quoting their words; "
+    "otherwise the user decides each proposal in Thoughts. "
     "To make a file a document of a Project (tick it in Manage documents) call add_document. "
     "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
     "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
@@ -827,6 +829,27 @@ async def add_document(
     app_update_required. Sync (start_sync) then builds it and brings it to the other devices.
     """
     return await library_document_command("add-document", dict(project=project, source=source))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Accept proposals for the user", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def accept_proposals(
+    proposal_ids: Annotated[list[str], Field(min_length=1, max_length=100, description="The ids of the pending proposals to accept (agent-…), as create_proposal and the other proposal tools returned them.")],
+    user_request: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own words in this conversation telling you to apply or accept these proposals yourself, quoted exactly.")],
+    sources: Annotated[list[str] | None, Field(max_length=100, description="Optional: the Library paths of the files that hold them, to find them faster.")] = None,
+) -> CallToolResult:
+    """Accept pending proposals exactly as the user's Accept in Thoughts does: the proposed text replaces the original
+    in the source, and Thoughts syncs the decided files at once.
+
+    Use it only when the user told you, in this conversation, to apply or accept the proposals yourself ("go ahead and
+    apply it", "accept it yourself", "do everything yourself"). Without such words the user decides each proposal in
+    Thoughts. A move pair (move_review_card) is decided whole by either of its ids. Each id answers accepted, not_found
+    (decided already, or removed) or refused with the reason (source_changed: read it again; another proposal overlaps).
+    Errors: invalid_request, app_update_required.
+    """
+    payload = dict(proposal_ids=proposal_ids, user_request=user_request)
+    if sources:
+        payload["sources"] = sources
+    return await library_document_command("accept-proposals", payload)
 
 
 IMPORT_DOWNLOAD_LIMIT = 200 * 1024 * 1024

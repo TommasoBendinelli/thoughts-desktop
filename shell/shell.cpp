@@ -9194,6 +9194,9 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
     if (command == QLatin1String("open-agent-notes")) {
         return openAgentNotesCommand(request);
     }
+    if (command == QLatin1String("accept-proposals")) {
+        return acceptProposalsCommand(request);
+    }
     if (command == QLatin1String("decide-proposal")) {
         // The same local decision as Accept/Reject in the Comments view, with its claim.
         const QJsonObject result = Thoughts::ProposalDecisions::decideProposal(ShellUtils::docsRoot(), request);
@@ -9541,6 +9544,133 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
         if (const auto document = imported(value.toObject()); !document.isEmpty()) return done(result(document, false));
     }
     return done(result({{QStringLiteral("name"), name}}, false));
+}
+
+namespace
+{
+// The Library source that holds the pending proposal @p id: one of @p hints, else a .tex or Markdown
+// file of a docs-* folder or a Project's default folder that mentions the id. Empty when none does.
+QString locateAgentProposal(const QString &root, const QString &id, const QStringList &hints)
+{
+    const QByteArray needle = id.toUtf8();
+    const auto holds = [&needle, &id](const QString &path) {
+        QFile file(path);
+        if (file.size() > 8 * 1024 * 1024 || !file.open(QIODevice::ReadOnly) || !file.readAll().contains(needle)) return false;
+        file.close();
+        QFile again(path);
+        if (!again.open(QIODevice::ReadOnly)) return false;
+        return Thoughts::parseAgentProposals(path, QString::fromUtf8(again.readAll())).proposal(id) != nullptr;
+    };
+    for (const QString &hint : hints) {
+        if (QFileInfo(hint).isFile() && holds(hint)) return QFileInfo(hint).canonicalFilePath();
+    }
+    static const QSet<QString> skipped{QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("archive"), QStringLiteral("node_modules"),
+                                       QStringLiteral("tmp"), QStringLiteral("third_party"), QStringLiteral("pdf"), QStringLiteral("comments")};
+    QStringList folders;
+    for (const QFileInfo &entry : QDir(root).entryInfoList({QStringLiteral("docs-*")}, QDir::Dirs | QDir::NoDotAndDotDot)) folders.append(entry.filePath());
+    for (const QFileInfo &entry : QDir(QDir(root).filePath(QStringLiteral(".thoughts/projects"))).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+        folders.append(QDir(entry.filePath()).filePath(QStringLiteral("default")));
+    while (!folders.isEmpty()) {
+        const QDir folder(folders.takeLast());
+        for (const QFileInfo &entry : folder.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot)) {
+            if (entry.isSymLink()) continue;
+            if (entry.isDir()) {
+                if (!skipped.contains(entry.fileName())) folders.append(entry.filePath());
+                continue;
+            }
+            const QString suffix = entry.suffix().toLower();
+            if ((suffix == QLatin1String("tex") || suffix == QLatin1String("md") || suffix == QLatin1String("markdown")) && holds(entry.filePath()))
+                return entry.canonicalFilePath();
+        }
+    }
+    return {};
+}
+}
+
+QJsonObject Shell::acceptProposalsCommand(const QJsonObject &request)
+{
+    // Accept on the user's word (4 Dec 2026): an agent the user told to apply its proposals decides each
+    // one as Accept in the Comments view does, instead of asking for a click per proposal. A move pair
+    // is decided whole by either of its ids. The agent quotes the user's request, kept in the log.
+    const auto invalid = [](const QString &message) { return Thoughts::syncCommandError(QStringLiteral("invalid_request"), message); };
+    const QJsonArray ids = request.value(QStringLiteral("proposal_ids")).toArray();
+    if (ids.isEmpty() || ids.size() > 100) return invalid(QStringLiteral("proposal_ids must list 1 to 100 proposal ids."));
+    const QString userRequest = request.value(QStringLiteral("user_request")).toString().trimmed();
+    if (userRequest.size() < 3) return invalid(QStringLiteral("user_request must quote the user's words asking to apply the proposals."));
+    const QString root = QFileInfo(ShellUtils::docsRoot()).canonicalFilePath();
+    if (root.isEmpty()) return Thoughts::syncCommandError(QStringLiteral("not_in_library"), QStringLiteral("The Thoughts Library is unavailable."));
+    QStringList hints;
+    for (const auto &value : request.value(QStringLiteral("sources")).toArray()) {
+        const QString source = value.toString();
+        if (!source.isEmpty()) hints.append(QFileInfo(source).isAbsolute() ? source : QDir(root).filePath(source));
+    }
+    QJsonArray results;
+    QStringList decidedPaths;
+    int acceptedCount = 0;
+    for (const auto &value : ids) {
+        const QString id = value.toString();
+        QJsonObject row{{QStringLiteral("proposal_id"), id}};
+        if (!Thoughts::isValidAgentProposalId(id)) {
+            row.insert(QStringLiteral("state"), QStringLiteral("refused"));
+            row.insert(QStringLiteral("error_code"), QStringLiteral("invalid_request"));
+            results.append(row);
+            continue;
+        }
+        const QString path = locateAgentProposal(root, id, hints);
+        QFile file(path);
+        if (path.isEmpty() || !file.open(QIODevice::ReadOnly)) {
+            row.insert(QStringLiteral("state"), QStringLiteral("not_found"));
+            row.insert(QStringLiteral("message"), QStringLiteral("No pending proposal with this id is in the Library: decided already (a move pair is decided with its other half), or removed."));
+            results.append(row);
+            continue;
+        }
+        const QByteArray bytes = file.readAll();
+        file.close();
+        const QString text = QString::fromUtf8(bytes);
+        const auto parse = Thoughts::parseAgentProposals(path, text);
+        const Thoughts::AgentProposedEdit *proposal = parse.proposal(id);
+        if (!proposal) {
+            row.insert(QStringLiteral("state"), QStringLiteral("not_found"));
+            results.append(row);
+            continue;
+        }
+        const QJsonObject decision = Thoughts::ProposalDecisions::decideProposal(
+            ShellUtils::docsRoot(),
+            {{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("decide-proposal")},
+             {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("source"), path},
+             {QStringLiteral("expected_source_sha256"), QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())},
+             {QStringLiteral("proposal_id"), id}, {QStringLiteral("wrapper_sha256"), Thoughts::ProposalDecisions::wrapperSha256(text, *proposal)},
+             {QStringLiteral("action"), QStringLiteral("accept")}, {QStringLiteral("origin"), QStringLiteral("thoughtsctl")}});
+        row.insert(QStringLiteral("source"), QDir(root).relativeFilePath(path));
+        if (decision.value(QStringLiteral("accepted")).toBool()) {
+            row.insert(QStringLiteral("state"), QStringLiteral("accepted"));
+            ++acceptedCount;
+            decidedPaths.append(path);
+            QJsonArray others;
+            for (const QJsonValue &other : decision.value(QStringLiteral("other_sources")).toArray()) {
+                decidedPaths.append(other.toObject().value(QStringLiteral("source")).toString());
+                others.append(QDir(root).relativeFilePath(other.toObject().value(QStringLiteral("source")).toString()));
+            }
+            if (!others.isEmpty()) row.insert(QStringLiteral("other_sources"), others);
+        } else {
+            row.insert(QStringLiteral("state"), QStringLiteral("refused"));
+            row.insert(QStringLiteral("error_code"), decision.value(QStringLiteral("error_code")));
+            row.insert(QStringLiteral("message"), decision.value(QStringLiteral("message")));
+        }
+        results.append(row);
+    }
+    Thoughts::DeveloperLog::record(QStringLiteral("proposal.accept.agent"),
+                                   {{QStringLiteral("accepted"), acceptedCount}, {QStringLiteral("requested"), int(ids.size())},
+                                    {QStringLiteral("user_request"), userRequest.left(300)}});
+    if (acceptedCount > 0) {
+        if (s_commentsOverview) s_commentsOverview->reload();
+        proposalDecided(QStringLiteral("accept"), decidedPaths);
+    }
+    return {{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), acceptedCount > 0}, {QStringLiteral("terminal"), true},
+            {QStringLiteral("state"), acceptedCount == ids.size() ? QStringLiteral("accepted") : acceptedCount > 0 ? QStringLiteral("partly_accepted") : QStringLiteral("none_accepted")},
+            {QStringLiteral("accepted_count"), acceptedCount}, {QStringLiteral("results"), results},
+            {QStringLiteral("message"), acceptedCount > 0 ? QStringLiteral("Accepted as the user's Accept; Thoughts syncs the decided files now.")
+                                                          : QStringLiteral("No proposal was accepted.")}};
 }
 
 QJsonObject Shell::linkConversationCommand(const QJsonObject &request)

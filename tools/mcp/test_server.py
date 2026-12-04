@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'own_topic', 'release_topic',
@@ -1282,6 +1282,8 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         requests = [(args[0], payload) for args, payload in self.calls if args[0] != 'link-conversation']
         self.assertEqual([name for name, _ in requests], ['remove-document', 'remove-document', 'set-document-published', 'add-document'])
         self.assertEqual(requests[3][1], {'project': 'Distillation', 'source': 'docs-distillation/tex/source/new.tex'})
+        await self.server.accept_proposals(proposal_ids=['agent-1a2b3c4d'], user_request='go ahead and apply it')
+        self.assertEqual(self.calls[-1], (('accept-proposals',), {'proposal_ids': ['agent-1a2b3c4d'], 'user_request': 'go ahead and apply it'}))
         self.assertEqual(requests[0][1], {'project': 'Distillation', 'document': 'notes.md', 'confirm': False, 'delete_file': False,
                                           'user_request': 'please delete notes.md'})
         self.assertEqual((requests[1][1]['confirm'], requests[1][1]['delete_file']), (True, True))

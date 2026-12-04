@@ -598,6 +598,7 @@ private Q_SLOTS:
     void testDecideProposalCommand();
     void testLinkConversationCommand();
     void testDocumentRemoveAndPublishCommands();
+    void testAcceptProposalsCommand();
     void testReviewCardPdfWindowKeepsBrowserAvailable();
     void testSidebarReviewCardsProjection();
     void testProjectTabGetsTheCardsOfItsDocuments();
@@ -5097,6 +5098,74 @@ void MainShellTest::testLinkConversationCommand()
     invalid.insert(QStringLiteral("conversation_url"), QString());
     invalid.insert(QStringLiteral("linked_by"), QStringLiteral("backfill"));
     QCOMPARE(shell->handleSyncCommandRequest(invalid).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+}
+
+// `thoughtsctl accept-proposals`: an agent the user told to apply its proposals accepts them by id
+// (4 Dec 2026), each as the user's Accept: found in the Library, decided through decide-proposal.
+void MainShellTest::testAcceptProposalsCommand()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    {
+        QJsonObject project = Thoughts::ProjectConfiguration::empty(root.path(), QStringLiteral("one"), QStringLiteral("One"));
+        QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
+        folders.append(QJsonObject{{QStringLiteral("folder_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("path"), QStringLiteral("docs-one")},
+                                   {QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+        project.insert(QStringLiteral("source_folders"), folders);
+        QVERIFY(Thoughts::ProjectConfiguration::save(Thoughts::ProjectConfiguration::path(root.path(), QStringLiteral("one")), project).isEmpty());
+    }
+    QVERIFY(root.mkpath(QStringLiteral("docs-one/tex/source")));
+    const auto wrapper = [](const char *id, const char *from, const char *to) -> QByteArray {
+        return QByteArray("\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{") + id + "}{Clarify.\n}{"
+            + from + "\n}{" + to + "\n}";
+    };
+    const auto write = [&root](const QString &path, const QByteArray &bytes) {
+        QFile file(root.filePath(path));
+        QVERIFY(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size());
+    };
+    const auto read = [&root](const QString &path) {
+        QFile file(root.filePath(path));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    write(QStringLiteral("docs-one/tex/source/a.tex"), "Intro.\n" + wrapper("agent-1", "Old a.", "New a.") + "Outro.\n");
+    write(QStringLiteral("docs-one/tex/source/b.tex"), "Top.\n" + wrapper("agent-2", "Old b.", "New b.") + "End.\n");
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    const auto run = [&](const QJsonObject &fields) {
+        QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("accept-proposals")}};
+        for (auto it = fields.begin(); it != fields.end(); ++it) request.insert(it.key(), it.value());
+        return shell->handleSyncCommandRequest(request);
+    };
+    QJsonObject result = run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-1"), QStringLiteral("agent-2")}},
+                              {QStringLiteral("user_request"), QStringLiteral("go ahead and apply them")}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("accepted"));
+    QCOMPARE(result.value(QStringLiteral("accepted_count")).toInt(), 2);
+    QCOMPARE(result.value(QStringLiteral("results")).toArray().at(1).toObject().value(QStringLiteral("source")).toString(), QStringLiteral("docs-one/tex/source/b.tex"));
+    QCOMPARE(read(QStringLiteral("docs-one/tex/source/a.tex")), QByteArray("Intro.\nNew a.\nOutro.\n"));
+    QCOMPARE(read(QStringLiteral("docs-one/tex/source/b.tex")), QByteArray("Top.\nNew b.\nEnd.\n"));
+    // Decided already, an id that is no proposal, and no quote of the user: nothing is accepted.
+    result = run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-1"), QStringLiteral("not an id")}},
+                  {QStringLiteral("user_request"), QStringLiteral("apply it")}});
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("none_accepted"));
+    QCOMPARE(result.value(QStringLiteral("results")).toArray().at(0).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("not_found"));
+    QCOMPARE(result.value(QStringLiteral("results")).toArray().at(1).toObject().value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+    QCOMPARE(run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-2")}}}).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+    QCOMPARE(run({{QStringLiteral("user_request"), QStringLiteral("apply")}}).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+    delete shell;
+    // The claims recorded here stay out of the other tests (the private test home's database only).
+    const QString database = Thoughts::ProposalDecisions::databasePath(root.path());
+    QVERIFY(database.startsWith(QDir::homePath()));
+    const QString account = Thoughts::Platform::accountHomeDirectory();
+    QVERIFY2(account.isEmpty() || !database.startsWith(account + QStringLiteral("/Library/")), qPrintable(database));
+    QFile::remove(database);
 }
 
 // `thoughtsctl decide-proposal` (protocol/agent-proposals.md §10.7.3): the app

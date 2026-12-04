@@ -644,6 +644,9 @@ private:
     // thoughtsctl link-conversation: links an agent conversation to a Project (part/agentconversations.h).
     QJsonObject linkConversationCommand(const QJsonObject &request);
     QJsonObject libraryProjectCommand(const QJsonObject &request);
+    // `thoughtsctl accept-proposals`: an agent the user told to apply its proposals accepts them as
+    // Accept in the Comments view does (decide-proposal for each, found in the Library by id).
+    QJsonObject acceptProposalsCommand(const QJsonObject &request);
     // Once per installation: links the conversations of the current proposals (spec section 6.7).
     void backfillAgentConversations(const QJsonObject &projections);
     QJsonObject syncCommandStatus(const QString &operationId) const;
