@@ -4969,6 +4969,34 @@ void MainShellTest::testDocumentRemoveAndPublishCommands()
                                               {QStringLiteral("project"), QStringLiteral("Three")}, {QStringLiteral("document"), QStringLiteral("a.tex")}})
                  .value(QStringLiteral("error_code")).toString(),
              QStringLiteral("project_not_found"));
+
+    // add-document: Manage documents' tick for one file, a Markdown note or a note of tex/source
+    // without its own document class (the folder's preamble builds it), and again for one removed.
+    const auto write = [&root](const QString &path, const QByteArray &content) {
+        QVERIFY(root.mkpath(QFileInfo(root.filePath(path)).path()));
+        QFile file(root.filePath(path));
+        QVERIFY(file.open(QIODevice::WriteOnly) && file.write(content) == content.size());
+    };
+    write(QStringLiteral("docs-one/notes/c.md"), "# C\n");
+    write(QStringLiteral("docs-one/tex/source/d.tex"), "\\usepackage{tikz}\n\\begin{document}\nD\n\\end{document}\n");
+    write(QStringLiteral("docs-one/tex/e.tex"), "not a document\n");
+    result = run(QStringLiteral("add-document"), {{QStringLiteral("source"), QStringLiteral("docs-one/notes/c.md")}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("added"));
+    result = run(QStringLiteral("add-document"), {{QStringLiteral("source"), root.filePath(QStringLiteral("docs-one/tex/source/d.tex"))}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("added"));
+    QCOMPARE(result.value(QStringLiteral("source")).toString(), QStringLiteral("docs-one/tex/source/d.tex"));
+    QCOMPARE(documentsOf(), (QStringList{QStringLiteral("docs-one/notes/c.md"), QStringLiteral("docs-one/tex/a.tex"), QStringLiteral("docs-one/tex/source/d.tex")}));
+    QCOMPARE(run(QStringLiteral("add-document"), {{QStringLiteral("source"), QStringLiteral("docs-one/notes/c.md")}}).value(QStringLiteral("state")).toString(),
+             QStringLiteral("already"));
+    // b.md was removed above: declared again, as an included document.
+    QCOMPARE(run(QStringLiteral("add-document"), {{QStringLiteral("source"), QStringLiteral("docs-one/notes/b.md")}}).value(QStringLiteral("state")).toString(),
+             QStringLiteral("added"));
+    QCOMPARE(run(QStringLiteral("add-document"), {{QStringLiteral("source"), QStringLiteral("docs-one/tex/e.tex")}}).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("not_a_candidate"));
+    QCOMPARE(run(QStringLiteral("add-document"), {{QStringLiteral("source"), QStringLiteral("docs-one/missing.md")}}).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("unknown_source"));
     delete shell;
 }
 

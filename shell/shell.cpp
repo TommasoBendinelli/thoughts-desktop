@@ -51,6 +51,7 @@
 #include "localchangesync.h"
 #include "thoughtscommandprotocol.h"
 #include "thoughtspagelink.h"
+#include "documentmanagementdialog.h"
 #include "../part/pdfplacelink.h"
 #include "../part/readingoverlays.h"
 #include "../part/feedbackicon.h"
@@ -9187,7 +9188,7 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
         return linkConversationCommand(request);
     }
     if (command == QLatin1String("create-project") || command == QLatin1String("import-document") || command == QLatin1String("remove-project")
-        || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")) {
+        || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published") || command == QLatin1String("add-document")) {
         return libraryProjectCommand(request);
     }
     if (command == QLatin1String("open-agent-notes")) {
@@ -9398,6 +9399,25 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
                      {QStringLiteral("project"), project.value(QStringLiteral("name"))}});
     }
 
+    if (request.value(QStringLiteral("command")).toString() == QLatin1String("add-document")) {
+        // Manage documents' tick and Apply for one file (DocumentManagementDialog::includeDocument).
+        QString source = request.value(QStringLiteral("source")).toString().trimmed();
+        if (QFileInfo(source).isAbsolute()) {
+            // Through symlinks too (/var and /private/var on macOS).
+            const QString canonical = QFileInfo(source).canonicalFilePath();
+            const QString rootPath = QFileInfo(ShellUtils::docsRoot()).canonicalFilePath();
+            source = QDir(rootPath.isEmpty() ? ShellUtils::docsRoot() : rootPath).relativeFilePath(canonical.isEmpty() ? source : canonical);
+        }
+        if (source.isEmpty() || source.startsWith(QLatin1String("../"))) return invalid(QStringLiteral("source must be a file of the Library (its path in the Library)."));
+        if (!QFileInfo(QDir(ShellUtils::docsRoot()).filePath(source)).isFile())
+            return Thoughts::syncCommandError(QStringLiteral("unknown_source"), QStringLiteral("%1 is not a file of the Library on this computer.").arg(source));
+        QString error, code;
+        const QString state = Thoughts::DocumentManagementDialog::includeDocument(ShellUtils::docsRoot(), project, source, &error, &code);
+        if (state.isEmpty()) return Thoughts::syncCommandError(code, error);
+        if (s_commentsOverview && state != QLatin1String("already")) Q_EMIT s_commentsOverview->projectAttachmentChangedLocally(project.value(QStringLiteral("target")).toString());
+        return done({{QStringLiteral("state"), state}, {QStringLiteral("project_id"), project.value(QStringLiteral("id"))},
+                     {QStringLiteral("project"), project.value(QStringLiteral("name"))}, {QStringLiteral("source"), source}});
+    }
     if (request.value(QStringLiteral("command")).toString() == QLatin1String("remove-document")
         || request.value(QStringLiteral("command")).toString() == QLatin1String("set-document-published")) {
         // The Library's Remove… and Publish/Unpublish on one document, for agents the user asked to

@@ -76,6 +76,7 @@ mcp = FastMCP(
     "List, add and change the user's to-dos with list_todos, add_todo and edit_todo, when they ask. "
     "Create Library projects with create_project and add PDFs to them with import_pdf; never write files under .thoughts/projects or a thoughts-project.json yourself, "
     "because a hand-made project is never created on the server and its PDFs are never uploaded. "
+    "To make a file a document of a Project (tick it in Manage documents) call add_document. "
     "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
     "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
     "because the Project keeps declaring them and every Sync then fails. "
@@ -750,8 +751,9 @@ async def create_project(
     return linked(result, "create_project", {"project": (result.structuredContent or {}).get("project_id")})
 
 
-DOCUMENT_TOOLS_UPDATE = ("This Thoughts build cannot remove or publish documents for agents yet; the user needs a newer "
-                         "Thoughts (Help › Check for Updates). Do not delete the document's files instead.")
+DOCUMENT_TOOLS_UPDATE = ("This Thoughts build is too old for this tool; the user needs a newer "
+                         "Thoughts (Help › Check for Updates). "
+                         "Do not change the files or a thoughts-project.json instead.")
 
 
 async def library_document_command(name: str, payload: dict) -> CallToolResult:
@@ -807,6 +809,24 @@ async def set_document_published(
     """
     return await library_document_command("set-document-published", dict(project=project, document=document, published=published,
                                                                             user_request=user_request))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Make a file a document of a Thoughts project", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def add_document(
+    project: Annotated[str, Field(min_length=1, max_length=512, description="The Library Project: its name or id.")],
+    source: Annotated[str, Field(min_length=3, max_length=1024, description="The file: its path in the Library (e.g. docs-concepts-a6fe5d/tex/source/notes.tex) or its absolute path; a .tex, .md or .markdown file of one of the Project's folders.")],
+) -> CallToolResult:
+    """Make an existing file of a Project's folders one of its documents, exactly as ticking it in the Library's
+    Manage documents and Apply does, so Thoughts builds its PDF.
+
+    Use it for a note you wrote that the user wants as a document, or when they ask to tick one. Never edit a
+    thoughts-project.json to do it. An included document stays as it is (state already), a declared but unticked
+    one is ticked (included), and another file becomes a new document (added). Errors: project_not_found,
+    unknown_source (not a file on this computer), not_a_candidate (a file Manage documents does not offer: another
+    type, excluded by .ThoughtIgnore, or LaTeX outside tex/source without a document class), unsupported_project,
+    app_update_required. Sync (start_sync) then builds it and brings it to the other devices.
+    """
+    return await library_document_command("add-document", dict(project=project, source=source))
 
 
 IMPORT_DOWNLOAD_LIMIT = 200 * 1024 * 1024

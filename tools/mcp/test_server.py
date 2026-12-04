@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'remove_document', 'set_document_published', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'own_topic', 'release_topic',
@@ -1278,8 +1278,10 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.structuredContent['state'], 'preview')
         await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md', confirm=True, delete_file=True)
         await self.server.set_document_published(project='Distillation', document='paper.tex', published=False, user_request='hide paper.tex')
+        await self.server.add_document(project='Distillation', source='docs-distillation/tex/source/new.tex')
         requests = [(args[0], payload) for args, payload in self.calls if args[0] != 'link-conversation']
-        self.assertEqual([name for name, _ in requests], ['remove-document', 'remove-document', 'set-document-published'])
+        self.assertEqual([name for name, _ in requests], ['remove-document', 'remove-document', 'set-document-published', 'add-document'])
+        self.assertEqual(requests[3][1], {'project': 'Distillation', 'source': 'docs-distillation/tex/source/new.tex'})
         self.assertEqual(requests[0][1], {'project': 'Distillation', 'document': 'notes.md', 'confirm': False, 'delete_file': False,
                                           'user_request': 'please delete notes.md'})
         self.assertEqual((requests[1][1]['confirm'], requests[1][1]['delete_file']), (True, True))
@@ -1289,7 +1291,7 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         self.fake_command(error=RuntimeError('error: usage: thoughtsctl <open PDF ...>'))
         result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
         self.assertEqual(result.structuredContent['error_code'], 'app_update_required')
-        self.assertIn('Do not delete', result.structuredContent['message'])
+        self.assertIn('Do not change the files', result.structuredContent['message'])
 
     async def test_project_tools_go_through_the_app(self):
         """create_project and import_pdf use the app's Add project and Import document, never the files."""

@@ -639,7 +639,7 @@ int main(int argc, char **argv)
         || command == QLatin1String("list-todos") || command == QLatin1String("add-todo") || command == QLatin1String("edit-todo")
         || command == QLatin1String("link-conversation") || command == QLatin1String("create-project") || command == QLatin1String("import-document")
         || command == QLatin1String("remove-project") || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")
-        || command == QLatin1String("open-agent-notes");
+        || command == QLatin1String("add-document") || command == QLatin1String("open-agent-notes");
     if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("remove-proposal")
         || command == QLatin1String("move-card-passage")) {
         bool proposalTimeoutOk = false;
