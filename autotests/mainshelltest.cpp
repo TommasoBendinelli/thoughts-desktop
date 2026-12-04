@@ -89,6 +89,7 @@
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QSlider>
 #include <QPainter>
 #include <QPdfWriter>
 #include <QPrintDialog>
@@ -705,6 +706,7 @@ private Q_SLOTS:
     void testReviewBeforeStepSurvivesTheCardLeavingTheReview();
     void testReviewWithoutGroupsAskedBefore();
     void testReviewProjectCardsAskTheirOwnGroups();
+    void testReviewGoalAndNumberRowsBeforeTheAnswer();
     void testReviewTakeBackAnswerFromHistory();
     void testReviewRefreshCostWithManyCards();
     void testReviewPanelSurvivesClosingItsReaderTab();
@@ -15476,6 +15478,76 @@ void MainShellTest::testReviewProjectCardsAskTheirOwnGroups()
         rows.constFirst()->setPlainText(QStringLiteral("Alex liked the second section."));
     });
     QCOMPARE(overview.m_groupNotes.value(QStringLiteral("g-p")), QStringLiteral("Alex liked the second section."));
+}
+
+// A project card's step before the answer (4 Dec 2026): the Goal as a box at the top and Completion
+// as any whole number from 0 to 100, both started from the card's last answer, so the goal is written
+// once and the completion only moved.
+void MainShellTest::testReviewGoalAndNumberRowsBeforeTheAnswer()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    const QString cardId = ids.constFirst();
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QVERIFY2(store.setCardKind(cardId, Thoughts::ReviewKinds::project(), &error), qPrintable(error));
+    Thoughts::ReviewTags::TagGroup goal{QStringLiteral("g-goal"), QStringLiteral("Goal"), {}};
+    goal.phase = Thoughts::ReviewTags::beforePhase();
+    goal.cardKind = Thoughts::ReviewKinds::project();
+    Thoughts::ReviewTags::TagGroup completion{QStringLiteral("g-done"), QStringLiteral("Completion"), {}};
+    completion.phase = Thoughts::ReviewTags::beforePhase();
+    completion.cardKind = Thoughts::ReviewKinds::project();
+    completion.range = {{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), QStringLiteral("%")}};
+    Thoughts::ReviewTags::TagGroup feeling{QStringLiteral("g-f"), QStringLiteral("Feeling"), {QStringLiteral("Meh"), QStringLiteral("Good")},
+                                           {QStringLiteral("Meh"), QStringLiteral("Good")}};
+    feeling.phase = Thoughts::ReviewTags::beforePhase();
+    QVERIFY2(store.saveTagGroups({goal, completion, feeling}, &error), qPrintable(error));
+    // The last answer: 40% done, the goal written.
+    const QDateTime earlier = QDateTime::currentDateTimeUtc().addDays(-3);
+    QVERIFY2(store.recordRating(cardId, QStringLiteral("custom_interval"), earlier, &error, earlier.addDays(1), nullptr, {}, {QStringLiteral("40%")},
+                                {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}}),
+             qPrintable(error));
+    const QVariantMap document{{QStringLiteral("pdf_path"), QStringLiteral(KDESRCDIR "data/file1.pdf")}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")},
+                               {QStringLiteral("pdf_sha256"), pdfSha256}, {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(cardId);
+    QTRY_VERIFY(overview.m_beforePanel->isVisible());
+    auto *list = overview.m_beforeGroups->findChild<QWidget *>(QStringLiteral("reviewBeforeGroupList"), Qt::FindDirectChildrenOnly);
+    QVERIFY(list);
+    // The rows in layout order: the goal box first, the number row, the slider.
+    auto *box = list->findChild<QPlainTextEdit *>(QStringLiteral("reviewBeforeTextNote"));
+    auto *slider = list->findChild<QSlider *>(QStringLiteral("reviewBeforeRange"));
+    auto *value = list->findChild<QLabel *>(QStringLiteral("reviewBeforeRangeValue"));
+    QVERIFY(box && slider && value);
+    QVERIFY(box->mapTo(list, QPoint()).y() < slider->mapTo(list, QPoint()).y());
+    QCOMPARE(box->toPlainText(), QStringLiteral("Ship the first version"));
+    QCOMPARE(slider->minimum(), 0);
+    QCOMPARE(slider->maximum(), 100);
+    QCOMPARE(slider->value(), 40);
+    QCOMPARE(value->text(), QStringLiteral("40%"));
+    QVERIFY(overview.m_before.tags.contains(QStringLiteral("40%")));
+    // Any whole number: moved to 57, the goal edited.
+    slider->setValue(57);
+    QCOMPARE(value->text(), QStringLiteral("57%"));
+    QVERIFY(overview.m_before.tags.contains(QStringLiteral("57%")) && !overview.m_before.tags.contains(QStringLiteral("40%")));
+    box->setPlainText(QStringLiteral("Ship the first version to the lab"));
+    // Recorded with the answer: the number as the group's tag, the goal as its note.
+    overview.revealAnswer();
+    QVERIFY(overview.m_beforeSummaryText.contains(QStringLiteral("Completion: 57%")));
+    overview.m_nextButton->click();
+    Thoughts::ReviewCard card;
+    for (const auto &item : store.cards())
+        if (item.id() == cardId) card = item;
+    QVERIFY(card.currentTags().contains(QStringLiteral("57%")));
+    QCOMPARE(Thoughts::ReviewTags::groupNotesOfEvent(card.answers().constLast()).value(QStringLiteral("g-goal")), QStringLiteral("Ship the first version to the lab"));
 }
 
 // An answer out of Undo's reach (saved on the wrong card after a merge, 13 Nov) is taken back from

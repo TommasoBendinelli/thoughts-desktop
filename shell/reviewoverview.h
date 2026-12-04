@@ -558,6 +558,9 @@ private:
     // The tag groups asked on the card under review (ReviewTags::groupsFor its kind); all groups
     // when no card is shown.
     QList<ReviewTags::TagGroup> currentCardTagGroups() const;
+    // A fresh before step starts its number rows (Completion) at the card's last value and its free-text
+    // rows (Goal) with their last text, so they are written once and only changed.
+    void prefillBeforeStep(const ReviewCard &card);
     // Shows the panel editable until the answer is first shown, then as one locked line, with
     // the agent's prediction under it.
     void updateBeforePanel();

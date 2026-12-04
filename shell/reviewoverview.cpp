@@ -97,6 +97,7 @@
 #include <QNetworkRequest>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QSlider>
 #include <QButtonGroup>
 #include <QStyleOptionButton>
 #include <QProcess>
@@ -6829,8 +6830,9 @@ QStringList ReviewOverview::askedBeforeTags(const QStringList &tags) const
     QStringList asked;
     for (const QString &tag : tags) {
         if (asked.contains(tag)) continue;
-        if (std::any_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(),
-                        [&tag](const ReviewTags::TagGroup &group) { return ReviewTags::askedBefore(group) && group.scale.contains(tag); }))
+        if (std::any_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
+                return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+            }))
             asked.append(tag);
     }
     return asked;
@@ -7000,6 +7002,23 @@ void ReviewOverview::showBeforePicks()
             if (m_before.tags.contains(steps.at(index))) chosen.append(index);
         }
         scale->setSelection(chosen);
+    }
+    // Number rows show the value picked elsewhere (another device), or nothing set.
+    for (auto *slider : list->findChildren<QSlider *>(QStringLiteral("reviewBeforeRange"))) {
+        const QString id = slider->property("reviewTagGroup").toString();
+        const auto group = std::find_if(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&id](const ReviewTags::TagGroup &candidate) { return candidate.id == id; });
+        if (group == m_barTagGroups.cend()) continue;
+        std::optional<int> held;
+        for (const QString &tag : std::as_const(m_before.tags)) {
+            if ((held = ReviewTags::rangeValue(*group, tag))) break;
+        }
+        {
+            const QSignalBlocker blocker(slider);
+            slider->setValue(held.value_or(group->range.value(QStringLiteral("min")).toInt()));
+        }
+        for (auto *label : list->findChildren<QLabel *>(QStringLiteral("reviewBeforeRangeValue"))) {
+            if (label->property("reviewTagGroup").toString() == id) label->setText(held ? ReviewTags::rangeTag(*group, *held) : i18n("Not set"));
+        }
     }
     updateBeforePanel();
     keepBeforeStep();
@@ -8021,6 +8040,7 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
         // under review by a merge), else the one kept on disk since its last answer (the card left
         // the review before it was answered: unavailable for a while, skipped, the review ended).
         m_before = kept.cardId == card.id() ? kept : keptBeforeStep(card);
+        prefillBeforeStep(card);
         {
             const QSignalBlocker blocker(m_beforeNote);
             m_beforeNote->setPlainText(m_before.note);
@@ -8309,7 +8329,7 @@ void ReviewOverview::rebuildBeforePanel()
     // Picks of groups no longer asked before (changed here or by Sync) are not kept.
     m_before.tags.removeIf([this](const QString &tag) {
         return std::none_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-            return ReviewTags::askedBefore(group) && group.scale.contains(tag);
+            return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
         });
     });
     auto *list = new QWidget(m_beforeGroups);
@@ -8320,7 +8340,8 @@ void ReviewOverview::rebuildBeforePanel()
     // As in the tag sheet, groups are sliders; a group's menu chooses when it is asked.
     int asked = 0;
     for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
-        if (!ReviewTags::askedBefore(group) || group.scale.isEmpty()) continue;
+        const bool range = ReviewTags::isRangeGroup(group), text = ReviewTags::isTextGroup(group);
+        if (!ReviewTags::askedBefore(group) || (group.scale.isEmpty() && !range && !text)) continue;
         ++asked;
         auto *row = new QHBoxLayout;
         row->setSpacing(6);
@@ -8368,6 +8389,74 @@ void ReviewOverview::rebuildBeforePanel()
         menuButton->setMenu(menu);
         row->addWidget(menuButton, 0, Qt::AlignVCenter);
         column->addLayout(row);
+        if (text) {
+            // A free-text row (the project card's Goal): its note, recorded with the answer.
+            auto *box = new QPlainTextEdit(list);
+            box->setObjectName(QStringLiteral("reviewBeforeTextNote"));
+            box->setProperty("reviewTagGroup", group.id);
+            box->setAccessibleName(group.name);
+            box->setPlaceholderText(i18n("Write it here…"));
+            box->setTabChangesFocus(true);
+            box->setPlainText(m_groupNotes.value(group.id));
+            box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            box->setFixedHeight(box->fontMetrics().lineSpacing() * 2 + int(std::ceil(2 * box->document()->documentMargin())) + 2 * box->frameWidth() + 2);
+            box->setReadOnly(m_before.locked());
+            const QString id = group.id;
+            connect(box, &QPlainTextEdit::textChanged, this, [this, box, id] {
+                QString value = box->toPlainText();
+                if (const QString cut = ReviewTags::cutGroupNote(value); cut.size() < value.size()) {
+                    value = cut;
+                    const QSignalBlocker blocker(box);
+                    box->setPlainText(value);
+                    box->moveCursor(QTextCursor::End);
+                }
+                if (value.trimmed().isEmpty()) m_groupNotes.remove(id);
+                else m_groupNotes.insert(id, value);
+            });
+            column->addWidget(box);
+            continue;
+        }
+        if (range) {
+            // A number row (Completion): any whole number of its range, shown beside the slider.
+            const int low = group.range.value(QStringLiteral("min")).toInt(), high = group.range.value(QStringLiteral("max")).toInt();
+            auto *line = new QHBoxLayout;
+            auto *slider = new QSlider(Qt::Horizontal, list);
+            slider->setObjectName(QStringLiteral("reviewBeforeRange"));
+            slider->setProperty("reviewTagGroup", group.id);
+            slider->setAccessibleName(group.name);
+            slider->setRange(low, high);
+            slider->setSingleStep(1);
+            slider->setPageStep(std::max(1, (high - low) / 10));
+            auto *value = new QLabel(list);
+            value->setObjectName(QStringLiteral("reviewBeforeRangeValue"));
+            value->setProperty("reviewTagGroup", group.id);
+            value->setMinimumWidth(value->fontMetrics().horizontalAdvance(ReviewTags::rangeTag(group, high)) + 8);
+            value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            std::optional<int> held;
+            for (const QString &tag : std::as_const(m_before.tags)) {
+                if ((held = ReviewTags::rangeValue(group, tag))) break;
+            }
+            {
+                const QSignalBlocker blocker(slider);
+                slider->setValue(held.value_or(low));
+            }
+            value->setText(held ? ReviewTags::rangeTag(group, *held) : i18n("Not set"));
+            slider->setEnabled(!m_before.locked());
+            const ReviewTags::TagGroup shown = group;
+            connect(slider, &QSlider::valueChanged, this, [this, shown, value](int number) {
+                if (m_before.locked()) return;
+                m_before.tags.removeIf([&shown](const QString &tag) { return ReviewTags::rangeValue(shown, tag).has_value(); });
+                m_before.tags.append(ReviewTags::rangeTag(shown, number));
+                value->setText(ReviewTags::rangeTag(shown, number));
+                m_before.draft = BeforeStep::Draft::Unsent;
+                keepBeforeStep();
+                writeBeforeDraft();
+            });
+            line->addWidget(slider, 1);
+            line->addWidget(value, 0);
+            column->addLayout(line);
+            continue;
+        }
         QStringList labels;
         for (const QString &step : group.scale) labels.append(reviewTagLabel(step));
         auto *scale = new ReviewTagScale(group.name, labels, list);
@@ -8390,6 +8479,9 @@ void ReviewOverview::rebuildBeforePanel()
                 for (const QString &step : shown.scale) {
                     if (m_before.tags.contains(step) && !ordered.contains(step)) ordered.append(step);
                 }
+                for (const QString &tag : std::as_const(m_before.tags)) {
+                    if (ReviewTags::rangeValue(shown, tag) && !ordered.contains(tag)) ordered.append(tag);
+                }
             }
             m_before.tags = ordered;
             m_before.draft = BeforeStep::Draft::Unsent;
@@ -8406,6 +8498,34 @@ void ReviewOverview::rebuildBeforePanel()
     if (asked > 0 && !m_before.locked()) m_before.shown = true;
     updateBeforePanel();
     keepBeforeStep();
+}
+
+void ReviewOverview::prefillBeforeStep(const ReviewCard &card)
+{
+    if (m_before.locked() || card.id() != m_before.cardId) return;
+    const QList<QJsonObject> answers = card.answers();
+    if (answers.isEmpty()) return;
+    const QJsonObject &last = answers.constLast();
+    const QHash<QString, QString> notes = ReviewTags::groupNotesOfEvent(last);
+    QStringList lastTags;
+    for (const auto &value : last.value(QStringLiteral("review_tags")).toArray()) lastTags.append(value.toString());
+    for (const auto &value : ReviewPhases::ofEvent(last).beforeTags) {
+        if (!lastTags.contains(value)) lastTags.append(value);
+    }
+    for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
+        if (!ReviewTags::askedBefore(group)) continue;
+        if (ReviewTags::isTextGroup(group) && !m_groupNotes.contains(group.id) && !notes.value(group.id).trimmed().isEmpty())
+            m_groupNotes.insert(group.id, notes.value(group.id));
+        if (ReviewTags::isRangeGroup(group)
+            && std::none_of(m_before.tags.cbegin(), m_before.tags.cend(), [&group](const QString &tag) { return ReviewTags::rangeValue(group, tag).has_value(); })) {
+            for (const QString &tag : std::as_const(lastTags)) {
+                if (ReviewTags::rangeValue(group, tag)) {
+                    m_before.tags.append(tag);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 QList<ReviewTags::TagGroup> ReviewOverview::currentCardTagGroups() const
@@ -8439,6 +8559,12 @@ void ReviewOverview::updateBeforePanel()
                 named.append(step);
                 picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name,
                                     ReviewTags::shortLabel(reviewTagLabel(step))));
+                break;
+            }
+            for (const QString &tag : std::as_const(m_before.tags)) {
+                if (named.contains(tag) || !ReviewTags::rangeValue(group, tag)) continue;
+                named.append(tag);
+                picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name, tag));
                 break;
             }
         }

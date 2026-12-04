@@ -137,6 +137,7 @@ private Q_SLOTS:
     void tagGroupPhasesSurviveEveryRewrite();
     void tagPlanSetsKeepsAndClearsPhases();
     void tagGroupCardKindsAskGroupsOnOneKindOfCard();
+    void tagGroupRangesAreNumberRows();
     void groupNotesAreRecordedWithTheAnswer();
     void reviewPhasesAreRecordedWithTheAnswer();
     void desktopSkipScopesNotesAndOutbox();
@@ -2239,6 +2240,78 @@ void ReviewStoreTest::tagGroupCardKindsAskGroupsOnOneKindOfCard()
     QCOMPARE(store.tagGroups().at(1).cardKind, s("project"));
     QVERIFY(!ReviewTagPlan::parse(planOf(s("projects"), QJsonValue(QJsonValue::Null)), &plan, &error));
     QVERIFY2(error.contains(QStringLiteral("\"card_kind\" must be")), qPrintable(error));
+}
+
+void ReviewStoreTest::tagGroupRangesAreNumberRows()
+{
+    // Completion as any whole number from 0 to 100 (4 Dec 2026): a group's range makes it a number row
+    // whose values are the tags "0%" … "100%", listed nowhere.
+    const auto s = [](const char *text) { return QString::fromUtf8(text); };
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QJsonObject projection;
+    ReviewStore store(root.path(), [&projection] { return projection; }, QDir(root.path()).filePath(QStringLiteral("sync")));
+    QJsonObject completion = tagGroup(s("c"), s("Completion"), {});
+    completion.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), s("%")}});
+    completion.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    QJsonObject goal = tagGroup(s("g"), s("Goal"), {});
+    goal.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    QJsonObject feeling = tagGroup(s("f"), s("Feeling"), {s("Meh"), s("Good")});
+    feeling.insert(QStringLiteral("scale"), QJsonArray{s("Meh"), s("Good")});
+    // A range this client cannot show is kept as it is, the group shown as a free-text row.
+    QJsonObject odd = tagGroup(s("o"), s("Odd"), {});
+    odd.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 5}, {QStringLiteral("max"), 1}});
+    projection.insert(QStringLiteral("review_tag_groups\nreview-tags\ngroups"), tagGroupsRecord({completion, goal, feeling, odd}));
+    QStringList errors;
+    const auto groups = store.tagGroups(&errors);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QLatin1Char('\n'))));
+    QVERIFY(ReviewTags::isRangeGroup(groups.at(0)) && !ReviewTags::isTextGroup(groups.at(0)));
+    QVERIFY(ReviewTags::isTextGroup(groups.at(1)) && !ReviewTags::isRangeGroup(groups.at(1)));
+    QVERIFY(!ReviewTags::isRangeGroup(groups.at(3)));
+    QCOMPARE(groups.at(3).extra.value(QStringLiteral("range")).toObject().value(QStringLiteral("min")).toInt(), 5);
+    QCOMPARE(ReviewTags::rangeTag(groups.at(0), 37), s("37%"));
+    QCOMPARE(ReviewTags::rangeValue(groups.at(0), s("37%")), std::optional<int>(37));
+    QCOMPARE(ReviewTags::rangeValue(groups.at(0), s("0%")), std::optional<int>(0));
+    for (const char *other : {"101%", "-1%", "37", "37.5%", "037%", "x%"}) QVERIFY2(!ReviewTags::rangeValue(groups.at(0), s(other)), other);
+    QCOMPARE(ReviewTags::groupOf(groups, s("37%")), s("c"));
+    QCOMPARE(ReviewTags::onlySteps({s("37%"), s("Good"), s("Loose"), s("200%")}, groups, {}), (QStringList{s("37%"), s("Good")}));
+    // Written back unchanged; a group cannot be a slider and a number row.
+    QString error;
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+    DesktopSyncOutbox outbox(QDir(root.path()).filePath(QStringLiteral("sync/desktop-sync.sqlite")));
+    QJsonObject payload;
+    for (const auto &operation : outbox.operations())
+        if (operation.value(QStringLiteral("entity_type")).toString() == QLatin1String("review_tag_groups")) payload = operation.value(QStringLiteral("payload")).toObject();
+    QCOMPARE(payload.value(QStringLiteral("groups")).toArray().at(0).toObject().value(QStringLiteral("range")).toObject(), completion.value(QStringLiteral("range")).toObject());
+    QVERIFY(!payload.value(QStringLiteral("groups")).toArray().at(1).toObject().contains(QStringLiteral("range")));
+    QCOMPARE(ReviewTags::rangeCapability(), s("review_tag_ranges_v1"));
+    auto both = groups;
+    both[2].range = completion.value(QStringLiteral("range")).toObject();
+    QVERIFY(!ReviewTags::groupsError(both).isEmpty());
+    // A plan makes a slider a number row and keeps the range of a group it names without one.
+    const QJsonObject plan{{QStringLiteral("schema_version"), 1}, {QStringLiteral("groups"), QJsonArray{
+        QJsonObject{{QStringLiteral("group_id"), s("c")}, {QStringLiteral("name"), s("Completion")}},
+        QJsonObject{{QStringLiteral("group_id"), s("g")}, {QStringLiteral("name"), s("Goal")}},
+        QJsonObject{{QStringLiteral("group_id"), s("f")}, {QStringLiteral("name"), s("Feeling")},
+                    {QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 1}, {QStringLiteral("max"), 5}}}},
+        QJsonObject{{QStringLiteral("group_id"), s("o")}, {QStringLiteral("name"), s("Odd")}}}}};
+    ReviewTagPlan::Plan parsed;
+    QVERIFY2(ReviewTagPlan::parse(plan, &parsed, &error), qPrintable(error));
+    const QJsonObject report = ReviewTagPlan::evaluate(parsed, store.cards(), store.tagMerges(), store.tagGroups());
+    QVERIFY2(report.value(QStringLiteral("accepted")).toBool(), QJsonDocument(report).toJson().constData());
+    QVERIFY2(ReviewTagPlan::formatReport(report).contains(QStringLiteral("[number 0–100%]")), qPrintable(ReviewTagPlan::formatReport(report)));
+    QVERIFY(ReviewTagPlan::apply(parsed, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QVERIFY(ReviewTags::isRangeGroup(store.tagGroups().at(0)));
+    QCOMPARE(store.tagGroups().at(2).range.value(QStringLiteral("max")).toInt(), 5);
+    QVERIFY(store.tagGroups().at(2).scale.isEmpty());
+    QJsonObject bad = plan;
+    QJsonArray badGroups = bad.value(QStringLiteral("groups")).toArray();
+    QJsonObject badGroup = badGroups.at(0).toObject();
+    badGroup.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 3}, {QStringLiteral("max"), 2}});
+    badGroups[0] = badGroup;
+    bad.insert(QStringLiteral("groups"), badGroups);
+    QVERIFY(!ReviewTagPlan::parse(bad, &parsed, &error));
+    QVERIFY2(error.contains(QStringLiteral("\"range\" must be")), qPrintable(error));
 }
 
 void ReviewStoreTest::syncedTagMergesApplyWhereTagsAreRead()

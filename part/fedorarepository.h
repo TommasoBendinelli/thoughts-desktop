@@ -849,6 +849,7 @@ private:
     // Tag groups asked before the answer (a group with "phase"): review_tag_phases_v1.
     int m_reviewTagPhaseSupport = -1;
     int m_reviewTagCardKindSupport = -1;
+    int m_reviewTagRangeSupport = -1;
     // Whether the server reads decision claims (proposal_decisions_v1): -1 unknown.
     int m_proposalDecisionsSupport = -1;
     QSet<QString> m_uploadedReviewSourceObjects;

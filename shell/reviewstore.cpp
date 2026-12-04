@@ -1029,6 +1029,11 @@ QString groupsError(const QList<TagGroup> &groups)
             return QStringLiteral("“%1” is asked at an unknown time.").arg(name);
         if (!group.cardKind.isEmpty() && group.cardKind != ReviewKinds::knowledge() && group.cardKind != ReviewKinds::project())
             return QStringLiteral("“%1” is asked on an unknown kind of card.").arg(name);
+        if (!group.range.isEmpty()) {
+            if (!group.scale.isEmpty()) return QStringLiteral("“%1” is a slider or a number row, not both.").arg(name);
+            const int low = group.range.value(QStringLiteral("min")).toInt(), high = group.range.value(QStringLiteral("max")).toInt();
+            if (high <= low || high - low > 10000) return QStringLiteral("The number row “%1” needs a minimum below its maximum.").arg(name);
+        }
         total += group.tags.size();
     }
     if (total > maximumGroupedTags) return QStringLiteral("Groups can hold at most %1 tags in total.").arg(maximumGroupedTags);
@@ -1087,6 +1092,18 @@ bool parseGroups(const QJsonObject &record, QList<TagGroup> *groups, QString *er
             group.phase = phase;
             group.extra.remove(QStringLiteral("phase"));
         }
+        // A number row's range, when it is one this client can show: whole min below max, a short unit.
+        if (const QJsonValue value = object.value(QStringLiteral("range")); value.isObject() && group.scale.isEmpty()) {
+            const QJsonObject range = value.toObject();
+            const QJsonValue low = range.value(QStringLiteral("min")), high = range.value(QStringLiteral("max")), unit = range.value(QStringLiteral("unit"));
+            const auto whole = [](const QJsonValue &number) { return number.isDouble() && number.toDouble() == std::floor(number.toDouble()); };
+            if (whole(low) && whole(high) && high.toInt() > low.toInt() && high.toInt() - low.toInt() <= 10000
+                && (unit.isUndefined() || unit.isNull() || (unit.isString() && unit.toString().size() <= 8))) {
+                group.range = {{QStringLiteral("min"), low.toInt()}, {QStringLiteral("max"), high.toInt()}};
+                if (unit.isString() && !unit.toString().isEmpty()) group.range.insert(QStringLiteral("unit"), unit.toString());
+                group.extra.remove(QStringLiteral("range"));
+            }
+        }
         // The same for the kind of card it is asked on; another value is asked on every card.
         if (const QString kind = object.value(QStringLiteral("card_kind")).toString(); kind == ReviewKinds::knowledge() || kind == ReviewKinds::project()) {
             group.cardKind = kind;
@@ -1106,9 +1123,13 @@ QStringList onlySteps(const QStringList &tags, const QList<TagGroup> &groups, co
     for (const TagGroup &group : effectiveGroups(groups, mapping)) {
         for (const QString &step : group.scale) steps.insert(step);
     }
+    const QList<TagGroup> effective = effectiveGroups(groups, mapping);
     QStringList kept;
     for (const QString &tag : tags) {
-        if (steps.contains(resolve(tag, mapping))) kept.append(tag);
+        // A number row's value counts as its step.
+        if (steps.contains(resolve(tag, mapping))
+            || std::any_of(effective.cbegin(), effective.cend(), [&tag](const TagGroup &group) { return rangeValue(group, tag).has_value(); }))
+            kept.append(tag);
     }
     return kept;
 }
@@ -1138,7 +1159,7 @@ QList<TagGroup> effectiveGroups(const QList<TagGroup> &groups, const QHash<QStri
     QList<TagGroup> result;
     for (qsizetype index = 0; index < groups.size(); ++index) {
         TagGroup shown{groups.at(index).id,      groups.at(index).name.trimmed(), {}, {}, groups.at(index).section, groups.at(index).extra,
-                       groups.at(index).phase, groups.at(index).cardKind};
+                       groups.at(index).phase, groups.at(index).cardKind, groups.at(index).range};
         for (const QString &stored : groups.at(index).tags) {
             bool renamed = false;
             const QString tag = shownName(stored, &renamed);
@@ -1168,6 +1189,7 @@ QJsonObject groupsRecord(const QList<TagGroup> &groups, const QString &updatedAt
         if (!group.section.trimmed().isEmpty()) value.insert(QStringLiteral("section"), group.section.trimmed());
         if (!group.phase.isEmpty()) value.insert(QStringLiteral("phase"), group.phase);
         if (!group.cardKind.isEmpty()) value.insert(QStringLiteral("card_kind"), group.cardKind);
+        if (!group.range.isEmpty()) value.insert(QStringLiteral("range"), group.range);
         values.append(value);
     }
     QJsonObject record = extra;
@@ -1235,8 +1257,32 @@ bool askedAfter(const TagGroup &group)
 
 bool isTextGroup(const TagGroup &group)
 {
-    return group.scale.isEmpty() && group.tags.isEmpty() && !group.id.isEmpty();
+    return group.scale.isEmpty() && group.tags.isEmpty() && group.range.isEmpty() && !group.id.isEmpty();
 }
+
+bool isRangeGroup(const TagGroup &group)
+{
+    return !group.range.isEmpty() && group.scale.isEmpty();
+}
+
+QString rangeTag(const TagGroup &group, int value)
+{
+    return QString::number(value) + group.range.value(QStringLiteral("unit")).toString();
+}
+
+std::optional<int> rangeValue(const TagGroup &group, const QString &tag)
+{
+    if (!isRangeGroup(group)) return std::nullopt;
+    const QString unit = group.range.value(QStringLiteral("unit")).toString();
+    if (!tag.endsWith(unit)) return std::nullopt;
+    bool ok = false;
+    const int value = tag.left(tag.size() - unit.size()).toInt(&ok);
+    if (!ok || rangeTag(group, value) != tag || value < group.range.value(QStringLiteral("min")).toInt() || value > group.range.value(QStringLiteral("max")).toInt())
+        return std::nullopt;
+    return value;
+}
+
+QString rangeCapability() { return QStringLiteral("review_tag_ranges_v1"); }
 
 QString cardKindCapability() { return QStringLiteral("review_tag_card_kinds_v1"); }
 
@@ -1282,6 +1328,10 @@ QString groupOf(const QList<TagGroup> &groups, const QString &tag)
 {
     for (const TagGroup &group : groups) {
         if (group.tags.contains(tag)) return group.id;
+    }
+    // A number row holds every value of its range ("37%"), listed nowhere.
+    for (const TagGroup &group : groups) {
+        if (rangeValue(group, tag)) return group.id;
     }
     return {};
 }

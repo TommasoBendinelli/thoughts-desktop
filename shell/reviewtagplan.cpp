@@ -2,6 +2,7 @@
 #include "reviewtagplan.h"
 
 #include <QJsonArray>
+#include <cmath>
 #include <QSet>
 #include <QTextStream>
 #include <QUuid>
@@ -125,7 +126,7 @@ bool parse(const QJsonObject &document, Plan *plan, QString *error)
             return false;
         }
         if (!onlyKeys(object, {QStringLiteral("name"), QStringLiteral("about"), QStringLiteral("group_id"), QStringLiteral("previous_names"),
-                               QStringLiteral("section"), QStringLiteral("phase"), QStringLiteral("card_kind"), QStringLiteral("scale"),
+                               QStringLiteral("section"), QStringLiteral("phase"), QStringLiteral("card_kind"), QStringLiteral("range"), QStringLiteral("scale"),
                                QStringLiteral("tags")},
                      where, error))
             return false;
@@ -158,6 +159,23 @@ bool parse(const QJsonObject &document, Plan *plan, QString *error)
                 return false;
             }
             group.cardKind = value == QLatin1String("all") ? QString() : value;
+        }
+        if (const QJsonValue range = object.value(QStringLiteral("range")); !range.isUndefined()) {
+            if (range.isNull()) {
+                group.range = QJsonObject();
+            } else {
+                const QJsonObject value = range.toObject();
+                const QJsonValue low = value.value(QStringLiteral("min")), high = value.value(QStringLiteral("max")), unit = value.value(QStringLiteral("unit"));
+                if (!range.isObject() || !low.isDouble() || !high.isDouble() || low.toDouble() != std::floor(low.toDouble())
+                    || high.toDouble() != std::floor(high.toDouble()) || high.toInt() <= low.toInt() || high.toInt() - low.toInt() > 10000
+                    || !(unit.isUndefined() || (unit.isString() && unit.toString().size() <= 8))) {
+                    *error = QStringLiteral("%1: \"range\" must be {\"min\": whole number, \"max\": a larger one, \"unit\": optional short text}.").arg(where);
+                    return false;
+                }
+                QJsonObject normalized{{QStringLiteral("min"), low.toInt()}, {QStringLiteral("max"), high.toInt()}};
+                if (unit.isString() && !unit.toString().isEmpty()) normalized.insert(QStringLiteral("unit"), unit.toString());
+                group.range = normalized;
+            }
         }
         if (!strings(object.value(QStringLiteral("previous_names")), where + QStringLiteral(" previous_names"), &group.previousNames, error)) return false;
         for (const QString &list : {QStringLiteral("scale"), QStringLiteral("tags")}) {
@@ -310,6 +328,7 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
             result.section = match->section;
             result.phase = match->phase;
             result.cardKind = match->cardKind;
+            result.range = match->range;
             matched.insert(match->id);
         }
         if (group.section) result.section = *group.section;
@@ -322,6 +341,10 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
             result.cardKind = *group.cardKind;
             result.extra.remove(QStringLiteral("card_kind"));
         }
+        if (group.range) {
+            result.range = *group.range;
+            result.extra.remove(QStringLiteral("range"));
+        }
         layout.append(result);
         QJsonObject report{{QStringLiteral("name"), group.name}, {QStringLiteral("group_id"), result.id}, {QStringLiteral("state"), state},
                            {QStringLiteral("slider"), !group.scale.isEmpty()}};
@@ -330,6 +353,7 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
         if (!result.phase.isEmpty()) report.insert(QStringLiteral("phase"), result.phase);
         if (match && match->phase != result.phase) report.insert(QStringLiteral("previous_phase"), match->phase);
         if (!result.cardKind.isEmpty()) report.insert(QStringLiteral("card_kind"), result.cardKind);
+        if (!result.range.isEmpty()) report.insert(QStringLiteral("range"), result.range);
         if (match && match->cardKind != result.cardKind) report.insert(QStringLiteral("previous_card_kind"), match->cardKind);
         if (match && match->name != group.name) report.insert(QStringLiteral("previous_name"), match->name);
         for (const QString &list : {QStringLiteral("scale"), QStringLiteral("tags")}) {
@@ -412,6 +436,13 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
         notes.append(QStringLiteral("The layout asks groups before the answer: Sync uploads it only to a server that advertises %1. "
                                     "Until then it stays queued and shows on this computer only; the merges sync at once.")
                          .arg(ReviewTags::phaseCapability()));
+        report.insert(QStringLiteral("notes"), notes);
+    }
+    if (std::any_of(layout.cbegin(), layout.cend(), [](const ReviewTags::TagGroup &group) { return !group.range.isEmpty(); })) {
+        QJsonArray notes = report.value(QStringLiteral("notes")).toArray();
+        notes.append(QStringLiteral("The layout has number rows: Sync uploads it only to a server that advertises %1. "
+                                    "Until then it stays queued and shows on this computer only; the merges sync at once.")
+                         .arg(ReviewTags::rangeCapability()));
         report.insert(QStringLiteral("notes"), notes);
     }
     if (std::any_of(layout.cbegin(), layout.cend(), [](const ReviewTags::TagGroup &group) { return !group.cardKind.isEmpty(); })) {
@@ -519,6 +550,11 @@ QString formatReport(const QJsonObject &report)
             << (group.value(QStringLiteral("slider")).toBool() ? "  [slider]" : "")
             << (phase.isEmpty() ? QString() : QStringLiteral("  [asked %1]").arg(phase == ReviewTags::beforePhase() ? QStringLiteral("before") : QStringLiteral("before and after")))
             << (group.contains(QStringLiteral("card_kind")) ? QStringLiteral("  [%1 cards only]").arg(group.value(QStringLiteral("card_kind")).toString()) : QString())
+            << (group.contains(QStringLiteral("range"))
+                    ? QStringLiteral("  [number %1–%2%3]").arg(group.value(QStringLiteral("range")).toObject().value(QStringLiteral("min")).toInt())
+                          .arg(group.value(QStringLiteral("range")).toObject().value(QStringLiteral("max")).toInt())
+                          .arg(group.value(QStringLiteral("range")).toObject().value(QStringLiteral("unit")).toString())
+                    : QString())
             << "  (" << group.value(QStringLiteral("state")).toString();
         if (group.contains(QStringLiteral("previous_name"))) out << " from \"" << group.value(QStringLiteral("previous_name")).toString() << "\"";
         if (group.contains(QStringLiteral("previous_section"))) {

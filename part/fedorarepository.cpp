@@ -6711,6 +6711,7 @@ void FedoraRepository::forgetServerSupport()
     m_reviewTagSectionSupport = -1;
     m_reviewTagPhaseSupport = -1;
     m_reviewTagCardKindSupport = -1;
+    m_reviewTagRangeSupport = -1;
 }
 
 void FedoraRepository::finishAcceptedSourcesPublication(bool ok, const QString &message)
@@ -10052,6 +10053,7 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
             if (any(QStringLiteral("section"))) support = std::min(support, m_reviewTagSectionSupport);
             if (any(QStringLiteral("phase"))) support = std::min(support, m_reviewTagPhaseSupport);
             if (any(QStringLiteral("card_kind"))) support = std::min(support, m_reviewTagCardKindSupport);
+            if (any(QStringLiteral("range"))) support = std::min(support, m_reviewTagRangeSupport);
             return support;
         }
         if (type == Thoughts::PdfLinkOverrides::entityType()) return m_pdfLinkOverridesSupport;
@@ -10110,6 +10112,7 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
         m_reviewTagSectionSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_sections_v1"))) ? 1 : 0;
         m_reviewTagPhaseSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_phases_v1"))) ? 1 : 0;
         m_reviewTagCardKindSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_card_kinds_v1"))) ? 1 : 0;
+        m_reviewTagRangeSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_ranges_v1"))) ? 1 : 0;
         reply->deleteLater();
         scheduleManualSyncAdvance();
     });

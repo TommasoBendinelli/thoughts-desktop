@@ -39,6 +39,8 @@
  * "card_kind" says on which cards the group is asked (ReviewTags::TagGroup::cardKind): "knowledge",
  * "project", or "all" ("", null) for every card. Left out, a matched group keeps its current
  * card kind and a new one is asked on every card.
+ * "range" makes the group a number row ({"min": 0, "max": 100, "unit": "%"}: any whole number, recorded as
+ * the tag "37%"), with no scale; null takes it away. Left out, a matched group keeps its range.
  */
 namespace Thoughts::ReviewTagPlan
 {
@@ -56,6 +58,8 @@ struct Group {
     std::optional<QString> phase;
     // Unset: keep the matched group's card kind; empty: asked on every card.
     std::optional<QString> cardKind;
+    // A number row's {"min", "max", "unit"}; unset: keep the matched group's; empty: no number row.
+    std::optional<QJsonObject> range;
     QStringList scale;
     QStringList tags; // Free tags, not steps.
 };

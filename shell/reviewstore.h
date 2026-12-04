@@ -219,6 +219,9 @@ struct TagGroup {
     // ReviewKinds::knowledge() or ReviewKinds::project(): asked only on that kind of card; empty: on
     // every card (review_tag_card_kinds_v1, 4 Dec 2026).
     QString cardKind = {};
+    // A number row (review_tag_ranges_v1): {"min", "max", "unit"}, any whole number from min to max,
+    // recorded as the tag "<number><unit>" ("37%"); empty for every other group.
+    QJsonObject range = {};
     bool operator==(const TagGroup &other) const = default;
 };
 QString groupsEntityType();
@@ -275,6 +278,14 @@ bool askedAfter(const TagGroup &group);
 // A group without steps or tags is a free-text row (4 Dec 2026, "Feedback from people"): the review
 // shows a box for the group's note (review_group_notes under its id) instead of a slider.
 bool isTextGroup(const TagGroup &group);
+// A number row (4 Dec 2026, Completion 0-100%): a slider over every whole number of its range.
+bool isRangeGroup(const TagGroup &group);
+// The tag a number row records for @p value: "37%" for 37 with unit "%".
+QString rangeTag(const TagGroup &group, int value);
+// The number @p tag stands for in the number row @p group, or nothing when it is no value of it.
+std::optional<int> rangeValue(const TagGroup &group, const QString &tag);
+// Servers that accept groups with a `range`; until one does, such records stay queued.
+QString rangeCapability();
 // Servers that accept groups with a `card_kind`; until one does, such records stay queued.
 QString cardKindCapability();
 // Whether a stored record has a group with a card kind, which needs cardKindCapability().
