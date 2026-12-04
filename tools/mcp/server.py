@@ -1197,6 +1197,15 @@ def absolute_path(value: str | None, name: str) -> None:
         raise ValueError(f"{name} must be an absolute path.")
 
 
+def preview_image(result: dict) -> list:
+    """send_note(preview=True): the picture as image content, so the agent sees it at once."""
+    path = Path(result.get("image_path") or "")
+    if not result.get("preview") or not path.is_file() or path.stat().st_size > MAX_INLINE_IMAGE:
+        return []
+    media_type = (result.get("image") or {}).get("media_type") or "image/png"
+    return [ImageContent(type="image", data=base64.b64encode(path.read_bytes()).decode("ascii"), mimeType=media_type)]
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Send a note to the phone", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 async def send_note(
     title: Annotated[str, Field(min_length=1, max_length=200, description="Short title, shown on the phone and in its notification.")],
@@ -1210,6 +1219,8 @@ async def send_note(
     document_filename: Annotated[str | None, Field(max_length=512, description="Library PDF filename, informational.")] = None,
     conversation_id: Annotated[str | None, Field(max_length=128, description="Current agent conversation ID, recorded as the note's origin.")] = None,
     note_id: Annotated[str | None, Field(pattern=UUID_PATTERN, description="UUID for this note; omit to generate one. Retrying with the same note_id and content does not send twice.")] = None,
+    preview: Annotated[bool, Field(description="Render and check the note and return its picture without sending anything. Look at it before you send.")] = False,
+    replaces_note_id: Annotated[str | None, Field(pattern=UUID_PATTERN, description="A note of yours this one corrects: it is deleted once this one is sent, so the phone shows only the corrected note. A note the user replied to is kept.")] = None,
 ) -> CallToolResult:
     """Send a picture to the user's phone in Thoughts, where they can draw on it (pen, highlighter, colours) and send it back.
 
@@ -1220,6 +1231,12 @@ async def send_note(
     network or from files, only inline styles and data: pictures (warnings name what was left
     out). Typeset math with markdown, where $...$ goes through KaTeX. image_path and html_path
     must not lead into hidden folders of the home directory, ~/Library or system folders.
+    Check before you send, because the phone shows the note at once: call send_note with preview=true,
+    which returns the picture without sending it, look at it (overlapping or cut-off labels, numbers,
+    notation, links), fix it, then send it once. Never send a second copy to fix a note: send the
+    corrected note with replaces_note_id (the earlier note is deleted and the phone keeps only the new
+    one). A note with the same title as one this conversation sent in the last 10 minutes that has no
+    reply yet replaces it by itself; give a separate note a title of its own.
     How to write a note:
     - Diagram first. When answering a photo of the user's page, redraw their diagram in their
       layout (same grid, labels, boxes and arrows), with their marks in black. Draw corrections
@@ -1245,7 +1262,8 @@ async def send_note(
     so the user finds it again from that card or document. The note records this conversation
     (its link opens from the phone's Agent notes); it does not list the conversation under the
     card's or document's Project.
-    Returns note_id, delivery.live (a phone is listening right now), listeners, deliveries (the
+    With preview=true it returns preview, note_id, image_path, the picture, links, warnings and next_step,
+    and sends nothing. Otherwise it returns replaced_note_id (when it replaced a note), note_id, delivery.live (a phone is listening right now), listeners, deliveries (the
     phones that already stored this note; empty for a new note), reply_listening.state
     ("listening" when this conversation runs thoughts-watch-replies or waits in get_note_reply;
     otherwise the phone shows the user that no agent is listening for their reply), the local folder
@@ -1264,10 +1282,12 @@ async def send_note(
     except Exception as error:  # the link is optional: never fail the note over it
         print(f"thoughts MCP: note sent without its conversation: {error}", file=sys.stderr)
         conversation = None
-    return tool_result(await agent_note_call(
+    result = await agent_note_call(
         agent_notes.send_note, title, image_path=image_path, html=html, html_path=html_path, markdown=markdown, message=message,
         review_card_id=review_card_id, document_id=document_id, document_filename=document_filename,
-        conversation_id=conversation_id, note_id=note_id, conversation=conversation))
+        conversation_id=conversation_id, note_id=note_id, conversation=conversation, preview=preview,
+        replaces_note_id=replaces_note_id)
+    return tool_result(result, extra=preview_image(result))
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List notes sent to the phone", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))

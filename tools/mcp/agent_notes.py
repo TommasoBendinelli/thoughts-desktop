@@ -508,6 +508,9 @@ class Client:
     def get_note(self, note_id: str) -> dict:
         return self.request("GET", f"/v1/agent-notes/{urllib.parse.quote(note_id)}")
 
+    def delete_note(self, note_id: str) -> None:
+        self.request("DELETE", f"/v1/agent-notes/{urllib.parse.quote(note_id)}")
+
     def replies(self, after: int | None = None, wait: int = 0, note_id: str | None = None,
                 conversation_id: str | None = None, listen: bool = False) -> dict:
         """The reply feed. listen=True only while an agent waits to act on what it returns: the server
@@ -2058,12 +2061,114 @@ def watch_loop(stop: threading.Event, client_factory: Callable[[], Client] = def
 
 # ---------------------------------------------------------------- sending
 
+# A note sent again with the same title by the same conversation this soon, before the user replied to it, is a
+# correction of it: it replaces the earlier note, so the phone does not show two copies (4 Dec 2026).
+REPLACE_WINDOW_SECONDS = 600
+NOT_REPLACEABLE_KINDS = ("phone_page", "overlay_mark")
+
+
+def not_replaceable(note: dict | None, note_id: str | None) -> str | None:
+    """Why @p note cannot be replaced by note @p note_id, or None."""
+    if not isinstance(note, dict) or not note.get("note_id"):
+        return "it was not found"
+    if note.get("note_id") == note_id:
+        return "it is this note"
+    if note.get("deleted"):
+        return "it is already deleted"
+    if note.get("replies"):
+        return "the user already replied to it"
+    if (note.get("origin") or {}).get("kind") in NOT_REPLACEABLE_KINDS:
+        return "it is a page or a reading overlay mark's note"
+    return None
+
+
+def note_to_replace(client: Client, title: str, conversation_id: str | None, replaces_note_id: str | None,
+                    note_id: str, now: dt.datetime | None = None) -> tuple[dict | None, list[str]]:
+    """The note a new note replaces, and warnings: @p replaces_note_id, else the newest note this conversation
+    sent with the same title in the last REPLACE_WINDOW_SECONDS that has no reply yet."""
+    if replaces_note_id:
+        try:
+            found = client.get_note(replaces_note_id)
+        except AgentNoteError as error:
+            if error.http_status == 404:
+                return None, [f"replaces_note_id {replaces_note_id} is no note on the server; nothing was replaced."]
+            return None, [f"Note {replaces_note_id} could not be read ({error.error_code}); nothing was replaced."]
+        candidate = found.get("note", found) if isinstance(found, dict) else None
+        why = not_replaceable(candidate, note_id)
+        return (None, [f"Note {replaces_note_id} was kept: {why}."]) if why else (candidate, [])
+    if not conversation_id:
+        return None, []
+    try:
+        recent = client.list_notes(sent_by_me=True, limit=10).get("notes") or []
+    except AgentNoteError:
+        return None, []   # the note is sent all the same
+    now = now or dt.datetime.now(dt.timezone.utc)
+    for candidate in recent:   # newest first
+        if (not isinstance(candidate, dict) or candidate.get("note_id") == note_id or candidate.get("title") != title
+                or (candidate.get("origin") or {}).get("conversation_id") != conversation_id):
+            continue
+        created = parse_time(candidate.get("created_at"))
+        if created is None or (now - created).total_seconds() > REPLACE_WINDOW_SECONDS:
+            return None, []
+        # A note the user answered stays: what comes after an answer is a new note.
+        return (None, []) if not_replaceable(candidate, note_id) else (candidate, [])
+    return None, []
+
+
+def retire_replaced_note(client: Client, root: Path, old: dict, new: dict) -> tuple[str | None, list[str]]:
+    """Delete the replaced note @p old on the server once its replacement @p new is stored there. A note another
+    device sent, or one the user replied to meanwhile, is kept. Returns its id when it was deleted, and warnings."""
+    old_id = old["note_id"]
+    if old.get("sender_device_id") and new.get("sender_device_id") and old["sender_device_id"] != new["sender_device_id"]:
+        return None, [f"Note {old_id} was kept: another device sent it."]
+    try:
+        current = client.get_note(old_id)
+        why = not_replaceable(current.get("note", current) if isinstance(current, dict) else None, new.get("note_id"))
+        if why:
+            return None, [f"Note {old_id} was kept: {why}."]
+        client.delete_note(old_id)
+    except AgentNoteError as error:
+        return None, [f"Note {old_id} could not be removed ({error.error_code}); the phone shows both notes."]
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        with folder_lock(root):
+            directory = find_note_dir(root, old_id)
+            if directory is not None:
+                record = json.loads((directory / "note.json").read_text(encoding="utf-8"))
+                write_json(directory / "note.json", {**record, "deleted": True, "replaced_by": new.get("note_id")})
+    return old_id, []
+
+
+def preview_result(note_id: str, title: str, image: bytes, media_type: str, width: int, height: int,
+                   warnings: list, links: list, render_seconds: float | None) -> dict:
+    """send_note(preview=True): the picture as it would be sent, written to a temporary file; nothing is sent."""
+    directory = Path(tempfile.gettempdir()) / "thoughts-note-previews"
+    directory.mkdir(parents=True, exist_ok=True)
+    image_file = directory / (note_id + extension(media_type))
+    atomic_write(image_file, image)
+    result = {"preview": True, "sent": False, "note_id": note_id, "title": title, "image_path": str(image_file),
+              "image": {"media_type": media_type, "width": width, "height": height, "bytes": len(image)},
+              "links": [{"href": link.get("href", ""), "label": link.get("label", "")} for link in links
+                        if isinstance(link, dict)],
+              "warnings": warnings,
+              "next_step": ("Nothing was sent. Look at the picture: labels that overlap or are cut off, numbers, "
+                            "notation, the links. Fix what is wrong and preview again; when it is right, call "
+                            f"send_note with the same content and note_id=\"{note_id}\" and without preview.")}
+    if render_seconds is not None:
+        result["render_seconds"] = render_seconds
+    return result
+
+
 def send_note(title: str, *, image_path: str | None = None, html: str | None = None, html_path: str | None = None,
               markdown: str | None = None, message: str | None = None, review_card_id: str | None = None,
               document_id: str | None = None, document_filename: str | None = None, conversation_id: str | None = None,
               note_id: str | None = None, agent: str = "mcp", conversation: dict | None = None,
+              preview: bool = False, replaces_note_id: str | None = None,
               client: Client | None = None, root: Path | None = None, runner: Callable = run_process) -> dict:
     """Render (when needed), upload and file one note. Returns the result agents see.
+
+    @p preview renders and checks the note and returns the picture without sending anything. The note replaces
+    @p replaces_note_id, else a note of this conversation with the same title sent in the last ten minutes that
+    has no reply yet (note_to_replace): that note is deleted once this one is stored.
 
     @p conversation is the calling Claude Code or Codex conversation (server.current_conversation):
     its id, link and title go into the note's origin, where the phone's Agent notes open it.
@@ -2080,6 +2185,9 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
     note_id = (note_id or str(uuid.uuid4())).lower()
     if not UUID_RE.match(note_id):
         raise AgentNoteError("invalid_agent_note", "note_id must be a UUID.")
+    replaces_note_id = (replaces_note_id or "").strip().lower() or None
+    if replaces_note_id is not None and (not UUID_RE.match(replaces_note_id) or replaces_note_id == note_id):
+        raise AgentNoteError("invalid_agent_note", "replaces_note_id must be the UUID of another note.")
     warnings, source, render_seconds, links = [], None, None, []
     if image_path is not None:
         # What is sent leaves this computer: private locations are refused (readable_path).
@@ -2105,6 +2213,8 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
         links, link_warnings = note_links(rendered.links, rendered.css_height, document_filename)
         warnings.extend(link_warnings)
     media_type, width, height = check_image(image)
+    if preview:
+        return preview_result(note_id, title, image, media_type, width, height, warnings, links, render_seconds)
     origin = {"agent": agent}
     if conversation:
         conversation_id = conversation.get("conversation_id") or conversation_id
@@ -2114,6 +2224,11 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
                 origin[key] = value
     if conversation_id:
         origin["conversation_id"] = conversation_id
+    client = client or default_client()
+    replacing, replace_warnings = note_to_replace(client, title, conversation_id, replaces_note_id, note_id)
+    warnings.extend(replace_warnings)
+    if replacing:
+        origin["replaces_note_id"] = replacing["note_id"]   # phones drop the replaced note when this one comes
     body = {"note_id": note_id, "title": title, "image": {"media_type": media_type, "data_base64": base64.b64encode(image).decode("ascii")},
             "origin": origin}
     for key, value in dict(message=message, document_id=document_id, document_filename=document_filename,
@@ -2136,6 +2251,10 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
     reply_listening = response.get("reply_listening") or {"state": "unknown", "listeners": []}
     with folder_lock(root):
         directory = write_note(root, note, image, source)
+    replaced = None
+    if replacing:
+        replaced, retire_warnings = retire_replaced_note(client, root, replacing, note)
+        warnings.extend(retire_warnings)
     image_file = directory / ("note" + extension(media_type))
     live = bool(delivery.get("live"))
     if live:
@@ -2170,6 +2289,10 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
               "image": {"media_type": media_type, "width": width, "height": height, "bytes": len(image)},
               "links": [{"href": link["href"], "label": link.get("label", "")} for link in (note.get("links") or [])],
               "warnings": warnings, "next_step": next_step}
+    if replaced:
+        result["replaced_note_id"] = replaced
+        result["next_step"] = (f"It replaced note {replaced}, which is deleted: the phone keeps only this one. "
+                               + result["next_step"])
     if render_seconds is not None:
         result["render_seconds"] = render_seconds
     return result

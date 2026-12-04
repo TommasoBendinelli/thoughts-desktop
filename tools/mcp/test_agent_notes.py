@@ -165,6 +165,9 @@ class FakeThoughts:
             def do_POST(self):
                 self.handle_any('POST')
 
+            def do_DELETE(self):
+                self.handle_any('DELETE')
+
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
@@ -275,8 +278,8 @@ class FakeThoughts:
             if method == 'GET' and path == '/v1/agent-notes':
                 # sent_by_me as the server reads it: this client is thoughts-mac.
                 mine = {'true': True, 'false': False}.get(query.get('sent_by_me'))
-                notes = [n for n in self.notes.values()
-                         if all(not query.get(k) or n.get(k) == query[k] for k in ('document_id', 'review_card_id'))
+                notes = [n for n in self.notes.values() if not n.get('deleted')
+                         and all(not query.get(k) or n.get(k) == query[k] for k in ('document_id', 'review_card_id'))
                          and (mine is None or (n['sender_device_id'] == 'thoughts-mac') == mine)]
                 notes.sort(key=lambda n: -n['sequence'])
                 return 200, {'notes': [self.note_view(n) for n in notes[:int(query.get('limit', 50))]]}, 'application/json'
@@ -305,6 +308,12 @@ class FakeThoughts:
                 data, content_type = self.blobs[path]
                 return 200, data, content_type
             match = re.fullmatch(r'/v1/agent-notes/([0-9a-f-]{36})', path)
+            if method == 'DELETE' and match:
+                note = self.notes.get(match.group(1))
+                if not note:
+                    return 404, {'detail': 'No such note', 'error_code': 'agent_note_not_found'}, 'application/json'
+                note['deleted'] = True
+                return 204, None, 'application/json'
             if method == 'GET' and match:
                 note = self.notes.get(match.group(1))
                 if not note:
@@ -2232,6 +2241,101 @@ def links_runner(height, links):
         Path(shot).write_bytes(png(1200, int(height * 2.5)))
         return 0, b'', b''
     return runner
+
+
+
+class NoteCorrectionTest(FakeServerCase):
+    """A note sent again to correct it replaces the earlier one (4 Dec 2026: the phone showed both copies)."""
+    CONVERSATION = {'agent': 'claude', 'conversation_id': '5ef4cd0f-6a8a-5b7a-ac7b-1e9f51cd3139', 'conversation_url': '', 'title': ''}
+
+    def deletes(self):
+        return [r['path'].rsplit('/', 1)[1] for r in self.fake.requests if r['method'] == 'DELETE']
+
+    def test_same_title_from_the_same_conversation_replaces_the_note(self):
+        first = self.send(title='NLL · v8', conversation=self.CONVERSATION)
+        second = self.send(title='NLL · v8', message='Numbers made exact.', conversation=self.CONVERSATION)
+        self.assertEqual(second['replaced_note_id'], first['note_id'])
+        self.assertTrue(second['next_step'].startswith(f"It replaced note {first['note_id']}"))
+        self.assertEqual(self.deletes(), [first['note_id']])
+        self.assertTrue(self.fake.notes[first['note_id']]['deleted'])
+        body = [r for r in self.fake.requests if r['method'] == 'POST'][-1]['body']
+        self.assertEqual(body['origin']['replaces_note_id'], first['note_id'])   # phones drop the old one
+        record = json.loads((Path(first['folder']) / 'note.json').read_text())
+        self.assertEqual((record['deleted'], record['replaced_by']), (True, second['note_id']))
+        # Retrying the corrected note (same note_id) sends it once and replaces nothing more.
+        again = self.send(title='NLL · v8', note_id=second['note_id'], conversation=self.CONVERSATION)
+        self.assertNotIn('replaced_note_id', again)
+        self.assertEqual(self.deletes(), [first['note_id']])
+
+    def test_separate_notes_stay(self):
+        other = dict(self.CONVERSATION, conversation_id='0d4b5a2e-0000-4000-8000-000000000001')
+        first = self.send(title='Ratio', conversation=self.CONVERSATION)
+        for kwargs in (dict(title='Ratio · 2/2', conversation=self.CONVERSATION),   # another title
+                       dict(title='Ratio', conversation=other),                      # another conversation
+                       dict(title='Ratio')):                                          # no conversation known
+            result = self.send(**kwargs)
+            self.assertNotIn('replaced_note_id', result, kwargs)
+        self.assertEqual(self.deletes(), [])
+        # Answered by the user: what comes next is a new note, not a correction.
+        self.fake.add_reply(first['note_id'], message='Why?')
+        result = self.send(title='Ratio', conversation=self.CONVERSATION)
+        self.assertNotIn('replaced_note_id', result)
+        self.assertEqual(result['warnings'], [])
+        # Sent more than ten minutes ago: kept.
+        old = self.fake.add_note(title='Old', created_at=now_iso(-11 * 60), origin={'conversation_id': self.CONVERSATION['conversation_id']})
+        self.assertNotIn('replaced_note_id', self.send(title='Old', conversation=self.CONVERSATION))
+        self.assertFalse(self.fake.notes[old]['deleted'])
+        self.assertEqual(self.deletes(), [])
+
+    def test_replaces_note_id(self):
+        first = self.send(title='Sketch')
+        second = self.send(title='Sketch, fixed', replaces_note_id=first['note_id'])
+        self.assertEqual(second['replaced_note_id'], first['note_id'])
+        self.assertEqual(self.deletes(), [first['note_id']])
+        # A note the user replied to, another device's page, or no note at all: kept, with a warning.
+        answered = self.send(title='Answered')
+        self.fake.add_reply(answered['note_id'])
+        page = self.fake.add_note(title='Page 3', created_at=now_iso(), sender='phone', origin={'kind': 'phone_page'})
+        other_mac = self.fake.add_note(title='Other', created_at=now_iso(), sender='thoughts-windows')
+        for target, why in ((answered['note_id'], 'the user already replied to it'),
+                            (page, "it is a page or a reading overlay mark's note")):
+            result = self.send(title='Next', replaces_note_id=target)
+            self.assertNotIn('replaced_note_id', result)
+            self.assertIn(f'Note {target} was kept: {why}.', result['warnings'])
+        result = self.send(title='Next', replaces_note_id=other_mac)
+        self.assertIn(f'Note {other_mac} was kept: another device sent it.', result['warnings'])
+        missing = str(uuid.uuid4())
+        result = self.send(title='Next', replaces_note_id=missing)
+        self.assertIn(f'replaces_note_id {missing} is no note on the server; nothing was replaced.', result['warnings'])
+        self.assertEqual(self.deletes(), [first['note_id']])
+        with self.assertRaises(agent_notes.AgentNoteError):
+            self.send(title='Self', note_id=missing, replaces_note_id=missing)
+
+    def test_a_reply_meanwhile_keeps_the_note(self):
+        first = self.send(title='Race', conversation=self.CONVERSATION)
+        original = agent_notes.Client.get_note
+
+        def get_note(client, note_id):   # the user answers between the check and the delete
+            if note_id == first['note_id'] and not self.fake.replies:
+                self.fake.add_reply(note_id)
+            return original(client, note_id)
+        with unittest.mock.patch.object(agent_notes.Client, 'get_note', get_note):
+            result = self.send(title='Race', conversation=self.CONVERSATION)
+        self.assertNotIn('replaced_note_id', result)
+        self.assertIn(f"Note {first['note_id']} was kept: the user already replied to it.", result['warnings'])
+        self.assertEqual(self.deletes(), [])
+
+    def test_preview_sends_nothing(self):
+        result = self.send(title='Check me', preview=True, conversation=self.CONVERSATION)
+        self.assertTrue(result['preview'])
+        self.assertFalse(result['sent'])
+        self.assertEqual(Path(result['image_path']).read_bytes(), png())
+        self.assertIn(f'note_id="{result["note_id"]}"', result['next_step'])
+        self.assertEqual([r for r in self.fake.requests if r['method'] != 'GET'], [])
+        self.assertFalse(self.root.exists() and any(self.root.iterdir()))
+        sent = self.send(title='Check me', note_id=result['note_id'], conversation=self.CONVERSATION)
+        self.assertEqual(sent['note_id'], result['note_id'])
+        self.assertNotIn('replaced_note_id', sent)
 
 
 class LinksTest(FakeServerCase):
