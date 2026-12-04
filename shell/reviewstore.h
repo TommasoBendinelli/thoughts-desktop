@@ -216,6 +216,9 @@ struct TagGroup {
     QJsonObject extra = {};
     // beforePhase(), beforeAndAfterPhase(), or empty: asked after the answer only.
     QString phase = {};
+    // ReviewKinds::knowledge() or ReviewKinds::project(): asked only on that kind of card; empty: on
+    // every card (review_tag_card_kinds_v1, 4 Dec 2026).
+    QString cardKind = {};
     bool operator==(const TagGroup &other) const = default;
 };
 QString groupsEntityType();
@@ -269,6 +272,18 @@ bool setPhase(QList<TagGroup> &groups, const QString &groupId, const QString &ph
 bool askedBefore(const TagGroup &group);
 // Whether the group is asked after the answer (not "before" only).
 bool askedAfter(const TagGroup &group);
+// Servers that accept groups with a `card_kind`; until one does, such records stay queued.
+QString cardKindCapability();
+// Whether a stored record has a group with a card kind, which needs cardKindCapability().
+bool recordHasCardKind(const QJsonObject &record);
+// Asks @p groupId only on knowledge or only on project cards (ReviewKinds::knowledge(),
+// ReviewKinds::project()), or on every card (empty). False (and @p error) for another value or a
+// group that no longer exists.
+bool setCardKind(QList<TagGroup> &groups, const QString &groupId, const QString &cardKind, QString *error = nullptr);
+// Whether the group is asked on a card of @p cardKind (ReviewCard::reviewKind).
+bool askedOn(const TagGroup &group, const QString &cardKind);
+// The groups asked on a card of @p cardKind, in layout order.
+QList<TagGroup> groupsFor(const QList<TagGroup> &groups, const QString &cardKind);
 // The group the agent predicts recall for: the first "before_and_after" group with a scale; null
 // when there is none (then no prediction is asked for).
 const TagGroup *recallGroup(const QList<TagGroup> &groups);

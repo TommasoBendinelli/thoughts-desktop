@@ -136,6 +136,7 @@ private Q_SLOTS:
     void tagPlanSetsKeepsAndClearsSections();
     void tagGroupPhasesSurviveEveryRewrite();
     void tagPlanSetsKeepsAndClearsPhases();
+    void tagGroupCardKindsAskGroupsOnOneKindOfCard();
     void groupNotesAreRecordedWithTheAnswer();
     void reviewPhasesAreRecordedWithTheAnswer();
     void desktopSkipScopesNotesAndOutbox();
@@ -2135,6 +2136,109 @@ void ReviewStoreTest::tagPlanSetsKeepsAndClearsPhases()
     QVERIFY(!ReviewTagPlan::parse(planOf(s("during"), QJsonValue(QJsonValue::Null)), &plan, &error));
     QVERIFY2(error.contains(QStringLiteral("\"phase\" must be")), qPrintable(error));
     QVERIFY(!ReviewTagPlan::parse(planOf(1, QJsonValue(QJsonValue::Null)), &plan, &error));
+}
+
+void ReviewStoreTest::tagGroupCardKindsAskGroupsOnOneKindOfCard()
+{
+    // A project card is asked how far the work is and what others said instead of Confidence
+    // (4 Dec 2026): a group's card_kind limits it to one kind of card.
+    const auto s = [](const char *text) { return QString::fromUtf8(text); };
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QJsonObject projection;
+    ReviewStore store(root.path(), [&projection] { return projection; }, QDir(root.path()).filePath(QStringLiteral("sync")));
+    QJsonObject confidence = tagGroup(s("c"), s("Confidence"), {s("Blank"), s("Sure")});
+    confidence.insert(QStringLiteral("scale"), QJsonArray{s("Blank"), s("Sure")});
+    confidence.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    confidence.insert(QStringLiteral("card_kind"), ReviewKinds::knowledge());
+    QJsonObject completion = tagGroup(s("d"), s("Completion"), {s("Not started"), s("Done")});
+    completion.insert(QStringLiteral("scale"), QJsonArray{s("Not started"), s("Done")});
+    completion.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    completion.insert(QStringLiteral("card_kind"), ReviewKinds::project());
+    QJsonObject feeling = tagGroup(s("f"), s("Feeling"), {s("Meh"), s("Good")});
+    feeling.insert(QStringLiteral("scale"), QJsonArray{s("Meh"), s("Good")});
+    // A newer client's kind: kept as it is, the group asked on every card.
+    QJsonObject later = tagGroup(s("l"), s("Later"), {s("Soon")});
+    later.insert(QStringLiteral("card_kind"), s("both"));
+    projection.insert(QStringLiteral("review_tag_groups\nreview-tags\ngroups"), tagGroupsRecord({confidence, completion, feeling, later}));
+    QStringList errors;
+    const auto groups = store.tagGroups(&errors);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QLatin1Char('\n'))));
+    QStringList kinds;
+    for (const auto &group : groups) kinds.append(group.cardKind);
+    QCOMPARE(kinds, (QStringList{s("knowledge"), s("project"), QString(), QString()}));
+    QVERIFY(!groups.at(0).extra.contains(QStringLiteral("card_kind")));
+    QCOMPARE(groups.at(3).extra.value(QStringLiteral("card_kind")).toString(), s("both"));
+    const auto names = [](const QList<ReviewTags::TagGroup> &list) {
+        QStringList result;
+        for (const auto &group : list) result.append(group.name);
+        return result;
+    };
+    QCOMPARE(names(ReviewTags::groupsFor(groups, ReviewKinds::knowledge())), (QStringList{s("Confidence"), s("Feeling"), s("Later")}));
+    QCOMPARE(names(ReviewTags::groupsFor(groups, ReviewKinds::project())), (QStringList{s("Completion"), s("Feeling"), s("Later")}));
+    QCOMPARE(ReviewTags::sections(groups, {}).at(1).cardKind, s("project"));
+
+    // Cards sets a kind and replaces a newer client's value; every other edit keeps the kinds.
+    QString error;
+    auto edited = groups;
+    QVERIFY2(ReviewTags::renameGroup(edited, s("d"), s("Progress"), &error), qPrintable(error));
+    QVERIFY2(ReviewTags::setPhase(edited, s("d"), QString(), &error), qPrintable(error));
+    QCOMPARE(edited.at(1).cardKind, s("project"));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("f"), ReviewKinds::project(), &error), qPrintable(error));
+    QCOMPARE(edited.at(2).cardKind, s("project"));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("f"), QString(), &error), qPrintable(error));
+    QVERIFY(edited.at(2).cardKind.isEmpty());
+    QVERIFY(!ReviewTags::setCardKind(edited, s("gone"), ReviewKinds::project(), &error));
+    QVERIFY(!ReviewTags::setCardKind(edited, s("f"), s("both"), &error));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("l"), ReviewKinds::knowledge(), &error), qPrintable(error));
+    QVERIFY(!edited.at(3).extra.contains(QStringLiteral("card_kind")));
+
+    // Saving writes "card_kind" for the groups that have one; it needs review_tag_card_kinds_v1.
+    QVERIFY2(store.saveTagGroups(edited, &error), qPrintable(error));
+    DesktopSyncOutbox outbox(QDir(root.path()).filePath(QStringLiteral("sync/desktop-sync.sqlite")));
+    QJsonObject payload;
+    for (const auto &operation : outbox.operations())
+        if (operation.value(QStringLiteral("entity_type")).toString() == QLatin1String("review_tag_groups")) payload = operation.value(QStringLiteral("payload")).toObject();
+    const QJsonArray saved = payload.value(QStringLiteral("groups")).toArray();
+    QCOMPARE(saved.size(), 4);
+    QCOMPARE(saved.at(0).toObject().value(QStringLiteral("card_kind")).toString(), s("knowledge"));
+    QCOMPARE(saved.at(1).toObject().value(QStringLiteral("card_kind")).toString(), s("project"));
+    QVERIFY(!saved.at(2).toObject().contains(QStringLiteral("card_kind")));
+    QCOMPARE(saved.at(3).toObject().value(QStringLiteral("card_kind")).toString(), s("knowledge"));
+    QVERIFY(ReviewTags::recordHasCardKind(payload));
+    QVERIFY(!ReviewTags::recordHasCardKind(tagGroupsRecord({feeling})));
+    QCOMPARE(ReviewTags::cardKindCapability(), s("review_tag_card_kinds_v1"));
+    QList<ReviewTags::TagGroup> parsed;
+    QVERIFY2(ReviewTags::parseGroups(payload, &parsed, &error), qPrintable(error));
+    QCOMPARE(parsed, edited);
+
+    // A plan sets a kind, keeps it when it names none, and "all" (or null) asks on every card.
+    const auto planOf = [&](const QJsonValue &confidenceKind, const QJsonValue &completionKind) {
+        QJsonObject confidenceGroup{{QStringLiteral("group_id"), s("c")}, {QStringLiteral("name"), s("Confidence")},
+                                    {QStringLiteral("scale"), QJsonArray{s("Blank"), s("Sure")}}};
+        if (!confidenceKind.isUndefined()) confidenceGroup.insert(QStringLiteral("card_kind"), confidenceKind);
+        QJsonObject completionGroup{{QStringLiteral("group_id"), s("d")}, {QStringLiteral("name"), s("Progress")},
+                                    {QStringLiteral("scale"), QJsonArray{s("Not started"), s("Done")}}};
+        if (!completionKind.isUndefined()) completionGroup.insert(QStringLiteral("card_kind"), completionKind);
+        return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("groups"), QJsonArray{confidenceGroup, completionGroup}}};
+    };
+    ReviewTagPlan::Plan plan;
+    QVERIFY2(ReviewTagPlan::parse(planOf(QJsonValue(QJsonValue::Undefined), s("all")), &plan, &error), qPrintable(error));
+    QVERIFY(!plan.groups.at(0).cardKind.has_value());
+    const QJsonObject report = ReviewTagPlan::evaluate(plan, store.cards(), store.tagMerges(), store.tagGroups());
+    QVERIFY2(report.value(QStringLiteral("accepted")).toBool(), QJsonDocument(report).toJson().constData());
+    const QString text = ReviewTagPlan::formatReport(report);
+    QVERIFY2(text.contains(QStringLiteral("[knowledge cards only]")) && text.contains(QStringLiteral("was asked on project cards"))
+                 && text.contains(QStringLiteral("review_tag_card_kinds_v1")), qPrintable(text));
+    QVERIFY(ReviewTagPlan::apply(plan, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QCOMPARE(store.tagGroups().at(0).cardKind, s("knowledge"));
+    QVERIFY(store.tagGroups().at(1).cardKind.isEmpty());
+    QVERIFY2(ReviewTagPlan::parse(planOf(QJsonValue(QJsonValue::Null), s("project")), &plan, &error), qPrintable(error));
+    QVERIFY(ReviewTagPlan::apply(plan, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QVERIFY(store.tagGroups().at(0).cardKind.isEmpty());
+    QCOMPARE(store.tagGroups().at(1).cardKind, s("project"));
+    QVERIFY(!ReviewTagPlan::parse(planOf(s("projects"), QJsonValue(QJsonValue::Null)), &plan, &error));
+    QVERIFY2(error.contains(QStringLiteral("\"card_kind\" must be")), qPrintable(error));
 }
 
 void ReviewStoreTest::syncedTagMergesApplyWhereTagsAreRead()

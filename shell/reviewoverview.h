@@ -555,6 +555,9 @@ private:
     // groups asked before the answer (sliders) and the before note, for the card shown; nothing
     // is chosen when it appears. Rebuilt when the card or the groups change.
     void rebuildBeforePanel();
+    // The tag groups asked on the card under review (ReviewTags::groupsFor its kind); all groups
+    // when no card is shown.
+    QList<ReviewTags::TagGroup> currentCardTagGroups() const;
     // Shows the panel editable until the answer is first shown, then as one locked line, with
     // the agent's prediction under it.
     void updateBeforePanel();

@@ -702,6 +702,7 @@ private Q_SLOTS:
     void testReviewBeforeLineAndPencil();
     void testReviewBeforeStepSurvivesTheCardLeavingTheReview();
     void testReviewWithoutGroupsAskedBefore();
+    void testReviewProjectCardsAskTheirOwnGroups();
     void testReviewTakeBackAnswerFromHistory();
     void testReviewRefreshCostWithManyCards();
     void testReviewPanelSurvivesClosingItsReaderTab();
@@ -15195,6 +15196,75 @@ void MainShellTest::testReviewWithoutGroupsAskedBefore()
     for (const auto &item : store.cards())
         if (item.id() == ids.constFirst()) card = item;
     QVERIFY(!card.history.constLast().contains(QStringLiteral("review_phases")));
+}
+
+// A project card asks how far the work is and what others said where a knowledge card asks
+// Confidence (4 Dec 2026): each group may be asked on one kind of card only, chosen in its menu.
+void MainShellTest::testReviewProjectCardsAskTheirOwnGroups()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 2, &pdfSha256);
+    QCOMPARE(ids.size(), 2);
+    const QString knowledgeCard = ids.at(0), projectCard = ids.at(1);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QVERIFY2(store.setCardKind(projectCard, Thoughts::ReviewKinds::project(), &error), qPrintable(error));
+    const auto slider = [](const char *id, const char *name, const QStringList &steps, const QString &phase, const QString &kind) {
+        Thoughts::ReviewTags::TagGroup group{QString::fromLatin1(id), QString::fromLatin1(name), steps, steps};
+        group.phase = phase;
+        group.cardKind = kind;
+        return group;
+    };
+    const QString before = Thoughts::ReviewTags::beforePhase();
+    QVERIFY2(store.saveTagGroups({slider("g-c", "Confidence", {QStringLiteral("Blank"), QStringLiteral("Sure")}, before, Thoughts::ReviewKinds::knowledge()),
+                                  slider("g-d", "Completion", {QStringLiteral("Not started"), QStringLiteral("Done")}, before, Thoughts::ReviewKinds::project()),
+                                  slider("g-o", "Feedback", {QStringLiteral("None yet"), QStringLiteral("Positive")}, before, Thoughts::ReviewKinds::project()),
+                                  slider("g-u", "Understanding", {QStringLiteral("Lost"), QStringLiteral("I get it")}, QString(), QString())},
+                                 &error),
+             qPrintable(error));
+    const QVariantMap document{{QStringLiteral("pdf_path"), QStringLiteral(KDESRCDIR "data/file1.pdf")}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")},
+                               {QStringLiteral("pdf_sha256"), pdfSha256}, {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    const auto askedBefore = [&overview] {
+        QStringList groups;
+        for (auto *scale : overview.m_beforePanel->findChildren<QWidget *>(QStringLiteral("reviewBeforeTagScale"))) {
+            if (scale->parentWidget()->objectName() == QLatin1String("reviewBeforeGroupList")) groups.append(scale->property("reviewTagGroup").toString());
+        }
+        return groups;
+    };
+    overview.reviewCard(knowledgeCard);
+    QTRY_VERIFY(overview.m_beforePanel->isVisible());
+    QCOMPARE(askedBefore(), QStringList{QStringLiteral("g-c")});
+    overview.reviewCard(projectCard);
+    QTRY_VERIFY(overview.m_beforePanel->isVisible());
+    QCOMPARE(askedBefore(), (QStringList{QStringLiteral("g-d"), QStringLiteral("g-o")}));
+    // The group's menu says on which cards it is asked; Feedback on every card shows on both.
+    QToolButton *menuButton = nullptr;
+    for (auto *button : overview.m_beforePanel->findChildren<QToolButton *>(QStringLiteral("reviewBeforeGroupMenu"))) {
+        if (button->property("reviewTagGroup").toString() == QLatin1String("g-o") && button->parentWidget()->objectName() == QLatin1String("reviewBeforeGroupList"))
+            menuButton = button;
+    }
+    QVERIFY(menuButton && menuButton->menu());
+    auto *cards = menuButton->menu()->findChild<QMenu *>(QStringLiteral("reviewTagGroupCardsMenu"));
+    QVERIFY(cards);
+    QAction *every = nullptr;
+    for (QAction *action : cards->actions()) {
+        QCOMPARE(action->isChecked(), action->property("reviewTagCardKind").toString() == Thoughts::ReviewKinds::project());
+        if (action->property("reviewTagCardKind").toString().isEmpty()) every = action;
+    }
+    QVERIFY(every);
+    every->trigger();
+    QVERIFY(store.tagGroups().at(2).cardKind.isEmpty());
+    QTRY_COMPARE(askedBefore(), (QStringList{QStringLiteral("g-d"), QStringLiteral("g-o")}));
+    overview.reviewCard(knowledgeCard);
+    QTRY_COMPARE(askedBefore(), (QStringList{QStringLiteral("g-c"), QStringLiteral("g-o")}));
 }
 
 // An answer out of Undo's reach (saved on the wrong card after a merge, 13 Nov) is taken back from

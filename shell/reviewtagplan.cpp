@@ -125,7 +125,9 @@ bool parse(const QJsonObject &document, Plan *plan, QString *error)
             return false;
         }
         if (!onlyKeys(object, {QStringLiteral("name"), QStringLiteral("about"), QStringLiteral("group_id"), QStringLiteral("previous_names"),
-                               QStringLiteral("section"), QStringLiteral("phase"), QStringLiteral("scale"), QStringLiteral("tags")}, where, error))
+                               QStringLiteral("section"), QStringLiteral("phase"), QStringLiteral("card_kind"), QStringLiteral("scale"),
+                               QStringLiteral("tags")},
+                     where, error))
             return false;
         group.groupId = object.value(QStringLiteral("group_id")).toString();
         if (const QJsonValue section = object.value(QStringLiteral("section")); !section.isUndefined()) {
@@ -147,6 +149,15 @@ bool parse(const QJsonObject &document, Plan *plan, QString *error)
                 return false;
             }
             group.phase = value == QLatin1String("after") ? QString() : value;
+        }
+        if (const QJsonValue kind = object.value(QStringLiteral("card_kind")); !kind.isUndefined()) {
+            const QString value = kind.toString();
+            if (!(kind.isNull() || (kind.isString() && (value.isEmpty() || value == QLatin1String("all") || value == ReviewKinds::knowledge()
+                                                        || value == ReviewKinds::project())))) {
+                *error = QStringLiteral("%1: \"card_kind\" must be \"knowledge\", \"project\" or \"all\".").arg(where);
+                return false;
+            }
+            group.cardKind = value == QLatin1String("all") ? QString() : value;
         }
         if (!strings(object.value(QStringLiteral("previous_names")), where + QStringLiteral(" previous_names"), &group.previousNames, error)) return false;
         for (const QString &list : {QStringLiteral("scale"), QStringLiteral("tags")}) {
@@ -298,6 +309,7 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
             result.extra = match->extra;
             result.section = match->section;
             result.phase = match->phase;
+            result.cardKind = match->cardKind;
             matched.insert(match->id);
         }
         if (group.section) result.section = *group.section;
@@ -306,6 +318,10 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
             // A newer client's value gives way to the plan's.
             result.extra.remove(QStringLiteral("phase"));
         }
+        if (group.cardKind) {
+            result.cardKind = *group.cardKind;
+            result.extra.remove(QStringLiteral("card_kind"));
+        }
         layout.append(result);
         QJsonObject report{{QStringLiteral("name"), group.name}, {QStringLiteral("group_id"), result.id}, {QStringLiteral("state"), state},
                            {QStringLiteral("slider"), !group.scale.isEmpty()}};
@@ -313,6 +329,8 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
         if (match && match->section != result.section) report.insert(QStringLiteral("previous_section"), match->section);
         if (!result.phase.isEmpty()) report.insert(QStringLiteral("phase"), result.phase);
         if (match && match->phase != result.phase) report.insert(QStringLiteral("previous_phase"), match->phase);
+        if (!result.cardKind.isEmpty()) report.insert(QStringLiteral("card_kind"), result.cardKind);
+        if (match && match->cardKind != result.cardKind) report.insert(QStringLiteral("previous_card_kind"), match->cardKind);
         if (match && match->name != group.name) report.insert(QStringLiteral("previous_name"), match->name);
         for (const QString &list : {QStringLiteral("scale"), QStringLiteral("tags")}) {
             QJsonArray items;
@@ -394,6 +412,13 @@ QJsonObject evaluate(const Plan &plan, const QList<ReviewCard> &cards, const QHa
         notes.append(QStringLiteral("The layout asks groups before the answer: Sync uploads it only to a server that advertises %1. "
                                     "Until then it stays queued and shows on this computer only; the merges sync at once.")
                          .arg(ReviewTags::phaseCapability()));
+        report.insert(QStringLiteral("notes"), notes);
+    }
+    if (std::any_of(layout.cbegin(), layout.cend(), [](const ReviewTags::TagGroup &group) { return !group.cardKind.isEmpty(); })) {
+        QJsonArray notes = report.value(QStringLiteral("notes")).toArray();
+        notes.append(QStringLiteral("The layout asks groups on one kind of card only: Sync uploads it only to a server that advertises %1. "
+                                    "Until then it stays queued and shows on this computer only; the merges sync at once.")
+                         .arg(ReviewTags::cardKindCapability()));
         report.insert(QStringLiteral("notes"), notes);
     }
     return report;
@@ -493,6 +518,7 @@ QString formatReport(const QJsonObject &report)
         out << "  " << (groupSection.isEmpty() ? "" : "  ") << ++index << ". " << group.value(QStringLiteral("name")).toString()
             << (group.value(QStringLiteral("slider")).toBool() ? "  [slider]" : "")
             << (phase.isEmpty() ? QString() : QStringLiteral("  [asked %1]").arg(phase == ReviewTags::beforePhase() ? QStringLiteral("before") : QStringLiteral("before and after")))
+            << (group.contains(QStringLiteral("card_kind")) ? QStringLiteral("  [%1 cards only]").arg(group.value(QStringLiteral("card_kind")).toString()) : QString())
             << "  (" << group.value(QStringLiteral("state")).toString();
         if (group.contains(QStringLiteral("previous_name"))) out << " from \"" << group.value(QStringLiteral("previous_name")).toString() << "\"";
         if (group.contains(QStringLiteral("previous_section"))) {
@@ -503,6 +529,10 @@ QString formatReport(const QJsonObject &report)
             const QString previous = group.value(QStringLiteral("previous_phase")).toString();
             out << QStringLiteral(", was asked %1").arg(previous.isEmpty() ? QStringLiteral("after") : previous == ReviewTags::beforePhase() ? QStringLiteral("before")
                                                                                                                               : QStringLiteral("before and after"));
+        }
+        if (group.contains(QStringLiteral("previous_card_kind"))) {
+            const QString previous = group.value(QStringLiteral("previous_card_kind")).toString();
+            out << QStringLiteral(", was asked on %1").arg(previous.isEmpty() ? QStringLiteral("every card") : previous + QStringLiteral(" cards"));
         }
         out << ", id " << group.value(QStringLiteral("group_id")).toString() << ")\n";
         for (const QString &list : {QStringLiteral("scale"), QStringLiteral("tags")}) {

@@ -1048,6 +1048,29 @@ static QMenu *addPhaseMenu(QMenu *menu, const QString &current, std::function<vo
     return ask;
 }
 
+// A group menu's Cards: the kind of card the group is asked on, as radio items (All cards, Knowledge
+// cards, Project cards). @p choose gets the kind picked; empty is every card.
+static QMenu *addCardKindMenu(QMenu *menu, const QString &current, std::function<void(const QString &)> choose)
+{
+    QMenu *cards = menu->addMenu(i18n("Cards"));
+    cards->setObjectName(QStringLiteral("reviewTagGroupCardsMenu"));
+    auto *choices = new QActionGroup(cards);
+    choices->setExclusive(true);
+    const QList<std::pair<QString, QString>> kinds{{QString(), i18n("All cards")},
+                                                    {ReviewKinds::knowledge(), i18n("Knowledge cards")},
+                                                    {ReviewKinds::project(), i18n("Project cards")}};
+    for (const auto &[kind, text] : kinds) {
+        QAction *action = cards->addAction(text);
+        action->setObjectName(QStringLiteral("reviewTagGroupCardKind"));
+        action->setProperty("reviewTagCardKind", kind);
+        action->setCheckable(true);
+        action->setChecked(kind == current);
+        choices->addAction(action);
+        QObject::connect(action, &QAction::triggered, cards, [choose, kind] { choose(kind); });
+    }
+    return cards;
+}
+
 // The tag picker, as on the phone: only the list of groups (each group, then Other, then New
 // group). Every group, slider or not, folds under its header: a closed header shows the group's
 // name, the tags chosen in it ("Recall · Recalled") and whether it has a note; clicking it (or
@@ -1066,8 +1089,10 @@ class ReviewTagPicker : public QWidget
 public:
     ReviewTagPicker(const QStringList &available, const QStringList &selected, const QHash<QString, QString> &tagMerges,
                     const ReviewStore *store, QWidget *parent, const QHash<QString, QString> &groupNotes = {},
-                    const QHash<QString, int> &usage = {}, const QStringList &current = {}, ReviewContextNotes::Draft *context = nullptr)
+                    const QHash<QString, int> &usage = {}, const QStringList &current = {}, ReviewContextNotes::Draft *context = nullptr,
+                    const QString &cardKind = {})
         : QWidget(parent)
+        , m_cardKind(cardKind)
         , m_context(context && !context->isEmpty() ? context : nullptr)
         , m_known(available)
         , m_selected(selected)
@@ -1257,7 +1282,10 @@ private:
         QList<ReviewTags::TagGroup> sections = this->sections();
         // Tags are gone: only slider groups are listed (no chip groups, no Other), as on the phone;
         // groups asked before the answer only were asked in the before panel.
-        sections.removeIf([](const ReviewTags::TagGroup &section) { return section.scale.isEmpty() || !ReviewTags::askedAfter(section); });
+        // So are groups asked only on the other kind of card (a project card has no Confidence).
+        sections.removeIf([this](const ReviewTags::TagGroup &section) {
+            return section.scale.isEmpty() || !ReviewTags::askedAfter(section) || (!m_cardKind.isEmpty() && !ReviewTags::askedOn(section, m_cardKind));
+        });
         // Adjacent groups with the same section form a run, in layout order (the same name further
         // down is another run).
         QList<int> runOf;
@@ -1845,6 +1873,8 @@ private:
             add(i18n("Rename…"), "reviewTagGroupRename", [this, id] { renameGroup(id); });
             add(i18n("Section…"), "reviewTagGroupSection", [this, id] { editSection(id); });
             addPhaseMenu(menu, index < m_groups.size() ? m_groups.at(index).phase : QString(), [this, id](const QString &phase) { setPhase(id, phase); });
+            addCardKindMenu(menu, index < m_groups.size() ? m_groups.at(index).cardKind : QString(),
+                            [this, id](const QString &kind) { setCardKind(id, kind); });
             add(i18n("Move up"), "reviewTagGroupMoveUp", [this, id] { moveGroup(id, -1); })->setEnabled(index > 0);
             add(i18n("Move down"), "reviewTagGroupMoveDown", [this, id] { moveGroup(id, 1); })->setEnabled(index + 1 < m_groups.size());
             menu->addSeparator();
@@ -2162,6 +2192,17 @@ private:
         }
     }
 
+    void setCardKind(const QString &groupId, const QString &kind)
+    {
+        auto edited = m_groups;
+        QString error;
+        if (!ReviewTags::setCardKind(edited, groupId, kind, &error)) refuse(error);
+        else if (edited != m_groups) {
+            commit(edited);
+            fitWindow();
+        }
+    }
+
     void deleteGroup(const QString &groupId)
     {
         const auto group = std::find_if(m_groups.cbegin(), m_groups.cend(), [&groupId](const auto &candidate) { return candidate.id == groupId; });
@@ -2173,6 +2214,9 @@ private:
         if (ReviewTags::deleteGroup(edited, groupId)) commit(edited);
     }
 
+    // The kind of the card being answered: groups asked only on the other kind are not listed.
+    // Empty outside a review: every group.
+    QString m_cardKind;
     ReviewContextNotes::Draft *m_context = nullptr; // The section, page and document notes; none outside a review.
     QStringList m_known;
     QStringList m_selected;
@@ -7292,7 +7336,8 @@ void ReviewOverview::updateRatingLabels(const ReviewCard &card)
     // As on the phone, each card starts with the tags of its last answer (none for a card never
     // answered) and twice its last interval (two weeks for a new card); a refresh while it is
     // shown keeps what was chosen.
-    m_barTagGroups = m_store.tagGroups();
+    // Only the groups asked on this kind of card (a project card has its own rows).
+    m_barTagGroups = ReviewTags::groupsFor(m_store.tagGroups(), card.reviewKind);
     if (card.id() != m_barCardId) {
         m_barCardId = card.id();
         m_interval = ReviewInterval::suggested(card.schedule.suggestionReviewedAt, card.schedule.suggestionDueAt);
@@ -8236,7 +8281,7 @@ void ReviewOverview::rebuildBeforePanel()
         menuButton->setProperty("reviewTagGroup", group.id);
         menuButton->setText(QStringLiteral("⋯"));
         menuButton->setAutoRaise(true);
-        menuButton->setToolTip(i18n("When %1 is asked", group.name));
+        menuButton->setToolTip(i18n("When and on which cards %1 is asked", group.name));
         menuButton->setAccessibleName(menuButton->toolTip());
         menuButton->setPopupMode(QToolButton::InstantPopup);
         menuButton->setStyleSheet(QStringLiteral("QToolButton { border: none; padding: 0px 4px; } QToolButton::menu-indicator { image: none; width: 0px; }"));
@@ -8249,7 +8294,18 @@ void ReviewOverview::rebuildBeforePanel()
                 KMessageBox::error(m_sessionPage, error.isEmpty() ? i18n("The tag groups could not be saved.") : error, i18n("Tag Groups"));
                 return;
             }
-            m_barTagGroups = m_store.tagGroups();
+            m_barTagGroups = currentCardTagGroups();
+            rebuildBeforePanel();
+            positionSessionPanel();
+        });
+        addCardKindMenu(menu, group.cardKind, [this, id](const QString &kind) {
+            QList<ReviewTags::TagGroup> groups = m_store.tagGroups();
+            QString error;
+            if (!ReviewTags::setCardKind(groups, id, kind, &error) || !m_store.saveTagGroups(groups, &error)) {
+                KMessageBox::error(m_sessionPage, error.isEmpty() ? i18n("The tag groups could not be saved.") : error, i18n("Tag Groups"));
+                return;
+            }
+            m_barTagGroups = currentCardTagGroups();
             rebuildBeforePanel();
             positionSessionPanel();
         });
@@ -8294,6 +8350,12 @@ void ReviewOverview::rebuildBeforePanel()
     if (asked > 0 && !m_before.locked()) m_before.shown = true;
     updateBeforePanel();
     keepBeforeStep();
+}
+
+QList<ReviewTags::TagGroup> ReviewOverview::currentCardTagGroups() const
+{
+    if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return m_store.tagGroups();
+    return ReviewTags::groupsFor(m_store.tagGroups(), m_dueCards.at(m_currentReview).reviewKind);
 }
 
 void ReviewOverview::updateBeforePanel()
@@ -8671,7 +8733,7 @@ void ReviewOverview::chooseTags()
     dialog->resize(420, 260);
     auto *layout = new QVBoxLayout(dialog);
     auto *picker = new ReviewTagPicker(ReviewTags::byPopularity(tagUsage(), createdReviewTags(card.tagMerges), card.tagMerges), m_selectedTags, card.tagMerges, &m_store, dialog,
-                                       m_groupNotes, tagUsage(), card.currentTags(), &contextDraft(card));
+                                       m_groupNotes, tagUsage(), card.currentTags(), &contextDraft(card), card.reviewKind);
     picker->onChanged = [this, picker, cardId] {
         if (m_currentReview < 0 || m_currentReview >= m_dueCards.size() || m_dueCards.at(m_currentReview).id() != cardId) return;
         m_selectedTags = picker->selectedTags();
@@ -8694,7 +8756,7 @@ void ReviewOverview::chooseTags()
     delete guard.data();
     if (!self) return;
     // The groups may have changed in the picker (a slider made or taken away).
-    m_barTagGroups = m_store.tagGroups();
+    m_barTagGroups = currentCardTagGroups();
     refreshBarLabels();
 }
 

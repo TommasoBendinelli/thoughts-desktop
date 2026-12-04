@@ -36,6 +36,9 @@
  * "phase" says when the group is asked (ReviewTags::TagGroup::phase): "before" the answer is
  * shown, "before_and_after", or "after" ("", null) only. Left out, a matched group keeps its
  * current phase and a new one is asked after.
+ * "card_kind" says on which cards the group is asked (ReviewTags::TagGroup::cardKind): "knowledge",
+ * "project", or "all" ("", null) for every card. Left out, a matched group keeps its current
+ * card kind and a new one is asked on every card.
  */
 namespace Thoughts::ReviewTagPlan
 {
@@ -51,6 +54,8 @@ struct Group {
     std::optional<QString> section;
     // Unset: keep the matched group's phase; empty: asked after the answer.
     std::optional<QString> phase;
+    // Unset: keep the matched group's card kind; empty: asked on every card.
+    std::optional<QString> cardKind;
     QStringList scale;
     QStringList tags; // Free tags, not steps.
 };

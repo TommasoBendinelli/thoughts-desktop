@@ -1027,6 +1027,8 @@ QString groupsError(const QList<TagGroup> &groups)
             return QStringLiteral("Section names can be at most %1 characters long.").arg(maximumSectionLength);
         if (!group.phase.isEmpty() && group.phase != beforePhase() && group.phase != beforeAndAfterPhase())
             return QStringLiteral("“%1” is asked at an unknown time.").arg(name);
+        if (!group.cardKind.isEmpty() && group.cardKind != ReviewKinds::knowledge() && group.cardKind != ReviewKinds::project())
+            return QStringLiteral("“%1” is asked on an unknown kind of card.").arg(name);
         total += group.tags.size();
     }
     if (total > maximumGroupedTags) return QStringLiteral("Groups can hold at most %1 tags in total.").arg(maximumGroupedTags);
@@ -1085,6 +1087,11 @@ bool parseGroups(const QJsonObject &record, QList<TagGroup> *groups, QString *er
             group.phase = phase;
             group.extra.remove(QStringLiteral("phase"));
         }
+        // The same for the kind of card it is asked on; another value is asked on every card.
+        if (const QString kind = object.value(QStringLiteral("card_kind")).toString(); kind == ReviewKinds::knowledge() || kind == ReviewKinds::project()) {
+            group.cardKind = kind;
+            group.extra.remove(QStringLiteral("card_kind"));
+        }
         parsed.append(group);
     }
     const QString problem = groupsError(parsed);
@@ -1130,7 +1137,8 @@ QList<TagGroup> effectiveGroups(const QList<TagGroup> &groups, const QHash<QStri
     }
     QList<TagGroup> result;
     for (qsizetype index = 0; index < groups.size(); ++index) {
-        TagGroup shown{groups.at(index).id, groups.at(index).name.trimmed(), {}, {}, groups.at(index).section, groups.at(index).extra, groups.at(index).phase};
+        TagGroup shown{groups.at(index).id,      groups.at(index).name.trimmed(), {}, {}, groups.at(index).section, groups.at(index).extra,
+                       groups.at(index).phase, groups.at(index).cardKind};
         for (const QString &stored : groups.at(index).tags) {
             bool renamed = false;
             const QString tag = shownName(stored, &renamed);
@@ -1159,6 +1167,7 @@ QJsonObject groupsRecord(const QList<TagGroup> &groups, const QString &updatedAt
         if (!group.scale.isEmpty()) value.insert(QStringLiteral("scale"), QJsonArray::fromStringList(group.scale));
         if (!group.section.trimmed().isEmpty()) value.insert(QStringLiteral("section"), group.section.trimmed());
         if (!group.phase.isEmpty()) value.insert(QStringLiteral("phase"), group.phase);
+        if (!group.cardKind.isEmpty()) value.insert(QStringLiteral("card_kind"), group.cardKind);
         values.append(value);
     }
     QJsonObject record = extra;
@@ -1222,6 +1231,28 @@ bool askedBefore(const TagGroup &group)
 bool askedAfter(const TagGroup &group)
 {
     return group.phase != beforePhase();
+}
+
+QString cardKindCapability() { return QStringLiteral("review_tag_card_kinds_v1"); }
+
+bool recordHasCardKind(const QJsonObject &record)
+{
+    const QJsonArray groups = record.value(QStringLiteral("groups")).toArray();
+    return std::any_of(groups.begin(), groups.end(), [](const QJsonValue &group) { return group.toObject().contains(QStringLiteral("card_kind")); });
+}
+
+bool askedOn(const TagGroup &group, const QString &cardKind)
+{
+    return group.cardKind.isEmpty() || group.cardKind == cardKind;
+}
+
+QList<TagGroup> groupsFor(const QList<TagGroup> &groups, const QString &cardKind)
+{
+    QList<TagGroup> asked;
+    for (const TagGroup &group : groups) {
+        if (askedOn(group, cardKind)) asked.append(group);
+    }
+    return asked;
 }
 
 const TagGroup *recallGroup(const QList<TagGroup> &groups)
@@ -1373,6 +1404,20 @@ bool setPhase(QList<TagGroup> &groups, const QString &groupId, const QString &ph
     edited[index].phase = phase;
     // A newer client's value gives way to the one chosen here.
     edited[index].extra.remove(QStringLiteral("phase"));
+    return acceptGroups(groups, edited, error);
+}
+
+bool setCardKind(QList<TagGroup> &groups, const QString &groupId, const QString &cardKind, QString *error)
+{
+    const qsizetype index = groupIndex(groups, groupId);
+    if (index < 0) {
+        if (error) *error = QStringLiteral("The group no longer exists.");
+        return false;
+    }
+    QList<TagGroup> edited = groups;
+    edited[index].cardKind = cardKind;
+    // A newer client's value gives way to the one chosen here.
+    edited[index].extra.remove(QStringLiteral("card_kind"));
     return acceptGroups(groups, edited, error);
 }
 

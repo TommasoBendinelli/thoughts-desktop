@@ -6710,6 +6710,7 @@ void FedoraRepository::forgetServerSupport()
     m_reviewTagScaleSupport = -1;
     m_reviewTagSectionSupport = -1;
     m_reviewTagPhaseSupport = -1;
+    m_reviewTagCardKindSupport = -1;
 }
 
 void FedoraRepository::finishAcceptedSourcesPublication(bool ok, const QString &message)
@@ -10039,8 +10040,9 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
         if (type == QLatin1String("review_tag_groups")) {
             // A group shown as a slider carries "scale", which servers before
             // review_tag_scales_v1 reject (and with it the whole batch); a group under a
-            // section header carries "section", which needs review_tag_sections_v1, and a group
-            // asked before the answer "phase", which needs review_tag_phases_v1.
+            // section header carries "section", which needs review_tag_sections_v1, a group
+            // asked before the answer "phase", which needs review_tag_phases_v1, and a group asked
+            // on one kind of card only "card_kind", which needs review_tag_card_kinds_v1.
             const QJsonArray groups = operation.value(QStringLiteral("payload")).toObject().value(QStringLiteral("groups")).toArray();
             const auto any = [&groups](const QString &field) {
                 return std::any_of(groups.begin(), groups.end(), [&field](const QJsonValue &group) { return group.toObject().contains(field); });
@@ -10049,6 +10051,7 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
             if (any(QStringLiteral("scale"))) support = std::min(support, m_reviewTagScaleSupport);
             if (any(QStringLiteral("section"))) support = std::min(support, m_reviewTagSectionSupport);
             if (any(QStringLiteral("phase"))) support = std::min(support, m_reviewTagPhaseSupport);
+            if (any(QStringLiteral("card_kind"))) support = std::min(support, m_reviewTagCardKindSupport);
             return support;
         }
         if (type == Thoughts::PdfLinkOverrides::entityType()) return m_pdfLinkOverridesSupport;
@@ -10106,6 +10109,7 @@ bool FedoraRepository::holdUnsupportedOperations(QList<QJsonObject> &operations)
         m_reviewTagScaleSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_scales_v1"))) ? 1 : 0;
         m_reviewTagSectionSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_sections_v1"))) ? 1 : 0;
         m_reviewTagPhaseSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_phases_v1"))) ? 1 : 0;
+        m_reviewTagCardKindSupport = capabilities.contains(QJsonValue(QStringLiteral("review_tag_card_kinds_v1"))) ? 1 : 0;
         reply->deleteLater();
         scheduleManualSyncAdvance();
     });
