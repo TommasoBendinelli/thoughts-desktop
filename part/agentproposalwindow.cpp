@@ -82,6 +82,32 @@ protected:
     }
 };
 
+// The proposal's id in the header, to quote to an agent: selectable, a double-click takes all of
+// it (word selection would stop at its hyphens), Copy and Select All are its own while it has focus.
+class ProposalIdLabel : public QLabel
+{
+public:
+    using QLabel::QLabel;
+
+protected:
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride && hasSelectedText()) {
+            const auto *key = static_cast<QKeyEvent *>(event);
+            if (key->matches(QKeySequence::Copy) || key->matches(QKeySequence::SelectAll)) {
+                event->accept();
+                return true;
+            }
+        }
+        return QLabel::event(event);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        QLabel::mouseDoubleClickEvent(event);
+        setSelection(0, int(text().size()));
+    }
+};
+
 static QString diffViewName(AgentProposalWindow::DiffView view)
 {
     switch (view) {
@@ -118,13 +144,17 @@ AgentProposalWindow::AgentProposalWindow(QWidget *parent)
     m_titleBar->setObjectName(QStringLiteral("agentProposalTitleBar"));
     auto *titleLayout = new QHBoxLayout(m_titleBar);
     titleLayout->setContentsMargins(2, 0, 0, 0);
-    m_title = new QLabel(i18n("Agent Edit Proposal"), m_titleBar);
+    // The proposal's id (setProposal); the window's own title stays "Agent Edit Proposal".
+    m_title = new ProposalIdLabel(i18n("Agent Edit Proposal"), m_titleBar);
+    m_title->setObjectName(QStringLiteral("agentProposalId"));
     QFont titleFont = m_title->font();
     titleFont.setBold(true);
     m_title->setFont(titleFont);
-    m_title->setAttribute(Qt::WA_TransparentForMouseEvents);
-    titleLayout->addWidget(m_title);
-    titleLayout->addStretch(1);
+    m_title->setTextFormat(Qt::PlainText);
+    m_title->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    // A long id is cut at the window's edge rather than widening it; the tooltip has all of it.
+    m_title->setMinimumWidth(1);
+    titleLayout->addWidget(m_title, 1);
     m_closeButton = new QToolButton(m_titleBar);
     m_closeButton->setObjectName(QStringLiteral("agentProposalClose"));
     m_closeButton->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
@@ -288,6 +318,8 @@ void AgentProposalWindow::setProposal(const AgentProposalSidebarEntry &proposal)
 {
     m_proposal = proposal;
     m_operationPending = false;
+    m_title->setText(proposal.id.isEmpty() ? i18n("Agent Edit Proposal") : proposal.id);
+    m_title->setToolTip(proposal.id.isEmpty() ? QString() : i18n("This proposal's id. Double-click to select it, then copy it."));
     m_motivation->setPlainText(proposal.motivation);
     m_conversationUrl = Thoughts::proposalConversationLink(proposal.conversationUrl, proposal.conversationId);
     const bool codex = m_conversationUrl.startsWith(QLatin1String("codex:"));

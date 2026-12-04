@@ -26717,6 +26717,12 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QVERIFY(proposalWindow->isWindow());
     QCOMPARE(proposalWindow->windowType(), Qt::Window);
     QCOMPARE(proposalWindow->windowTitle(), QStringLiteral("Agent Edit Proposal"));
+    // The header names the proposal by its id (4 Dec), selectable to quote it to an agent.
+    auto *proposalId = proposalWindow->findChild<QLabel *>(QStringLiteral("agentProposalId"));
+    QVERIFY(proposalId);
+    QCOMPARE(proposalId->text(), QStringLiteral("agent-edit-1"));
+    QVERIFY(proposalId->textInteractionFlags() & Qt::TextSelectableByMouse);
+    QVERIFY(!proposalId->testAttribute(Qt::WA_TransparentForMouseEvents));
     const QSize enlargedProposalWindowSize(1100, 700);
     proposalWindow->resize(enlargedProposalWindowSize);
     QCOMPARE(proposalWindow->size(), enlargedProposalWindowSize);
@@ -26760,6 +26766,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     contextEntry.after = QStringLiteral("Unchanged first line\nNew changed line\nUnchanged final line");
     model->setAgentProposals({contextEntry});
     QVERIFY(part.openAgentProposalReview(contextEntry.id).value(QStringLiteral("opened")).toBool());
+    QCOMPARE(proposalId->text(), contextEntry.id);
     auto *openConversation = proposalWindow->findChild<QPushButton *>(QStringLiteral("agentProposalOpenConversation"));
     QVERIFY(openConversation);
     QVERIFY(openConversation->isEnabled());
@@ -27456,6 +27463,8 @@ void PartTest::testAgentProposalWindowWordView()
     auto *latexView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"));
     QVERIFY(words && latex && inlineView && sideBySideView && latexView);
     QVERIFY(window.findChild<QStackedWidget *>(QStringLiteral("agentProposalDiffViews")));
+    QCOMPARE(window.findChild<QLabel *>(QStringLiteral("agentProposalId"))->text(), entry.id);
+    QCOMPARE(window.windowTitle(), QStringLiteral("Agent Edit Proposal"));
 
     // The struck-through and the added text of the document, and the backgrounds they have.
     struct Marks {
@@ -28746,6 +28755,26 @@ void PartTest::testAgentProposalCopyUsesFocusedField()
     latexView->click();
     checkField(window->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalDiff")));
     QVERIFY(!QTest::currentTestFailed());
+    // The id in the header: a double-click selects all of it (not one part between hyphens), and
+    // Copy, from the keyboard or the native Edit menu, takes it rather than the PDF's selection.
+    auto *idLabel = window->findChild<QLabel *>(QStringLiteral("agentProposalId"));
+    QVERIFY(idLabel);
+    QCOMPARE(idLabel->text(), entry.id);
+    window->activateWindow();
+    idLabel->setFocus();
+    QTRY_COMPARE(QApplication::focusWidget(), idLabel);
+    QTest::mouseDClick(idLabel, Qt::LeftButton, Qt::NoModifier, QPoint(4, idLabel->height() / 2));
+    QCOMPARE(idLabel->selectedText(), entry.id);
+    QKeyEvent idOverride(QEvent::ShortcutOverride, Qt::Key_C, Qt::ControlModifier);
+    idOverride.ignore();
+    QApplication::sendEvent(idLabel, &idOverride);
+    QVERIFY(idOverride.isAccepted());
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    QTest::keyClick(idLabel, Qt::Key_C, Qt::ControlModifier);
+    QCOMPARE(QApplication::clipboard()->text(), entry.id);
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    copy->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), entry.id);
     window->hide();
     part.widget()->activateWindow();
     part.m_pageView->setFocus();

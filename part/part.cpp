@@ -9803,6 +9803,11 @@ void Part::slotCopyTextSelectionOrAnnotation()
         text->copy();
         return;
     }
+    // A selectable label, such as a proposal's id in its window.
+    if (auto *label = qobject_cast<QLabel *>(focused); label && label->hasSelectedText()) {
+        QApplication::clipboard()->setText(label->selectedText());
+        return;
+    }
     // A live page: its own selection, read in Thoughts' script world (it has no viewer).
     if (m_attachmentShown && m_attachmentView && m_attachmentReader->isLive()) {
         m_attachmentView->callLive(QStringLiteral("const selection = getSelection(); return selection ? String(selection) : '';"), {},
