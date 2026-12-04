@@ -109,6 +109,10 @@ public:
     bool updateSources(const QList<LibrarySearchSource> &sources, LibrarySearchSourceUpdate *summary, QString *error) const;
     QList<LibrarySearchHit> search(const QString &query, QString *error = nullptr) const;
     QList<LibrarySearchHit> search(const QString &query, LibrarySearchScope scope, QString *error = nullptr) const;
+    // At most @p documentLimit documents (every one when negative); @p documentsFound is how many matched.
+    QList<LibrarySearchHit> search(const QString &query, LibrarySearchScope scope, int documentLimit, int *documentsFound, QString *error = nullptr) const;
+    // The documents a search shows before "Show all".
+    static constexpr int DocumentLimit = 20;
     bool isEmpty() const;
     bool hasSources() const; // whether sources were indexed at least once
 
@@ -186,6 +190,8 @@ private:
     QTimer *m_delay = nullptr;
     QList<LibrarySearchHit> m_hits;
     QString m_indexingStatus;
+    // "Show all" was chosen for this query and scope: every matching document is listed.
+    bool m_showAllDocuments = false;
 };
 }
 

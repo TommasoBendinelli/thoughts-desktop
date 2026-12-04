@@ -35,6 +35,9 @@ private Q_SLOTS:
     void testRanksExactPhrasesFirst();
     void testRanksWholeWordsAndCapitalsFirst();
     void testRanksSourcedDocumentsFirst();
+    void testFindsWordsWrittenAsOne();
+    void testRelevanceBeatsSourceAndPageCount();
+    void testFieldShowsAllDocuments();
     void testFieldOpensTheSelectedResult();
     void testRebuildsAnOlderIndex();
     void testListsTheSourcesSyncKeeps();
@@ -298,11 +301,87 @@ void LibrarySearchTest::testRanksWholeWordsAndCapitalsFirst()
     QCOMPARE(hits.size(), 2);
     QVERIFY(hits.constFirst().snippet.contains(QStringLiteral("\x01" "barrier\x02")));
 
-    // At most 20 documents, the best ones.
+    // At most 20 documents, the best ones, and how many matched; or every one.
     QList<LibrarySearchRecord> many;
     for (int number = 0; number < 25; ++number) many.append(page(QStringLiteral("/many%1.pdf").arg(number), 1, QStringLiteral("lighthouse")));
     QVERIFY(index.update({}, many, {QStringLiteral("page")}, nullptr, nullptr));
     QCOMPARE(index.search(QStringLiteral("lighthouse")).size(), 20);
+    int found = 0;
+    QCOMPARE(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::Documents, 20, &found).size(), 20);
+    QCOMPARE(found, 25);
+    QCOMPARE(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::Documents, -1, &found).size(), 25);
+    QCOMPARE(found, 25);
+}
+
+void LibrarySearchTest::testFindsWordsWrittenAsOne()
+{
+    // A paper names its benchmark LighthouseBench; "lighthouse bench" finds it first, before pages that
+    // only hold both words apart (4 Dec 2026).
+    QTemporaryDir dir;
+    const LibrarySearchIndex index(dir.filePath(QStringLiteral("search.sqlite")));
+    const auto page = [](const QString &pdfPath, int number, const QString &body) {
+        return LibrarySearchRecord{QStringLiteral("page"), pdfPath + QString::number(number), pdfPath, number, QString(), body, QString()};
+    };
+    const QString paper = QStringLiteral("/paper.pdf");
+    const QString survey = QStringLiteral("/survey.pdf");
+    const QString unrelated = QStringLiteral("/unrelated.pdf");
+    QList<LibrarySearchRecord> items{
+        page(paper, 3, QStringLiteral("We introduce LighthouseBench, a diagnostic suite of four tasks.")),
+        page(survey, 1, QStringLiteral("The lighthouse keeper sits on a bench by the shore.")),
+        page(unrelated, 1, QStringLiteral("Nothing here mentions either word.")),
+        page(QStringLiteral("/other1.pdf"), 1, QStringLiteral("Long lighthouse rows, page 1.")),
+        page(QStringLiteral("/other2.pdf"), 1, QStringLiteral("Long lighthouse rows, page 2.")),
+        page(QStringLiteral("/other3.pdf"), 1, QStringLiteral("Long lighthouse rows, page 3.")),
+        page(QStringLiteral("/other4.pdf"), 1, QStringLiteral("Long lighthouse rows, page 4.")),
+        page(QStringLiteral("/other5.pdf"), 1, QStringLiteral("Long lighthouse rows, page 5.")),
+        page(QStringLiteral("/other6.pdf"), 1, QStringLiteral("Long lighthouse rows, page 6.")),
+        {QStringLiteral("card"), QStringLiteral("k1"), paper, 3, QStringLiteral("What does it measure?"), QStringLiteral("LighthouseBench isolates lighthouse management."),
+         QString()},
+    };
+    QVERIFY(index.update({}, items, {QStringLiteral("page"), QStringLiteral("card")}, nullptr, nullptr));
+    QList<LibrarySearchHit> hits = index.search(QStringLiteral("lighthouse bench"));
+    QStringList documents;
+    for (const LibrarySearchHit &hit : std::as_const(hits)) {
+        if (hit.kind == QLatin1String("document")) documents.append(hit.pdfPath);
+    }
+    QCOMPARE(documents.mid(0, 2), (QStringList{paper, survey}));
+    QCOMPARE(documents.size(), 2);
+    QVERIFY2(hits.constFirst().kind == QLatin1String("card") || hits.constFirst().pdfPath == paper, qPrintable(hits.constFirst().pdfPath));
+    for (const LibrarySearchHit &hit : std::as_const(hits)) {
+        if (hit.pdfPath != paper || hit.kind != QLatin1String("document")) continue;
+        QCOMPARE(hit.page, 3);
+        QVERIFY2(hit.snippet.contains(QStringLiteral("\x01" "LighthouseBench\x02")), qPrintable(hit.snippet));
+    }
+    QVERIFY(kinds(hits).contains(QStringLiteral("card")));
+    // While the second word is being typed.
+    QCOMPARE(index.search(QStringLiteral("lighthouse ben")).constFirst().pdfPath, paper);
+    // Three words: any two neighbours may be one word.
+    QVERIFY(!index.search(QStringLiteral("introduce lighthouse bench")).isEmpty());
+}
+
+void LibrarySearchTest::testRelevanceBeatsSourceAndPageCount()
+{
+    // A note built from a source mentions both words once on each of six long pages, far apart; an
+    // imported paper has them close together on one short page. BM25 decides, so the paper comes
+    // first; before 4 Dec 2026 the note did, as a sourced PDF with more matching pages.
+    QTemporaryDir dir;
+    const QString note = QStringLiteral("/own-notes.pdf");
+    const QString paper = QStringLiteral("/paper.pdf");
+    const LibrarySearchIndex index(dir.filePath(QStringLiteral("search.sqlite")));
+    const QList<LibrarySearchPdf> pdfs{{note, QStringLiteral("Own notes"), QStringLiteral("Notes"), QStringLiteral("n"), QString(), true}};
+    QList<LibrarySearchRecord> items;
+    const QString filler = QStringLiteral("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma");
+    for (int number = 1; number <= 6; ++number) {
+        items.append({QStringLiteral("page"), note + QString::number(number), note, number, QString(),
+                      QStringLiteral("A latency %1 then the teacher").arg(filler), QString()});
+    }
+    items.append({QStringLiteral("page"), paper + QStringLiteral("1"), paper, 1, QString(), QStringLiteral("teacher latency: the teacher sets latency"), QString()});
+    QVERIFY(index.update(pdfs, items, {QStringLiteral("page")}, nullptr, nullptr));
+    QList<LibrarySearchHit> hits = index.search(QStringLiteral("latency teacher"));
+    QCOMPARE(hits.size(), 2);
+    QCOMPARE(hits.at(0).pdfPath, paper);
+    QCOMPARE(hits.at(1).pdfPath, note);
+    QCOMPARE(hits.at(1).matchingPages, 6);
 }
 
 void LibrarySearchTest::testUpdatesOnlyChangedPdfsAndKeepsUnloadedKinds()
@@ -382,6 +461,49 @@ void LibrarySearchTest::testFieldOpensTheSelectedResult()
     QVERIFY(field->hasFocus());
     QTest::keyClick(field, Qt::Key_Escape);
     QVERIFY(field->text().isEmpty());
+}
+
+void LibrarySearchTest::testFieldShowsAllDocuments()
+{
+    // More documents than the list shows: a last row offers them all, and choosing it lists every
+    // one without opening anything.
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("search.sqlite"));
+    QList<LibrarySearchRecord> many;
+    for (int number = 0; number < 25; ++number) {
+        const QString pdfPath = QStringLiteral("/many%1.pdf").arg(number, 2, 10, QLatin1Char('0'));
+        many.append({QStringLiteral("page"), pdfPath, pdfPath, 1, QString(), QStringLiteral("lighthouse keeper"), QString()});
+    }
+    QVERIFY(LibrarySearchIndex(path).update({}, many, {QStringLiteral("page")}, nullptr, nullptr));
+    QWidget window;
+    window.resize(800, 900);
+    auto *field = new Thoughts::LibrarySearchField(path, &window);
+    field->setGeometry(10, 10, 300, 28);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    field->setFocus();
+    QSignalSpy activated(field, &Thoughts::LibrarySearchField::hitActivated);
+    QTest::keyClicks(field, QStringLiteral("lighthouse"));
+    QListWidget *results = nullptr;
+    QTRY_VERIFY((results = window.findChild<QListWidget *>(QStringLiteral("librarySearchResults"))) && results->isVisible());
+    const auto rowHtml = [&results](int row) {
+        return results->item(row)->data(Qt::UserRole + 2).toString();
+    };
+    // The heading, 20 documents and "Show all 25 documents".
+    QCOMPARE(results->count(), 22);
+    QVERIFY2(rowHtml(21).contains(QStringLiteral("Show all 25 documents")), qPrintable(rowHtml(21)));
+    QTest::keyClick(field, Qt::Key_Down, Qt::NoModifier);
+    for (int step = 0; step < 19; ++step) QTest::keyClick(field, Qt::Key_Down);
+    QCOMPARE(results->currentRow(), 21);
+    QTest::keyClick(field, Qt::Key_Return);
+    QCOMPARE(activated.size(), 0);
+    QVERIFY(results->isVisible());
+    QCOMPARE(results->count(), 26);
+    QCOMPARE(results->currentRow(), 21);
+    for (int row = 0; row < results->count(); ++row) QVERIFY(!rowHtml(row).contains(QStringLiteral("Show all")));
+    // A new query lists the best 20 again.
+    QTest::keyClicks(field, QStringLiteral(" keeper"));
+    QTRY_COMPARE(results->count(), 22);
 }
 
 void LibrarySearchTest::testRebuildsAnOlderIndex()
