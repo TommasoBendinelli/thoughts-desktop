@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'remove_document', 'set_document_published', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'own_topic', 'release_topic',
@@ -1271,6 +1271,26 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.server.merge_review_cards(**merge)
 
+    async def test_document_tools_go_through_the_app(self):
+        """remove_document and set_document_published use the Library's Remove… and Publish/Unpublish."""
+        self.fake_command({'schema_version': 1, 'accepted': True, 'terminal': True, 'state': 'preview', 'review_cards': 2})
+        result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
+        self.assertEqual(result.structuredContent['state'], 'preview')
+        await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md', confirm=True, delete_file=True)
+        await self.server.set_document_published(project='Distillation', document='paper.tex', published=False, user_request='hide paper.tex')
+        requests = [(args[0], payload) for args, payload in self.calls if args[0] != 'link-conversation']
+        self.assertEqual([name for name, _ in requests], ['remove-document', 'remove-document', 'set-document-published'])
+        self.assertEqual(requests[0][1], {'project': 'Distillation', 'document': 'notes.md', 'confirm': False, 'delete_file': False,
+                                          'user_request': 'please delete notes.md'})
+        self.assertEqual((requests[1][1]['confirm'], requests[1][1]['delete_file']), (True, True))
+        self.assertEqual(requests[2][1]['published'], False)
+        # An older app answers with its usage line: the agent is told to update, not to delete files.
+        self.calls.clear()
+        self.fake_command(error=RuntimeError('error: usage: thoughtsctl <open PDF ...>'))
+        result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
+        self.assertEqual(result.structuredContent['error_code'], 'app_update_required')
+        self.assertIn('Do not delete', result.structuredContent['message'])
+
     async def test_project_tools_go_through_the_app(self):
         """create_project and import_pdf use the app's Add project and Import document, never the files."""
         project = 'new:5ef4cd0f-6a8a-4b7a-ac7b-1e9f51cd3139'
@@ -1342,7 +1362,7 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
             return lambda host, port, type=None: [(None, None, None, '', (address, port)) for address in addresses]
         self.assertEqual(server.public_addresses('example.org', 443, resolver(['93.184.215.14', '2606:2800:21f:cb07:6820:80da:af6b:8b2c'])),
                          ['2606:2800:21f:cb07:6820:80da:af6b:8b2c', '93.184.215.14'])
-        for address in ('127.0.0.1', '127.8.8.8', '::1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::',
+        for address in ('127.0.0.1', '127.8.8.8', '::1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.0', '0.0.0.0', '::',
                         'fe80::1%en0', 'fd00::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '224.0.0.1', '255.255.255.255', '192.0.2.1'):
             with self.assertRaises(ValueError, msg=address):
                 server.public_addresses('host.example', 443, resolver([address]))

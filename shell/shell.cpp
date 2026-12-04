@@ -9186,7 +9186,8 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
     if (command == QLatin1String("link-conversation")) {
         return linkConversationCommand(request);
     }
-    if (command == QLatin1String("create-project") || command == QLatin1String("import-document") || command == QLatin1String("remove-project")) {
+    if (command == QLatin1String("create-project") || command == QLatin1String("import-document") || command == QLatin1String("remove-project")
+        || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")) {
         return libraryProjectCommand(request);
     }
     if (command == QLatin1String("open-agent-notes")) {
@@ -9395,6 +9396,93 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
         if (!error.isEmpty()) return failed(error);
         return done({{QStringLiteral("state"), QStringLiteral("removed")}, {QStringLiteral("project_id"), project.value(QStringLiteral("id"))},
                      {QStringLiteral("project"), project.value(QStringLiteral("name"))}});
+    }
+
+    if (request.value(QStringLiteral("command")).toString() == QLatin1String("remove-document")
+        || request.value(QStringLiteral("command")).toString() == QLatin1String("set-document-published")) {
+        // The Library's Remove… and Publish/Unpublish on one document, for agents the user asked to
+        // do it (4 Dec 2026: an agent asked to delete two notes deleted their files instead, and every
+        // Sync then failed on the documents left without a source).
+        const QString wanted = request.value(QStringLiteral("document")).toString().trimmed();
+        if (wanted.isEmpty()) return invalid(QStringLiteral("document must name one document of the project."));
+        QList<QJsonObject> matches;
+        QStringList names;
+        // Unpublished documents are listed apart, so Publish can find them again.
+        QJsonArray documents = project.value(QStringLiteral("documents")).toArray();
+        for (const auto &value : project.value(QStringLiteral("unpublished_documents")).toArray()) documents.append(value);
+        for (const auto &value : std::as_const(documents)) {
+            const auto document = value.toObject();
+            const QString source = document.value(QStringLiteral("source_file")).toString();
+            names.append(document.value(QStringLiteral("name")).toString(document.value(QStringLiteral("id")).toString()));
+            const QStringList exact{document.value(QStringLiteral("id")).toString(), document.value(QStringLiteral("document_id")).toString(),
+                                    document.value(QStringLiteral("filename")).toString(), document.value(QStringLiteral("attachment_filename")).toString(), source};
+            if (exact.contains(wanted) || document.value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0
+                || (!source.isEmpty() && QFileInfo(source).fileName() == wanted))
+                matches.append(document);
+        }
+        if (matches.isEmpty())
+            return Thoughts::syncCommandError(QStringLiteral("document_not_found"), QStringLiteral("Project \"%1\" has no document \"%2\". Its documents: %3.")
+                                                  .arg(project.value(QStringLiteral("name")).toString(), wanted, names.mid(0, 40).join(QStringLiteral(", "))));
+        if (matches.size() > 1)
+            return Thoughts::syncCommandError(QStringLiteral("ambiguous_document"),
+                                              QStringLiteral("\"%1\" names %2 documents of the project; give its source file or PDF filename.").arg(wanted).arg(matches.size()));
+        const QJsonObject document = matches.constFirst();
+        const QString source = document.value(QStringLiteral("source_file")).toString();
+        const QString filename = document.value(QStringLiteral("attachment_filename")).toString(document.value(QStringLiteral("filename")).toString());
+        QJsonObject result{{QStringLiteral("project_id"), project.value(QStringLiteral("id"))}, {QStringLiteral("project"), project.value(QStringLiteral("name"))},
+                           {QStringLiteral("document"), document.value(QStringLiteral("id"))},
+                           {QStringLiteral("name"), document.value(QStringLiteral("name")).toString(document.value(QStringLiteral("id")).toString())},
+                           {QStringLiteral("filename"), filename}};
+        if (!source.isEmpty()) result.insert(QStringLiteral("source_file"), source);
+        if (request.value(QStringLiteral("command")).toString() == QLatin1String("set-document-published")) {
+            if (!request.value(QStringLiteral("published")).isBool()) return invalid(QStringLiteral("published must be true or false."));
+            const bool published = request.value(QStringLiteral("published")).toBool();
+            const QString error = store.enqueue(QStringLiteral("set_document_published"), project,
+                                                {{QStringLiteral("document_id"), document.value(QStringLiteral("id"))}, {QStringLiteral("published"), published}});
+            if (!error.isEmpty()) return failed(error);
+            result.insert(QStringLiteral("state"), published ? QStringLiteral("published") : QStringLiteral("unpublished"));
+            return done(result);
+        }
+        // What Remove… takes with it: the document's review cards are deleted for good and its
+        // comments go; Unpublish keeps both. The first call only says so (confirm false).
+        int cards = 0;
+        if (!filename.isEmpty()) {
+            const Thoughts::ReviewStore reviews(ShellUtils::docsRoot(), [this] { return effectiveFedoraProjections(); });
+            for (const auto &card : reviews.cards(nullptr, QFileInfo(filename).completeBaseName())) {
+                if (!card.schedule.deleted && !card.schedule.retired) ++cards;
+            }
+        }
+        const QString local = source.isEmpty() ? QString() : QDir(ShellUtils::docsRoot()).filePath(source);
+        const bool deleteFile = request.value(QStringLiteral("delete_file")).toBool();
+        if (deleteFile && (local.isEmpty() || !QFileInfo(local).isFile()))
+            return invalid(QStringLiteral("delete_file: the document has no source file on this computer (an imported PDF goes with Remove itself)."));
+        result.insert(QStringLiteral("review_cards"), cards);
+        result.insert(QStringLiteral("source_file_exists"), !local.isEmpty() && QFileInfo(local).isFile());
+        if (!request.value(QStringLiteral("confirm")).toBool()) {
+            result.insert(QStringLiteral("state"), QStringLiteral("preview"));
+            result.insert(QStringLiteral("message"),
+                          QStringLiteral("Not removed yet. Removing \"%1\" from Project \"%2\" deletes its %3 review card(s) for good and its comments%4. "
+                                         "Unpublish (set_document_published false) keeps them. Tell the user exactly this and call again with confirm true "
+                                         "only if they confirm.")
+                              .arg(result.value(QStringLiteral("name")).toString(), project.value(QStringLiteral("name")).toString())
+                              .arg(cards)
+                              .arg(deleteFile ? QStringLiteral(", and moves its source file %1 to the Trash").arg(source) : QString()));
+            return done(result);
+        }
+        const QString error = store.enqueue(QStringLiteral("remove_document"), project, {{QStringLiteral("document_id"), document.value(QStringLiteral("id"))}});
+        if (!error.isEmpty()) return failed(error);
+        result.insert(QStringLiteral("state"), QStringLiteral("removed"));
+        // The file goes only once the Project no longer declares it, so no Sync sees a document
+        // without its source; to the Trash, where the user can still get it back.
+        if (deleteFile) {
+            QString trashed;
+            if (!QFile::moveToTrash(local, &trashed)) {
+                result.insert(QStringLiteral("file_error"), QStringLiteral("The document was removed, but its source file could not be moved to the Trash."));
+            } else {
+                result.insert(QStringLiteral("file_trashed"), trashed.isEmpty() ? local : trashed);
+            }
+        }
+        return done(result);
     }
 
     // import-document: a local PDF into the Project.

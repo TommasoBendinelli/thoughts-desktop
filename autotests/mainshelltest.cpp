@@ -597,6 +597,7 @@ private Q_SLOTS:
     void testTodoCommands();
     void testDecideProposalCommand();
     void testLinkConversationCommand();
+    void testDocumentRemoveAndPublishCommands();
     void testReviewCardPdfWindowKeepsBrowserAvailable();
     void testSidebarReviewCardsProjection();
     void testProjectTabGetsTheCardsOfItsDocuments();
@@ -4880,6 +4881,95 @@ void MainShellTest::testPdfPlaceLinkOpensThePassage()
     QCOMPARE(destination->m_tabWidget->currentIndex(), tab);
     QCOMPARE(destination->m_tabs.size(), tabs + 1);
     QVERIFY(document->viewport().rePos.enabled);
+}
+
+// `thoughtsctl remove-document` and `set-document-published`: the Library's Remove… and
+// Publish/Unpublish for agents the user asked (4 Dec 2026). Remove first only says what it takes
+// with it; with confirm it removes the document from the Project, never by deleting its file first.
+void MainShellTest::testDocumentRemoveAndPublishCommands()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    const QString folderId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QJsonObject configuration = Thoughts::ProjectConfiguration::empty(root.path(), QStringLiteral("one"), QStringLiteral("One"));
+    QJsonArray folders = configuration.value(QStringLiteral("source_folders")).toArray();
+    folders.append(QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QStringLiteral("docs-one")},
+                               {QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+    configuration.insert(QStringLiteral("source_folders"), folders);
+    const auto declared = [&folderId](const QString &path, const QString &format) {
+        return QJsonObject{{QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("format"), format},
+                           {QStringLiteral("included"), true}, {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), path}}}};
+    };
+    configuration.insert(QStringLiteral("documents"), QJsonArray{declared(QStringLiteral("tex/a.tex"), QStringLiteral("latex")),
+                                                                  declared(QStringLiteral("notes/b.md"), QStringLiteral("markdown"))});
+    QVERIFY(Thoughts::ProjectConfiguration::save(Thoughts::ProjectConfiguration::path(root.path(), QStringLiteral("one")), configuration).isEmpty());
+    for (const QString &path : {QStringLiteral("docs-one/tex/a.tex"), QStringLiteral("docs-one/notes/b.md")}) {
+        QVERIFY(root.mkpath(QFileInfo(root.filePath(path)).path()));
+        QFile file(root.filePath(path));
+        QVERIFY(file.open(QIODevice::WriteOnly) && file.write("x") == 1);
+    }
+    const auto documentsOf = [&root] {
+        QStringList ids;
+        for (const auto &value : Thoughts::LibraryProjectStore(root.path()).projects(false)) {
+            for (const auto &document : value.toObject().value(QStringLiteral("documents")).toArray()) ids.append(document.toObject().value(QStringLiteral("source_file")).toString());
+        }
+        ids.sort();
+        return ids;
+    };
+    QCOMPARE(documentsOf(), (QStringList{QStringLiteral("docs-one/notes/b.md"), QStringLiteral("docs-one/tex/a.tex")}));
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    const auto run = [&](const QString &command, const QJsonObject &fields) {
+        QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), command}, {QStringLiteral("project"), QStringLiteral("one")}};
+        for (auto it = fields.begin(); it != fields.end(); ++it) request.insert(it.key(), it.value());
+        return shell->handleSyncCommandRequest(request);
+    };
+
+    // Unpublish by file name: reversible, done at once.
+    QJsonObject result = run(QStringLiteral("set-document-published"), {{QStringLiteral("document"), QStringLiteral("a.tex")}, {QStringLiteral("published"), false}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("unpublished"));
+    QCOMPARE(result.value(QStringLiteral("source_file")).toString(), QStringLiteral("docs-one/tex/a.tex"));
+    QCOMPARE(run(QStringLiteral("set-document-published"), {{QStringLiteral("document"), QStringLiteral("a.tex")}}).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("invalid_request"));
+    // An unpublished document is found again to publish it.
+    result = run(QStringLiteral("set-document-published"), {{QStringLiteral("document"), QStringLiteral("a.tex")}, {QStringLiteral("published"), true}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("published"));
+
+    // Remove: a preview first, which changes nothing.
+    result = run(QStringLiteral("remove-document"), {{QStringLiteral("document"), QStringLiteral("docs-one/notes/b.md")}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("preview"));
+    QCOMPARE(result.value(QStringLiteral("review_cards")).toInt(), 0);
+    QCOMPARE(result.value(QStringLiteral("source_file_exists")).toBool(), true);
+    QVERIFY(result.value(QStringLiteral("message")).toString().contains(QStringLiteral("confirm true")));
+    QCOMPARE(documentsOf().size(), 2);
+    // Confirmed: the Project no longer declares it; its file stays (no delete_file).
+    result = run(QStringLiteral("remove-document"), {{QStringLiteral("document"), QStringLiteral("b.md")}, {QStringLiteral("confirm"), true}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("removed"));
+    QVERIFY(!result.contains(QStringLiteral("file_trashed")));
+    QCOMPARE(documentsOf(), QStringList{QStringLiteral("docs-one/tex/a.tex")});
+    QVERIFY(QFileInfo::exists(root.filePath(QStringLiteral("docs-one/notes/b.md"))));
+    // Gone now, and other names say what the Project has.
+    result = run(QStringLiteral("remove-document"), {{QStringLiteral("document"), QStringLiteral("b.md")}, {QStringLiteral("confirm"), true}});
+    QCOMPARE(result.value(QStringLiteral("error_code")).toString(), QStringLiteral("document_not_found"));
+    QVERIFY(result.value(QStringLiteral("message")).toString().contains(QStringLiteral("a.tex")) || result.value(QStringLiteral("message")).toString().contains(QStringLiteral("a")));
+    QCOMPARE(run(QStringLiteral("remove-document"), {{QStringLiteral("document"), QString()}}).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+    QCOMPARE(shell->handleSyncCommandRequest({{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("remove-document")},
+                                              {QStringLiteral("project"), QStringLiteral("Three")}, {QStringLiteral("document"), QStringLiteral("a.tex")}})
+                 .value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("project_not_found"));
+    delete shell;
 }
 
 // `thoughtsctl link-conversation`: an agent conversation is linked to the Project of a

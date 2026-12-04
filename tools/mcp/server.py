@@ -76,6 +76,9 @@ mcp = FastMCP(
     "List, add and change the user's to-dos with list_todos, add_todo and edit_todo, when they ask. "
     "Create Library projects with create_project and add PDFs to them with import_pdf; never write files under .thoughts/projects or a thoughts-project.json yourself, "
     "because a hand-made project is never created on the server and its PDFs are never uploaded. "
+    "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
+    "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
+    "because the Project keeps declaring them and every Sync then fails. "
     "Use create_proposal, create_proposals, revise_proposal or remove_proposal instead of hand-writing agentProposedEdit wrappers or editing the source. "
     "For several changes to one source, call create_proposals once with every range given in lines of the version you read. "
     "To move a review card's marked passage (between its \\ReviewCardMaskStart/End or <!-- thoughts:v1:start/end review:... --> marker lines) "
@@ -745,6 +748,65 @@ async def create_project(
     """
     result = tool_result(await command("create-project", payload=dict(name=name, request_id=request_id)))
     return linked(result, "create_project", {"project": (result.structuredContent or {}).get("project_id")})
+
+
+DOCUMENT_TOOLS_UPDATE = ("This Thoughts build cannot remove or publish documents for agents yet; the user needs a newer "
+                         "Thoughts (Help › Check for Updates). Do not delete the document's files instead.")
+
+
+async def library_document_command(name: str, payload: dict) -> CallToolResult:
+    try:
+        return tool_result(await command(name, payload=payload))
+    except RuntimeError as error:
+        # A Thoughts build without the command answers with its usage line.
+        if "usage: thoughtsctl" not in str(error):
+            raise
+        return tool_result({"schema_version": 1, "accepted": False, "terminal": True, "error_code": "app_update_required",
+                            "message": DOCUMENT_TOOLS_UPDATE})
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Remove a document from a Thoughts project", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+async def remove_document(
+    project: Annotated[str, Field(min_length=1, max_length=512, description="The Library Project: its name or id.")],
+    document: Annotated[str, Field(min_length=1, max_length=1024, description="The document: its name in the Library, its source file (its path in the Library, or only the file name when that is unique), or its PDF filename.")],
+    user_request: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own words in this conversation that ask to remove or delete this document, quoted exactly.")],
+    confirm: Annotated[bool, Field(description="False first: nothing changes and the answer says what removing takes with it. True only after the user confirmed exactly that.")] = False,
+    delete_file: Annotated[bool, Field(description="Also move the document's source file (.tex or .md) to the Trash, after the Project stops declaring it. Only when the user asked to delete the file itself, not only to take the document out of the Project.")] = False,
+) -> CallToolResult:
+    """Remove a document from a Library Project, exactly as the Library's Remove… does.
+
+    Use it only when the user explicitly asked, in this conversation, to remove or delete this document.
+    Never delete, move or rename a Library document's files with shell commands (rm, mv, git rm) or by editing a
+    thoughts-project.json instead: the Project keeps declaring the file, and every Sync then fails on a document
+    without its source.
+    Removing deletes the document's review cards for good and removes its comments; Unpublish
+    (set_document_published with published false) keeps both and only stops building it. The first call
+    (confirm false) changes nothing and says how many review cards would go: tell the user exactly that, and call
+    again with confirm true only after they confirm. An imported PDF leaves the Library with Remove itself;
+    delete_file is for source documents. Errors: project_not_found, document_not_found (lists the Project's
+    documents), ambiguous_document, invalid_request, app_update_required.
+    The change reaches the server and the other devices with the next Sync (start_sync).
+    """
+    return await library_document_command("remove-document", dict(project=project, document=document, confirm=confirm,
+                                                                     delete_file=delete_file, user_request=user_request))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Publish or unpublish a document of a Thoughts project", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def set_document_published(
+    project: Annotated[str, Field(min_length=1, max_length=512, description="The Library Project: its name or id.")],
+    document: Annotated[str, Field(min_length=1, max_length=1024, description="The document: its name in the Library, its source file, or its PDF filename.")],
+    published: Annotated[bool, Field(description="True: build it again and offer its review cards for review. False: keep it in the Project but stop building it and stop offering its review cards (its cards and comments are kept).")],
+    user_request: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own words in this conversation that ask to publish or unpublish this document, quoted exactly.")],
+) -> CallToolResult:
+    """Publish or unpublish a document of a Library Project, exactly as the Library's Publish and Unpublish do.
+
+    Use it only when the user explicitly asked, in this conversation, to publish, unpublish, hide or show this
+    document. It is reversible and keeps the document's review cards and comments. Errors: project_not_found,
+    document_not_found, ambiguous_document, invalid_request, app_update_required.
+    The change reaches the server and the other devices with the next Sync (start_sync).
+    """
+    return await library_document_command("set-document-published", dict(project=project, document=document, published=published,
+                                                                            user_request=user_request))
 
 
 IMPORT_DOWNLOAD_LIMIT = 200 * 1024 * 1024
