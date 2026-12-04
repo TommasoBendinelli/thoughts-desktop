@@ -15408,7 +15408,9 @@ void MainShellTest::testReviewProjectCardsAskTheirOwnGroups()
     QVERIFY2(store.saveTagGroups({slider("g-c", "Confidence", {QStringLiteral("Blank"), QStringLiteral("Sure")}, before, Thoughts::ReviewKinds::knowledge()),
                                   slider("g-d", "Completion", {QStringLiteral("Not started"), QStringLiteral("Done")}, before, Thoughts::ReviewKinds::project()),
                                   slider("g-o", "Feedback", {QStringLiteral("None yet"), QStringLiteral("Positive")}, before, Thoughts::ReviewKinds::project()),
-                                  slider("g-u", "Understanding", {QStringLiteral("Lost"), QStringLiteral("I get it")}, QString(), QString())},
+                                  slider("g-u", "Understanding", {QStringLiteral("Lost"), QStringLiteral("I get it")}, QString(), QString()),
+                                  // A free-text row: no steps, no tags.
+                                  slider("g-p", "Feedback from people", {}, QString(), Thoughts::ReviewKinds::project())},
                                  &error),
              qPrintable(error));
     const QVariantMap document{{QStringLiteral("pdf_path"), QStringLiteral(KDESRCDIR "data/file1.pdf")}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")},
@@ -15452,6 +15454,28 @@ void MainShellTest::testReviewProjectCardsAskTheirOwnGroups()
     QTRY_COMPARE(askedBefore(), (QStringList{QStringLiteral("g-d"), QStringLiteral("g-o")}));
     overview.reviewCard(knowledgeCard);
     QTRY_COMPARE(askedBefore(), (QStringList{QStringLiteral("g-c"), QStringLiteral("g-o")}));
+
+    // After the answer, a project card lists the free-text row with a box; what is typed is the
+    // group's note, recorded with the answer. A knowledge card does not list it.
+    const auto textRows = [&overview](std::function<void(QList<QPlainTextEdit *>)> check) {
+        QTimer::singleShot(0, &overview, [&overview, check] {
+            auto *dialog = overview.m_sessionPage->findChild<QDialog *>(QStringLiteral("reviewTagsDialog"));
+            QVERIFY(dialog);
+            check(dialog->findChildren<QPlainTextEdit *>(QStringLiteral("reviewAnswerTagTextNote")));
+            dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Close)->click();
+        });
+        overview.m_tagField->click();
+    };
+    overview.revealAnswer();
+    textRows([](QList<QPlainTextEdit *> rows) { QVERIFY(rows.isEmpty()); });
+    overview.reviewCard(projectCard);
+    overview.revealAnswer();
+    textRows([](QList<QPlainTextEdit *> rows) {
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows.constFirst()->property("reviewTagGroup").toString(), QStringLiteral("g-p"));
+        rows.constFirst()->setPlainText(QStringLiteral("Alex liked the second section."));
+    });
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("g-p")), QStringLiteral("Alex liked the second section."));
 }
 
 // An answer out of Undo's reach (saved on the wrong card after a merge, 13 Nov) is taken back from

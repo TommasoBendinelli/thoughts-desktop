@@ -272,6 +272,9 @@ bool setPhase(QList<TagGroup> &groups, const QString &groupId, const QString &ph
 bool askedBefore(const TagGroup &group);
 // Whether the group is asked after the answer (not "before" only).
 bool askedAfter(const TagGroup &group);
+// A group without steps or tags is a free-text row (4 Dec 2026, "Feedback from people"): the review
+// shows a box for the group's note (review_group_notes under its id) instead of a slider.
+bool isTextGroup(const TagGroup &group);
 // Servers that accept groups with a `card_kind`; until one does, such records stay queued.
 QString cardKindCapability();
 // Whether a stored record has a group with a card kind, which needs cardKindCapability().

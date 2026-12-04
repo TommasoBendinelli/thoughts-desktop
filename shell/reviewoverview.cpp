@@ -1283,8 +1283,10 @@ private:
         // Tags are gone: only slider groups are listed (no chip groups, no Other), as on the phone;
         // groups asked before the answer only were asked in the before panel.
         // So are groups asked only on the other kind of card (a project card has no Confidence).
+        // A group without steps or tags is a free-text row, listed with its note box.
         sections.removeIf([this](const ReviewTags::TagGroup &section) {
-            return section.scale.isEmpty() || !ReviewTags::askedAfter(section) || (!m_cardKind.isEmpty() && !ReviewTags::askedOn(section, m_cardKind));
+            return (section.scale.isEmpty() && !ReviewTags::isTextGroup(section)) || !ReviewTags::askedAfter(section)
+                || (!m_cardKind.isEmpty() && !ReviewTags::askedOn(section, m_cardKind));
         });
         // Adjacent groups with the same section form a run, in layout order (the same name further
         // down is another run).
@@ -1359,6 +1361,7 @@ private:
     void addListedGroup(QVBoxLayout *column, const ReviewTags::TagGroup &group, int run = -1)
     {
         if (!group.scale.isEmpty()) addScale(column, group);
+        else if (ReviewTags::isTextGroup(group)) addTextGroup(column, group);
         else addSection(column, group);
         m_sections.last().run = run;
         if (run >= 0) m_runs[run].keys.append(m_sections.constLast().key);
@@ -1709,6 +1712,59 @@ private:
             if (onChanged) onChanged();
         };
         body->addWidget(scale);
+        layout->addWidget(section.body);
+        column->addWidget(block);
+        m_sections.append(section);
+    }
+
+    // A free-text row (ReviewTags::isTextGroup): its header, then a box for the group's note, about 3
+    // lines high, at most groupNoteMaxLength() characters, recorded with the answer under its id.
+    void addTextGroup(QVBoxLayout *column, const ReviewTags::TagGroup &group)
+    {
+        Section section;
+        section.key = keyOf(group.id);
+        section.id = group.id;
+        section.name = group.name;
+        auto *block = new QWidget(m_content);
+        block->setObjectName(QStringLiteral("reviewAnswerTagTextGroup"));
+        block->setProperty("reviewTagGroup", group.id);
+        auto *layout = new QVBoxLayout(block);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        auto *header = new QHBoxLayout;
+        addHeader(header, section, block);
+        if (m_store) header->addWidget(groupMenu(group.id), 0, Qt::AlignVCenter);
+        layout->addLayout(header);
+        section.body = new QWidget(block);
+        section.body->setObjectName(QStringLiteral("reviewAnswerTagGroupBody"));
+        section.body->setProperty("reviewTagGroup", group.id);
+        auto *body = new QVBoxLayout(section.body);
+        body->setContentsMargins(section.arrow->sizeHint().width() + 12, 2, 0, 8);
+        body->setSpacing(4);
+        auto *note = new QPlainTextEdit(section.body);
+        note->setObjectName(QStringLiteral("reviewAnswerTagTextNote"));
+        note->setProperty("reviewTagGroup", group.id);
+        note->setPlaceholderText(i18n("Write it here…"));
+        note->setAccessibleName(group.name);
+        note->setTabChangesFocus(true);
+        const QString key = section.key;
+        note->setPlainText(m_notes.value(key));
+        note->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        note->setFixedHeight(note->fontMetrics().lineSpacing() * 3 + int(std::ceil(2 * note->document()->documentMargin())) + 2 * note->frameWidth() + 2);
+        QObject::connect(note, &QPlainTextEdit::textChanged, this, [this, note, key] {
+            QString text = note->toPlainText();
+            if (const QString cut = ReviewTags::cutGroupNote(text); cut.size() < text.size()) {
+                text = cut;
+                const QSignalBlocker blocker(note);
+                note->setPlainText(text);
+                note->moveCursor(QTextCursor::End);
+            }
+            if (text.isEmpty()) m_notes.remove(key);
+            else m_notes.insert(key, text);
+            updateRow(key);
+            if (onChanged) onChanged();
+        });
+        body->addWidget(note);
         layout->addWidget(section.body);
         column->addWidget(block);
         m_sections.append(section);

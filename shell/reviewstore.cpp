@@ -1233,6 +1233,11 @@ bool askedAfter(const TagGroup &group)
     return group.phase != beforePhase();
 }
 
+bool isTextGroup(const TagGroup &group)
+{
+    return group.scale.isEmpty() && group.tags.isEmpty() && !group.id.isEmpty();
+}
+
 QString cardKindCapability() { return QStringLiteral("review_tag_card_kinds_v1"); }
 
 bool recordHasCardKind(const QJsonObject &record)
