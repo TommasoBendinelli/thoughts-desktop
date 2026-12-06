@@ -3968,11 +3968,11 @@ void CommentsOverviewTest::testLibrarySearchFindsSourceLines()
     QVERIFY(QTest::qWaitForWindowExposed(&overview));
     auto *field = overview.findChild<Thoughts::LibrarySearchField *>(QStringLiteral("librarySearchField"));
     QVERIFY(field);
-    QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::Documents);
-    QVERIFY(field->placeholderText().contains(QStringLiteral("PDFs")));
-    const auto restore = qScopeGuard([field] { field->setScope(Thoughts::LibrarySearchScope::Documents); });
+    QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::SourceDocuments);
+    QVERIFY(field->placeholderText().contains(QStringLiteral("built from a source")));
+    const auto restore = qScopeGuard([field] { field->setScope(Thoughts::LibrarySearchScope::SourceDocuments); });
     field->setFocus();
-    QTest::keyClick(field, Qt::Key_2, Qt::ControlModifier);
+    QTest::keyClick(field, Qt::Key_4, Qt::ControlModifier);
     QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::Sources);
     QVERIFY(field->placeholderText().contains(QStringLiteral("source files")));
     QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("sources"));
@@ -3996,9 +3996,9 @@ void CommentsOverviewTest::testLibrarySearchFindsSourceLines()
     QCOMPARE(opened.size(), 1);
     QCOMPARE(QFileInfo(opened.first().at(0).toString()).canonicalFilePath(), QFileInfo(root + QStringLiteral("/docs-paper/tex/benchmark.tex")).canonicalFilePath());
     QCOMPARE(opened.first().at(1).toInt(), 2);
-    // Documents alone does not show sources.
+    // Source documents alone does not show sources.
     QTest::keyClick(field, Qt::Key_1, Qt::ControlModifier);
-    QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("documents"));
+    QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("source-documents"));
     QVERIFY(!Thoughts::LibrarySearchIndex(overview.m_librarySearchIndexPath).search(QStringLiteral("quokka"), Thoughts::LibrarySearchScope::Documents).size());
 }
 

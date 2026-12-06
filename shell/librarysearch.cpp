@@ -725,6 +725,24 @@ bool matchesAsTyped(const QString &text, const QList<QRegularExpression> &asType
     return !asTyped.isEmpty() && std::all_of(asTyped.cbegin(), asTyped.cend(), [&text](const QRegularExpression &word) { return word.match(text).hasMatch(); });
 }
 
+// Whether one highlighted word counts as a match when the words typed with capitals are wanted as
+// typed: a word typed with capitals counts only in those letters, any other word in any case. (Each
+// highlighted word was checked for every capitalised word of the query: "Model FLOPS" counted no
+// "FLOPS" at all, 6 Dec 2026.)
+bool highlightCounts(const QString &highlighted, const QStringList &words)
+{
+    bool related = false;
+    for (const QString &word : words) {
+        if (!highlighted.startsWith(word, Qt::CaseInsensitive)) continue;
+        related = true;
+        if (word == word.toLower() || highlighted.startsWith(word)) return true;
+    }
+    return !related; // two words written as one, or a form the index found otherwise
+}
+
+// Which documents a search lists (documentHits): built from a source, not linked to one, or both.
+enum DocumentKinds { SourcedDocumentKind = 1, NotLinkedDocumentKind = 2 };
+
 // How documents are ranked (4 Dec 2026): by BM25 with boosts added to it, as Lucene and
 // Elasticsearch do, instead of fixed rules that BM25 only broke ties of (before, a PDF built from a
 // source or with more matching pages came first whatever its text). A page scores its BM25, scaled
@@ -803,10 +821,10 @@ QSet<qint64> matchingRows(const QSqlDatabase &db, const QString &expression, con
 // the words occur on them, and the best of those pages. @p limit documents at most (all when
 // negative); @p found is how many matched.
 // The document search panel lists every match of the document that is opened from it.
-// @p sourced: the PDFs built from a source (LaTeX, Markdown).
-QList<LibrarySearchHit> documentHits(const QSqlDatabase &db, const DocumentExpressions &expressions, const QList<QRegularExpression> &asTyped,
-                                     const QHash<QString, QString> &titles, const QSet<QString> &sourced, int limit, int *found, double *bestRank,
-                                     bool *phraseMatched, QString *error)
+// @p sourced: the PDFs built from a source (LaTeX, Markdown); @p kinds: which documents to list (DocumentKinds).
+QList<LibrarySearchHit> documentHits(const QSqlDatabase &db, const DocumentExpressions &expressions, const QStringList &words,
+                                     const QList<QRegularExpression> &asTyped, const QHash<QString, QString> &titles, const QSet<QString> &sourced,
+                                     int kinds, int limit, int *found, double *bestRank, bool *phraseMatched, QString *error)
 {
     QHash<QString, DocumentMatch> matches;
 
@@ -876,6 +894,10 @@ QList<LibrarySearchHit> documentHits(const QSqlDatabase &db, const DocumentExpre
         }
     }
 
+    for (auto it = matches.begin(); it != matches.end();) {
+        const bool wanted = sourced.contains(it.key()) ? kinds & SourcedDocumentKind : kinds & NotLinkedDocumentKind;
+        it = wanted ? std::next(it) : matches.erase(it);
+    }
     for (auto it = matches.begin(); it != matches.end(); ++it) {
         DocumentMatch &match = it.value();
         if (match.hasPages()) {
@@ -943,6 +965,7 @@ QList<LibrarySearchHit> documentHits(const QSqlDatabase &db, const DocumentExpre
         hit.title = titles.value(path, match.name);
         hit.context = match.project;
         hit.matchingPages = int(match.pageRows.size());
+        hit.sourced = sourced.contains(path);
         if (match.hasPages()) {
             const QString &expression = expressionOf(match.pageKind);
             hit.snippet = snippets.value({expression, match.pageRows.constFirst()});
@@ -953,7 +976,7 @@ QList<LibrarySearchHit> documentHits(const QSqlDatabase &db, const DocumentExpre
                 for (qsizetype start = text.indexOf(QChar(1)); start >= 0; start = text.indexOf(QChar(1), start + 1)) {
                     const qsizetype end = text.indexOf(QChar(2), start);
                     if (end < 0) break;
-                    hit.matches += !typed || matchesAsTyped(text.mid(start + 1, end - start - 1), asTyped) ? 1 : 0;
+                    hit.matches += !typed || highlightCounts(text.mid(start + 1, end - start - 1), words) ? 1 : 0;
                 }
             }
         }
@@ -999,18 +1022,24 @@ QList<LibrarySearchHit> LibrarySearchIndex::search(const QString &query, Library
         double score = 0;
         bool perDocument = false;
     };
-    const bool documents = scope != LibrarySearchScope::Sources;
-    const bool sources = scope != LibrarySearchScope::Documents;
+    const bool everyDocument = scope == LibrarySearchScope::Documents || scope == LibrarySearchScope::All;
+    const bool sourcedDocuments = everyDocument || scope == LibrarySearchScope::SourceDocuments;
+    const bool notLinkedDocuments = everyDocument || scope == LibrarySearchScope::NotLinkedDocuments;
+    const bool documents = sourcedDocuments || notLinkedDocuments;
+    const bool cards = documents || scope == LibrarySearchScope::ReviewCards;
+    const bool sources = scope == LibrarySearchScope::Sources || scope == LibrarySearchScope::All;
+    // Comments, notes and review cards go with their PDF's kind; a note on no PDF is in both.
+    const QString ofDocuments = sourcedDocuments == notLinkedDocuments ? QString()
+        : QStringLiteral(" AND (IFNULL(pdf_path, '') = '' OR pdf_path %1 (SELECT pdf_path FROM sourced_pdfs))")
+              .arg(sourcedDocuments ? QStringLiteral("IN") : QStringLiteral("NOT IN"));
     QList<Group> groups;
     if (sources) groups.append({true, QStringLiteral("kind = 'source'"), 6, {}});
     if (documents) {
         groups.append({false, QString(), documentLimit, {}, 0, true});
     }
     if (sources) groups.append({true, QStringLiteral("kind = 'source-line'"), documents ? 12 : 30, {}});
-    if (documents) {
-        groups.append({false, QStringLiteral("kind IN ('comment', 'note', 'diary')"), 8, {}});
-        groups.append({false, QStringLiteral("kind = 'card'"), 8, {}});
-    }
+    if (documents) groups.append({false, QStringLiteral("kind IN ('comment', 'note', 'diary')") + ofDocuments, 8, {}});
+    if (cards) groups.append({false, QStringLiteral("kind = 'card'") + ofDocuments, documents ? 8 : 40, {}});
     const QString connection = QStringLiteral("thoughts-library-search-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     {
         if (openDatabase(m_path, connection, error)) {
@@ -1019,7 +1048,7 @@ QList<LibrarySearchHit> LibrarySearchIndex::search(const QString &query, Library
             QSet<QString> sourcedPdfs;
             QHash<QString, QPair<QString, QString>> sourceFiles; // path -> relative path, project
             QSqlQuery names(db);
-            if (documents) {
+            if (documents || cards) {
                 names.exec(QStringLiteral("SELECT pdf_path, title FROM titles"));
                 while (names.next()) {
                     titles.insert(names.value(0).toString(), names.value(1).toString());
@@ -1040,8 +1069,9 @@ QList<LibrarySearchHit> LibrarySearchIndex::search(const QString &query, Library
                 bool phraseMatched = false;
                 double best = 0;
                 if (group.perDocument) {
-                    group.hits = documentHits(db, {match, finished, phrase, nearExpression(words)}, asTyped, titles, sourcedPdfs, group.limit, documentsFound,
-                                              &best, &phraseMatched, error);
+                    group.hits = documentHits(db, {match, finished, phrase, nearExpression(words)}, words, asTyped, titles, sourcedPdfs,
+                                              (sourcedDocuments ? SourcedDocumentKind : 0) | (notLinkedDocuments ? NotLinkedDocumentKind : 0), group.limit,
+                                              documentsFound, &best, &phraseMatched, error);
                     group.score = best - (phraseMatched ? 1000.0 : 0.0);
                     continue;
                 }
@@ -1162,7 +1192,11 @@ QString kindLabel(const LibrarySearchHit &hit)
     if (hit.kind == QLatin1String("source")) return i18n("File");
     if (hit.kind == QLatin1String("source-line")) return i18n("Line %1", hit.line);
     if (hit.kind == QLatin1String("document")) {
-        return hit.matchingPages > 0 ? i18n("%1 · %2", i18np("%1 match", "%1 matches", hit.matches), i18np("%1 page", "%1 pages", hit.matchingPages)) : i18n("Document");
+        // What kind of document it is first: built from a source, or a PDF linked to none.
+        const QString kind = hit.sourced ? i18n("Source document") : i18n("Not linked");
+        return hit.matchingPages > 0
+            ? i18n("%1 · %2 · %3", kind, i18np("%1 match", "%1 matches", hit.matches), i18np("%1 page", "%1 pages", hit.matchingPages))
+            : kind;
     }
     if (hit.kind == QLatin1String("note")) return i18n("Note");
     if (hit.kind == QLatin1String("diary")) return i18n("Diary");
@@ -1230,6 +1264,12 @@ QSize LibrarySearchHitDelegate::sizeHint(const QStyleOptionViewItem &option, con
 QString LibrarySearchField::scopeName(LibrarySearchScope scope)
 {
     switch (scope) {
+    case LibrarySearchScope::SourceDocuments:
+        return i18nc("@item:inmenu search scope", "Source documents");
+    case LibrarySearchScope::NotLinkedDocuments:
+        return i18nc("@item:inmenu search scope", "Not linked documents");
+    case LibrarySearchScope::ReviewCards:
+        return i18nc("@item:inmenu search scope", "Review cards");
     case LibrarySearchScope::Sources:
         return i18nc("@item:inmenu search scope", "Sources");
     case LibrarySearchScope::All:
@@ -1243,6 +1283,12 @@ QString LibrarySearchField::scopeName(LibrarySearchScope scope)
 QString LibrarySearchField::scopeKey(LibrarySearchScope scope)
 {
     switch (scope) {
+    case LibrarySearchScope::SourceDocuments:
+        return QStringLiteral("source-documents");
+    case LibrarySearchScope::NotLinkedDocuments:
+        return QStringLiteral("not-linked-documents");
+    case LibrarySearchScope::ReviewCards:
+        return QStringLiteral("review-cards");
     case LibrarySearchScope::Sources:
         return QStringLiteral("sources");
     case LibrarySearchScope::All:
@@ -1253,11 +1299,19 @@ QString LibrarySearchField::scopeKey(LibrarySearchScope scope)
     return QStringLiteral("documents");
 }
 
+QList<LibrarySearchScope> LibrarySearchField::menuScopes()
+{
+    return {LibrarySearchScope::SourceDocuments, LibrarySearchScope::NotLinkedDocuments, LibrarySearchScope::ReviewCards, LibrarySearchScope::Sources,
+            LibrarySearchScope::All};
+}
+
 LibrarySearchScope LibrarySearchField::scopeFromKey(const QString &key)
 {
-    if (key == QLatin1String("sources")) return LibrarySearchScope::Sources;
-    if (key == QLatin1String("all")) return LibrarySearchScope::All;
-    return LibrarySearchScope::Documents;
+    for (const LibrarySearchScope scope : menuScopes()) {
+        if (key == scopeKey(scope)) return scope;
+    }
+    // "documents", the default before Source documents, and nothing saved yet.
+    return LibrarySearchScope::SourceDocuments;
 }
 
 LibrarySearchField::LibrarySearchField(QString databasePath, QWidget *parent)
@@ -1266,7 +1320,7 @@ LibrarySearchField::LibrarySearchField(QString databasePath, QWidget *parent)
 {
     setClearButtonEnabled(true);
     // The scope sits inside the field on the left, like a search field's menu
-    // in macOS: "Documents ▾" opens Documents / Sources / All.
+    // in macOS: "Source documents ▾" opens the scopes (menuScopes).
     m_scopeButton = new QToolButton(this);
     m_scopeButton->setObjectName(QStringLiteral("librarySearchScope"));
     m_scopeButton->setAutoRaise(true);
@@ -1278,9 +1332,13 @@ LibrarySearchField::LibrarySearchField(QString databasePath, QWidget *parent)
     menu->setObjectName(QStringLiteral("librarySearchScopeMenu"));
     auto *group = new QActionGroup(menu);
     const QList<QPair<LibrarySearchScope, QString>> scopes{
-        {LibrarySearchScope::Documents, i18n("Document names, PDF text, comments, notes and review cards")},
+        {LibrarySearchScope::SourceDocuments,
+         i18n("Documents built from a source (LaTeX, Markdown): their names and PDF text, comments, notes and review cards")},
+        {LibrarySearchScope::NotLinkedDocuments,
+         i18n("Documents linked to no source, such as imported papers: their names and PDF text, comments and review cards")},
+        {LibrarySearchScope::ReviewCards, i18n("The review cards of every document")},
         {LibrarySearchScope::Sources, i18n("Source files of the Library's projects: their names and text")},
-        {LibrarySearchScope::All, i18n("Documents and sources together")}};
+        {LibrarySearchScope::All, i18n("Every document, review card and source file together")}};
     for (int index = 0; index < scopes.size(); ++index) {
         QAction *action = menu->addAction(scopeName(scopes.at(index).first));
         action->setObjectName(QStringLiteral("librarySearchScope-") + scopeKey(scopes.at(index).first));
@@ -1331,8 +1389,9 @@ void LibrarySearchField::setSourceIndexingStatus(const QString &status)
 QString LibrarySearchField::currentStatus() const
 {
     QStringList status;
+    const bool sources = m_scope == LibrarySearchScope::Sources || m_scope == LibrarySearchScope::All;
     if (m_scope != LibrarySearchScope::Sources && !m_indexingStatus.isEmpty()) status.append(m_indexingStatus);
-    if (m_scope != LibrarySearchScope::Documents && !m_sourceIndexingStatus.isEmpty()) status.append(m_sourceIndexingStatus);
+    if (sources && !m_sourceIndexingStatus.isEmpty()) status.append(m_sourceIndexingStatus);
     return status.join(QLatin1Char(' '));
 }
 
@@ -1354,10 +1413,9 @@ void LibrarySearchField::updateScopeButton()
         action->setChecked(action->objectName() == QStringLiteral("librarySearchScope-") + scopeKey(m_scope));
     }
     m_scopeButton->setText(scopeName(m_scope) + QStringLiteral(" \u25BE"));
-    m_scopeButton->setToolTip(i18n("Search %1. Click to choose what to search (%2, %3, %4).", scopeName(m_scope).toLower(),
+    m_scopeButton->setToolTip(i18n("Search %1. Click to choose what to search (%2 to %3).", scopeName(m_scope).toLower(),
                                    QKeySequence(Qt::CTRL | Qt::Key_1).toString(QKeySequence::NativeText),
-                                   QKeySequence(Qt::CTRL | Qt::Key_2).toString(QKeySequence::NativeText),
-                                   QKeySequence(Qt::CTRL | Qt::Key_3).toString(QKeySequence::NativeText)));
+                                   QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + menuScopes().size() - 1)).toString(QKeySequence::NativeText)));
     QFont font = this->font();
     if (font.pointSizeF() > 0) font.setPointSizeF(font.pointSizeF() * 0.9);
     m_scopeButton->setFont(font);
@@ -1482,7 +1540,7 @@ void LibrarySearchField::runSearch()
     if (m_hits.isEmpty()) {
         auto *empty = new QListWidgetItem(m_results);
         empty->setFlags(Qt::NoItemFlags);
-        const QString none = m_scope == LibrarySearchScope::Documents ? i18n("No matches") : i18n("No matches in %1", scopeName(m_scope).toLower());
+        const QString none = m_scope == LibrarySearchScope::All ? i18n("No matches") : i18n("No matches in %1", scopeName(m_scope).toLower());
         empty->setData(HtmlRole, QStringLiteral("<span style=\"color: gray;\">%1</span>").arg((status.isEmpty() ? none : status).toHtmlEscaped()));
     } else if (!status.isEmpty()) {
         auto *statusItem = new QListWidgetItem(m_results);
@@ -1558,8 +1616,9 @@ void LibrarySearchField::activateRow(int row)
 void LibrarySearchField::keyPressEvent(QKeyEvent *event)
 {
     const bool showing = m_results && m_results->isVisible();
-    if ((event->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier && event->key() >= Qt::Key_1 && event->key() <= Qt::Key_3) {
-        setScope(event->key() == Qt::Key_1 ? LibrarySearchScope::Documents : event->key() == Qt::Key_2 ? LibrarySearchScope::Sources : LibrarySearchScope::All);
+    if ((event->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier && event->key() >= Qt::Key_1
+        && event->key() < Qt::Key_1 + menuScopes().size()) {
+        setScope(menuScopes().at(event->key() - Qt::Key_1));
         return;
     }
     if (event->modifiers() & Qt::AltModifier && event->key() == Qt::Key_Down) {

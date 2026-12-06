@@ -45,6 +45,8 @@ private Q_SLOTS:
     void testFindsSourcesByPathAndText();
     void testUpdatesSourcesIncrementally();
     void testScopesSeparateDocumentsAndSources();
+    void testScopesSplitSourceAndNotLinkedDocuments();
+    void testCountsWordsTypedWithCapitalsOneByOne();
     void testFieldSwitchesScope();
     void testIndexesAGeneratedLibrary();
 
@@ -421,7 +423,7 @@ void LibrarySearchTest::testFieldOpensTheSelectedResult()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("search.sqlite"));
-    QVERIFY(LibrarySearchIndex(path).update({{pdf(QStringLiteral("file2.pdf")), QStringLiteral("Second file"), QString(), QStringLiteral("b")}}, records(),
+    QVERIFY(LibrarySearchIndex(path).update({{pdf(QStringLiteral("file2.pdf")), QStringLiteral("Second file"), QString(), QStringLiteral("b"), QString(), true}}, records(),
                                             allKinds(), nullptr, nullptr));
     QWidget window;
     window.resize(800, 600);
@@ -478,6 +480,8 @@ void LibrarySearchTest::testFieldShowsAllDocuments()
     QWidget window;
     window.resize(800, 900);
     auto *field = new Thoughts::LibrarySearchField(path, &window);
+    // Pages alone, as imported PDFs have: documents linked to no source.
+    field->setScope(LibrarySearchScope::NotLinkedDocuments);
     field->setGeometry(10, 10, 300, 28);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
@@ -725,14 +729,87 @@ void LibrarySearchTest::testScopesSeparateDocumentsAndSources()
     QVERIFY(index.search(QStringLiteral("prefill"), LibrarySearchScope::Documents).isEmpty());
 }
 
+void LibrarySearchTest::testScopesSplitSourceAndNotLinkedDocuments()
+{
+    // The same PDF twice: once built from a source (a note), once imported (6 Dec 2026).
+    QTemporaryDir dir;
+    const QString imported = dir.filePath(QStringLiteral("a-imported.pdf"));
+    const QString note = dir.filePath(QStringLiteral("b-note.pdf"));
+    QVERIFY(QFile::copy(pdf(QStringLiteral("file2.pdf")), imported));
+    QVERIFY(QFile::copy(pdf(QStringLiteral("file2.pdf")), note));
+    const LibrarySearchIndex index(dir.filePath(QStringLiteral("search.sqlite")));
+    const QList<LibrarySearchPdf> pdfs{{imported, QStringLiteral("Imported"), QStringLiteral("Tests"), QStringLiteral("a")},
+                                       {note, QStringLiteral("Note"), QStringLiteral("Tests"), QStringLiteral("b"), QString(), true}};
+    const QList<LibrarySearchRecord> records{
+        {QStringLiteral("comment"), QStringLiteral("c-imported"), imported, 1, QString(), QStringLiteral("lighthouse on the paper"), QStringLiteral("Imported")},
+        {QStringLiteral("comment"), QStringLiteral("c-note"), note, 1, QString(), QStringLiteral("lighthouse in my note"), QStringLiteral("Note")},
+        {QStringLiteral("note"), QStringLiteral("todo"), QString(), 0, QString(), QStringLiteral("lighthouse to-do"), QStringLiteral("Note")},
+        {QStringLiteral("card"), QStringLiteral("k-imported"), imported, 1, QStringLiteral("Which lighthouse, in the paper?"), QString(), QString()},
+        {QStringLiteral("card"), QStringLiteral("k-note"), note, 1, QStringLiteral("Which lighthouse, in my note?"), QString(), QString()}};
+    QVERIFY(index.update(pdfs, records, allKinds(), nullptr, nullptr));
+    const auto refs = [](const QList<LibrarySearchHit> &hits) {
+        QStringList result;
+        for (const LibrarySearchHit &hit : hits) result.append(hit.kind + QLatin1Char(':') + QFileInfo(hit.ref).fileName());
+        result.sort();
+        return result;
+    };
+
+    // Documents, each saying whether it has a source.
+    QList<LibrarySearchHit> hits = index.search(QStringLiteral("roc"), LibrarySearchScope::SourceDocuments);
+    QCOMPARE(refs(hits), QStringList{QStringLiteral("document:b-note.pdf")});
+    QVERIFY(hits.first().sourced);
+    hits = index.search(QStringLiteral("roc"), LibrarySearchScope::NotLinkedDocuments);
+    QCOMPARE(refs(hits), QStringList{QStringLiteral("document:a-imported.pdf")});
+    QVERIFY(!hits.first().sourced);
+    QCOMPARE(refs(index.search(QStringLiteral("roc"), LibrarySearchScope::All)),
+             (QStringList{QStringLiteral("document:a-imported.pdf"), QStringLiteral("document:b-note.pdf")}));
+    QVERIFY(index.search(QStringLiteral("roc"), LibrarySearchScope::ReviewCards).isEmpty());
+
+    // Comments and cards go with their document; a note on no document is in both.
+    QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::SourceDocuments)),
+             (QStringList{QStringLiteral("card:k-note"), QStringLiteral("comment:c-note"), QStringLiteral("note:todo")}));
+    QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::NotLinkedDocuments)),
+             (QStringList{QStringLiteral("card:k-imported"), QStringLiteral("comment:c-imported"), QStringLiteral("note:todo")}));
+    // Review cards: the cards alone, of every document.
+    QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::ReviewCards)),
+             (QStringList{QStringLiteral("card:k-imported"), QStringLiteral("card:k-note")}));
+    QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::All)).size(), 5);
+
+    // The saved scope: the old default, Documents, opens Source documents.
+    using Thoughts::LibrarySearchField;
+    QCOMPARE(LibrarySearchField::scopeFromKey(QStringLiteral("documents")), LibrarySearchScope::SourceDocuments);
+    QCOMPARE(LibrarySearchField::scopeFromKey(QString()), LibrarySearchScope::SourceDocuments);
+    for (const LibrarySearchScope scope : LibrarySearchField::menuScopes()) {
+        QCOMPARE(LibrarySearchField::scopeFromKey(LibrarySearchField::scopeKey(scope)), scope);
+    }
+}
+
+void LibrarySearchTest::testCountsWordsTypedWithCapitalsOneByOne()
+{
+    // "Model FLOPS" showed "0 matches · 2 pages": each word found was checked for both words (6 Dec 2026).
+    QTemporaryDir dir;
+    const LibrarySearchIndex index(dir.filePath(QStringLiteral("search.sqlite")));
+    const QString paper = QStringLiteral("/splade.pdf");
+    const QList<LibrarySearchRecord> items{
+        {QStringLiteral("page"), QStringLiteral("p1"), paper, 1, QString(),
+         QStringLiteral("Expansion Model: values of FLOPS (0.368 for about 4 FLOPS) while the model needs more FLOPs"), QString()}};
+    QVERIFY(index.update({}, items, {QStringLiteral("page")}, nullptr, nullptr));
+    const QList<LibrarySearchHit> hits = index.search(QStringLiteral("Model FLOPS"));
+    QCOMPARE(hits.size(), 1);
+    QCOMPARE(hits.first().matchingPages, 1);
+    // Model once and FLOPS twice as typed; not the model or the FLOPs.
+    QCOMPARE(hits.first().matches, 3);
+}
+
 void LibrarySearchTest::testFieldSwitchesScope()
 {
     QTemporaryDir dir;
     makeLibrary(dir.path());
     write(dir.filePath(QStringLiteral("docs-paper/tex/prefill.tex")), "Line one.\nThe teacher prefill latency matters.\n");
     const QString path = dir.filePath(QStringLiteral("search.sqlite"));
-    QVERIFY(LibrarySearchIndex(path).update({{pdf(QStringLiteral("file2.pdf")), QStringLiteral("Second file"), QString(), QStringLiteral("b")}}, records(),
-                                            allKinds(), nullptr, nullptr));
+    // Built from a source: the default scope, Source documents, has it and its comment.
+    QVERIFY(LibrarySearchIndex(path).update({{pdf(QStringLiteral("file2.pdf")), QStringLiteral("Second file"), QString(), QStringLiteral("b"), QString(), true}},
+                                            records(), allKinds(), nullptr, nullptr));
     QVERIFY(LibrarySearchIndex(path).updateSources(LibrarySearchIndex::listSources(dir.path(), folders()), nullptr, nullptr));
     QWidget window;
     window.resize(800, 600);
@@ -742,7 +819,14 @@ void LibrarySearchTest::testFieldSwitchesScope()
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto *button = field->findChild<QToolButton *>(QStringLiteral("librarySearchScope"));
     QVERIFY(button);
-    QVERIFY(button->text().startsWith(QStringLiteral("Documents")));
+    QVERIFY(button->text().startsWith(QStringLiteral("Source documents")));
+    // The menu, in its order: ⌘1 to ⌘5.
+    QStringList menu;
+    for (QAction *action : button->findChildren<QAction *>()) {
+        if (action->objectName().startsWith(QStringLiteral("librarySearchScope-"))) menu.append(action->text());
+    }
+    QCOMPARE(menu, (QStringList{QStringLiteral("Source documents"), QStringLiteral("Not linked documents"), QStringLiteral("Review cards"),
+                                QStringLiteral("Sources"), QStringLiteral("All")}));
     // Typed text starts to the right of the scope button.
     QVERIFY(field->textMargins().left() >= button->width());
     field->setFocus();
@@ -760,8 +844,8 @@ void LibrarySearchTest::testFieldSwitchesScope()
     QVERIFY(rows().contains(QStringLiteral("Comments and notes")));
     QVERIFY(!rows().contains(QStringLiteral("Source text")));
 
-    // ⌘2 searches the sources at once, keeping the query.
-    QTest::keyClick(field, Qt::Key_2, Qt::ControlModifier);
+    // ⌘4 searches the sources at once, keeping the query.
+    QTest::keyClick(field, Qt::Key_4, Qt::ControlModifier);
     QCOMPARE(field->scope(), LibrarySearchScope::Sources);
     QCOMPARE(scopes.size(), 1);
     QCOMPARE(field->text(), QStringLiteral("teacher prefill"));
@@ -785,8 +869,8 @@ void LibrarySearchTest::testFieldSwitchesScope()
 
     // Return on a source line opens that file at the line.
     QTest::keyClick(field, Qt::Key_1, Qt::ControlModifier);
-    QCOMPARE(field->scope(), LibrarySearchScope::Documents);
-    QTest::keyClick(field, Qt::Key_2, Qt::ControlModifier);
+    QCOMPARE(field->scope(), LibrarySearchScope::SourceDocuments);
+    QTest::keyClick(field, Qt::Key_4, Qt::ControlModifier);
     QTRY_VERIFY(results->isVisible());
     QTest::keyClick(field, Qt::Key_Return);
     QCOMPARE(activated.size(), 1);

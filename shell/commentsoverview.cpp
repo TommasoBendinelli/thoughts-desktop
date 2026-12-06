@@ -4084,11 +4084,20 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     const auto updateLibrarySearchPlaceholder = [this] {
         const QString shortcut = QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText);
         switch (m_librarySearch->scope()) {
+        case LibrarySearchScope::SourceDocuments:
+            m_librarySearch->setPlaceholderText(i18n("Search documents built from a source (%1)", shortcut));
+            break;
+        case LibrarySearchScope::NotLinkedDocuments:
+            m_librarySearch->setPlaceholderText(i18n("Search documents linked to no source (%1)", shortcut));
+            break;
+        case LibrarySearchScope::ReviewCards:
+            m_librarySearch->setPlaceholderText(i18n("Search review cards (%1)", shortcut));
+            break;
         case LibrarySearchScope::Sources:
             m_librarySearch->setPlaceholderText(i18n("Search source files and their text (%1)", shortcut));
             break;
         case LibrarySearchScope::All:
-            m_librarySearch->setPlaceholderText(i18n("Search documents and sources (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search documents, review cards and sources (%1)", shortcut));
             break;
         case LibrarySearchScope::Documents:
             m_librarySearch->setPlaceholderText(i18n("Search PDFs, comments and review cards (%1)", shortcut));
@@ -4102,7 +4111,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         searchGroup.writeEntry("Scope", LibrarySearchField::scopeKey(scope));
         searchGroup.sync();
         DeveloperLog::record(QStringLiteral("library.search.scope"), QJsonObject{{QStringLiteral("scope"), LibrarySearchField::scopeKey(scope)}});
-        if (scope != LibrarySearchScope::Documents) scheduleLibrarySourceSearchUpdate(true);
+        if (scope == LibrarySearchScope::Sources || scope == LibrarySearchScope::All) scheduleLibrarySourceSearchUpdate(true);
     });
     m_librarySearch->setMinimumWidth(300);
     m_librarySearch->setMaximumWidth(560);
