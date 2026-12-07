@@ -229,6 +229,8 @@ static const char *const SESSION_TAB_KEY = "ActiveTab";
 static const char *const SESSION_HTML_PAGES_KEY = "HtmlAttachmentPages";
 // The page path of a tab that shows one page of its document (Shell::showHtmlAttachmentTab).
 static const char *const HTML_ATTACHMENT_TAB_PROPERTY = "thoughtsHtmlAttachmentTab";
+// The viewport of a page tab's stop in Back and Forward (it has no place in its PDF).
+static const char *const PAGE_TAB_NAVIGATION_STOP = "thoughts-page-tab";
 
 static constexpr char SIDEBAR_LOCKED_KEY[] = "LockSidebar";
 static constexpr char SIDEBAR_VISIBLE_KEY[] = "ShowSidebar";
@@ -11074,6 +11076,9 @@ void Shell::openWebTabOfPart(const QUrl &address)
     // After the document's tab and the page tabs already opened from it, as a browser opens links.
     int beside = source;
     while (beside + 1 < m_tabs.size() && isHtmlAttachmentTab(beside + 1) && m_tabs[beside + 1].part->url() == sourcePart->url()) ++beside;
+    if (source == m_tabWidget->currentIndex()) {
+        recordCurrentNavigationViewport(false);
+    }
     KParts::ReadWritePart *const part = openWebTab(address, sourcePart->url(), beside);
     if (!part) {
         // No web view after all: the browser, as without one.
@@ -13973,20 +13978,29 @@ void Shell::recordNavigationViewport(bool historyEntry)
 
 void Shell::recordCurrentNavigationViewport(bool historyEntry)
 {
-    // A page's tab has no place in its PDF to go back to.
-    if (m_restoringNavigation || m_tabWidget->currentIndex() < 0 || isHtmlAttachmentTab(m_tabWidget->currentIndex())) {
+    if (m_restoringNavigation || m_tabWidget->currentIndex() < 0) {
         return;
     }
     auto *part = m_tabs[m_tabWidget->currentIndex()].part;
+    // A page's tab (a Library HTML page, a website) is a stop of its own in Back and Forward, so Back from a
+    // page opened by a link goes to the document's place it was opened from (user, 7 Dec 2026). It has no
+    // place in its PDF: the tab itself is what Back and Forward come back to.
+    const bool page = isHtmlAttachmentTab(m_tabWidget->currentIndex());
     QString viewport;
-    QMetaObject::invokeMethod(part, "navigationViewport", Q_RETURN_ARG(QString, viewport));
-    if (part->url().isEmpty() || viewport.isEmpty()) {
+    if (page) {
+        viewport = QString::fromLatin1(PAGE_TAB_NAVIGATION_STOP);
+    } else {
+        QMetaObject::invokeMethod(part, "navigationViewport", Q_RETURN_ARG(QString, viewport));
+    }
+    if ((!page && part->url().isEmpty()) || viewport.isEmpty()) {
         return;
     }
     const NavigationLocation location {part, part->url(), viewport};
     if (m_navigationHistoryIndex >= 0) {
         auto &current = m_navigationHistory[m_navigationHistoryIndex];
-        if (current.part == part && current.url == location.url && (!historyEntry || current.viewport == viewport)) {
+        // A page's tab gets its document once it shows: still the same stop.
+        if (current.part == part && (page || current.url == location.url) && (!historyEntry || current.viewport == viewport)) {
+            current.url = location.url;
             current.viewport = viewport;
             updateNavigationHistoryActions();
             return;
@@ -14033,12 +14047,18 @@ void Shell::navigateHistory(bool forward)
         if (!location.part || tab < 0 || location.part->url() != location.url) {
             continue;
         }
-        bool restored = false;
+        const bool pageStop = location.viewport == QLatin1String(PAGE_TAB_NAVIGATION_STOP);
+        if (pageStop != isHtmlAttachmentTab(tab)) {
+            continue; // the tab shows something else now
+        }
+        bool restored = pageStop;
         {
             QScopedValueRollback<bool> guard(m_restoringNavigation, true);
             setActiveTab(tab);
-            QMetaObject::invokeMethod(location.part, "navigateToDestination", Q_RETURN_ARG(bool, restored),
-                                      Q_ARG(QString, QString()), Q_ARG(QString, location.viewport), Q_ARG(bool, false));
+            if (!pageStop) {
+                QMetaObject::invokeMethod(location.part, "navigateToDestination", Q_RETURN_ARG(bool, restored),
+                                          Q_ARG(QString, QString()), Q_ARG(QString, location.viewport), Q_ARG(bool, false));
+            }
         }
         if (restored) {
             m_navigationHistoryIndex = index;
@@ -14135,6 +14155,10 @@ void Shell::openHtmlAttachmentTab(const QJsonObject &request)
         ++beside;
     }
     KParts::ReadWritePart *const sourcePart = m_tabs[source].part;
+    // Back from the page comes to this place of the document.
+    if (source == m_tabWidget->currentIndex()) {
+        recordCurrentNavigationViewport(false);
+    }
     KParts::ReadWritePart *const part = showHtmlAttachmentTab(sourcePart->url(), request, beside);
     // The document's chosen title names the page's document too.
     if (part && part != sourcePart) {
@@ -14194,6 +14218,10 @@ KParts::ReadWritePart *Shell::showHtmlAttachmentTab(const QUrl &pdf, const QJson
         }
         m_undoCloseTab->setEnabled(!m_closedTabUrls.isEmpty());
         return nullptr;
+    }
+    // Its stop in Back and Forward, now with its document.
+    if (findTabIndex(part) == m_tabWidget->currentIndex()) {
+        recordCurrentNavigationViewport(false);
     }
     refreshReaderTabTitles();
     return part;

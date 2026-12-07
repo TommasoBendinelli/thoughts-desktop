@@ -18542,6 +18542,8 @@ void MainShellTest::testHtmlAttachmentLinkOpensItsOwnTab()
     const QUrl pdfUrl = document->url();
     const auto tabTitle = [shell](int index) { return KLocalizedString::removeAcceleratorMarker(shell->m_tabWidget->tabText(index)); };
     const QString documentTitle = tabTitle(0);
+    const QString documentPlace = document->navigationViewport();
+    QVERIFY(!documentPlace.isEmpty());
 
     QVERIFY(document->openHtmlAttachmentLink(link));
     // A new tab right after the document's (before the other document), titled after the page.
@@ -18568,8 +18570,30 @@ void MainShellTest::testHtmlAttachmentLinkOpensItsOwnTab()
     QCOMPARE(pageBackButton(page)->text(), QStringLiteral("Close"));
     QCOMPARE(pageBackButton(document)->text(), QStringLiteral("Back"));
     QVERIFY(!page->actionCollection()->action(QStringLiteral("view_html_edition"))->isEnabled());
+    // Back and Forward (user, 7 Dec 2026: Back from a page opened by a link did not go back to the document):
+    // the page's tab is a stop of its own, with no place in its PDF.
+    bool pageStop = false;
     for (const auto &location : std::as_const(shell->m_navigationHistory)) {
-        QVERIFY(location.part.data() != static_cast<KParts::ReadWritePart *>(page.data()));
+        if (location.part.data() == static_cast<KParts::ReadWritePart *>(page.data())) {
+            QCOMPARE(location.viewport, QStringLiteral("thoughts-page-tab"));
+            pageStop = true;
+        }
+    }
+    QVERIFY(pageStop);
+    {
+        auto *back = shell->m_activePartToolbar->action(QStringLiteral("go_document_back"));
+        auto *forward = shell->m_activePartToolbar->action(QStringLiteral("go_document_forward"));
+        QVERIFY(back && forward);
+        QVERIFY(back->isEnabled());
+        back->trigger();
+        QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
+        QCOMPARE(document->navigationViewport(), documentPlace);
+        QCOMPARE(shell->m_tabs.size(), 3);
+        QVERIFY(forward->isEnabled());
+        forward->trigger();
+        QCOMPARE(shell->m_tabWidget->currentIndex(), 1);
+        QCOMPARE(shell->m_tabs.at(1).part, static_cast<KParts::ReadWritePart *>(page.data()));
+        QVERIFY(back->isEnabled());
     }
     const QString screenshots = qEnvironmentVariable("THOUGHTS_TEST_SCREENSHOTS");
     if (!screenshots.isEmpty()) {
