@@ -1026,9 +1026,11 @@ QList<LibrarySearchHit> LibrarySearchIndex::search(const QString &query, Library
     const bool sourcedDocuments = everyDocument || scope == LibrarySearchScope::SourceDocuments;
     const bool notLinkedDocuments = everyDocument || scope == LibrarySearchScope::NotLinkedDocuments;
     const bool documents = sourcedDocuments || notLinkedDocuments;
-    const bool cards = documents || scope == LibrarySearchScope::ReviewCards;
+    // Review cards only where asked for (user, 7 Dec 2026: a card in Source documents "should only pop up
+    // when we select Review card"), in All, and in the older Documents scope other callers use.
+    const bool cards = scope == LibrarySearchScope::ReviewCards || everyDocument;
     const bool sources = scope == LibrarySearchScope::Sources || scope == LibrarySearchScope::All;
-    // Comments, notes and review cards go with their PDF's kind; a note on no PDF is in both.
+    // Comments and notes go with their PDF's kind; a note on no PDF is in both.
     const QString ofDocuments = sourcedDocuments == notLinkedDocuments ? QString()
         : QStringLiteral(" AND (IFNULL(pdf_path, '') = '' OR pdf_path %1 (SELECT pdf_path FROM sourced_pdfs))")
               .arg(sourcedDocuments ? QStringLiteral("IN") : QStringLiteral("NOT IN"));

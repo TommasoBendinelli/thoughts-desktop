@@ -765,11 +765,12 @@ void LibrarySearchTest::testScopesSplitSourceAndNotLinkedDocuments()
              (QStringList{QStringLiteral("document:a-imported.pdf"), QStringLiteral("document:b-note.pdf")}));
     QVERIFY(index.search(QStringLiteral("roc"), LibrarySearchScope::ReviewCards).isEmpty());
 
-    // Comments and cards go with their document; a note on no document is in both.
+    // Comments go with their document; a note on no document is in both. No review cards: only Review cards
+    // and All list them (7 Dec 2026).
     QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::SourceDocuments)),
-             (QStringList{QStringLiteral("card:k-note"), QStringLiteral("comment:c-note"), QStringLiteral("note:todo")}));
+             (QStringList{QStringLiteral("comment:c-note"), QStringLiteral("note:todo")}));
     QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::NotLinkedDocuments)),
-             (QStringList{QStringLiteral("card:k-imported"), QStringLiteral("comment:c-imported"), QStringLiteral("note:todo")}));
+             (QStringList{QStringLiteral("comment:c-imported"), QStringLiteral("note:todo")}));
     // Review cards: the cards alone, of every document.
     QCOMPARE(refs(index.search(QStringLiteral("lighthouse"), LibrarySearchScope::ReviewCards)),
              (QStringList{QStringLiteral("card:k-imported"), QStringLiteral("card:k-note")}));
