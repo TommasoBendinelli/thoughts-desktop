@@ -30,6 +30,9 @@ inline bool writeFixtureObject(const QString &path, const QJsonObject &object)
 struct LinkedDocument {
     struct Line { QString text; int sourceLine = 0; double baseline = 0; };
     QString root, pdfPath, bundle, sourceId, sourcePath, pdfSha;
+    // More rows for a page's reverse-SyncTeX lookup (1-based page), "%SOURCE%" standing for the source:
+    // the marks TeX records between words ("x"), which the line boxes alone do not give.
+    QMap<int, QString> extraLookupRows;
     QByteArray source;
     QVariantMap document;
     bool build(const QString &directory, const QByteArray &sourceText, const QList<QList<Line>> &pages,
@@ -75,6 +78,7 @@ struct LinkedDocument {
                     if (line.sourceLine > 0)
                         entries += QStringLiteral("h\t%1\t%2\t0\t%3\t600\t14\t4\n").arg(sourceId).arg(line.sourceLine).arg(line.baseline);
                 }
+                entries += QString(extraLookupRows.value(page + 1)).replace(QStringLiteral("%SOURCE%"), sourceId);
                 zip.writeFile(QStringLiteral("pages/%1.tsv").arg(page + 1), entries.toUtf8());
             }
             if (!zip.close()) return false;

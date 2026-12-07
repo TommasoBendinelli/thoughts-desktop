@@ -188,6 +188,7 @@ private Q_SLOTS:
     void removingAPartOfAMarkedCardMovesItsMarkers();
     void rectangleAroundFloatMarksTheWholeEnvironment();
     void areaOverTikzFiguresMarksTheWholePage();
+    void titleWordsKeepTheirLineAgainstNearerMarksBelow();
     void unmappableAreaIsRefusedAndNothingIsWritten();
     void placingAgainMovesTheCardsMarkers();
     void editingACardWhoseSourceChangedSinceItWasPlaced();
@@ -5656,6 +5657,29 @@ const QList<QList<LinkedDocument::Line>> tikzNotePages {
      {QStringLiteral("2 From the logit lens"), 23, 380}, {QStringLiteral("At the end of the model, the unembedding gives scores."), 24, 410},
      {QStringLiteral("activation"), 29, 450}, {QStringLiteral("Figure 2: A middle-layer activation reaches the words."), 32, 500}},
     {{QStringLiteral("3 The lens on a toy model"), 36, 90}, {QStringLiteral("Take a model that holds two numbers."), 37, 130}}};
+
+// A word takes the line of its own line of type (7 Dec 2026: a \LARGE title "Expected calibration error"
+// above a paragraph starting with the same words; the title's few marks were farther from the middle of
+// "calibration" than a mark of the paragraph, so the title's card took the paragraph's line too and was
+// refused: "The selection covers only part of a source line").
+void ReviewStoreTest::titleWordsKeepTheirLineAgainstNearerMarksBelow()
+{
+    const QByteArray titled("\\documentclass{article}\n\\begin{document}\nExpected calibration error\n\nExpected calibration error is a measure.\n\\end{document}\n");
+    const QList<QList<LinkedDocument::Line>> titledPages {
+        {{QStringLiteral("Expected calibration error"), 3, 100}, {QStringLiteral("Expected calibration error is a measure."), 5, 118}}};
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    // The title's marks at its ends only; the paragraph's every 15 points, one right under "calibration".
+    QString marks = QStringLiteral("x\t%SOURCE%\t3\t30\t100\t0\t0\t0\nx\t%SOURCE%\t3\t220\t100\t0\t0\t0\n");
+    for (int x = 30; x <= 240; x += 15) marks += QStringLiteral("x\t%SOURCE%\t5\t%1\t118\t0\t0\t0\n").arg(x);
+    doc.extraLookupRows.insert(1, marks);
+    QVERIFY(doc.build(dir.path(), titled, titledPages));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto title = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 84 / 842.0), QPointF(1.0, 104 / 842.0))}}, id);
+    QVERIFY2(title.error.isEmpty(), qPrintable(title.error));
+    QCOMPARE(title.replacement, markReviewSourceRanges(doc.sourceId, titled, {{3, 3}}, id).replacement);
+}
 
 void ReviewStoreTest::areaOverTikzFiguresMarksTheWholePage()
 {

@@ -6019,8 +6019,18 @@ std::optional<PublishedSourceCandidate> resolvePublishedPageIndex(
         for (const auto &line : device->readAll().split('\n')) rows.append(line.split('\t'));
         if (cache) cache->insert(cacheKey, rows);
     }
-    std::optional<PublishedSourceCandidate> bestPoint;
-    std::optional<PublishedSourceCandidate> bestBox;
+    struct Record {
+        QString sourceFile;
+        int line = 0;
+        bool point = false;
+        double x = 0, baseline = 0, left = 0, right = 0, top = 0, bottom = 0;
+        double area() const { return std::max(0.0, right - left) * std::max(0.0, bottom - top); }
+        bool holds(double px, double py, double tolerance = 0.0) const
+        {
+            return left - tolerance <= px && px <= right + tolerance && top - tolerance <= py && py <= bottom + tolerance;
+        }
+    };
+    QList<Record> records;
     for (const auto &fields : std::as_const(rows)) {
         if (fields.size() != (markdown ? 11 : 8)) {
             continue;
@@ -6042,19 +6052,27 @@ std::optional<PublishedSourceCandidate> resolvePublishedPageIndex(
         if (input == authoredInputs.cend() || !lineOk || sourceLine < 1 || !xOk || !yOk || !widthOk || !heightOk || !depthOk) {
             continue;
         }
-        const double left = std::min(nodeX, nodeX + width);
-        const double right = std::max(nodeX, nodeX + width);
-        const double top = baselineY - std::max(0.0, height);
-        const double bottom = baselineY + std::max(0.0, depth);
-        const double dx = x < left ? left - x : (x > right ? x - right : 0.0);
-        const double dy = y < top ? top - y : (y > bottom ? y - bottom : 0.0);
-        const PublishedSourceCandidate candidate {
-            input->sourceFile,
-            sourceLine,
-            dx * dx + dy * dy,
-            std::max(0.0, right - left) * std::max(0.0, bottom - top),
-        };
-        std::optional<PublishedSourceCandidate> &best = fields.constFirst() == QByteArrayLiteral("x") ? bestPoint : bestBox;
+        records.append({input->sourceFile, sourceLine, fields.constFirst() == QByteArrayLiteral("x"), nodeX, baselineY,
+                        std::min(nodeX, nodeX + width), std::max(nodeX, nodeX + width),
+                        baselineY - std::max(0.0, height), baselineY + std::max(0.0, depth)});
+    }
+    // The point's line of type: the smallest box that holds it. Its own marks answer, not a nearer mark of
+    // another line (7 Dec 2026: the long middle word of a \LARGE title was nearer a mark of the paragraph
+    // under it than the title's few marks, and took the paragraph's line, which repeats its words).
+    const Record *holder = nullptr;
+    for (const Record &record : std::as_const(records)) {
+        if (!record.point && record.area() > 0 && record.holds(x, y) && (!holder || record.area() < holder->area())) holder = &record;
+    }
+    std::optional<PublishedSourceCandidate> bestPoint;
+    std::optional<PublishedSourceCandidate> bestBox;
+    for (const Record &record : std::as_const(records)) {
+        if (record.point && holder && !holder->holds(record.x, record.baseline, 0.5)) {
+            continue;
+        }
+        const double dx = x < record.left ? record.left - x : (x > record.right ? x - record.right : 0.0);
+        const double dy = y < record.top ? record.top - y : (y > record.bottom ? y - record.bottom : 0.0);
+        const PublishedSourceCandidate candidate {record.sourceFile, record.line, dx * dx + dy * dy, record.area()};
+        std::optional<PublishedSourceCandidate> &best = record.point ? bestPoint : bestBox;
         if (!best || candidate.distance < best->distance || (candidate.distance == best->distance && candidate.area < best->area)) {
             best = candidate;
         }
