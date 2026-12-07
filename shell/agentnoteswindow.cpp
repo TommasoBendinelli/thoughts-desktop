@@ -1113,7 +1113,7 @@ void AgentNotesView::rebuildList()
     }
     // A note no list holds (a mark note, which the Center fetched by its id): shown by itself, the
     // list beside it with nothing selected, until the user picks a note there.
-    if (const auto unlisted = select || keep.isEmpty() ? std::nullopt : m_center->note(keep); unlisted && unlisted->isMarkNote()) {
+    if (const auto unlisted = select || keep.isEmpty() ? std::nullopt : m_center->note(keep); unlisted && unlisted->isUnlisted()) {
         m_requestedNoteId.clear();
         {
             const QSignalBlocker blocker(m_list);
@@ -1889,10 +1889,10 @@ AgentSessionList::AgentSessionList(AgentNotes::Center *center, QObject *parent)
 AgentNotes::Recipient AgentSessionList::newComputerSession(const QString &agent)
 {
     if (agent == QLatin1String("codex"))
-        return {NewComputerSession + QStringLiteral(":codex"), i18n("New Codex chat"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+        return {NewComputerSession + QStringLiteral(":codex"), i18n("New Codex session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
     if (agent == QLatin1String("antigravity"))
-        return {NewComputerSession + QStringLiteral(":antigravity"), i18n("New Antigravity chat"), i18n("this computer"), QStringLiteral("idle"), true, {}};
-    return {NewComputerSession, i18n("New session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+        return {NewComputerSession + QStringLiteral(":antigravity"), i18n("New Antigravity session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+    return {NewComputerSession, i18n("New Claude session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
 }
 
 bool AgentSessionList::isNewComputerSession(const QString &sessionId)
@@ -2086,43 +2086,16 @@ void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNot
     menu->clear();
     // The More Sessions of an earlier fill goes with its entry.
     for (QMenu *more : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentMore"), Qt::FindDirectChildrenOnly)) more->deleteLater();
-    // A new Claude Code session on this computer, after the sessions there are.
-    const auto addComputer = [this, menu, send] {
-        if (!m_claudeHere && !m_codexHere && !m_antigravityHere) return;
+    for (QMenu *fresh : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentNewSession"), Qt::FindDirectChildrenOnly)) fresh->deleteLater();
+    // After the sessions there are: the server agent session started from here last, then New Session ▸
+    // with each agent that can start one, this computer's Codex, Antigravity and Claude Code and the server
+    // agent (user, 7 Dec 2026: "Change to New Session -> Codex/Antigravity/Claude ...").
+    const auto addNew = [this, menu, send] {
+        const QString started = m_serverAgents ? QSettings().value(ServerSessionKey).toString() : QString();
+        const bool lastServer = isServerAgent(started);
+        if (!m_claudeHere && !m_codexHere && !m_antigravityHere && !m_serverAgents) return;
         if (!menu->isEmpty()) menu->addSeparator();
-        const auto offer = [menu, send](const QString &agent, const QString &text, const QString &name, const QString &tip) {
-            const AgentNotes::Recipient fresh = newComputerSession(agent);
-            QAction *action = menu->addAction(text);
-            action->setObjectName(name);
-            action->setData(fresh.sessionId);
-            action->setToolTip(tip);
-            connect(action, &QAction::triggered, menu, [send, fresh] {
-                if (send) send(fresh);
-            });
-        };
-        if (m_codexHere) {
-            offer(QStringLiteral("codex"), i18n("New Codex chat on this computer"), QStringLiteral("sendToAgentComputerNewCodex"),
-                  i18n("Starts Codex on this computer with this, with your own Codex sign-in and the Thoughts tools. It answers with notes, "
-                       "and Send to Agent sends to it next."));
-        }
-        if (m_antigravityHere) {
-            offer(QStringLiteral("antigravity"), i18n("New Antigravity chat on this computer"), QStringLiteral("sendToAgentComputerNewAntigravity"),
-                  i18n("Starts a chat in Antigravity on this computer with this (Antigravity must be open). It answers with notes, "
-                       "and Send to Agent sends to it next."));
-        }
-        if (m_claudeHere) {
-            offer(QStringLiteral("claude"), i18n("New session on this computer"), QStringLiteral("sendToAgentComputerNew"),
-                  i18n("Starts Claude Code on this computer with this, with your own Claude sign-in and the Thoughts tools. "
-                       "It answers with notes, and Send to Agent sends to it next."));
-        }
-    };
-    // The server's own agent, after the computers' sessions: a new session, and the one started
-    // from here last.
-    const auto addServer = [this, menu, send] {
-        if (!m_serverAgents) return;
-        if (!menu->isEmpty()) menu->addSeparator();
-        const QString started = QSettings().value(ServerSessionKey).toString();
-        if (isServerAgent(started)) {
+        if (lastServer) {
             const AgentNotes::Recipient session = serverSession(started);
             QAction *action = menu->addAction(i18n("Server agent"));
             action->setObjectName(QStringLiteral("sendToAgentServer"));
@@ -2132,15 +2105,41 @@ void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNot
                 if (send) send(session);
             });
         }
-        const AgentNotes::Recipient fresh = newServerSession();
-        QAction *action = menu->addAction(i18n("Server agent: new session"));
-        action->setObjectName(QStringLiteral("sendToAgentServerNew"));
-        action->setData(fresh.sessionId);
-        action->setToolTip(i18n("Starts a session of the server agent with this. It runs on the Thoughts server with your own Anthropic API key "
-                                "(Thoughts Web, account menu › Server agent…); no computer needs to be on."));
-        connect(action, &QAction::triggered, menu, [send, fresh] {
-            if (send) send(fresh);
-        });
+        auto *fresh = new QMenu(i18n("New Session"), menu);
+        fresh->setObjectName(QStringLiteral("sendToAgentNewSession"));
+        fresh->setToolTipsVisible(menu->toolTipsVisible());
+        menu->addMenu(fresh);
+        const auto offer = [fresh, menu, send](const AgentNotes::Recipient &session, const QString &text, const QString &name, const QString &tip) {
+            QAction *action = fresh->addAction(text);
+            action->setObjectName(name);
+            action->setData(session.sessionId);
+            action->setToolTip(tip);
+            connect(action, &QAction::triggered, menu, [send, session] {
+                if (send) send(session);
+            });
+        };
+        if (m_codexHere) {
+            offer(newComputerSession(QStringLiteral("codex")), i18nc("@action:inmenu New Session", "Codex"), QStringLiteral("sendToAgentComputerNewCodex"),
+                  i18n("Starts Codex on this computer with this, with your own Codex sign-in and the Thoughts tools. It answers with notes, "
+                       "and Send to Agent sends to it next."));
+        }
+        if (m_antigravityHere) {
+            offer(newComputerSession(QStringLiteral("antigravity")), i18nc("@action:inmenu New Session", "Antigravity"),
+                  QStringLiteral("sendToAgentComputerNewAntigravity"),
+                  i18n("Starts a chat in Antigravity on this computer with this (Antigravity must be open). It answers with notes, "
+                       "and Send to Agent sends to it next."));
+        }
+        if (m_claudeHere) {
+            offer(newComputerSession(QStringLiteral("claude")), i18nc("@action:inmenu New Session", "Claude"), QStringLiteral("sendToAgentComputerNew"),
+                  i18n("Starts Claude Code on this computer with this, with your own Claude sign-in and the Thoughts tools. "
+                       "It answers with notes, and Send to Agent sends to it next."));
+        }
+        if (m_serverAgents) {
+            if (!fresh->isEmpty()) fresh->addSeparator();
+            offer(newServerSession(), i18nc("@action:inmenu New Session", "Server agent"), QStringLiteral("sendToAgentServerNew"),
+                  i18n("Starts a session of the server agent with this. It runs on the Thoughts server with your own Anthropic API key "
+                       "(Thoughts Web, account menu › Server agent…); no computer needs to be on."));
+        }
     };
     if (m_sessions.isEmpty()) {
         // Asked for now (or about to be), or why there are none.
@@ -2151,8 +2150,7 @@ void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNot
         QAction *none = menu->addAction(why);
         none->setObjectName(QStringLiteral("sendToAgentNone"));
         none->setEnabled(false);
-        addComputer();
-        addServer();
+        addNew();
         return;
     }
     const QString last = lastSession();
@@ -2182,8 +2180,7 @@ void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNot
         menu->addMenu(more);
         for (const AgentNotes::Recipient &session : order.more) add(more, session);
     }
-    addComputer();
-    addServer();
+    addNew();
 }
 
 }

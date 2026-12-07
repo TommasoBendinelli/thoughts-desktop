@@ -207,7 +207,7 @@ QString sessionName(const QDateTime &local, bool askedHere)
 
 QString promptHeader(Agent agent, const QString &computer, const QDateTime &local, const QString &pageId, bool askedHere)
 {
-    QString header = askedHere ? QStringLiteral("[Thoughts on %1 started this session at %2 because the owner chose “New session on this computer” "
+    QString header = askedHere ? QStringLiteral("[Thoughts on %1 started this session at %2 because the owner chose New Session "
                                                 "in Send to Agent, Ask Agent or New Note (page %3). What they sent follows: what Copy for agent copies from the "
                                                 "page they read, their question about it, or their note. Nobody watches this session: answer the owner with "
                                                 "Thoughts notes (send_note). If what follows only gives you the page, send a short note that you have "
@@ -366,7 +366,7 @@ void writeFile(const QString &path, const QByteArray &contents)
 // How the owner asks again: on the phone, or here.
 QString startAgain(bool askedHere)
 {
-    return askedHere ? i18n("choose New session on this computer again") : i18n("tap Start again");
+    return askedHere ? i18n("choose New Session › Claude again") : i18n("tap Start again");
 }
 
 [[maybe_unused]] QString shellQuote(const QString &value)

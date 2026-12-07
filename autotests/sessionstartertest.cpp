@@ -568,7 +568,7 @@ void SessionStarterTest::namesAndHeaders()
     QCOMPARE(sessionName(local, true), QStringLiteral("Thoughts session · 6 Nov 09:05"));
     const QString here = promptHeader(Agent::Claude, QStringLiteral("Alex's PC"), local, QStringLiteral("page-2"), true);
     QVERIFY(here.startsWith(QStringLiteral("[Thoughts on Alex's PC started this session at 09:05")));
-    QVERIFY(here.contains(QStringLiteral("New session on this computer")));
+    QVERIFY(here.contains(QStringLiteral("chose New Session")));
     QVERIFY(here.contains(QStringLiteral("send_note")));
     QVERIFY(here.contains(QStringLiteral("page-2")));
     QVERIFY(here.endsWith(QLatin1Char(']')));
@@ -886,7 +886,7 @@ void SessionStarterTest::startsSessionAskedForOnThisComputer()
     const QStringList arguments = argv(callOf(QStringLiteral("--bg")));
     QCOMPARE(arguments.size(), 6);
     QVERIFY2(arguments.at(2).startsWith(QStringLiteral("Thoughts session · ")), qPrintable(arguments.at(2)));
-    QVERIFY(arguments.at(5).contains(QStringLiteral("New session on this computer")));
+    QVERIFY(arguments.at(5).contains(QStringLiteral("chose New Session")));
     QVERIFY(arguments.at(5).endsWith(QStringLiteral("]\n\n") + text));
     QCOMPARE(server.claimBodies.size(), 1);
     QCOMPARE(server.notes.size(), 1);

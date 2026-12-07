@@ -240,6 +240,12 @@ struct Note {
     // notes"): opened from its mark, never listed (the server leaves it out of the list; an older
     // server does not, so the list here drops it too).
     bool isMarkNote() const;
+    // Copy for agent's text sent to an agent (origin.copy_for_agent): Send to Agent's and Ask Agent's pages, a
+    // new session's start. It is the owner's feedback for the agent, no note for the owner: never listed, as on
+    // the phone (user, 7 Dec 2026: "Feedback are not agents notes! ... it should not appear").
+    bool isCopyForAgent() const;
+    // Kept out of the list, its unread count and its notifications: a mark note or Copy for agent's text.
+    bool isUnlisted() const { return isMarkNote() || isCopyForAgent(); }
     // Who sent it: "Claude on thoughts-mac", "Agent via the connector", "You, from the phone",
     // "You, from this Mac".
     QString senderLabel() const;
@@ -259,7 +265,13 @@ struct Recipient {
     QString state;  // idle, busy or closed
     bool live = false;  // its waker beat lately
     QDateTime lastActive;
-    // "<title> · <machine>" (a session without a title by the start of its id).
+    // The waker's kind of session: codex, antigravity, or a Claude Code one (desktop, terminal,
+    // remote_control, headless); empty from wakers before kinds and for the menu's own entries.
+    QString kind;
+    // "Codex", "Antigravity" or "Claude" from the kind; empty without one.
+    QString agentName() const;
+    // "<title> · <agent>": which agent, not which computer (user, 7 Dec 2026, as on the phone); without a
+    // kind "<title> · <machine>". A session without a title by the start of its id.
     QString label() const;
     // The label, with what the session is doing when it is not simply waiting: "· busy",
     // "· closed", "· offline" (its machine's waker is not live).

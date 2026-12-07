@@ -370,14 +370,14 @@ public:
 
     // The Thoughts server's own agent (thoughts-server protocol/server-agents.md, server_agents_v1;
     // 27 Nov 2026, for people without a computer that runs a reply waker): after the computers'
-    // sessions the menu offers "Server agent: new session" and, once one was started from here,
+    // sessions the menu offers "New Session › Server agent" and, once one was started from here,
     // that session. It runs on the server with the person's own Anthropic API key (Thoughts Web:
     // Server agent…). Senders call preparePage before sending and pageSent after.
     bool serverAgentsAvailable() const { return m_serverAgents; }
     static bool isServerAgent(const QString &sessionId);
     static AgentNotes::Recipient newServerSession();
     static AgentNotes::Recipient serverSession(const QString &conversationId);
-    // "New session on this computer" (27 Nov 2026), offered while Claude Code is on this computer:
+    // "New Session › Claude" (once "New session on this computer") (27 Nov 2026), offered while Claude Code is on this computer:
     // the page goes as a new session's start that only this computer acts on (origin start_session,
     // where "one_computer", computer AgentSessions::computerId(), agent "claude"); the app's
     // SessionStarter starts Claude Code with the page's text as its first prompt, and that session
@@ -406,7 +406,7 @@ public:
     // computer becomes the last session once it started (sessionStarted).
     void pageSent(const AgentNotes::Center::Page &page, const AgentNotes::Recipient &session);
     // The SessionStarter started @p sessionId (named @p name) for @p pageId: when that page went
-    // from here as "New session on this computer", the session is the last session from now on.
+    // from here as "New Session › Claude" (once "New session on this computer"), the session is the last session from now on.
     void sessionStarted(const QString &pageId, const QString &sessionId, const QString &name);
 
 Q_SIGNALS:
@@ -433,7 +433,7 @@ private:
     bool m_codexHere = false;
     bool m_antigravityHere = false;
     void lookForAgents();
-    // Pages sent from here as "New session on this computer", until their session started.
+    // Pages sent from here as "New Session › Claude" (once "New session on this computer"), until their session started.
     QSet<QString> m_startsSentHere;
 };
 

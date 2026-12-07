@@ -418,6 +418,11 @@ bool Note::isMarkNote() const
     return origin.value(QLatin1String("kind")).toString() == QLatin1String("overlay_mark");
 }
 
+bool Note::isCopyForAgent() const
+{
+    return origin.value(QLatin1String("copy_for_agent")).toBool();
+}
+
 QString Note::senderLabel() const
 {
     if (isPhonePage()) return senderDeviceId == Platform::desktopDeviceAccount() ? i18n("You, from this computer") : i18n("You, from the phone");
@@ -444,9 +449,20 @@ QString ContinuedConversation::text() const
                            : i18nc("@info a conversation's title", "Your reply goes back to the agent's conversation “%1”.", title);
 }
 
+QString Recipient::agentName() const
+{
+    const QString value = kind.trimmed().toLower();
+    if (value.isEmpty()) return {};
+    if (value == QLatin1String("codex")) return QStringLiteral("Codex");
+    if (value == QLatin1String("antigravity")) return QStringLiteral("Antigravity");
+    return QStringLiteral("Claude");
+}
+
 QString Recipient::label() const
 {
     const QString name = title.trimmed().isEmpty() ? i18nc("@item a Claude session without a title", "Session %1", sessionId.left(8)) : title.simplified();
+    const QString agent = agentName();
+    if (!agent.isEmpty()) return i18nc("@item session title · its agent (Claude, Codex, Antigravity)", "%1 · %2", name, agent);
     return machine.isEmpty() ? name : i18nc("@item session title · machine", "%1 · %2", name, machine);
 }
 
@@ -471,7 +487,7 @@ QList<Recipient> recipients(const QJsonObject &wakersAnswer)
             const QString id = session.value(QLatin1String("session_id")).toString().trimmed();
             if (id.isEmpty() || (session.contains(QLatin1String("wakeable")) && !session.value(QLatin1String("wakeable")).toBool())) continue;
             Recipient recipient{id, session.value(QLatin1String("title")).toString(), machine, session.value(QLatin1String("state")).toString(), live,
-                                parseTime(session.value(QLatin1String("last_active_at")))};
+                                parseTime(session.value(QLatin1String("last_active_at"))), session.value(QLatin1String("kind")).toString()};
             result.append(recipient);
         }
     }
@@ -500,6 +516,7 @@ QJsonArray recipientsJson(const QList<Recipient> &sessions)
         QJsonObject record{{QStringLiteral("session_id"), session.sessionId}, {QStringLiteral("title"), session.title}, {QStringLiteral("machine"), session.machine},
                            {QStringLiteral("state"), session.state}, {QStringLiteral("live"), session.live}};
         if (session.lastActive.isValid()) record.insert(QStringLiteral("last_active_at"), session.lastActive.toUTC().toString(Qt::ISODateWithMs));
+        if (!session.kind.isEmpty()) record.insert(QStringLiteral("kind"), session.kind);
         json.append(record);
     }
     return json;
@@ -514,7 +531,7 @@ QList<Recipient> recipientsFromJson(const QJsonArray &json)
         if (id.isEmpty()) continue;
         sessions.append({id, record.value(QLatin1String("title")).toString(), record.value(QLatin1String("machine")).toString(),
                          record.value(QLatin1String("state")).toString(), record.value(QLatin1String("live")).toBool(),
-                         parseTime(record.value(QLatin1String("last_active_at")))});
+                         parseTime(record.value(QLatin1String("last_active_at"))), record.value(QLatin1String("kind")).toString()});
     }
     return sessions;
 }
@@ -1333,7 +1350,7 @@ void Center::fetchNote(const QString &noteId, std::function<void(const std::opti
             if (changed) Q_EMIT notesChanged();
         } else if (known) {
             replaceNote(*fetched);
-        } else if (fetched->isMarkNote()) {
+        } else if (fetched->isUnlisted()) {
             // Never listed: kept apart.
             m_unlisted.insert(noteId, *fetched);
             Q_EMIT notesChanged();
@@ -1983,8 +2000,8 @@ bool Center::apply(const QList<Note> &fetched)
         // The answer is the newest notes: everything from its lowest sequence up is what the
         // server has now (a note missing there was deleted); older notes stay as they were.
         // Mark notes are never listed, also when a server before reading_overlay_mark_notes_v1
-        // lists them.
-        std::copy_if(fetched.cbegin(), fetched.cend(), std::back_inserter(merged), [](const Note &note) { return !note.isMarkNote(); });
+        // lists them, nor Copy for agent's text (the owner's own pages for an agent).
+        std::copy_if(fetched.cbegin(), fetched.cend(), std::back_inserter(merged), [](const Note &note) { return !note.isUnlisted(); });
         for (const Note &note : std::as_const(m_notes)) {
             if (note.sequence < lowest) merged.append(note);
         }
@@ -2010,7 +2027,7 @@ void Center::merge(const QList<Note> &fetched)
 {
     bool changed = false;
     for (const Note &note : fetched) {
-        if (note.isMarkNote()) continue;  // never listed (apply())
+        if (note.isUnlisted()) continue;  // never listed (apply())
         auto existing = std::find_if(m_notes.begin(), m_notes.end(), [&](const Note &known) { return known.id == note.id; });
         if (existing == m_notes.end()) {
             m_notes.append(note);

@@ -2458,6 +2458,22 @@ void AgentNotesTest::markNotesAreNeverListed()
     QCOMPARE(center.notes().size(), 1);
     QVERIFY(note(mark).isMarkNote());
     QVERIFY(!note(server.notes.at(1).toObject()).isMarkNote());
+
+    // Nor Copy for agent's text the owner sent an agent (Send to Agent's page; 7 Dec 2026: "Feedback are not
+    // agents notes"), new or merged: no unread count for it either.
+    QJsonObject copy = noteRecord(QStringLiteral("5c2a3b4d-6e7f-4a8b-9c0d-1e2f3a4b5c6d"), 4, now.addSecs(30), QStringLiteral("Copy for agent: Paper · page 1"));
+    copy.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("kind"), QStringLiteral("phone_page")}, {QStringLiteral("copy_for_agent"), true},
+                                                      {QStringLiteral("conversation_id"), QStringLiteral("s1")}});
+    server.notes = QJsonArray{copy, mark, server.notes.at(1)};
+    center.refresh();
+    QVERIFY(waitFor([&] { return !center.isRefreshing(); }));
+    QCOMPARE(center.notes().size(), 1);
+    QCOMPARE(center.notes().first().id, QStringLiteral("n2"));
+    QCOMPARE(center.unreadCount(), 1);
+    center.merge({note(copy)});
+    QCOMPARE(center.notes().size(), 1);
+    QVERIFY(note(copy).isCopyForAgent() && note(copy).isUnlisted());
+    QVERIFY(!note(server.notes.at(2).toObject()).isUnlisted());
 }
 
 // A mark note is fetched by its id (GET /v1/agent-notes/{id}) and kept apart from the list: the
@@ -2576,8 +2592,9 @@ QStringList menuEntries(QMenu &menu)
 // A wakers answer (GET /v1/agent-notes/wakers) of two machines, as the "To:" of Send to Agent lists it.
 QJsonObject testWakers()
 {
-    const auto session = [](const QString &id, const QString &title, const QString &state, const QString &lastActive, std::optional<bool> wakeable = std::nullopt) {
-        QJsonObject record{{QStringLiteral("session_id"), id}, {QStringLiteral("title"), title}, {QStringLiteral("state"), state}, {QStringLiteral("kind"), QStringLiteral("claude")}};
+    const auto session = [](const QString &id, const QString &title, const QString &state, const QString &lastActive, std::optional<bool> wakeable = std::nullopt,
+                            const QString &kind = QStringLiteral("desktop")) {
+        QJsonObject record{{QStringLiteral("session_id"), id}, {QStringLiteral("title"), title}, {QStringLiteral("state"), state}, {QStringLiteral("kind"), kind}};
         if (!lastActive.isEmpty()) record.insert(QStringLiteral("last_active_at"), lastActive);
         if (wakeable) record.insert(QStringLiteral("wakeable"), *wakeable);
         return record;
@@ -2585,7 +2602,7 @@ QJsonObject testWakers()
     // Listed offline machine first on purpose: the live one's sessions come first all the same.
     return QJsonObject{{QStringLiteral("wakers"),
                         QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("macbook")}, {QStringLiteral("live"), false},
-                                               {QStringLiteral("sessions"), QJsonArray{session(QStringLiteral("s6"), QStringLiteral("Laptop session"), QStringLiteral("idle"), QStringLiteral("2026-11-20T12:00:00Z"))}}},
+                                               {QStringLiteral("sessions"), QJsonArray{session(QStringLiteral("s6"), QStringLiteral("Laptop session"), QStringLiteral("idle"), QStringLiteral("2026-11-20T12:00:00Z"), std::nullopt, QStringLiteral("codex"))}}},
                                    QJsonObject{{QStringLiteral("machine"), QStringLiteral("example-server")}, {QStringLiteral("live"), true},
                                                {QStringLiteral("sessions"),
                                                 QJsonArray{session(QStringLiteral("s2"), QStringLiteral("Old work"), QStringLiteral("closed"), QStringLiteral("2026-11-20T11:00:00Z")),
@@ -2610,9 +2627,17 @@ void AgentNotesTest::sendToAgentRecipients()
         choices.append(session.choiceText());
     }
     QCOMPARE(ids, (QStringList{QStringLiteral("s1"), QStringLiteral("s3"), QStringLiteral("0f9e8d7c-6b5a-4938-a271-605f4e3d2c1b"), QStringLiteral("s2"), QStringLiteral("s6")}));
-    QCOMPARE(choices, (QStringList{QStringLiteral("Thought Editor · example-server"), QStringLiteral("Busy one · example-server · busy"), QStringLiteral("Session 0f9e8d7c · example-server"),
-                                   QStringLiteral("Old work · example-server · closed"), QStringLiteral("Laptop session · macbook · offline")}));
-    QCOMPARE(sessions.first().label(), QStringLiteral("Thought Editor · example-server"));
+    QCOMPARE(choices, (QStringList{QStringLiteral("Thought Editor · Claude"), QStringLiteral("Busy one · Claude · busy"), QStringLiteral("Session 0f9e8d7c · Claude"),
+                                   QStringLiteral("Old work · Claude · closed"), QStringLiteral("Laptop session · Codex · offline")}));
+    QCOMPARE(sessions.first().label(), QStringLiteral("Thought Editor · Claude"));
+    // Which agent, not which computer (7 Dec 2026); a waker that sends no kind still names the machine.
+    QCOMPARE((Recipient{QStringLiteral("x"), QStringLiteral("Paper"), QStringLiteral("example-server"), QStringLiteral("idle"), true, {}}).label(),
+             QStringLiteral("Paper · example-server"));
+    QCOMPARE((Recipient{QStringLiteral("x"), QStringLiteral("Paper"), QStringLiteral("example-server"), QStringLiteral("idle"), true, {}, QStringLiteral("antigravity")}).label(),
+             QStringLiteral("Paper · Antigravity"));
+    QCOMPARE((Recipient{QStringLiteral("x"), QStringLiteral("Paper"), QStringLiteral("example-server"), QStringLiteral("idle"), true, {}, QStringLiteral("remote_control")}).label(),
+             QStringLiteral("Paper · Claude"));
+    QCOMPARE(recipientsFromJson(recipientsJson(sessions)).constLast().label(), sessions.constLast().label());
     // A session two machines name is listed once, where it ranks best.
     QJsonObject twice = testWakers();
     QJsonArray machines = twice.value(QStringLiteral("wakers")).toArray();
@@ -2669,9 +2694,9 @@ void AgentNotesTest::sendToAgentSessionMenu()
         menu.popup(QPoint(10, 10));
         QVERIFY(waitFor([&] { return menu.actions().size() == 6; }));
         // No proposals anywhere: the wakers' order; the untitled session (nobody named it) under More.
-        QCOMPARE(entries(menu), (QStringList{QStringLiteral("Thought Editor · example-server"), QStringLiteral("Busy one · example-server · busy"), QStringLiteral("Old work · example-server · closed"),
-                                             QStringLiteral("Laptop session · macbook · offline"), QStringLiteral("---"),
-                                             QStringLiteral("More Sessions > [Session 0f9e8d7c · example-server]")}));
+        QCOMPARE(entries(menu), (QStringList{QStringLiteral("Thought Editor · Claude"), QStringLiteral("Busy one · Claude · busy"), QStringLiteral("Old work · Claude · closed"),
+                                             QStringLiteral("Laptop session · Codex · offline"), QStringLiteral("---"),
+                                             QStringLiteral("More Sessions > [Session 0f9e8d7c · Claude]")}));
         menu.close();
         // A click hands its session over; the one sent to last says so next time.
         menu.actions().at(1)->trigger();
@@ -2679,10 +2704,10 @@ void AgentNotesTest::sendToAgentSessionMenu()
         QCOMPARE(clicked->sessionId, QStringLiteral("s3"));
         sessions.setLastSession(*clicked);
         QCOMPARE(sessions.lastSession(), QStringLiteral("s3"));
-        QCOMPARE(sessions.lastSessionLabel(), QStringLiteral("Busy one · example-server"));
+        QCOMPARE(sessions.lastSessionLabel(), QStringLiteral("Busy one · Claude"));
         sessions.populate(&menu, [](const Recipient &) {});
         // No tick (one session gets each send): its tip says it was sent to last.
-        QCOMPARE(entries(menu).at(1), QStringLiteral("Busy one · example-server · busy"));
+        QCOMPARE(entries(menu).at(1), QStringLiteral("Busy one · Claude · busy"));
         QVERIFY(menu.actions().at(1)->toolTip().contains(QStringLiteral("Sent to last")));
         QVERIFY(!menu.actions().at(0)->toolTip().contains(QStringLiteral("Sent to last")));
         QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
@@ -2696,7 +2721,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         QMenu menu;
         sessions.populate(&menu, [](const Recipient &) {});
         QCOMPARE(menu.actions().size(), 6);
-        QCOMPARE(menu.actions().at(0)->text(), QStringLiteral("Thought Editor · example-server"));
+        QCOMPARE(menu.actions().at(0)->text(), QStringLiteral("Thought Editor · Claude"));
         QVERIFY(menu.actions().at(1)->toolTip().contains(QStringLiteral("Sent to last")));
         QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
         QVERIFY(!sessions.error().isEmpty());
@@ -2740,8 +2765,8 @@ void AgentNotesTest::sendToAgentSessionMenu()
         QVERIFY(waitFor([&] { return !sessions.isRefreshing() && sessions.serverAgentsAvailable(); }));
         sessions.populate(&menu, send);
         QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
-        QCOMPARE(entries(menu), (QStringList{QStringLiteral("No session on a computer can be woken now [off]"), QStringLiteral("---"), QStringLiteral("Server agent: new session")}));
-        menu.actions().last()->trigger();
+        QCOMPARE(entries(menu), (QStringList{QStringLiteral("No session on a computer can be woken now [off]"), QStringLiteral("---"), QStringLiteral("New Session > [Server agent]")}));
+        menu.findChild<QAction *>(QStringLiteral("sendToAgentServerNew"))->trigger();
         QVERIFY(clicked && AgentSessionList::isServerAgent(clicked->sessionId));
         // Its page starts a server session (server-agents.md §1), with no conversation of its own.
         Center::Page page;
@@ -2760,7 +2785,7 @@ void AgentNotesTest::sendToAgentSessionMenu()
         sessions.populate(&menu, send);
         QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
         QCOMPARE(entries(menu), (QStringList{QStringLiteral("No session on a computer can be woken now [off]"), QStringLiteral("---"), QStringLiteral("Server agent"),
-                                             QStringLiteral("Server agent: new session")}));
+                                             QStringLiteral("New Session > [Server agent]")}));
         // A page to that session goes to its conversation (the server resumes it, §2).
         Center::Page next;
         AgentSessionList::preparePage(next, AgentSessionList::serverSession(QStringLiteral("server-agent:5e55")));
@@ -2771,8 +2796,8 @@ void AgentNotesTest::sendToAgentSessionMenu()
         sessions.populate(&menu, send);
         QVERIFY(waitFor([&] { return !sessions.isRefreshing() && !sessions.sessions().isEmpty(); }));
         sessions.populate(&menu, send);
-        QCOMPARE(entries(menu).constLast(), QStringLiteral("Server agent: new session"));
-        QCOMPARE(entries(menu).constFirst(), QStringLiteral("Thought Editor · example-server"));
+        QCOMPARE(entries(menu).constLast(), QStringLiteral("New Session > [Server agent]"));
+        QCOMPARE(entries(menu).constFirst(), QStringLiteral("Thought Editor · Claude"));
         server.capabilities.clear();
     }
 }
@@ -2806,10 +2831,9 @@ void AgentNotesTest::sendToAgentNewCodexAndAntigravityChatsHere()
     sessions.populate(&menu, send);
     QVERIFY(waitFor([&] { return !sessions.isRefreshing() && !sessions.sessions().isEmpty(); }));
     sessions.populate(&menu, send, false);
-    // Each app's new chat, with this computer's new Claude Code session last.
+    // New Session ▸ each app here, Claude Code last (7 Dec 2026: "Change to New Session -> Codex/Antigravity/Claude").
     const QStringList entries = menuEntries(menu);
-    QCOMPARE(entries.mid(entries.size() - 4), QStringList({QStringLiteral("---"), QStringLiteral("New Codex chat on this computer"),
-                                                          QStringLiteral("New Antigravity chat on this computer"), QStringLiteral("New session on this computer")}));
+    QCOMPARE(entries.mid(entries.size() - 2), QStringList({QStringLiteral("---"), QStringLiteral("New Session > [Codex, Antigravity, Claude]")}));
     for (const auto &[name, agent] : {std::pair<QString, QString>(QStringLiteral("sendToAgentComputerNewCodex"), QStringLiteral("codex")),
                                       std::pair<QString, QString>(QStringLiteral("sendToAgentComputerNewAntigravity"), QStringLiteral("antigravity"))}) {
         QAction *action = menu.findChild<QAction *>(name);
@@ -2844,9 +2868,7 @@ void AgentNotesTest::sendToAgentNewCodexAndAntigravityChatsHere()
     sessions.refresh();
     QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
     sessions.populate(&menu, send, false);
-    QVERIFY(!menu.findChild<QAction *>(QStringLiteral("sendToAgentComputerNewCodex")));
-    QVERIFY(!menu.findChild<QAction *>(QStringLiteral("sendToAgentComputerNewAntigravity")));
-    QCOMPARE(menuEntries(menu).constLast(), QStringLiteral("New session on this computer"));
+    QCOMPARE(menuEntries(menu).constLast(), QStringLiteral("New Session > [Claude]"));
 }
 
 void AgentNotesTest::sendToAgentNewSessionHere()
@@ -2876,10 +2898,10 @@ void AgentNotesTest::sendToAgentNewSessionHere()
     QVERIFY(waitFor([&] { return !sessions.isRefreshing() && !sessions.sessions().isEmpty(); }));
     sessions.populate(&menu, send, false);
     QStringList entries = menuEntries(menu);
-    QCOMPARE(entries.constLast(), QStringLiteral("New session on this computer"));
+    QCOMPARE(entries.constLast(), QStringLiteral("New Session > [Claude]"));
     QCOMPARE(entries.at(entries.size() - 2), QStringLiteral("---"));
-    QCOMPARE(entries.constFirst(), QStringLiteral("Thought Editor · example-server"));
-    QAction *fresh = menu.actions().constLast();
+    QCOMPARE(entries.constFirst(), QStringLiteral("Thought Editor · Claude"));
+    QAction *fresh = menu.findChild<QMenu *>(QStringLiteral("sendToAgentNewSession"))->actions().constLast();
     QCOMPARE(fresh->objectName(), QStringLiteral("sendToAgentComputerNew"));
     QVERIFY(fresh->toolTip().contains(QStringLiteral("this computer")));
     fresh->trigger();
@@ -2924,14 +2946,14 @@ void AgentNotesTest::sendToAgentNewSessionHere()
     QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
     QVERIFY(!sessions.claudeHere());
     sessions.populate(&menu, send, false);
-    QVERIFY(!menuEntries(menu).contains(QStringLiteral("New session on this computer")));
+    QVERIFY(!menuEntries(menu).join(QLatin1Char('\n')).contains(QStringLiteral("New Session")));
     // Nothing to wake, but Claude Code here: the new session all the same.
     claude = QStringLiteral("/opt/tools/bin/claude");
     server.wakers = QJsonObject{{QStringLiteral("wakers"), QJsonArray()}};
     sessions.refresh();
     QVERIFY(waitFor([&] { return !sessions.isRefreshing(); }));
     sessions.populate(&menu, send, false);
-    QCOMPARE(menuEntries(menu), (QStringList{QStringLiteral("No session can be woken now [off]"), QStringLiteral("---"), QStringLiteral("New session on this computer")}));
+    QCOMPARE(menuEntries(menu), (QStringList{QStringLiteral("No session can be woken now [off]"), QStringLiteral("---"), QStringLiteral("New Session > [Claude]")}));
 }
 
 // Send to Agent's order: the sessions that wrote the most proposals on the document first, then
