@@ -189,6 +189,7 @@ private Q_SLOTS:
     void rectangleAroundFloatMarksTheWholeEnvironment();
     void areaOverTikzFiguresMarksTheWholePage();
     void titleWordsKeepTheirLineAgainstNearerMarksBelow();
+    void projectDiaryReadsEachAnswer();
     void unmappableAreaIsRefusedAndNothingIsWritten();
     void placingAgainMovesTheCardsMarkers();
     void editingACardWhoseSourceChangedSinceItWasPlaced();
@@ -5662,6 +5663,59 @@ const QList<QList<LinkedDocument::Line>> tikzNotePages {
 // above a paragraph starting with the same words; the title's few marks were farther from the middle of
 // "calibration" than a mark of the paragraph, so the title's card took the paragraph's line too and was
 // refused: "The selection covers only part of a source line").
+// A project card's diary (7 Dec 2026): each answer still in effect, newest first, with its number rows
+// (Completion), its text rows (Goal, Feedback from people, What I think now) and its notes; skips and
+// answers taken back are not entries.
+void ReviewStoreTest::projectDiaryReadsEachAnswer()
+{
+    using namespace Thoughts;
+    ReviewTags::TagGroup goal{QStringLiteral("g-goal"), QStringLiteral("Goal"), {}};
+    goal.phase = ReviewTags::beforePhase();
+    goal.cardKind = ReviewKinds::project();
+    ReviewTags::TagGroup completion{QStringLiteral("g-done"), QStringLiteral("Completion"), {}};
+    completion.phase = ReviewTags::beforePhase();
+    completion.cardKind = ReviewKinds::project();
+    completion.range = {{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), QStringLiteral("%")}};
+    ReviewTags::TagGroup now{QStringLiteral("g-now"), QStringLiteral("What I think now"), {}};
+    now.cardKind = ReviewKinds::project();
+    const QList<ReviewTags::TagGroup> groups{goal, completion, now};
+    const auto answer = [](const QString &id, const QString &at, const QStringList &tags, const QJsonObject &notes) {
+        return QJsonObject{{QStringLiteral("event_id"), id}, {QStringLiteral("card_id"), QStringLiteral("k1")}, {QStringLiteral("rating"), QStringLiteral("custom_interval")},
+                           {QStringLiteral("reviewed_at"), at}, {QStringLiteral("scheduled_due_at"), QStringLiteral("2027-01-01T00:00:00Z")},
+                           {QStringLiteral("review_tags"), QJsonArray::fromStringList(tags)}, {QStringLiteral("review_group_notes"), notes}};
+    };
+    ReviewCard card;
+    card.record = QJsonObject{{QStringLiteral("card_id"), QStringLiteral("k1")}};
+    card.history = {
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000001"), QStringLiteral("2026-12-01T09:00:00Z"), {QStringLiteral("10%")},
+               {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {ReviewTags::answerNoteKey(), QStringLiteral("slow start")}}),
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000002"), QStringLiteral("2026-12-04T09:00:00Z"), {QStringLiteral("40%")},
+               {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {QStringLiteral("g-now"), QStringLiteral("Going well")}}),
+        // A skip is no answer, and an answer taken back is not one any more.
+        QJsonObject{{QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-000000000003")}, {QStringLiteral("card_id"), QStringLiteral("k1")},
+                    {QStringLiteral("queue_action"), QStringLiteral("skip")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-12-05T09:00:00Z")}},
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000004"), QStringLiteral("2026-12-06T09:00:00Z"), {QStringLiteral("90%")}, {}),
+        QJsonObject{{QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-000000000005")}, {QStringLiteral("card_id"), QStringLiteral("k1")},
+                    {QStringLiteral("rating"), QStringLiteral("custom_interval")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-12-06T09:01:00Z")},
+                    {QStringLiteral("retracted_event_id"), QStringLiteral("00000000-0000-4000-8000-000000000004")}}};
+    const QList<ReviewProgress::Entry> diary = ReviewProgress::diary(card, groups);
+    QCOMPARE(diary.size(), 2);
+    QCOMPARE(diary.at(0).at, QDateTime(QDate(2026, 12, 4), QTime(9, 0), QTimeZone::UTC));
+    QCOMPARE(ReviewProgress::numberOf(diary.at(0), QStringLiteral("g-done"))->value, 40);
+    QCOMPARE(ReviewProgress::numberOf(diary.at(0), QStringLiteral("g-done"))->unit, QStringLiteral("%"));
+    QCOMPARE(ReviewProgress::textOf(diary.at(0), QStringLiteral("g-now")), QStringLiteral("Going well"));
+    QCOMPARE(ReviewProgress::numberOf(diary.at(1), QStringLiteral("g-done"))->value, 10);
+    QCOMPARE(ReviewProgress::textOf(diary.at(1), QStringLiteral("g-goal")), QStringLiteral("Ship the first version"));
+    QCOMPARE(diary.at(1).note, QStringLiteral("slow start"));
+    QVERIFY(diary.at(1).texts.constFirst().before && !diary.at(0).texts.constLast().before);
+    // The step being answered: what its picks and boxes hold.
+    const ReviewProgress::Entry today = ReviewProgress::entryOf({QStringLiteral("57%"), QStringLiteral("Good")},
+                                                                {{QStringLiteral("g-goal"), QStringLiteral("Ship it to the lab")}}, groups);
+    QCOMPARE(ReviewProgress::numberOf(today, QStringLiteral("g-done"))->value, 57);
+    QCOMPARE(ReviewProgress::textOf(today, QStringLiteral("g-goal")), QStringLiteral("Ship it to the lab"));
+    QVERIFY(!ReviewProgress::numberOf(ReviewProgress::Entry{}, QStringLiteral("g-done")));
+}
+
 void ReviewStoreTest::titleWordsKeepTheirLineAgainstNearerMarksBelow()
 {
     const QByteArray titled("\\documentclass{article}\n\\begin{document}\nExpected calibration error\n\nExpected calibration error is a measure.\n\\end{document}\n");

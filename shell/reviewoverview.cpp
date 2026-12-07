@@ -1085,6 +1085,28 @@ static QMenu *addCardKindMenu(QMenu *menu, const QString &current, std::function
 // Sliders still come first, so a section holding sliders and chip groups has a header in each part.
 // The picker is the after step of an answer (review-phases spec): groups asked before the answer
 // only are not listed; the before panel under the question asks them.
+// A read-only text as tall as its content, up to @p maxLines lines (more scroll), fitted again whenever
+// its width changes: a project card's diary.
+class FittingTextBrowser : public QTextBrowser
+{
+public:
+    using QTextBrowser::QTextBrowser;
+    int maxLines = 13;
+    void fit()
+    {
+        document()->setTextWidth(viewport()->width());
+        const int height = int(std::ceil(document()->size().height())) + 2 * frameWidth() + 4;
+        setFixedHeight(std::clamp(height, fontMetrics().lineSpacing() * 2, fontMetrics().lineSpacing() * maxLines));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QTextBrowser::resizeEvent(event);
+        if (event->size().width() != event->oldSize().width()) fit();
+    }
+};
+
 class ReviewTagPicker : public QWidget
 {
 public:
@@ -6537,6 +6559,41 @@ void ReviewOverview::buildUi()
     connect(m_nextButton, &QPushButton::clicked, this, &ReviewOverview::recordNext);
     connect(m_nextButton, &QWidget::customContextMenuRequested, this, [this] { chooseAnswer(m_selectedTags); });
     ratings->addWidget(m_nextButton, 1);
+    // A project card's progress since its last answer, its diary and what the user thinks now, between
+    // the answer and its rating (user, 7 Dec 2026): shown once the answer is (updateProjectProgress).
+    m_projectProgress = new QWidget(m_sessionPage);
+    m_projectProgress->setObjectName(QStringLiteral("reviewProjectProgress"));
+    {
+        auto *column = new QVBoxLayout(m_projectProgress);
+        column->setContentsMargins(0, 6, 0, 6);
+        column->setSpacing(4);
+        auto *title = new QLabel(i18n("Progress"), m_projectProgress);
+        title->setObjectName(QStringLiteral("reviewProjectProgressTitle"));
+        QFont bold = title->font();
+        bold.setBold(true);
+        title->setFont(bold);
+        column->addWidget(title);
+        m_projectProgressLine = new QLabel(m_projectProgress);
+        m_projectProgressLine->setObjectName(QStringLiteral("reviewProjectProgressLine"));
+        m_projectProgressLine->setWordWrap(true);
+        m_projectProgressLine->setTextFormat(Qt::PlainText);
+        column->addWidget(m_projectProgressLine);
+        m_projectDiary = new FittingTextBrowser(m_projectProgress);
+        m_projectDiary->setObjectName(QStringLiteral("reviewProjectDiary"));
+        m_projectDiary->setAccessibleName(i18n("Diary"));
+        m_projectDiary->setFrameShape(QFrame::StyledPanel);
+        m_projectDiary->setOpenLinks(false);
+        column->addWidget(m_projectDiary);
+        m_projectThoughts = new QWidget(m_projectProgress);
+        m_projectThoughts->setObjectName(QStringLiteral("reviewProjectThoughts"));
+        auto *thoughts = new QVBoxLayout(m_projectThoughts);
+        thoughts->setContentsMargins(0, 4, 0, 0);
+        thoughts->setSpacing(2);
+        column->addWidget(m_projectThoughts);
+    }
+    m_projectProgress->hide();
+    sessionLayout->addWidget(m_projectProgress);
+
     m_ratingPanel->hide();
     sessionLayout->addWidget(m_ratingPanel);
 
@@ -8124,6 +8181,7 @@ void ReviewOverview::updateAnswerControls()
     }
     updateCardKindLine();
     updateBeforePanel();
+    updateProjectProgress();
     refreshAnswerFeedback();
     positionSessionPanel();
 }
@@ -8940,6 +8998,9 @@ void ReviewOverview::chooseTags()
     // The groups may have changed in the picker (a slider made or taken away).
     m_barTagGroups = currentCardTagGroups();
     refreshBarLabels();
+    // "What I think now" may have been written there too.
+    m_projectThoughtsCardId.clear();
+    updateProjectProgress();
 }
 
 void ReviewOverview::closeTagsDialog()
@@ -9226,6 +9287,147 @@ void ReviewOverview::setCurrentCardKind(const QString &kind)
     updateCardKindLine();
     refreshBarLabels();
     Q_EMIT reviewRecorded();
+}
+
+namespace
+{
+QString progressNumber(const ReviewProgress::Number &number)
+{
+    return QString::number(number.value) + number.unit;
+}
+
+// The line over the diary: how the number rows moved since the last answer and whether a text row
+// asked before the answer (the Goal) changed, e.g. "Since 3 Dec (4 days ago): Completion 10% → 25% (+15)".
+QString projectProgressLine(const QList<ReviewProgress::Entry> &diary, const ReviewProgress::Entry &now, const QDateTime &at)
+{
+    if (diary.isEmpty()) return i18n("The first review of this project: its diary starts with this answer.");
+    const ReviewProgress::Entry &last = diary.first();
+    QString since = i18n("Since the last review");
+    if (last.at.isValid()) {
+        const qint64 days = last.at.toLocalTime().date().daysTo(at.toLocalTime().date());
+        const QString day = QLocale().toString(last.at.toLocalTime().date(), QStringLiteral("d MMM"));
+        since = days <= 0 ? i18n("Since earlier today") : days == 1 ? i18n("Since yesterday (%1)", day)
+                                                         : i18np("Since %2 (%1 day ago)", "Since %2 (%1 days ago)", days, day);
+    }
+    QStringList parts;
+    for (const ReviewProgress::Number &number : now.numbers) {
+        const auto before = ReviewProgress::numberOf(last, number.groupId);
+        if (!before) parts.append(i18nc("@info a number row first given today", "%1 %2 (first time)", number.name, progressNumber(number)));
+        else if (before->value == number.value) parts.append(i18nc("@info a number row unchanged", "%1 %2 (no change)", number.name, progressNumber(number)));
+        else parts.append(i18nc("@info a number row, from, to, the difference", "%1 %2 → %3 (%4)", number.name, progressNumber(*before), progressNumber(number),
+                                (number.value > before->value ? QStringLiteral("+") : QString()) + QString::number(number.value - before->value)));
+    }
+    for (const ReviewProgress::Number &number : last.numbers)
+        if (!ReviewProgress::numberOf(now, number.groupId)) parts.append(i18n("%1 not given today (was %2)", number.name, progressNumber(number)));
+    for (const ReviewProgress::Text &text : now.texts) {
+        if (!text.before) continue;
+        const QString before = ReviewProgress::textOf(last, text.groupId);
+        if (before.isEmpty()) parts.append(i18n("%1 written for the first time", text.name));
+        else if (before != text.note) parts.append(i18n("%1 changed", text.name));
+    }
+    if (parts.isEmpty()) return since + QLatin1Char('.');
+    return i18nc("@info since …: what changed", "%1: %2.", since, parts.join(QStringLiteral("; ")));
+}
+
+// Every earlier answer, newest first: its date, its number rows (with the step from the answer before),
+// the text rows it wrote anew (a Goal only when it changed) and its notes.
+QString projectDiaryHtml(const QList<ReviewProgress::Entry> &diary)
+{
+    QString html;
+    for (int i = 0; i < diary.size(); ++i) {
+        const ReviewProgress::Entry &entry = diary.at(i);
+        const ReviewProgress::Entry older = i + 1 < diary.size() ? diary.at(i + 1) : ReviewProgress::Entry{};
+        const QString day = entry.at.isValid() ? QLocale().toString(entry.at.toLocalTime().date(), QStringLiteral("ddd d MMM yyyy")) : i18n("Undated");
+        QStringList lines;
+        QStringList numbers;
+        for (const ReviewProgress::Number &number : entry.numbers) {
+            QString value = number.name.toHtmlEscaped() + QLatin1Char(' ') + progressNumber(number).toHtmlEscaped();
+            if (const auto before = ReviewProgress::numberOf(older, number.groupId); before && before->value != number.value)
+                value += QStringLiteral(" (") + (number.value > before->value ? QStringLiteral("+") : QString()) + QString::number(number.value - before->value) + QLatin1Char(')');
+            numbers.append(value);
+        }
+        if (!numbers.isEmpty()) lines.append(numbers.join(QStringLiteral(" · ")));
+        for (const ReviewProgress::Text &text : entry.texts)
+            if (text.note != ReviewProgress::textOf(older, text.groupId))
+                lines.append(QStringLiteral("<b>") + text.name.toHtmlEscaped() + QStringLiteral(":</b> ") + text.note.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (!entry.beforeNote.isEmpty())
+            lines.append(QStringLiteral("<b>") + i18n("Before the answer").toHtmlEscaped() + QStringLiteral(":</b> ") + entry.beforeNote.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (!entry.note.isEmpty())
+            lines.append(QStringLiteral("<b>") + i18n("Note").toHtmlEscaped() + QStringLiteral(":</b> ") + entry.note.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (lines.isEmpty()) lines.append(i18n("Reviewed; nothing written").toHtmlEscaped());
+        html += QStringLiteral("<p style=\"margin-top:0; margin-bottom:8px\"><b>") + day.toHtmlEscaped() + QStringLiteral("</b><br>") + lines.join(QStringLiteral("<br>")) + QStringLiteral("</p>");
+    }
+    return html;
+}
+}
+
+void ReviewOverview::updateProjectProgress()
+{
+    if (!m_projectProgress) return;
+    const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
+    const bool shown = current && m_dueCards.at(m_currentReview).isProjectCard() && !m_ratingPanel->isHidden();
+    if (!shown) {
+        m_projectProgress->hide();
+        // Made again from m_groupNotes when shown next: another card, or this one answered and back.
+        m_projectThoughtsCardId.clear();
+        return;
+    }
+    const ReviewCard &card = m_dueCards.at(m_currentReview);
+    const QList<ReviewProgress::Entry> diary = ReviewProgress::diary(card, m_barTagGroups);
+    const ReviewProgress::Entry now = ReviewProgress::entryOf(m_before.tags + m_selectedTags, m_groupNotes, m_barTagGroups);
+    m_projectProgressLine->setText(projectProgressLine(diary, now, QDateTime::currentDateTimeUtc()));
+    m_projectDiary->setHtml(projectDiaryHtml(diary));
+    m_projectDiary->setVisible(!diary.isEmpty());
+    // As tall as its entries, up to about a dozen lines (more scroll); fitted again when its width settles.
+    static_cast<FittingTextBrowser *>(m_projectDiary)->fit();
+    // What the user thinks now: the free-text rows asked after the answer on this card's kind, made once
+    // per card so typing keeps its place; what is typed goes into m_groupNotes, recorded with the answer.
+    if (m_projectThoughtsCardId != card.id()) {
+        m_projectThoughtsCardId = card.id();
+        auto *layout = m_projectThoughts->layout();
+        while (QLayoutItem *item = layout->takeAt(0)) {
+            if (QWidget *widget = item->widget()) {
+                widget->hide();
+                widget->deleteLater();
+            }
+            delete item;
+        }
+        for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
+            if (!ReviewTags::isTextGroup(group) || ReviewTags::askedBefore(group) || !ReviewTags::askedOn(group, card.reviewKind)) continue;
+            auto *caption = new QLabel(group.name, m_projectThoughts);
+            caption->setObjectName(QStringLiteral("reviewProjectThoughtCaption"));
+            QFont bold = caption->font();
+            bold.setBold(true);
+            caption->setFont(bold);
+            layout->addWidget(caption);
+            auto *box = new QPlainTextEdit(m_projectThoughts);
+            box->setObjectName(QStringLiteral("reviewProjectThoughtNote"));
+            box->setProperty("reviewTagGroup", group.id);
+            box->setAccessibleName(group.name);
+            box->setPlaceholderText(i18n("Having seen the progress, what do you think now?"));
+            box->setTabChangesFocus(true);
+            box->setPlainText(m_groupNotes.value(group.id));
+            box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            box->setFixedHeight(box->fontMetrics().lineSpacing() * 3 + int(std::ceil(2 * box->document()->documentMargin())) + 2 * box->frameWidth() + 2);
+            caption->setBuddy(box);
+            const QString id = group.id;
+            connect(box, &QPlainTextEdit::textChanged, this, [this, box, id] {
+                QString value = box->toPlainText();
+                if (const QString cut = ReviewTags::cutGroupNote(value); cut.size() < value.size()) {
+                    value = cut;
+                    const QSignalBlocker blocker(box);
+                    box->setPlainText(value);
+                    box->moveCursor(QTextCursor::End);
+                }
+                if (value.trimmed().isEmpty()) m_groupNotes.remove(id);
+                else m_groupNotes.insert(id, value);
+                refreshBarLabels();
+            });
+            layout->addWidget(box);
+        }
+    }
+    m_projectThoughts->setVisible(m_projectThoughts->layout()->count() > 0);
+    m_projectProgress->show();
 }
 
 void ReviewOverview::updateCardKindLine()

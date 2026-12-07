@@ -1878,6 +1878,56 @@ std::optional<QJsonObject> lastAnswer(const ReviewCard &card)
 }
 }
 
+namespace ReviewProgress
+{
+Entry entryOf(const QStringList &tags, const QHash<QString, QString> &notes, const QList<ReviewTags::TagGroup> &groups)
+{
+    Entry entry;
+    for (const ReviewTags::TagGroup &group : groups) {
+        if (ReviewTags::isRangeGroup(group)) {
+            for (const QString &tag : tags) {
+                if (const auto value = ReviewTags::rangeValue(group, tag)) {
+                    entry.numbers.append({group.id, group.name, *value, group.range.value(QStringLiteral("unit")).toString()});
+                    break;
+                }
+            }
+        } else if (ReviewTags::isTextGroup(group)) {
+            const QString note = notes.value(group.id).trimmed();
+            if (!note.isEmpty()) entry.texts.append({group.id, group.name, note, ReviewTags::askedBefore(group)});
+        }
+    }
+    entry.beforeNote = notes.value(ReviewTags::beforeNoteKey()).trimmed();
+    entry.note = notes.value(ReviewTags::answerNoteKey()).trimmed();
+    return entry;
+}
+
+QList<Entry> diary(const ReviewCard &card, const QList<ReviewTags::TagGroup> &groups)
+{
+    QList<Entry> entries;
+    for (const QJsonObject &event : card.answers()) {
+        Entry entry = entryOf(card.tagsOfEvent(event), ReviewTags::groupNotesOfEvent(event), groups);
+        entry.at = ReviewKinds::parseTime(event.value(QStringLiteral("reviewed_at")).toString());
+        entries.prepend(entry);
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.at > b.at; });
+    return entries;
+}
+
+std::optional<Number> numberOf(const Entry &entry, const QString &groupId)
+{
+    for (const Number &number : entry.numbers)
+        if (number.groupId == groupId) return number;
+    return std::nullopt;
+}
+
+QString textOf(const Entry &entry, const QString &groupId)
+{
+    for (const Text &text : entry.texts)
+        if (text.groupId == groupId) return text.note;
+    return {};
+}
+}
+
 QList<QJsonObject> ReviewCard::answers() const
 {
     QList<QJsonObject> result;

@@ -707,6 +707,7 @@ private Q_SLOTS:
     void testReviewWithoutGroupsAskedBefore();
     void testReviewProjectCardsAskTheirOwnGroups();
     void testReviewGoalAndNumberRowsBeforeTheAnswer();
+    void testReviewProjectCardShowsProgressAndDiary();
     void testReviewTakeBackAnswerFromHistory();
     void testReviewRefreshCostWithManyCards();
     void testReviewPanelSurvivesClosingItsReaderTab();
@@ -15548,6 +15549,94 @@ void MainShellTest::testReviewGoalAndNumberRowsBeforeTheAnswer()
         if (item.id() == cardId) card = item;
     QVERIFY(card.currentTags().contains(QStringLiteral("57%")));
     QCOMPARE(Thoughts::ReviewTags::groupNotesOfEvent(card.answers().constLast()).value(QStringLiteral("g-goal")), QStringLiteral("Ship the first version to the lab"));
+}
+
+// A project card, once its answer is shown (7 Dec 2026: "it should open the progress since previous times
+// and also the previous iterations (like a diary) and then ask our feedback"): the progress since its
+// last answer, its diary newest first (a Goal only where it changed), then "What I think now", recorded
+// with the answer.
+void MainShellTest::testReviewProjectCardShowsProgressAndDiary()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    const QString cardId = ids.constFirst();
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QVERIFY2(store.setCardKind(cardId, Thoughts::ReviewKinds::project(), &error), qPrintable(error));
+    Thoughts::ReviewTags::TagGroup goal{QStringLiteral("g-goal"), QStringLiteral("Goal"), {}};
+    goal.phase = Thoughts::ReviewTags::beforePhase();
+    goal.cardKind = Thoughts::ReviewKinds::project();
+    Thoughts::ReviewTags::TagGroup completion{QStringLiteral("g-done"), QStringLiteral("Completion"), {}};
+    completion.phase = Thoughts::ReviewTags::beforePhase();
+    completion.cardKind = Thoughts::ReviewKinds::project();
+    completion.range = {{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), QStringLiteral("%")}};
+    Thoughts::ReviewTags::TagGroup people{QStringLiteral("g-people"), QStringLiteral("Feedback from people"), {}};
+    people.phase = Thoughts::ReviewTags::beforePhase();
+    people.cardKind = Thoughts::ReviewKinds::project();
+    Thoughts::ReviewTags::TagGroup thoughts{QStringLiteral("g-now"), QStringLiteral("What I think now"), {}};
+    thoughts.cardKind = Thoughts::ReviewKinds::project();
+    QVERIFY2(store.saveTagGroups({goal, completion, people, thoughts}, &error), qPrintable(error));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QVERIFY2(store.recordRating(cardId, QStringLiteral("custom_interval"), now.addDays(-10), &error, now.addDays(-9), nullptr, {}, {QStringLiteral("10%")},
+                                {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {QStringLiteral("note"), QStringLiteral("Slow start")}}),
+             qPrintable(error));
+    QVERIFY2(store.recordRating(cardId, QStringLiteral("custom_interval"), now.addDays(-3), &error, now.addDays(-2), nullptr, {}, {QStringLiteral("40%")},
+                                {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {QStringLiteral("g-people"), QStringLiteral("A colleague liked the pilot")},
+                                 {QStringLiteral("g-now"), QStringLiteral("Going well")}}),
+             qPrintable(error));
+    const QVariantMap document{{QStringLiteral("pdf_path"), QStringLiteral(KDESRCDIR "data/file1.pdf")}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")},
+                               {QStringLiteral("pdf_sha256"), pdfSha256}, {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.resize(520, 900);
+    overview.show();
+    overview.reviewCard(cardId);
+    QTRY_VERIFY(overview.m_beforePanel->isVisible());
+    // Before the answer: no progress yet.
+    QVERIFY(!overview.m_projectProgress->isVisible());
+    auto *list = overview.m_beforeGroups->findChild<QWidget *>(QStringLiteral("reviewBeforeGroupList"), Qt::FindDirectChildrenOnly);
+    QVERIFY(list);
+    auto *slider = list->findChild<QSlider *>(QStringLiteral("reviewBeforeRange"));
+    QVERIFY(slider);
+    slider->setValue(57);
+    overview.revealAnswer();
+    QTRY_VERIFY(overview.m_projectProgress->isVisible());
+    const QString line = overview.m_projectProgressLine->text();
+    QVERIFY2(line.contains(QStringLiteral("Completion 40% → 57% (+17)")), qPrintable(line));
+    QVERIFY2(line.contains(QStringLiteral("3 days ago")), qPrintable(line));
+    const QString diary = overview.m_projectDiary->toPlainText();
+    QVERIFY2(diary.indexOf(QStringLiteral("A colleague liked the pilot")) >= 0 && diary.indexOf(QStringLiteral("A colleague liked the pilot")) < diary.indexOf(QStringLiteral("Slow start")),
+             qPrintable(diary));
+    QVERIFY2(diary.contains(QStringLiteral("Completion 40% (+30)")), qPrintable(diary));
+    QCOMPARE(diary.count(QStringLiteral("Ship the first version")), 1);
+    // As tall as its two entries, not the most it may take.
+    QTRY_VERIFY(overview.m_projectDiary->height() < overview.m_projectDiary->fontMetrics().lineSpacing() * 13);
+    // What I think now, written here, is recorded with the answer.
+    auto *box = overview.m_projectThoughts->findChild<QPlainTextEdit *>(QStringLiteral("reviewProjectThoughtNote"));
+    QVERIFY(box && box->isVisible());
+    QCOMPARE(box->property("reviewTagGroup").toString(), QStringLiteral("g-now"));
+    QVERIFY(box->toPlainText().isEmpty());
+    box->setPlainText(QStringLiteral("Worth a week of focused work"));
+    const QString screenshots = qEnvironmentVariable("THOUGHTS_TEST_SCREENSHOTS");
+    if (!screenshots.isEmpty()) {
+        QDir().mkpath(screenshots);
+        QTest::qWait(200);
+        QVERIFY(overview.m_sessionPage->grab().save(screenshots + QStringLiteral("/review-project-progress.png")));
+    }
+    overview.m_nextButton->click();
+    Thoughts::ReviewCard card;
+    for (const auto &item : store.cards())
+        if (item.id() == cardId) card = item;
+    const QHash<QString, QString> notes = Thoughts::ReviewTags::groupNotesOfEvent(card.answers().constLast());
+    QCOMPARE(notes.value(QStringLiteral("g-now")), QStringLiteral("Worth a week of focused work"));
+    QVERIFY(card.currentTags().contains(QStringLiteral("57%")));
 }
 
 // An answer out of Undo's reach (saved on the wrong card after a merge, 13 Nov) is taken back from

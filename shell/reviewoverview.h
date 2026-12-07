@@ -621,6 +621,7 @@ private:
     void fillProjectsMenu();
     // "Project card · Changed since you last saw it" over the card under review.
     void updateCardKindLine();
+    void updateProjectProgress();
     bool m_deferredRetryScheduled = false;
     QTimer *m_queueRefreshTimer = nullptr;
     bool m_queueRefreshRunning = false;
@@ -692,6 +693,13 @@ private:
     QString m_attentionBrowserState;
     QLabel *m_reviewStatus = nullptr;
     QLabel *m_cardKindLine = nullptr;
+    // A project card's progress since its last answer, its diary and "What I think now", shown with
+    // the answer (updateProjectProgress).
+    QWidget *m_projectProgress = nullptr;
+    QLabel *m_projectProgressLine = nullptr;
+    QTextBrowser *m_projectDiary = nullptr;
+    QWidget *m_projectThoughts = nullptr;
+    QString m_projectThoughtsCardId; // the card whose boxes m_projectThoughts holds
     QPushButton *m_startProjectsButton = nullptr; // "Projects · M due", with the choice of a Project.
     QMenu *m_projectsMenu = nullptr;
     QLabel *m_reviewQuestion = nullptr;

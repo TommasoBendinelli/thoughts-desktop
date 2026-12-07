@@ -448,6 +448,42 @@ struct ReviewCard {
     bool isProjectCard() const { return reviewKind == QLatin1String("project"); }
 };
 
+// A project card's progress and diary (user, 7 Dec 2026: "for project cards it should open the progress
+// since previous times and also the previous iterations (like a diary) and then ask our feedback"):
+// what each answer recorded in the number rows (Completion), the free-text rows (Goal, Feedback from
+// people, What I think now) and the notes, read with the current tag groups.
+namespace ReviewProgress
+{
+struct Number {
+    QString groupId;
+    QString name;
+    int value = 0;
+    QString unit;
+};
+struct Text {
+    QString groupId;
+    QString name;
+    QString note;
+    bool before = false; // asked before the answer (the Goal)
+};
+struct Entry {
+    QDateTime at; // when it was answered; invalid for the step being answered now
+    QList<Number> numbers; // in the groups' order
+    QList<Text> texts; // in the groups' order
+    QString beforeNote; // the before step's note
+    QString note; // the answer's note
+    bool isEmpty() const { return numbers.isEmpty() && texts.isEmpty() && beforeNote.isEmpty() && note.isEmpty(); }
+};
+// What @p tags and @p notes (review_group_notes) say in @p groups' number and text rows.
+Entry entryOf(const QStringList &tags, const QHash<QString, QString> &notes, const QList<ReviewTags::TagGroup> &groups);
+// The card's answers still in effect, newest first, each read with @p groups.
+QList<Entry> diary(const ReviewCard &card, const QList<ReviewTags::TagGroup> &groups);
+// The number row of @p entry for @p groupId, if it has one.
+std::optional<Number> numberOf(const Entry &entry, const QString &groupId);
+// The text row of @p entry for @p groupId, empty when it has none.
+QString textOf(const Entry &entry, const QString &groupId);
+}
+
 // The Project document a card belongs to (protocol/project-document-publication.md §4).
 QString cardDocumentId(const ReviewCard &card, const QString &docsRoot);
 
