@@ -2725,6 +2725,31 @@ void HtmlViewTest::webTabsOfADocumentAndOfNone()
     QVERIFY(note.htmlAttachmentState().value(QStringLiteral("live")).toBool());
     Q_EMIT note.m_attachmentView->liveLoaded(address);
     QVERIFY(!note.liveSelectionFeedbackOffered());
+    // Back and Forward in a web tab go as a browser's do (user, 8 Dec 2026): through the page's own
+    // history first (the pages it went to within its site; offscreen there is no web view, so none),
+    // then through the sites the tab showed (each in a web view of its own), then the documents'.
+    QVERIFY(part.livePageShown());
+    QVERIFY(!part.m_attachmentView->canGoBackInPage());
+    QVERIFY(!part.m_attachmentView->goBackInPage());
+    QCOMPARE(part.m_webTabBack, QList<QUrl>{address});
+    part.setShellNavigationHistory(true, true);
+    QSignalSpy history(&part, SIGNAL(requestNavigationHistory(bool)));
+    const auto shownAddress = [&part] { return part.htmlAttachmentState().value(QStringLiteral("live_url")).toString(); };
+    part.slotHistoryBack();
+    QCOMPARE(shownAddress(), address.toString());
+    QVERIFY(history.isEmpty());
+    part.slotHistoryNext();
+    QCOMPARE(shownAddress(), other.toString());
+    QVERIFY(history.isEmpty());
+    // Nothing further in the tab: the documents' history, as before.
+    part.slotHistoryNext();
+    QCOMPARE(history.size(), 1);
+    QCOMPARE(history.at(0).at(0).toBool(), true);
+    part.slotHistoryBack();
+    QCOMPARE(shownAddress(), address.toString());
+    part.slotHistoryBack();
+    QCOMPARE(history.size(), 2);
+    QCOMPARE(history.at(1).at(0).toBool(), false);
 }
 }
 

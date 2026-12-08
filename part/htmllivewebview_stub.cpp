@@ -34,6 +34,24 @@ void HtmlLiveWebView::stop()
 {
 }
 
+bool HtmlLiveWebView::canGoBack() const
+{
+    return false;
+}
+
+bool HtmlLiveWebView::canGoForward() const
+{
+    return false;
+}
+
+void HtmlLiveWebView::goBack()
+{
+}
+
+void HtmlLiveWebView::goForward()
+{
+}
+
 void HtmlLiveWebView::callAsync(const QString &body, const QJsonObject &args, std::function<void(bool, const QString &, const QString &)> done)
 {
     Q_UNUSED(body)

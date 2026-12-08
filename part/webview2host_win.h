@@ -148,6 +148,11 @@ public:
     // The shown page again; false when nothing shows (the caller loads the address).
     bool reload();
     void stop();
+    // The web view's own history of the pages it went to.
+    bool canGoBack() const;
+    bool canGoForward() const;
+    void goBack();
+    void goForward();
     // The web view closes (navigate() starts a new one).
     void close();
     bool isReady() const

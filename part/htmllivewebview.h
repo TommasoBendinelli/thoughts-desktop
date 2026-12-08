@@ -55,6 +55,13 @@ public:
     void reload();
     // Stops the load under way (what shows stays); nothing is reported for it.
     void stop();
+    // The web view's own history: the pages it went to by the page's links within its site. The
+    // reader's Back and Forward go through it before the documents' history (a link from a site's
+    // list to one of its posts, then Back, shows the list again).
+    bool canGoBack() const;
+    bool canGoForward() const;
+    void goBack();
+    void goForward();
     QUrl url() const
     {
         return m_url;

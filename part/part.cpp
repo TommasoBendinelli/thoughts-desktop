@@ -3539,11 +3539,13 @@ void Part::updateViewActions()
             m_endOfDocument->setEnabled(true);
         }
 
+        const bool pageBack = livePageShown() && (m_attachmentView->canGoBackInPage() || (m_webTab && !m_webTabBack.isEmpty()));
+        const bool pageForward = livePageShown() && (m_attachmentView->canGoForwardInPage() || (m_webTab && !m_webTabForward.isEmpty()));
         if (m_historyBack) {
-            m_historyBack->setEnabled(m_shellNavigationHistory ? m_shellCanGoBack : !m_document->historyAtBegin());
+            m_historyBack->setEnabled(pageBack || (m_shellNavigationHistory ? m_shellCanGoBack : !m_document->historyAtBegin()));
         }
         if (m_historyNext) {
-            m_historyNext->setEnabled(m_shellNavigationHistory ? m_shellCanGoForward : !m_document->historyAtEnd());
+            m_historyNext->setEnabled(pageForward || (m_shellNavigationHistory ? m_shellCanGoForward : !m_document->historyAtEnd()));
         }
         m_reload->setEnabled(true);
         if (m_copy) {
@@ -4052,8 +4054,18 @@ void Part::setShellNavigationHistory(bool canGoBack, bool canGoForward)
     updateViewActions();
 }
 
+bool Part::livePageShown() const
+{
+    return m_attachmentShown && m_attachmentView && m_attachmentReader && m_attachmentReader->isLive();
+}
+
 void Part::slotHistoryBack()
 {
+    // A website's tab goes back through the pages it followed within its site first, as a browser's
+    // Back does, then to the document it was opened from (user, 8 Dec 2026).
+    if (livePageShown() && (m_attachmentView->goBackInPage() || stepWebTabSites(false))) {
+        return;
+    }
     if (m_shellNavigationHistory) {
         Q_EMIT requestNavigationHistory(false);
     } else {
@@ -4063,6 +4075,9 @@ void Part::slotHistoryBack()
 
 void Part::slotHistoryNext()
 {
+    if (livePageShown() && (m_attachmentView->goForwardInPage() || stepWebTabSites(true))) {
+        return;
+    }
     if (m_shellNavigationHistory) {
         Q_EMIT requestNavigationHistory(true);
     } else {

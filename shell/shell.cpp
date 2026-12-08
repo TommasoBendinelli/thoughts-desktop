@@ -11256,11 +11256,36 @@ void Shell::loadReadingOverlayMarkNote(const QString &noteId)
     });
 }
 
-void Shell::openAgentNoteFromPage(int page)
+void Shell::openAgentNoteFromPage(int page, const QVariantList &highlights)
 {
     auto *part = qobject_cast<KParts::ReadOnlyPart *>(sender());
     if (!part) return;
-    const auto capture = capturePdfPage(part, page, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    auto capture = capturePdfPage(part, page, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    QList<QRectF> lines;
+    for (const QVariant &value : highlights) {
+        const QRectF line = value.toRectF().intersected(QRectF(0, 0, 1, 1));
+        if (!line.isEmpty()) lines.append(line);
+    }
+    if (capture && capture->render && !lines.isEmpty()) {
+        // The selection the note was opened from stays highlighted on its picture, in the reader's
+        // highlight color, so the agent sees which passage the page is about.
+        const QColor color = QGuiApplication::palette().color(QPalette::Highlight);
+        capture->render = [render = capture->render, lines, color](int width) {
+            QImage image = render(width);
+            if (image.isNull()) return image;
+            if (image.format() != QImage::Format_ARGB32_Premultiplied && image.format() != QImage::Format_RGB32) image = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            QPainter painter(&image);
+            QColor fill = color;
+            fill.setAlpha(110);
+            QColor edge = color;
+            edge.setAlpha(220);
+            painter.setPen(QPen(edge, qMax(1.0, image.width() / 1000.0)));
+            painter.setBrush(fill);
+            for (const QRectF &line : lines)
+                painter.drawRect(QRectF(line.x() * image.width(), line.y() * image.height(), line.width() * image.width(), line.height() * image.height()));
+            return image;
+        };
+    }
     Thoughts::AgentNotesView::composeNote(Thoughts::AgentNotes::Center::instance(), capture, this);
 }
 
@@ -14330,7 +14355,7 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(requestAskDocumentQuestion(QJsonObject)), this, SLOT(askDocumentQuestion(QJsonObject)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestReadingOverlayMarkNote(QString)), this, SLOT(loadReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenAgentNote(QString)), this, SLOT(openReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
-    connect(part, SIGNAL(requestAgentNoteFromPage(int)), this, SLOT(openAgentNoteFromPage(int)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestAgentNoteFromPage(int,QVariantList)), this, SLOT(openAgentNoteFromPage(int,QVariantList)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     // A dot on the tab while it keeps an earlier version (a newer one is ready). Queued: a Part
     // stops keeping it when it closes, also while it is destroyed.
     connect(part, SIGNAL(keptVersionChanged(bool)), this, SLOT(refreshTabVersionMarks()), Qt::QueuedConnection); // clazy:exclude=old-style-connect

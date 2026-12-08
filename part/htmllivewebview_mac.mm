@@ -333,6 +333,34 @@ HtmlLiveWebView::~HtmlLiveWebView()
     delete state;
 }
 
+bool HtmlLiveWebView::canGoBack() const
+{
+    Native *state = native(m_native);
+    return state && state->web.canGoBack;
+}
+
+bool HtmlLiveWebView::canGoForward() const
+{
+    Native *state = native(m_native);
+    return state && state->web.canGoForward;
+}
+
+void HtmlLiveWebView::goBack()
+{
+    Native *state = native(m_native);
+    if (state && state->web.canGoBack) {
+        [state->web goBack];
+    }
+}
+
+void HtmlLiveWebView::goForward()
+{
+    Native *state = native(m_native);
+    if (state && state->web.canGoForward) {
+        [state->web goForward];
+    }
+}
+
 void HtmlLiveWebView::load(const QUrl &url)
 {
     m_url = url;

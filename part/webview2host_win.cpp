@@ -669,6 +669,28 @@ void Host::stop()
     if (m_web) m_web->Stop();
 }
 
+bool Host::canGoBack() const
+{
+    BOOL can = FALSE;
+    return m_web && SUCCEEDED(m_web->get_CanGoBack(&can)) && can;
+}
+
+bool Host::canGoForward() const
+{
+    BOOL can = FALSE;
+    return m_web && SUCCEEDED(m_web->get_CanGoForward(&can)) && can;
+}
+
+void Host::goBack()
+{
+    if (canGoBack()) m_web->GoBack();
+}
+
+void Host::goForward()
+{
+    if (canGoForward()) m_web->GoForward();
+}
+
 void Host::syncBounds()
 {
     if (!m_controller || !m_hwnd) {

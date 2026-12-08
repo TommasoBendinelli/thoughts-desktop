@@ -330,6 +330,30 @@ void HtmlLiveWebView::stop()
     if (state) state->host->stop();
 }
 
+bool HtmlLiveWebView::canGoBack() const
+{
+    LiveState *state = liveState(m_native);
+    return state && state->host->canGoBack();
+}
+
+bool HtmlLiveWebView::canGoForward() const
+{
+    LiveState *state = liveState(m_native);
+    return state && state->host->canGoForward();
+}
+
+void HtmlLiveWebView::goBack()
+{
+    LiveState *state = liveState(m_native);
+    if (state) state->host->goBack();
+}
+
+void HtmlLiveWebView::goForward()
+{
+    LiveState *state = liveState(m_native);
+    if (state) state->host->goForward();
+}
+
 void HtmlLiveWebView::callAsync(const QString &body, const QJsonObject &args, std::function<void(bool, const QString &, const QString &)> done)
 {
     LiveState *state = liveState(m_native);

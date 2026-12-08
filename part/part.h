@@ -512,7 +512,7 @@ Q_SIGNALS:
     // A click on that picture: the note in the Agent Notes window, also though no list has it.
     void requestOpenAgentNote(const QString &noteId);
     // The selection menu's "Open an Agent Note with this page" (PageView::agentNoteFromPageRequested).
-    void requestAgentNoteFromPage(int page);
+    void requestAgentNoteFromPage(int page, const QVariantList &highlights = QVariantList());
     // The tab starts or stops keeping an earlier version on screen while a newer one is ready
     // (keepsEarlierVersion()): the Shell marks its tab.
     void keptVersionChanged(bool kept);
@@ -631,6 +631,8 @@ protected Q_SLOTS:
     void handleDroppedUrls(const QList<QUrl> &urls);
     void slotGoToPage();
     void slotHistoryBack();
+    // A live page (a website) shows in this Part's page view: Back and Forward go through its own history first.
+    bool livePageShown() const;
     void slotHistoryNext();
     void slotAddBookmark();
     void slotRenameBookmarkFromMenu();
@@ -974,6 +976,13 @@ private:
     // ... a web tab: the page is a web address (showWebPage), what it shows now m_webTabShown.
     bool m_webTab = false;
     QUrl m_webTabShown;
+    // The pages of other sites this web tab showed before the one it shows (a link to another site
+    // loads it in a web view of its own, which starts without history), and those Back left: Back and
+    // Forward go through them once the page's own history is used up.
+    QList<QUrl> m_webTabBack;
+    QList<QUrl> m_webTabForward;
+    // Back or Forward through m_webTabBack/m_webTabForward; false when there is nothing that way.
+    bool stepWebTabSites(bool forward);
     // A web address as a live page (its stub in the cache, never in the Library), in this tab.
     bool showWebPage(const QUrl &address, QString *error);
     Thoughts::HtmlAttachmentTarget webPageTarget(const QUrl &address, QString *error) const;

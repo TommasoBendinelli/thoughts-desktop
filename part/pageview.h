@@ -430,7 +430,9 @@ Q_SIGNALS:
     void documentQuestionAsked(const QJsonObject &request);
     // "Open an Agent Note with this page" in the selection menu: page @p page (1-based) as a new agent
     // note, drawn on and sent to a session or a new one (New Note).
-    void agentNoteFromPageRequested(int page);
+    // @p highlights: the selection's lines on that page (QRectF, fractions of the page), shown highlighted
+    // on the note's picture as they were in the reader.
+    void agentNoteFromPageRequested(int page, const QVariantList &highlights);
     // What canUndoAnnotation() answers may have changed.
     void annotationUndoChanged();
     // Feedback was deleted while this view is hidden. A slot that offers @p undo itself (the HTML

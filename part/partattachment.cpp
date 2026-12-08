@@ -154,6 +154,8 @@ void Part::setupHtmlAttachmentView()
         m_attachmentVersions.clear();
         refreshDocumentFeedback();
         updateLivePageBar();
+        // Back and Forward may now go through the page's own history.
+        updateViewActions();
     });
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::liveLoadFailed, this, [this](const QString &error) {
         if (!m_attachmentReader->isLive()) return;
@@ -453,6 +455,8 @@ bool Part::openHtmlAttachmentTab(const QUrl &pdf, const QJsonObject &request)
     // Before the PDF opens: a page's tab never loads the document's HTML edition.
     m_attachmentTab = true;
     m_webTab = web;
+    m_webTabBack.clear();
+    m_webTabForward.clear();
     m_attachmentTabPath = path;
     m_attachmentView->setAttachmentBar(i18n("Close"), web ? i18n("Close this web page") : i18n("Close this page and go back to the document"));
     if (((!web || !pdf.isEmpty()) && !openUrl(pdf)) || !showInHtmlAttachmentTab(request)) {
@@ -509,6 +513,8 @@ void Part::leaveHtmlAttachmentTab()
     m_attachmentTabPath.clear();
     m_webTab = false;
     m_webTabShown.clear();
+    m_webTabBack.clear();
+    m_webTabForward.clear();
     m_attachmentView->setAttachmentBar(i18n("Back"), i18n("Back to the document"));
     closeHtmlAttachment();
     if (m_htmlReader && m_document->isOpened() && url().isLocalFile()) m_htmlReader->setDocument(localFilePath());
@@ -563,6 +569,24 @@ bool Part::showWebPage(const QUrl &address, QString *error)
     if (!property("thoughtsHtmlAttachmentTab").toString().isEmpty()) setProperty("thoughtsHtmlAttachmentTab", target.path);
     updateLivePageBar();
     if (before != target.path || m_attachmentTitle.isEmpty()) Q_EMIT htmlAttachmentTitleChanged();
+    return true;
+}
+
+bool Part::stepWebTabSites(bool forward)
+{
+    QList<QUrl> &from = forward ? m_webTabForward : m_webTabBack;
+    QList<QUrl> &to = forward ? m_webTabBack : m_webTabForward;
+    if (!m_webTab || from.isEmpty()) return false;
+    const QUrl current = m_webTabShown;
+    const QUrl target = from.takeLast();
+    QString error;
+    if (!showWebPage(target, &error)) {
+        displayInfoMessage(error, KMessageWidget::Warning, 6000);
+        updateViewActions();
+        return true;
+    }
+    if (current.isValid()) to.append(current);
+    updateViewActions();
     return true;
 }
 
@@ -809,8 +833,19 @@ void Part::openAttachmentLink(const QUrl &url, bool userGesture)
         // A web tab is a browser's tab: another site's page in it, mail outside.
         const QString scheme = url.scheme().toLower();
         if (m_webTab && (scheme == QLatin1String("http") || scheme == QLatin1String("https"))) {
+            const QUrl from = m_webTabShown;
             QString error;
-            if (!showWebPage(url, &error)) displayInfoMessage(error, KMessageWidget::Warning, 6000);
+            if (!showWebPage(url, &error)) {
+                displayInfoMessage(error, KMessageWidget::Warning, 6000);
+                return;
+            }
+            // Back comes here again (the new site's web view starts without history).
+            if (from.isValid() && from != url) {
+                m_webTabBack.append(from);
+                if (m_webTabBack.size() > 50) m_webTabBack.removeFirst();
+                m_webTabForward.clear();
+            }
+            updateViewActions();
             return;
         }
         QDesktopServices::openUrl(url);

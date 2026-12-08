@@ -5836,6 +5836,10 @@ void PartTest::testDocumentFeedbackFromTheSelection()
         note->trigger();
         QCOMPARE(asked.size(), 1);
         QCOMPARE(asked.constFirst().constFirst().toInt(), 1);
+        // ... with the selection's lines on that page, to highlight on the note's picture.
+        const QVariantList highlights = asked.constFirst().at(1).toList();
+        QVERIFY(!highlights.isEmpty());
+        for (const QVariant &line : highlights) QVERIFY(QRectF(0, 0, 1, 1).contains(line.toRectF()));
     }
     select(partly);
     QCOMPARE(actionNames(), documentActions);

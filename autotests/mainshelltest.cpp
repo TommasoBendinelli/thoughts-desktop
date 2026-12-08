@@ -2431,6 +2431,18 @@ void MainShellTest::testOpenAnAgentNoteWithThisPage()
     QVERIFY(composer->hasPage());
     QCOMPARE(composer->m_page.page, 2);
     QVERIFY(composer->m_page.title.endsWith(QStringLiteral("page 2")));
+    const QImage plain = composer->m_page.image;
+    composer->close();
+    QTRY_VERIFY(!shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer")));
+    // From a selection: its lines stay highlighted on the picture, the rest of the page as it was.
+    const QRectF line(0.1, 0.02, 0.5, 0.02);
+    QVERIFY(QMetaObject::invokeMethod(part, "requestAgentNoteFromPage", Q_ARG(int, 2), Q_ARG(QVariantList, QVariantList{line})));
+    QTRY_VERIFY((composer = shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer"))));
+    const QImage marked = composer->m_page.image;
+    QCOMPARE(marked.size(), plain.size());
+    const auto at = [](const QImage &image, double x, double y) { return image.pixelColor(int(x * image.width()), int(y * image.height())).rgb(); };
+    QVERIFY(at(marked, 0.35, 0.03) != at(plain, 0.35, 0.03));
+    QCOMPARE(at(marked, 0.35, 0.5), at(plain, 0.35, 0.5));
     composer->close();
     QTRY_VERIFY(!shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer")));
 }

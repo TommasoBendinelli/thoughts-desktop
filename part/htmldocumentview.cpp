@@ -524,6 +524,30 @@ void HtmlDocumentView::startLiveLoad()
     m_liveTimeout.start();
 }
 
+bool HtmlDocumentView::canGoBackInPage() const
+{
+    return m_live && m_liveWeb && m_liveWeb->canGoBack();
+}
+
+bool HtmlDocumentView::canGoForwardInPage() const
+{
+    return m_live && m_liveWeb && m_liveWeb->canGoForward();
+}
+
+bool HtmlDocumentView::goBackInPage()
+{
+    if (!canGoBackInPage()) return false;
+    m_liveWeb->goBack();
+    return true;
+}
+
+bool HtmlDocumentView::goForwardInPage()
+{
+    if (!canGoForwardInPage()) return false;
+    m_liveWeb->goForward();
+    return true;
+}
+
 void HtmlDocumentView::reloadLive()
 {
     if (!m_live) {

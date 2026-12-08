@@ -81,6 +81,12 @@ public:
     }
     // Reload (and Retry): the page again, or its address after a failure.
     Q_INVOKABLE void reloadLive();
+    // Back and Forward within a live page's own history (the pages it went to by its links within
+    // its site); false when there is none, so the documents' history goes instead.
+    bool canGoBackInPage() const;
+    bool canGoForwardInPage() const;
+    bool goBackInPage();
+    bool goForwardInPage();
     static constexpr int liveLoadTimeoutMilliseconds = 30000;
     // Runs `body`, an async function body with the argument argsJson (@p args), in the live page's
     // isolated script world (Take Snapshot, reading the selection).

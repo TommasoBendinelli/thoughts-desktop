@@ -6035,9 +6035,13 @@ void PageView::addAgentNoteFromPageAction(QMenu *menu)
 {
     const auto lines = feedbackLines();
     const int page = lines.isEmpty() ? 0 : lines.constFirst().first;
+    // The selection stays highlighted on the note's picture (user, 8 Dec 2026), as the reader shows it.
+    QVariantList highlights;
+    for (const auto &line : lines)
+        if (line.first == page) highlights.append(line.second);
     QAction *note = menu->addAction(i18n("Open an Agent Note with this page"));
     note->setObjectName(QStringLiteral("AgentNoteFromPage"));
-    connect(note, &QAction::triggered, this, [this, page] { Q_EMIT agentNoteFromPageRequested(page); });
+    connect(note, &QAction::triggered, this, [this, page, highlights] { Q_EMIT agentNoteFromPageRequested(page, highlights); });
 }
 
 void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write, const QString &labelText)
