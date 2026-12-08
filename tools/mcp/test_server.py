@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'own_topic', 'release_topic',
@@ -1270,6 +1270,50 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         replies.append(RuntimeError('Thoughts did not respond in time'))
         with self.assertRaises(RuntimeError):
             await self.server.merge_review_cards(**merge)
+
+    async def test_create_pdf_review_card_goes_through_the_app(self):
+        """create_pdf_review_card: one thoughtsctl create-pdf-review-card request; the conversation follows the new card."""
+        card = '5ef4cd0f-6a8a-4b7a-ac7b-1e9f51cd3139'
+        self.claude_session(name='alex-62', nameSource='derived')
+        replies = []
+
+        async def command(*args, payload=None, timeout=25):
+            self.calls.append((args, payload, timeout))
+            if args[0] == 'create-pdf-review-card':
+                if replies:
+                    raise replies.pop(0)
+                return {'schema_version': 1, 'accepted': True, 'state': 'card_created', 'card_id': card,
+                        'source_link_state': 'pdf_without_source'}
+            return {'schema_version': 1, 'accepted': True, 'written': True}
+        self.patch(self.server, 'command', command)
+        request = dict(document='attention-paper.pdf', page=3, question='What does calibration error measure?',
+                       due_at='2026-12-10T09:00:00+01:00', request_id=card)
+        created = await self.server.create_pdf_review_card(**request, text='calibration error measures')
+        self.assertFalse(created.isError, created.content)
+        args, payload, timeout = self.calls[0]
+        self.assertEqual(args, ('create-pdf-review-card',))
+        self.assertEqual(payload, {**request, 'text': 'calibration error measures'})
+        self.assertEqual(timeout, 25)
+        await self.settle()
+        links = [payload for args, payload, timeout in self.calls if args == ('link-conversation',)]
+        self.assertEqual(len(links), 1)
+        self.assertEqual((links[0]['review_card_id'], links[0]['tool']), (card, 'create_pdf_review_card'))
+        # A rectangle and a kind go as given; text and rect together never reach the app.
+        self.calls.clear()
+        await self.server.create_pdf_review_card(**request, rect=[0.1, 0.2, 0.9, 0.5], kind='project')
+        self.assertEqual(self.calls[0][1], {**request, 'rect': [0.1, 0.2, 0.9, 0.5], 'kind': 'project'})
+        self.calls.clear()
+        both = await self.server.create_pdf_review_card(**request, text='calibration', rect=[0.1, 0.2, 0.9, 0.5])
+        self.assertTrue(both.isError)
+        self.assertEqual(both.structuredContent['error_code'], 'invalid_request')
+        self.assertEqual(self.calls, [])
+        # A Thoughts build without the command says so.
+        replies.append(RuntimeError('Thoughts command failed: error: usage: thoughtsctl <open PDF [--page N]|sync|status OPERATION_ID>'))
+        old = await self.server.create_pdf_review_card(**request)
+        self.assertEqual(old.structuredContent['error_code'], 'app_update_required')
+        replies.append(RuntimeError('Thoughts did not respond in time'))
+        with self.assertRaises(RuntimeError):
+            await self.server.create_pdf_review_card(**request)
 
     async def test_document_tools_go_through_the_app(self):
         """remove_document and set_document_published use the Library's Remove… and Publish/Unpublish."""

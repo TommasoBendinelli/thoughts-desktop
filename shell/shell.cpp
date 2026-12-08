@@ -9144,7 +9144,7 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
         return Thoughts::syncCommandError(QStringLiteral("busy"), QStringLiteral("A Sync is running. Retry the identical request when it has finished."));
     }
     if (command == QLatin1String("create-review-card") || command == QLatin1String("list-review-cards") || command == QLatin1String("delete-review-card") || command == QLatin1String("set-review-card-interval")
-        || command == QLatin1String("move-review-card") || command == QLatin1String("merge-review-cards")) {
+        || command == QLatin1String("move-review-card") || command == QLatin1String("merge-review-cards") || command == QLatin1String("create-pdf-review-card")) {
         Thoughts::ReviewStore store(ShellUtils::docsRoot(), [this] { return effectiveFedoraProjections(); }, {},
             command == QLatin1String("list-review-cards"));
         const QString dataRoot = Thoughts::Platform::applicationDataRoot();
@@ -9152,6 +9152,11 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
         if (command != QLatin1String("list-review-cards") && result.value(QStringLiteral("accepted")).toBool()) {
             if (m_reviewOverview) m_reviewOverview->reload();
             if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
+            // An agent's card on a PDF: in the Cards list of every tab showing it at once, as Add Review Card.
+            if (command == QLatin1String("create-pdf-review-card")) {
+                const QJsonObject projections = effectiveFedoraProjections();
+                for (const auto &tab : std::as_const(m_tabs)) refreshSidebarReviewCards(tab.part, projections);
+            }
             QString error;
             store.refreshQueryDatabase(QDir(dataRoot).filePath(QStringLiteral("thoughts-server/review-query.sqlite")), &error);
             if (!error.isEmpty()) qWarning().noquote() << "Could not refresh review SQL index:" << error;

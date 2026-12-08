@@ -705,6 +705,16 @@ public:
     // Rebuildable, read-only-to-consumers SQL projection of cards and their complete history.
     bool refreshQueryDatabase(const QString &databasePath, QString *error = nullptr) const;
     QJsonObject sourceCardCommand(const QJsonObject &request, const QString &bundleRoot);
+    // thoughtsctl create-pdf-review-card (an agent's card on a Library PDF, also one without
+    // editable source such as an imported paper; sourceCardCommand routes it here): the same card
+    // as Add Review Card on an area of the PDF. Fields: document (the exact Library PDF filename in
+    // current_pdfs), page (one-based), text (words of that page; the card's areas are around them,
+    // one per column) or rect ([x0, y0, x1, y1] of the page, 0 to 1) or neither (the page's text
+    // area), question, due_at (ISO with timezone), request_id (UUID, the card's ID: an identical
+    // retry replays, other arguments give request_conflict) and kind (knowledge or project; left
+    // out, the card follows its Project). A PDF built from a source gets markers in it as in the
+    // app; when its source cannot be linked the request is refused (not_linkable).
+    QJsonObject pdfCardCommand(const QJsonObject &request, const QString &bundleRoot);
     ReviewImportResult importAgentOutput(const QByteArray &output, const QVariantMap &document, int maxCandidates = 6);
     ReviewImportResult createBasicCards(const QVariantMap &document, int *skipped = nullptr);
     bool createManualCard(const QVariantMap &document,
@@ -716,7 +726,8 @@ public:
                           QString *error = nullptr,
                           int firstDueDays = 0,
                           const QDateTime &customFirstDueAt = {},
-                          const ReviewAnchorPlan *preparedPlan = nullptr, const QString &preparedCardId = {});
+                          const ReviewAnchorPlan *preparedPlan = nullptr, const QString &preparedCardId = {},
+                          const QJsonObject &extraFields = {});
     // A card made from a selection in the HTML view (thoughts-html-view-SPEC.md): no page, rect or
     // regions; @p html carries created_in "html", html_edition_sha256, text_quote and optionally
     // source_range. Saved with source_link.state = pending_server_link: the server places its

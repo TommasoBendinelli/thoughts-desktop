@@ -600,6 +600,7 @@ private Q_SLOTS:
     void testDecideProposalCommand();
     void testLinkConversationCommand();
     void testDocumentRemoveAndPublishCommands();
+    void testAgentReviewCardOnImportedPdf();
     void testAcceptProposalsCommand();
     void testReviewCardPdfWindowKeepsBrowserAvailable();
     void testSidebarReviewCardsProjection();
@@ -4914,6 +4915,64 @@ void MainShellTest::testPdfPlaceLinkOpensThePassage()
 // `thoughtsctl remove-document` and `set-document-published`: the Library's Remove… and
 // Publish/Unpublish for agents the user asked (4 Dec 2026). Remove first only says what it takes
 // with it; with confirm it removes the document from the Project, never by deleting its file first.
+void MainShellTest::testAgentReviewCardOnImportedPdf()
+{
+    // thoughtsctl create-pdf-review-card reaches the running app: the card is in the Library's cards at once.
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    QVERIFY(root.mkpath(QStringLiteral("current_pdfs")));
+    const QString pdf = root.filePath(QStringLiteral("current_pdfs/paper.pdf"));
+    {
+        QPdfWriter writer(pdf);
+        writer.setResolution(72);
+        writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+        QPainter painter(&writer);
+        painter.drawText(QPointF(60, 100), QStringLiteral("Calibration error measures the gap"));
+        painter.drawText(QPointF(60, 120), QStringLiteral("between confidence and accuracy."));
+    }
+    QFile file(pdf);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QString sha = QString::fromLatin1(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256).toHex());
+    file.close();
+    const QString documentId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QFile index(root.filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json")));
+    QVERIFY(index.open(QIODevice::WriteOnly));
+    index.write(QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("pdfs"), QJsonArray{QJsonObject{
+        {QStringLiteral("document_id"), documentId}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+        {QStringLiteral("kind"), QStringLiteral("unlinked")}, {QStringLiteral("pdf_sha256"), sha}}}}}).toJson());
+    index.close();
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    const QString cardId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("create-pdf-review-card")},
+                              {QStringLiteral("document"), QStringLiteral("paper.pdf")}, {QStringLiteral("page"), 1},
+                              {QStringLiteral("text"), QStringLiteral("measures the gap between confidence and accuracy")},
+                              {QStringLiteral("question"), QStringLiteral("What does calibration error measure?")},
+                              {QStringLiteral("due_at"), QDateTime::currentDateTimeUtc().addDays(1).toString(Qt::ISODateWithMs)},
+                              {QStringLiteral("request_id"), cardId}};
+    const QJsonObject created = shell->handleSyncCommandRequest(request);
+    QVERIFY2(created.value(QStringLiteral("accepted")).toBool(), QJsonDocument(created).toJson().constData());
+    QCOMPARE(created.value(QStringLiteral("card_id")).toString(), cardId);
+    QCOMPARE(created.value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pdf_without_source"));
+    const QJsonObject listed = shell->handleSyncCommandRequest({{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("list-review-cards")},
+                                                                {QStringLiteral("document"), QStringLiteral("paper.pdf")}});
+    QVERIFY2(listed.value(QStringLiteral("accepted")).toBool(), QJsonDocument(listed).toJson().constData());
+    const QJsonArray cards = listed.value(QStringLiteral("cards")).toArray();
+    QCOMPARE(cards.size(), 1);
+    QCOMPARE(cards.first().toObject().value(QStringLiteral("card_id")).toString(), cardId);
+    QCOMPARE(cards.first().toObject().value(QStringLiteral("question")).toString(), QStringLiteral("What does calibration error measure?"));
+    QCOMPARE(cards.first().toObject().value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pdf_without_source"));
+    delete shell;
+}
+
 void MainShellTest::testDocumentRemoveAndPublishCommands()
 {
     QTemporaryDir library;
@@ -16621,7 +16680,8 @@ void MainShellTest::testReviewAnswerSurvivesPdfReload()
         for (const QAction *action : menu.actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
         return names;
     };
-    const QStringList offered{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
+    const QStringList offered{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("AgentNoteFromPage"),
+                              QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
     QVERIFY(feedbackActions().isEmpty());
 
     // Reveal: the selection menu offers feedback.

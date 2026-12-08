@@ -163,6 +163,8 @@ private Q_SLOTS:
     void importCreatesActiveCardsAndPersistsEdits();
     void manualCardIsApprovedDueAndRejectsDuplicates();
     void importedCardKeepsIdentityAcrossPublication();
+    void agentCardOnImportedPdf();
+    void agentCardOnSourcePdfWaitsForServerLink();
     void manualDocumentSelectionInIsolatedCopy();
     void manualLinkingOutcomes_data();
     void manualLinkingOutcomes();
@@ -2835,6 +2837,155 @@ void ReviewStoreTest::importedCardKeepsIdentityAcrossPublication()
     QCOMPARE(after, before);
     QCOMPARE(reviewCardPdfPath(dir.path(), after), published);
     QCOMPARE(DocumentIdentityStore(dir.path()).forFile(imported).value(QStringLiteral("document_id")).toString(), documentId);
+}
+
+namespace
+{
+// A Library with current_pdfs/<name> holding @p lines (text at x 60, baseline y, in points) as one
+// document of @p kind (unlinked: an imported paper; source_linked: built from a source).
+QString writeLibraryPdf(const QString &root, const QString &name, const QString &kind, const QList<QPair<qreal, QString>> &lines)
+{
+    if (!QDir(root).mkpath(QStringLiteral("current_pdfs"))) return {};
+    const QString path = QDir(root).filePath(QStringLiteral("current_pdfs/") + name);
+    {
+        QPdfWriter writer(path);
+        writer.setResolution(72);
+        writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+        QPainter painter(&writer);
+        for (const auto &line : lines) painter.drawText(QPointF(60, line.first), line.second);
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QString sha = QString::fromLatin1(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256).toHex());
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString index = QDir(root).filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json"));
+    QJsonObject listing{{QStringLiteral("schema_version"), 1}};
+    QFile existing(index);
+    if (existing.open(QIODevice::ReadOnly)) listing = QJsonDocument::fromJson(existing.readAll()).object();
+    existing.close();
+    QJsonArray pdfs = listing.value(QStringLiteral("pdfs")).toArray();
+    pdfs.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("filename"), name}, {QStringLiteral("kind"), kind}, {QStringLiteral("pdf_sha256"), sha}});
+    listing.insert(QStringLiteral("pdfs"), pdfs);
+    return writeObject(index, listing) ? id : QString();
+}
+
+QJsonObject pdfCardRequest(const QJsonObject &fields)
+{
+    QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("create-pdf-review-card")},
+                        {QStringLiteral("document"), QStringLiteral("paper.pdf")}, {QStringLiteral("page"), 1},
+                        {QStringLiteral("question"), QStringLiteral("What does calibration error measure?")},
+                        {QStringLiteral("due_at"), QDateTime::currentDateTimeUtc().addDays(2).toString(Qt::ISODateWithMs)},
+                        {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}};
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        if (it.value().isNull()) request.remove(it.key());
+        else request.insert(it.key(), it.value());
+    }
+    return request;
+}
+}
+
+void ReviewStoreTest::agentCardOnImportedPdf()
+{
+    // thoughtsctl create-pdf-review-card on an imported paper: the card Add Review Card makes on its area.
+    QTemporaryDir dir;
+    const QString documentId = writeLibraryPdf(dir.path(), QStringLiteral("paper.pdf"), QStringLiteral("unlinked"),
+        {{100, QStringLiteral("Calibration error measures the gap")}, {120, QStringLiteral("between confidence and accuracy.")},
+         {160, QStringLiteral("A useful repre-")}, {180, QStringLiteral("sentation of it.")},
+         {220, QStringLiteral("Repeated words here.")}, {260, QStringLiteral("Repeated words here.")}});
+    QVERIFY(DocumentIdentityStore::validId(documentId));
+    const QString bundle = dir.filePath(QStringLiteral("bundle"));
+    ReviewStore store(dir.path());
+    // By its words, in other case and spacing.
+    const auto request = pdfCardRequest({{QStringLiteral("text"), QStringLiteral("calibration ERROR measures the gap\n between confidence")}});
+    const auto created = store.sourceCardCommand(request, bundle);
+    QVERIFY2(created.value(QStringLiteral("accepted")).toBool(), QJsonDocument(created).toJson().constData());
+    QCOMPARE(created.value(QStringLiteral("state")).toString(), QStringLiteral("card_created"));
+    QCOMPARE(created.value(QStringLiteral("card_id")).toString(), request.value(QStringLiteral("request_id")).toString());
+    QCOMPARE(created.value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pdf_without_source"));
+    QCOMPARE(created.value(QStringLiteral("review_kind")).toString(), QStringLiteral("knowledge"));
+    const auto regions = created.value(QStringLiteral("regions")).toArray();
+    QCOMPARE(regions.size(), 1);
+    const auto rect = regions.first().toObject().value(QStringLiteral("rect")).toArray();
+    // Around both lines (baselines 100 and 120 of 842 points), from x 60 of 595.
+    QVERIFY(rect[0].toDouble() < 60.0 / 595 && rect[0].toDouble() > 50.0 / 595);
+    QVERIFY(rect[1].toDouble() < 100.0 / 842 && rect[1].toDouble() > 80.0 / 842);
+    QVERIFY(rect[3].toDouble() > 118.0 / 842 && rect[3].toDouble() < 140.0 / 842);
+    QVERIFY(rect[2].toDouble() < 0.6);
+    auto cards = ReviewStore(dir.path()).cards();
+    QCOMPARE(cards.size(), 1);
+    const auto primary = cards.first().record.value(QStringLiteral("primary")).toObject();
+    QCOMPARE(primary.value(QStringLiteral("document_id")).toString(), documentId);
+    QCOMPARE(primary.value(QStringLiteral("pdf_stem")).toString(), QStringLiteral("paper"));
+    QCOMPARE(primary.value(QStringLiteral("source_kind")).toString(), QStringLiteral("pdf"));
+    QCOMPARE(primary.value(QStringLiteral("page")).toInt(), 1);
+    QCOMPARE(primary.value(QStringLiteral("question")).toString(), QStringLiteral("What does calibration error measure?"));
+    QCOMPARE(primary.value(QStringLiteral("answer_anchor")).toObject().value(QStringLiteral("normalized_text")).toString(),
+             QStringLiteral("Calibration error measures the gap between confidence and accuracy."));
+    QCOMPARE(cards.first().linkingState(), QStringLiteral("pdf_without_source"));
+    QCOMPARE(QDateTime::fromString(cards.first().record.value(QStringLiteral("initial_due_at")).toString(), Qt::ISODateWithMs).toSecsSinceEpoch(),
+             QDateTime::fromString(request.value(QStringLiteral("due_at")).toString(), Qt::ISODateWithMs).toSecsSinceEpoch());
+    // The identical retry finds the card; other arguments under its ID are refused.
+    const auto replay = store.sourceCardCommand(request, bundle);
+    QVERIFY(replay.value(QStringLiteral("replayed")).toBool());
+    QCOMPARE(replay.value(QStringLiteral("card_id")).toString(), created.value(QStringLiteral("card_id")).toString());
+    auto changed = request;
+    changed.insert(QStringLiteral("question"), QStringLiteral("Something else?"));
+    QCOMPARE(store.sourceCardCommand(changed, bundle).value(QStringLiteral("error_code")).toString(), QStringLiteral("request_conflict"));
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 1);
+    // A word broken at a line end is found whole.
+    const auto hyphen = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("text"), QStringLiteral("useful representation of it")}}), bundle);
+    QVERIFY2(hyphen.value(QStringLiteral("accepted")).toBool(), QJsonDocument(hyphen).toJson().constData());
+    const auto hyphenRect = hyphen.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray();
+    QVERIFY(hyphenRect[1].toDouble() < 160.0 / 842 && hyphenRect[3].toDouble() > 178.0 / 842);
+    // A rectangle as a project card, due now.
+    const auto project = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("rect"), QJsonArray{0.5, 0.6, 0.9, 0.9}},
+        {QStringLiteral("kind"), QStringLiteral("project")}, {QStringLiteral("due_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}}), bundle);
+    QVERIFY2(project.value(QStringLiteral("accepted")).toBool(), QJsonDocument(project).toJson().constData());
+    QCOMPARE(project.value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    QCOMPARE(project.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray(), (QJsonArray{0.5, 0.6, 0.9, 0.9}));
+    QJsonObject projectCard;
+    for (const auto &card : ReviewStore(dir.path()).cards())
+        if (card.id() == project.value(QStringLiteral("card_id")).toString()) projectCard = card.record;
+    QCOMPARE(projectCard.value(ReviewKinds::field()).toString(), QStringLiteral("project"));
+    QVERIFY(!projectCard.contains(QStringLiteral("initial_due_at")));
+    // The same area again is refused, as in the app.
+    QCOMPARE(store.sourceCardCommand(pdfCardRequest({{QStringLiteral("rect"), QJsonArray{0.5, 0.6, 0.9, 0.9}}}), bundle).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("duplicate_area"));
+    // Neither text nor rect: the page's text.
+    const auto whole = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("document"), QStringLiteral("paper")}}), bundle);
+    QVERIFY2(whole.value(QStringLiteral("accepted")).toBool(), QJsonDocument(whole).toJson().constData());
+    const auto wholeRect = whole.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray();
+    QVERIFY(wholeRect[1].toDouble() < 100.0 / 842 && wholeRect[3].toDouble() > 258.0 / 842);
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 4);
+    // Refusals that make no card.
+    const auto code = [&](const QJsonObject &fields) { return store.sourceCardCommand(pdfCardRequest(fields), bundle).value(QStringLiteral("error_code")).toString(); };
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("Repeated words here.")}}), QStringLiteral("ambiguous_text"));
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("not on this page")}}), QStringLiteral("text_not_found"));
+    QCOMPARE(code({{QStringLiteral("page"), 2}}), QStringLiteral("invalid_page"));
+    QCOMPARE(code({{QStringLiteral("page"), 0}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("gap")}, {QStringLiteral("rect"), QJsonArray{0.1, 0.1, 0.2, 0.2}}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("rect"), QJsonArray{0.3, 0.1, 0.2, 0.2}}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("other.pdf")}}), QStringLiteral("document_not_found"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("../current_pdfs/paper.pdf")}}), QStringLiteral("document_not_found"));
+    QCOMPARE(code({{QStringLiteral("due_at"), QStringLiteral("2026-12-24T10:00:00")}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("source"), QStringLiteral("notes.tex")}}), QStringLiteral("invalid_request"));
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 4);
+}
+
+void ReviewStoreTest::agentCardOnSourcePdfWaitsForServerLink()
+{
+    // A PDF built from a source, without this device's source map: saved for the server to link, as Link at next Sync.
+    QTemporaryDir dir;
+    QVERIFY(DocumentIdentityStore::validId(writeLibraryPdf(dir.path(), QStringLiteral("notes.pdf"), QStringLiteral("source_linked"),
+        {{100, QStringLiteral("The key idea of the note.")}})));
+    ReviewStore store(dir.path());
+    const auto created = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("document"), QStringLiteral("notes.pdf")},
+        {QStringLiteral("text"), QStringLiteral("key idea")}}), dir.filePath(QStringLiteral("bundle")));
+    QVERIFY2(created.value(QStringLiteral("accepted")).toBool(), QJsonDocument(created).toJson().constData());
+    QCOMPARE(created.value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pending_server_link"));
+    const auto cards = ReviewStore(dir.path()).cards();
+    QCOMPARE(cards.size(), 1);
+    QCOMPARE(cards.first().record.value(QStringLiteral("source_link")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("pending_server_link"));
 }
 
 namespace

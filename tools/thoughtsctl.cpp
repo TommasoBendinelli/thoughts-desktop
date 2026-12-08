@@ -370,7 +370,7 @@ int main(int argc, char **argv)
     parser.setApplicationDescription(QStringLiteral("Open PDFs, manage pending proposals, and trigger or inspect Thoughts synchronization."));
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, remove-proposal, move-card-passage, create-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
                                                                            "decide-proposal accepts or rejects one whole proposal for an editor integration acting on the user's click; agents never decide proposals. resolve-source-conflict settles a recorded source conflict like the Resolve dialog: path plus keep (fedora or local) or content_file (absolute path of a finished merge). "
                                                                            "open-agent-notes brings Agent Notes to the front with one document's or project's notes: {\"document\": id, Library filename, PDF path or name} or {\"project\": id or name}, and/or {\"note_id\"} to select a note. "
                                                                            "search-review-cards, knowledge-profile and agent-context only read the review index and the Library, with or without Thoughts running. "
@@ -633,7 +633,7 @@ int main(int argc, char **argv)
         return result.value(QStringLiteral("accepted")).toBool() ? 0 : 1;
     }
     // Card commands, Library project commands, to-do commands, delete-comment, link-conversation and open-agent-notes go straight to the running app, without the proposal Sync.
-    const bool cardCommand = command == QLatin1String("create-review-card") || command == QLatin1String("list-review-cards") || command == QLatin1String("delete-review-card") || command == QLatin1String("set-review-card-interval")
+    const bool cardCommand = command == QLatin1String("create-review-card") || command == QLatin1String("create-pdf-review-card") || command == QLatin1String("list-review-cards") || command == QLatin1String("delete-review-card") || command == QLatin1String("set-review-card-interval")
         || command == QLatin1String("move-review-card") || command == QLatin1String("merge-review-cards") || command == QLatin1String("delete-comment") || command == QLatin1String("decide-proposal")
         || command == QLatin1String("resolve-source-conflict")
         || command == QLatin1String("list-todos") || command == QLatin1String("add-todo") || command == QLatin1String("edit-todo")

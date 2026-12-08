@@ -4270,6 +4270,7 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
             {QStringLiteral("terminal"), true}, {QStringLiteral("error_code"), code}, {QStringLiteral("message"), message}};
     };
     const QString command = request.value(QStringLiteral("command")).toString();
+    if (command == QLatin1String("create-pdf-review-card")) return pdfCardCommand(request, bundleRoot);
     if (command == QLatin1String("delete-review-card") || command == QLatin1String("set-review-card-interval")) {
         const bool deleting = command == QLatin1String("delete-review-card");
         const QSet<QString> allowed{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("card_id"),
@@ -4743,7 +4744,134 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
     return result;
 }
 
-bool ReviewStore::createManualCard(const QVariantMap &document, int page, const QVariantList &rect, const QString &question, const QString &pageVisualSha256, ReviewCard *createdCard, QString *error, int firstDueDays, const QDateTime &customFirstDueAt, const ReviewAnchorPlan *preparedPlan, const QString &preparedCardId)
+QJsonObject ReviewStore::pdfCardCommand(const QJsonObject &request, const QString &bundleRoot)
+{
+    const auto failure = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), false},
+            {QStringLiteral("terminal"), true}, {QStringLiteral("error_code"), code}, {QStringLiteral("message"), message}};
+    };
+    const QSet<QString> allowed{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("document"), QStringLiteral("page"),
+        QStringLiteral("text"), QStringLiteral("rect"), QStringLiteral("question"), QStringLiteral("due_at"), QStringLiteral("request_id"), QStringLiteral("kind")};
+    for (auto it = request.begin(); it != request.end(); ++it)
+        if (!allowed.contains(it.key())) return failure(QStringLiteral("invalid_request"), QStringLiteral("Unexpected field: %1").arg(it.key()));
+    const QString requestedKind = request.value(QStringLiteral("kind")).toString();
+    if (request.contains(QStringLiteral("kind"))
+        && (!request.value(QStringLiteral("kind")).isString() || (requestedKind != ReviewKinds::knowledge() && requestedKind != ReviewKinds::project())))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("kind is \"knowledge\" or \"project\"."));
+    const QString requestId = request.value(QStringLiteral("request_id")).toString();
+    const QString question = request.value(QStringLiteral("question")).toString().trimmed();
+    const QString dueString = request.value(QStringLiteral("due_at")).toString();
+    const auto due = QDateTime::fromString(dueString, Qt::ISODateWithMs);
+    if (m_readOnly || !DocumentIdentityStore::validId(requestId) || !validQuestion(question)
+        || !due.isValid() || !QRegularExpression(QStringLiteral(R"((Z|[+-]\d\d:\d\d)$)")).match(dueString).hasMatch())
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("Provide a UUID request ID, a question (1–500 characters), and an ISO review time with timezone."));
+    const QJsonValue pageValue = request.value(QStringLiteral("page"));
+    if (!pageValue.isDouble() || pageValue.toDouble() < 1 || pageValue.toDouble() > 100000 || std::floor(pageValue.toDouble()) != pageValue.toDouble())
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("page is the one-based page number."));
+    const int page = pageValue.toInt();
+    const bool hasText = request.contains(QStringLiteral("text")), hasRect = request.contains(QStringLiteral("rect"));
+    const QString text = request.value(QStringLiteral("text")).toString();
+    if (hasText && hasRect) return failure(QStringLiteral("invalid_request"), QStringLiteral("Give text or rect, not both."));
+    if (hasText && (!request.value(QStringLiteral("text")).isString() || text.simplified().isEmpty() || text.size() > 4000))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("text is words of the page, at most 4000 characters."));
+    const QJsonArray rectValue = request.value(QStringLiteral("rect")).toArray();
+    if (hasRect && (!request.value(QStringLiteral("rect")).isArray() || !std::all_of(rectValue.begin(), rectValue.end(), [](const QJsonValue &v) { return v.isDouble(); })
+                    || !validRect(rectValue)))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("rect is [x0, y0, x1, y1] of the page, each from 0 to 1, with x0 < x1 and y0 < y1 (0, 0 is the top left)."));
+    // The Library PDF by its exact filename (with or without .pdf).
+    QString filename = request.value(QStringLiteral("document")).toString().trimmed();
+    if (!filename.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) filename += QStringLiteral(".pdf");
+    const QString pdfDirectory = QFileInfo(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs"))).canonicalFilePath();
+    const QString canonicalPdf = QFileInfo(QDir(pdfDirectory).filePath(filename)).canonicalFilePath();
+    if (filename.size() <= 4 || filename.contains(QLatin1Char('/')) || filename.contains(QLatin1Char('\\')) || filename.contains(QChar::Null)
+        || filename.startsWith(QLatin1Char('.')) || pdfDirectory.isEmpty() || canonicalPdf.isEmpty() || QFileInfo(canonicalPdf).absolutePath() != pdfDirectory)
+        return failure(QStringLiteral("document_not_found"), QStringLiteral("No Library PDF is named %1. Give its exact Library filename.").arg(filename));
+    // Under the Library root as given (DocumentIdentityStore compares paths with it).
+    const QString pdfPath = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + filename);
+    if (!QDir().mkpath(rootPath())) return failure(QStringLiteral("write_failed"), QStringLiteral("Cannot prepare local reviews."));
+    QLockFile commandLock(QDir(rootPath()).filePath(QStringLiteral("source-creation.lock")));
+    if (!commandLock.tryLock(2000)) return failure(QStringLiteral("busy"), QStringLiteral("Another card is being created."));
+    // The request UUID is the card's ID: a retry after an uncertain answer finds its card.
+    const QString id = requestId;
+    const QString requestHash = sha256(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    const auto prior = readObject(QDir(rootPath()).filePath(QStringLiteral("cards/%1.json").arg(id)), nullptr);
+    if (!prior.isEmpty()) {
+        const auto receipt = prior.value(QStringLiteral("creation_request")).toObject();
+        if (receipt.value(QStringLiteral("sha256")).toString() != requestHash)
+            return failure(QStringLiteral("request_conflict"), QStringLiteral("This request ID was already used with different arguments."));
+        if (QFileInfo::exists(QDir(rootPath()).filePath(QStringLiteral("source-transactions/%1.json").arg(id))))
+            return failure(QStringLiteral("recovery_pending"), QStringLiteral("Card creation is saved for recovery; retry with the identical request."));
+        auto result = receipt.value(QStringLiteral("result")).toObject(); result.insert(QStringLiteral("replayed"), true); return result;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (due.toUTC() < now.addSecs(-300)) return failure(QStringLiteral("invalid_request"), QStringLiteral("Choose now or a future review time."));
+    QFile file(pdfPath);
+    if (!file.open(QIODevice::ReadOnly)) return failure(QStringLiteral("read_failed"), QStringLiteral("The PDF is unavailable."));
+    const QString pdfSha = sha256(file.readAll());
+    file.close();
+    const QString documentId = DocumentIdentityStore(m_docsRoot).forVersion(pdfPath, pdfSha).value(QStringLiteral("document_id")).toString();
+    if (!DocumentIdentityStore::validId(documentId))
+        return failure(QStringLiteral("not_in_library"), QStringLiteral("%1 is not a Library document yet. Sync, then retry.").arg(filename));
+    // The answer areas: around the text, the rectangle, or the page's text.
+    QList<ReviewArea> areas;
+    const auto located = locateReviewTextOnPage(pdfPath, pdfSha, page, hasText ? text : QString(), hasRect);
+    if (!located.errorCode.isEmpty()) return failure(located.errorCode, located.error);
+    if (hasRect) areas = {ReviewArea{page, QRectF(QPointF(rectValue[0].toDouble(), rectValue[1].toDouble()), QPointF(rectValue[2].toDouble(), rectValue[3].toDouble())), false}};
+    else areas = located.areas;
+    const auto fingerprint = fingerprintReviewPage(pdfPath, page, pdfSha);
+    if (fingerprint.contains(QStringLiteral("error"))) return failure(QStringLiteral("read_failed"), fingerprint.value(QStringLiteral("error")).toString());
+    auto plan = planReviewSourceAnchors(m_docsRoot, bundleRoot, pdfPath, pdfSha, areas, id);
+    if (plan.invalidPdf) return failure(QStringLiteral("read_failed"), plan.error);
+    if (!plan.withoutSource && !plan.error.isEmpty()) {
+        if (!plan.sourceMapUnavailable)
+            return failure(QStringLiteral("not_linkable"), QStringLiteral("%1 This PDF is built from a source: call create_review_card with the passage's lines%2.")
+                .arg(plan.error, plan.fallbackSource.isEmpty() ? QString() : QStringLiteral(" in %1").arg(plan.fallbackSource)));
+        // Without this device's source map the server links the card at the next Sync, as Link at next Sync in the app.
+        plan.linkOnServer = true;
+        plan.regions = {};
+        for (const auto &area : std::as_const(areas)) {
+            const QRectF r = area.rect.normalized();
+            plan.regions.append(QJsonObject{{QStringLiteral("page"), area.page}, {QStringLiteral("rect"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()}}});
+        }
+        plan.pageVisualSha256 = fingerprint.value(QStringLiteral("page_visual_sha256")).toString();
+    }
+    QJsonArray regions;
+    for (const auto &area : std::as_const(areas)) {
+        const QRectF r = area.rect.normalized();
+        regions.append(QJsonObject{{QStringLiteral("page"), area.page}, {QStringLiteral("rect"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()}}});
+    }
+    const QString stem = QFileInfo(filename).completeBaseName();
+    QJsonObject probe{{QStringLiteral("card_id"), id}, {QStringLiteral("primary"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_stem"), stem}}}};
+    if (!requestedKind.isEmpty()) probe.insert(ReviewKinds::field(), requestedKind);
+    const ReviewKinds::Kind kind = ReviewKinds::fold(probe, {}, ReviewKinds::catalogue(m_docsRoot));
+    const bool dueNow = due.toUTC() <= now;
+    const QString linkState = plan.withoutSource ? QStringLiteral("pdf_without_source") : plan.linkOnServer ? QStringLiteral("pending_server_link") : QStringLiteral("linked");
+    const QString sourceFile = plan.path.isEmpty() ? QString() : QDir(QFileInfo(m_docsRoot).canonicalFilePath()).relativeFilePath(QFileInfo(plan.path).canonicalFilePath());
+    QString message = plan.withoutSource ? QStringLiteral("Card saved on the PDF (it has no editable source). The next Sync shares it.")
+        : plan.linkOnServer ? QStringLiteral("Card saved; the server marks its passage in the source at the next Sync.")
+                            : QStringLiteral("Card saved; its passage is marked in %1.").arg(sourceFile);
+    if (kind.isProject()) message.prepend(QStringLiteral("Project card. "));
+    QJsonObject result{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("terminal"), true},
+        {QStringLiteral("state"), QStringLiteral("card_created")}, {QStringLiteral("card_id"), id}, {QStringLiteral("request_id"), requestId},
+        {QStringLiteral("document"), filename}, {QStringLiteral("page"), page}, {QStringLiteral("regions"), regions},
+        {QStringLiteral("due_at"), utcString(dueNow ? now : due.toUTC())}, {QStringLiteral("source_link_state"), linkState},
+        {QStringLiteral("review_kind"), kind.kind}, {QStringLiteral("review_kind_source"), kind.source},
+        {QStringLiteral("replayed"), false}, {QStringLiteral("message"), message}};
+    if (!sourceFile.isEmpty()) result.insert(QStringLiteral("source"), sourceFile);
+    QJsonObject extra{{QStringLiteral("creation_request"), QJsonObject{{QStringLiteral("sha256"), requestHash}, {QStringLiteral("result"), result}}}};
+    if (!requestedKind.isEmpty()) extra.insert(ReviewKinds::field(), requestedKind);
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), stem}, {QStringLiteral("pdf_sha256"), pdfSha},
+        {QStringLiteral("page_count"), located.pageCount}, {QStringLiteral("document_id"), documentId}, {QStringLiteral("source_bundle_root"), bundleRoot}};
+    const QRectF first = areas.first().rect.normalized();
+    QString error;
+    if (!createManualCard(document, page, {first.left(), first.top(), first.right(), first.bottom()}, question,
+                          fingerprint.value(QStringLiteral("page_visual_sha256")).toString(), nullptr, &error, dueNow ? 0 : -1,
+                          dueNow ? QDateTime() : due.toUTC(), &plan, id, extra))
+        return failure(error.contains(QLatin1String("already covers")) ? QStringLiteral("duplicate_area") : QStringLiteral("creation_failed"), error);
+    return result;
+}
+
+bool ReviewStore::createManualCard(const QVariantMap &document, int page, const QVariantList &rect, const QString &question, const QString &pageVisualSha256, ReviewCard *createdCard, QString *error, int firstDueDays, const QDateTime &customFirstDueAt, const ReviewAnchorPlan *preparedPlan, const QString &preparedCardId, const QJsonObject &extraFields)
 {
     if (preparedPlan && QUuid(preparedCardId).isNull()) {
         if (error) *error = QStringLiteral("The prepared card identity is invalid.");
@@ -4867,6 +4995,8 @@ bool ReviewStore::createManualCard(const QVariantMap &document, int page, const 
         return false;
     }
     card.insert(QStringLiteral("source_authority"), QStringLiteral("client-v1"));
+    // The caller's own fields (pdfCardCommand: its request receipt and chosen kind).
+    for (auto it = extraFields.begin(); it != extraFields.end(); ++it) card.insert(it.key(), it.value());
     // The PDF the card is made on (thoughts-feedback-version-stamps-SPEC.md).
     card = FeedbackVersion::stamped(card, reviewVersion(card));
     if (!plan.path.isEmpty()) {

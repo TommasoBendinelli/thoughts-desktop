@@ -59,6 +59,21 @@ struct ReviewArea {
 // page's running header, footer and page number. Empty when the PDF cannot be read.
 QList<ReviewArea> wholeDocumentReviewAreas(Poppler::Document *pdf);
 QList<ReviewArea> wholeDocumentReviewAreas(const QString &pdfPath);
+// An agent's answer areas on one page of a PDF (thoughtsctl create-pdf-review-card). With @p text,
+// the boxes of the page's words that spell it, ignoring case, spacing, ligatures, quote and dash
+// styles and line-end hyphens: one area per column the text runs through, each a text selection.
+// Without text, the page's area of wholeDocumentReviewAreas (its text without running header,
+// footer and page number), else the whole page. pageCount is 0 when the PDF cannot be read or is
+// not @p pdfSha256; errorCode and error say why no area was found: read_failed, invalid_page,
+// text_not_found or ambiguous_text (the text is on the page more than once).
+struct ReviewPageAreas {
+    int pageCount = 0;
+    QList<ReviewArea> areas;
+    QString errorCode;
+    QString error;
+};
+// With @p pageOnly, only the page count and the page's check: no areas.
+ReviewPageAreas locateReviewTextOnPage(const QString &pdfPath, const QString &pdfSha256, int page, const QString &text, bool pageOnly = false);
 ReviewAnchorPlan planReviewSourceAnchor(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
                                       const QString &pdfSha256, int page, const QRectF &region, const QString &cardId);
 // Links every area to complete lines of one editable source file and marks one segment per

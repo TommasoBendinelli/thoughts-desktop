@@ -1289,6 +1289,86 @@ QList<ReviewArea> wholeDocumentReviewAreas(const QString &pdfPath)
     return wholeDocumentReviewAreas(pdf.get());
 }
 
+ReviewPageAreas locateReviewTextOnPage(const QString &pdfPath, const QString &pdfSha256, int page, const QString &text, bool pageOnly)
+{
+    ReviewPageAreas result;
+    const auto fail = [&result](const QString &code, const QString &error) { result.errorCode = code; result.error = error; return result; };
+    const auto bytes = read(pdfPath);
+    if (bytes.isEmpty() || (!pdfSha256.isEmpty() && digest(bytes) != pdfSha256))
+        return fail(QStringLiteral("read_failed"), QStringLiteral("The PDF changed or is unavailable."));
+    const auto pdf = document(bytes);
+    if (!pdf) return fail(QStringLiteral("read_failed"), QStringLiteral("The PDF cannot be read."));
+    result.pageCount = pdf->numPages();
+    if (page < 1 || page > result.pageCount)
+        return fail(QStringLiteral("invalid_page"), QStringLiteral("Page %1 is not in this PDF, which has %2 pages.").arg(page).arg(result.pageCount));
+    if (pageOnly) return result;
+    if (text.trimmed().isEmpty()) {
+        for (const auto &area : wholeDocumentReviewAreas(pdf.get()))
+            if (area.page == page) { result.areas.append(area); return result; }
+        result.areas.append(ReviewArea{page, QRectF(0, 0, 1, 1), false});
+        return result;
+    }
+    const std::unique_ptr<Poppler::Page> selected = pdf->page(page - 1);
+    if (!selected) return fail(QStringLiteral("read_failed"), QStringLiteral("Page %1 cannot be read.").arg(page));
+    const QSizeF size = selected->pageSizeF();
+    const auto boxes = selected->textList();
+    // The text as matched: no spaces, case folded, ligatures split (NFKC), one quote and one dash.
+    const auto fold = [](const QString &value, bool dropHyphens) {
+        QString folded;
+        for (const QChar c : value.normalized(QString::NormalizationForm_KC)) {
+            if (c.isSpace()) continue;
+            QChar d = c.toCaseFolded();
+            if (d == QChar(0x2018) || d == QChar(0x2019) || d == QChar(0x201B) || d == QChar(0x2032)) d = QLatin1Char('\'');
+            else if (d == QChar(0x201C) || d == QChar(0x201D)) d = QLatin1Char('"');
+            else if (d == QChar(0x2010) || d == QChar(0x2011) || d == QChar(0x2012) || d == QChar(0x2013) || d == QChar(0x2014) || d == QChar(0x2212))
+                d = QLatin1Char('-');
+            if (dropHyphens && d == QLatin1Char('-')) continue;
+            folded.append(d);
+        }
+        return folded;
+    };
+    // Each match as its first and last word; without hyphens when the page breaks a word at a line end.
+    const auto matches = [&](bool dropHyphens) {
+        QString joined;
+        QList<int> owner;
+        for (int i = 0; i < int(boxes.size()); ++i) {
+            const QString word = fold(boxes[i]->text(), dropHyphens);
+            joined += word;
+            for (int k = 0; k < word.size(); ++k) owner.append(i);
+        }
+        const QString wanted = fold(text, dropHyphens);
+        QList<QPair<int, int>> found;
+        if (wanted.isEmpty()) return found;
+        for (int at = joined.indexOf(wanted); at >= 0; at = joined.indexOf(wanted, at + 1))
+            found.append({owner[at], owner[at + wanted.size() - 1]});
+        return found;
+    };
+    auto found = matches(false);
+    if (found.isEmpty()) found = matches(true);
+    if (found.isEmpty())
+        return fail(QStringLiteral("text_not_found"), QStringLiteral("This text is not on page %1. Quote words as the page prints them, or give rect.").arg(page));
+    if (found.size() > 1)
+        return fail(QStringLiteral("ambiguous_text"), QStringLiteral("This text is on page %1 %2 times. Quote a longer passage, or give rect.").arg(page).arg(found.size()));
+    // One area per column: a word above the previous line starts the next column.
+    QList<QRectF> columns;
+    qreal lastTop = 0;
+    for (int i = found.first().first; i <= found.first().second; ++i) {
+        const QRectF box = boxes[i]->boundingBox();
+        if (box.isEmpty()) continue;
+        if (columns.isEmpty() || box.top() < lastTop - box.height()) columns.append(box);
+        else columns.last() = columns.last().united(box);
+        lastTop = box.top();
+    }
+    for (const QRectF &column : columns) {
+        const QRectF padded = column.adjusted(-1, -1, 1, 1);
+        const QRectF area = QRectF(padded.left() / size.width(), padded.top() / size.height(), padded.width() / size.width(), padded.height() / size.height())
+                                .intersected(QRectF(0, 0, 1, 1));
+        if (!area.isEmpty()) result.areas.append(ReviewArea{page, area, true});
+    }
+    if (result.areas.isEmpty()) return fail(QStringLiteral("text_not_found"), QStringLiteral("This text has no place on page %1. Give rect.").arg(page));
+    return result;
+}
+
 ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
                                          const QString &pdfSha256, const QList<ReviewArea> &areas, const QString &cardId,
                                          bool replaceCardMarkers) {
