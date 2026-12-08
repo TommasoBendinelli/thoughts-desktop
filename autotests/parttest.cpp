@@ -2585,7 +2585,8 @@ void PartTest::testReviewCardFeedbackFromTheSelection()
     select(inside);
     QVERIFY(part.m_pageView->reviewFeedbackVisible());
     QVERIFY(part.m_pageView->reviewFeedbackSelectionQualifies());
-    QCOMPARE(actionNames(), (QStringList{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")}));
+    QCOMPARE(actionNames(), (QStringList{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("AgentNoteFromPage"),
+                                         QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")}));
     select(partly);
     QVERIFY(!part.m_pageView->reviewFeedbackSelectionQualifies());
     QVERIFY(actionNames().isEmpty());
@@ -5806,9 +5807,9 @@ void PartTest::testDocumentFeedbackFromTheSelection()
         for (const QAction *action : menu.actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
         return names;
     };
-    const QStringList documentActions{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")};
-    // Card feedback has no questions: a question about the passage stays the document's.
-    const QStringList cardActions{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
+    // No Question… since 8 Dec 2026: "Open an Agent Note with this page" in its place, in both menus.
+    const QStringList documentActions{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")};
+    const QStringList cardActions{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
     const Okular::NormalizedRect inside(0.29, 0.162, 0.43, 0.171); // "some random text"
     const Okular::NormalizedRect partly(0.29, 0.162, 0.55, 0.9);   // down to the page number
 
@@ -5822,6 +5823,20 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     // A Library PDF: any selection gets them.
     QVERIFY(part.m_pageView->documentFeedbackSelectionQualifies());
     QCOMPARE(actionNames(), documentActions);
+    // It asks for New Note with the selection's page.
+    {
+        QSignalSpy asked(&part, &Okular::Part::requestAgentNoteFromPage);
+        QMenu menu;
+        part.m_pageView->addReviewFeedbackActions(&menu);
+        QAction *note = nullptr;
+        for (QAction *action : menu.actions())
+            if (action->objectName() == QLatin1String("AgentNoteFromPage")) note = action;
+        QVERIFY(note);
+        QCOMPARE(note->text(), QStringLiteral("Open an Agent Note with this page"));
+        note->trigger();
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(asked.constFirst().constFirst().toInt(), 1);
+    }
     select(partly);
     QCOMPARE(actionNames(), documentActions);
 
@@ -5837,7 +5852,7 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     QVERIFY(part.m_pageView->reviewFeedbackSelectionQualifies());
     QVERIFY(!part.m_pageView->documentFeedbackSelectionQualifies());
     QCOMPARE(actionNames(), cardActions);
-    // Question… there opens a document question; a document comment is the card's Comment….
+    // A document question still opens (questions already written keep working); a document comment is the card's Comment….
     QVERIFY(part.m_pageView->documentQuestionSelectionQualifies());
     {
         auto *question = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
@@ -23071,7 +23086,7 @@ void PartTest::testRectangleGivesFeedback()
 
     // Over text: feedback first, then copying, with the rest under More.
     const QStringList overText = rectangleMenu(QRectF(0.1, 0.1, 0.8, 0.5), QStringLiteral("DocumentFeedbackLike"));
-    QCOMPARE(overText.mid(0, 5), (QStringList{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")}));
+    QCOMPARE(overText.mid(0, 5), (QStringList{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")}));
     QVERIFY(overText.indexOf(QStringLiteral("CopyTextToClipboard")) > 3);
     QCOMPARE(overText.constLast(), QStringLiteral("More"));
     QTRY_COMPARE(written.size(), 1);

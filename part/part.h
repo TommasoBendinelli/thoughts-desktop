@@ -511,6 +511,8 @@ Q_SIGNALS:
     void requestReadingOverlayMarkNote(const QString &noteId);
     // A click on that picture: the note in the Agent Notes window, also though no list has it.
     void requestOpenAgentNote(const QString &noteId);
+    // The selection menu's "Open an Agent Note with this page" (PageView::agentNoteFromPageRequested).
+    void requestAgentNoteFromPage(int page);
     // The tab starts or stops keeping an earlier version on screen while a newer one is ready
     // (keepsEarlierVersion()): the Shell marks its tab.
     void keptVersionChanged(bool kept);

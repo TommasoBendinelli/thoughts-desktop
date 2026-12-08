@@ -567,6 +567,7 @@ private Q_SLOTS:
     void testDocumentTitleOpensTheTabMenu();
     void testPencilButtonMenu();
     void testCopyForAgentInTheFileMenu();
+    void testOpenAnAgentNoteWithThisPage();
     void testLibraryWindowHasTheApplicationMenus();
     void testMenusListEachEntryOnce();
     void testNoteWebLinkFallsBackToTheBrowser();
@@ -2408,6 +2409,29 @@ void MainShellTest::testLibraryWindowHasTheApplicationMenus()
     // A build without a release version has no Check for Updates… (Thoughts::Updates::available()).
     QCOMPARE(helpEntries.contains(QStringLiteral("Check for Updates…")), Thoughts::Updates::available());
     s->closeUrl();
+}
+
+// The selection menu's "Open an Agent Note with this page" (8 Dec 2026, in place of Question…): New Note with
+// that page of the reader's PDF, to draw on and send to a session or a new one.
+void MainShellTest::testOpenAnAgentNoteWithThisPage()
+{
+    const QString options = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    QCOMPARE(Okular::main({QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")}, options), Okular::Success);
+    Shell *shell = findShell();
+    QVERIFY(shell);
+    QVERIFY(QTest::qWaitForWindowExposed(shell));
+    KParts::ReadWritePart *part = shell->m_tabs.at(0).part;
+    QVERIFY(part);
+    QVERIFY(!shell->findChild<Thoughts::AgentNoteComposer *>());
+    QVERIFY(QMetaObject::invokeMethod(part, "requestAgentNoteFromPage", Q_ARG(int, 2)));
+    Thoughts::AgentNoteComposer *composer = nullptr;
+    QTRY_VERIFY((composer = shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer"))));
+    QVERIFY(composer->isPage());
+    QVERIFY(composer->hasPage());
+    QCOMPARE(composer->m_page.page, 2);
+    QVERIFY(composer->m_page.title.endsWith(QStringLiteral("page 2")));
+    composer->close();
+    QTRY_VERIFY(!shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer")));
 }
 
 void MainShellTest::testCopyForAgentInTheFileMenu()

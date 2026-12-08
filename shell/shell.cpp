@@ -11251,6 +11251,14 @@ void Shell::loadReadingOverlayMarkNote(const QString &noteId)
     });
 }
 
+void Shell::openAgentNoteFromPage(int page)
+{
+    auto *part = qobject_cast<KParts::ReadOnlyPart *>(sender());
+    if (!part) return;
+    const auto capture = capturePdfPage(part, page, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
+    Thoughts::AgentNotesView::composeNote(Thoughts::AgentNotes::Center::instance(), capture, this);
+}
+
 void Shell::openReadingOverlayMarkNote(const QString &noteId)
 {
     if (noteId.isEmpty()) return;
@@ -14317,6 +14325,7 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(requestAskDocumentQuestion(QJsonObject)), this, SLOT(askDocumentQuestion(QJsonObject)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestReadingOverlayMarkNote(QString)), this, SLOT(loadReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenAgentNote(QString)), this, SLOT(openReadingOverlayMarkNote(QString)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(requestAgentNoteFromPage(int)), this, SLOT(openAgentNoteFromPage(int)), Qt::UniqueConnection); // clazy:exclude=old-style-connect
     // A dot on the tab while it keeps an earlier version (a newer one is ready). Queued: a Part
     // stops keeping it when it closes, also while it is destroyed.
     connect(part, SIGNAL(keptVersionChanged(bool)), this, SLOT(refreshTabVersionMarks()), Qt::QueuedConnection); // clazy:exclude=old-style-connect

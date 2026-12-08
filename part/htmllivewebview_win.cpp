@@ -111,7 +111,7 @@ void selectionMenu(Thoughts::HtmlLiveWebView *view, Host *host, ICoreWebView2Con
     const struct {
         const wchar_t *title;
         const char *choice;
-    } choices[] = {{L"Like", "like"}, {L"Dislike", "dislike"}, {L"Question…", "question"}, {L"Comment…", "comment"}};
+    } choices[] = {{L"Like", "like"}, {L"Dislike", "dislike"}, {L"Comment…", "comment"}};
     UINT32 at = 0;
     QPointer<Thoughts::HtmlLiveWebView> guard(view);
     for (const auto &entry : choices) {

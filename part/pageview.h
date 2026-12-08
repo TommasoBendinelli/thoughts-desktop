@@ -295,6 +295,7 @@ public Q_SLOTS:
     OKULARPART_EXPORT QList<QPair<int, QRectF>> textSelectionLines() const;
     // What feedback is about: the text selection, or a rectangle while its menu is open.
     QList<QPair<int, QRectF>> feedbackLines() const;
+    void addAgentNoteFromPageAction(QMenu *menu);
     QString feedbackText() const;
     bool feedbackCovers(int page, const QPointF &centre) const;
     void setFeedbackArea(const QRect &selectionRect, const QString &text);
@@ -427,6 +428,9 @@ Q_SIGNALS:
     void documentFeedbackAdded(const QString &feedbackId);
     // Ask Agent in a question's editor: questionRequest's request, for the agent (nothing was saved).
     void documentQuestionAsked(const QJsonObject &request);
+    // "Open an Agent Note with this page" in the selection menu: page @p page (1-based) as a new agent
+    // note, drawn on and sent to a session or a new one (New Note).
+    void agentNoteFromPageRequested(int page);
     // What canUndoAnnotation() answers may have changed.
     void annotationUndoChanged();
     // Feedback was deleted while this view is hidden. A slot that offers @p undo itself (the HTML

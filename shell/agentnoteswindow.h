@@ -167,6 +167,9 @@ public:
     // screen, or words alone), delete a note.
     void openComposer(const QString &noteId);
     void sendPage();
+    // New Note with @p capture's page (words alone without one): what New Note… and the reader's
+    // "Open an Agent Note with this page" open.
+    static void composeNote(AgentNotes::Center *center, const std::optional<PageCapture> &capture, QWidget *parent);
     void deleteNote(const QString &noteId);
 
     enum Roles { NoteIdRole = Qt::UserRole + 1, UnreadRole, MetaRole, PreviewRole };

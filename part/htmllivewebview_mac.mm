@@ -236,7 +236,7 @@ bool ignoredError(NSError *error)
             const struct {
                 NSString *title;
                 NSString *choice;
-            } choices[] = {{@"Like", @"like"}, {@"Dislike", @"dislike"}, {@"Question\u2026", @"question"}, {@"Comment\u2026", @"comment"}};
+            } choices[] = {{@"Like", @"like"}, {@"Dislike", @"dislike"}, {@"Comment\u2026", @"comment"}};
             for (const auto &entry : choices) {
                 NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry.title action:@selector(thoughtsChoose:) keyEquivalent:@""];
                 item.target = self;

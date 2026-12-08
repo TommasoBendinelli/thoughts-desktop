@@ -906,6 +906,7 @@ Part::Part(QObject *parent, const QVariantList &args)
     // A mark's note: its picture in the popup, and the note itself in Agent Notes (the Shell has them).
     connect(m_pageView.data(), &PageView::readingOverlayNoteRequested, this, &Part::requestReadingOverlayMarkNote);
     connect(m_pageView.data(), &PageView::readingOverlayNoteOpenRequested, this, &Part::requestOpenAgentNote);
+    connect(m_pageView.data(), &PageView::agentNoteFromPageRequested, this, &Part::requestAgentNoteFromPage);
     // Copy Request names this document: its title (else its file name), Library file and document ID.
     m_reviewsWidget->readingOverlayRequestBar()->setDocumentProvider([this] {
         Thoughts::ReadingOverlayRequestBar::Document document;

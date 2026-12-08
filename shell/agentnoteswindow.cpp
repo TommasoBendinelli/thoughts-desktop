@@ -1683,8 +1683,13 @@ void AgentNotesView::sendPage()
     if (!m_center) return;
     // New Note (29 Nov 2026, in place of Send Page to Agent): the reader's page on screen when a
     // PDF is open there (the composer can leave it out), else words alone.
+    composeNote(m_center, m_pageProvider ? m_pageProvider() : std::nullopt, window());
+}
+
+void AgentNotesView::composeNote(AgentNotes::Center *center, const std::optional<PageCapture> &capture, QWidget *parent)
+{
+    if (!center) return;
     AgentNotes::Center::Page page;
-    const auto capture = m_pageProvider ? m_pageProvider() : std::nullopt;
     // As wide as the phone sends a page: small print stays readable, the upload quick.
     const QImage image = capture && capture->render ? capture->render(1600) : QImage();
     if (capture && !image.isNull()) {
@@ -1697,7 +1702,7 @@ void AgentNotesView::sendPage()
         page.pages = capture->pages;
         page.image = image;
     }
-    auto *composer = new AgentNoteComposer(m_center, page, window());
+    auto *composer = new AgentNoteComposer(center, page, parent);
     composer->setAttribute(Qt::WA_DeleteOnClose);
     composer->show();
 }

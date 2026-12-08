@@ -273,6 +273,9 @@ private Q_SLOTS:
     // A click on that picture (Part::requestOpenAgentNote): the note in the Agent Notes window,
     // fetched first when this Mac does not have it yet.
     void openReadingOverlayMarkNote(const QString &noteId);
+    // The selection menu's "Open an Agent Note with this page" (Part::requestAgentNoteFromPage): New Note
+    // with that page of the sender's PDF, to draw on and send to a session or a new one.
+    void openAgentNoteFromPage(int page);
     // A Part started or stopped keeping an earlier version (Part::keptVersionChanged): the tabs'
     // marks, with their titles.
     void refreshTabVersionMarks();

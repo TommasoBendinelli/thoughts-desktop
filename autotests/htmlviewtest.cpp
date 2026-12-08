@@ -842,7 +842,7 @@ void HtmlViewTest::attachmentFeedbackFromASelection()
     const QString pdfSha = sha(readFile(path));
     overlay->setDocument(DocumentId, pdfSha);
     overlay->setReviewVersion({{QStringLiteral("pdf_sha256"), pdfSha}, {QStringLiteral("source_built"), false}});
-    const QStringList feedbackActions{QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackQuestion"), QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|")};
+    const QStringList feedbackActions{QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|")};
     const QStringList withoutCards = feedbackActions + QStringList{QStringLiteral("attachmentCopy")};
     QCOMPARE(actions(onSelection), withoutCards);
     part.m_attachmentCardsSupported = true;
@@ -2411,8 +2411,7 @@ void HtmlViewTest::livePageTextFeedback()
     const QString pdfSha = sha(readFile(path));
     overlay->setDocument(DocumentId, pdfSha);
     overlay->setReviewVersion({{QStringLiteral("pdf_sha256"), pdfSha}, {QStringLiteral("source_built"), false}});
-    const QStringList feedbackActions{QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackQuestion"),
-                                      QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|"), QStringLiteral("attachmentCopy")};
+    const QStringList feedbackActions{QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|"), QStringLiteral("attachmentCopy")};
     QCOMPARE(actions(selection), feedbackActions);
     // The web view's own menu (one menu, 23 Nov 2026) asks whether to offer feedback, then gives the
     // item chosen; the selection is read then. Offscreen nothing can be read: the reader is told.
@@ -2678,8 +2677,7 @@ void HtmlViewTest::webTabsOfADocumentAndOfNone()
     part.addLiveSelectionMenuActions(&menu, selection);
     QStringList names;
     for (const QAction *action : menu.actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
-    QCOMPARE(names, QStringList({QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackQuestion"),
-                                 QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|"), QStringLiteral("attachmentCopy")}));
+    QCOMPARE(names, QStringList({QStringLiteral("attachmentFeedbackLike"), QStringLiteral("attachmentFeedbackDislike"), QStringLiteral("attachmentFeedbackComment"), QStringLiteral("|"), QStringLiteral("attachmentCopy")}));
     QImage shown(400, 300, QImage::Format_RGB32);
     shown.fill(Qt::white);
     Part::setLivePagePictureForTesting(shown);

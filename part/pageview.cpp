@@ -6009,9 +6009,7 @@ void PageView::addReviewFeedbackActions(QMenu *menu)
         QAction *dislike = menu->addAction(i18n("Dislike"));
         dislike->setObjectName(QStringLiteral("DocumentFeedbackDislike"));
         connect(dislike, &QAction::triggered, this, [this] { addDocumentFeedbackFromSelection(Thoughts::ReviewCardFeedback::negative()); });
-        QAction *question = menu->addAction(i18n("Question…"));
-        question->setObjectName(QStringLiteral("DocumentFeedbackQuestion"));
-        connect(question, &QAction::triggered, this, [this] { openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question()); });
+        addAgentNoteFromPageAction(menu);
         QAction *comment = menu->addAction(i18n("Comment…"));
         comment->setObjectName(QStringLiteral("DocumentFeedbackComment"));
         connect(comment, &QAction::triggered, this, [this] { openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::other()); });
@@ -6024,16 +6022,22 @@ void PageView::addReviewFeedbackActions(QMenu *menu)
     QAction *dislike = menu->addAction(i18n("Dislike"));
     dislike->setObjectName(QStringLiteral("ReviewFeedbackDislike"));
     connect(dislike, &QAction::triggered, this, [this] { addReviewFeedbackFromSelection(Thoughts::ReviewCardFeedback::negative()); });
-    if (documentQuestionSelectionQualifies()) {
-        // A question about the passage, as outside the review: it stays with the document.
-        QAction *question = menu->addAction(i18n("Question…"));
-        question->setObjectName(QStringLiteral("DocumentFeedbackQuestion"));
-        connect(question, &QAction::triggered, this, [this] { openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question()); });
-    }
+    addAgentNoteFromPageAction(menu);
     QAction *comment = menu->addAction(i18n("Comment…"));
     comment->setObjectName(QStringLiteral("ReviewFeedbackComment"));
     connect(comment, &QAction::triggered, this, [this] { openNewReviewFeedbackEditor(); });
     menu->addSeparator();
+}
+
+// In place of Question… (user, 8 Dec 2026: "we can remove question since we don't need it and instead
+// create Open an Agent Note with this page"): the selection's page as a new agent note (New Note).
+void PageView::addAgentNoteFromPageAction(QMenu *menu)
+{
+    const auto lines = feedbackLines();
+    const int page = lines.isEmpty() ? 0 : lines.constFirst().first;
+    QAction *note = menu->addAction(i18n("Open an Agent Note with this page"));
+    note->setObjectName(QStringLiteral("AgentNoteFromPage"));
+    connect(note, &QAction::triggered, this, [this, page] { Q_EMIT agentNoteFromPageRequested(page); });
 }
 
 void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write, const QString &labelText)

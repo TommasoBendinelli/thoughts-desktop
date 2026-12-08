@@ -939,7 +939,6 @@ void Part::addAttachmentMenuActions(QMenu *menu, const QJsonObject &message)
             const QString disliked = Thoughts::ReviewCardFeedback::negative();
             menu->addAction(i18n("Like"), this, [this, liked] { giveAttachmentFeedback(liked, false); })->setObjectName(QStringLiteral("attachmentFeedbackLike"));
             menu->addAction(i18n("Dislike"), this, [this, disliked] { giveAttachmentFeedback(disliked, false); })->setObjectName(QStringLiteral("attachmentFeedbackDislike"));
-            menu->addAction(i18n("Question…"), this, [this, liked] { giveAttachmentFeedback(liked, true, Thoughts::DocumentFeedback::question()); })->setObjectName(QStringLiteral("attachmentFeedbackQuestion"));
             menu->addAction(i18n("Comment…"), this, [this, liked] { giveAttachmentFeedback(liked, true, Thoughts::DocumentFeedback::other()); })->setObjectName(QStringLiteral("attachmentFeedbackComment"));
             menu->addSeparator();
         }
@@ -1124,8 +1123,6 @@ void Part::addLiveSelectionMenuActions(QMenu *menu, const QJsonObject &selection
             ->setObjectName(QStringLiteral("attachmentFeedbackLike"));
         menu->addAction(i18n("Dislike"), this, [this, disliked, selection] { giveLiveFeedback(disliked, false, QString(), selection); })
             ->setObjectName(QStringLiteral("attachmentFeedbackDislike"));
-        menu->addAction(i18n("Question…"), this, [this, liked, selection] { giveLiveFeedback(liked, true, Thoughts::DocumentFeedback::question(), selection); })
-            ->setObjectName(QStringLiteral("attachmentFeedbackQuestion"));
         menu->addAction(i18n("Comment…"), this, [this, liked, selection] { giveLiveFeedback(liked, true, Thoughts::DocumentFeedback::other(), selection); })
             ->setObjectName(QStringLiteral("attachmentFeedbackComment"));
         menu->addSeparator();
