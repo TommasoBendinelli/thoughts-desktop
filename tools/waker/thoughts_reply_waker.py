@@ -308,6 +308,19 @@ DEFAULTS = {
     "confirm_seconds": 60,
     "resume_timeout_seconds": 1800,
     "max_parallel": 3,
+    # Resumed sessions (claude -p --resume, a /compact before it) run one at a time: each holds a whole conversation
+    # in memory (300 MB and more), and three at once helped run a server out of memory.
+    "max_resumes": 1,
+    # Linux with systemd: every claude process the waker starts runs in its own transient scope (systemd-run --user
+    # --scope). A reply's run then ends with everything it left behind (watchers, shells), its memory is capped at
+    # run_memory_max and is not the waker's; background sessions (claude --bg, the phone's new study sessions) live in
+    # a scope of their own, capped at background_memory_max, so restarting the waker leaves them running.
+    "run_scopes": True,
+    "run_memory_max": "2G",
+    "background_memory_max": "3G",
+    # A background session this waker started that has been idle this long is stopped (claude stop): its
+    # conversation is kept, and the next item for it resumes it. 0 keeps them running.
+    "background_idle_stop_minutes": 60,
     "max_attempts": 3,
     # After a delivery: a session that has not taken the item up within answer_wait_minutes is handed over; one that
     # took it up (a tool call about it) but sent no answer gets taken_up_hours, then the owner is told.
@@ -1324,6 +1337,15 @@ def pointer(
     return "\n".join(lines)
 
 
+# A resumed session that started a reply watcher (thoughts-watch-replies in a Monitor) kept its run, and the
+# whole conversation in memory, alive until resume_timeout_seconds (30 minutes) after it had answered.
+RESUMED_ONLY_TO_ANSWER = (
+    "You were resumed only to answer this. When your answer is sent, end your turn: do not start a reply watcher "
+    "(thoughts-watch-replies, a Monitor) or anything else that keeps running. This waker resumes you again for the "
+    "owner's next reply."
+)
+
+
 def pointer_tag(event_kind: str, payload: dict, machine: str) -> str:
     """The first line's words that only this waker's pointer for this item holds (the ids alone also appear in the
     session's own tool results)."""
@@ -1456,11 +1478,12 @@ class Claude:
         self.stop = stop
         self.binary = find_claude(config)
         self.version = claude_version(self.binary, config)
+        self.resume_slots = threading.BoundedSemaphore(max(1, int(config["max_resumes"] or 1)))
 
     def run(self, argv: list[str], message: str, cwd: Path | str, timeout: float) -> Run:
         started = time.time()
         child = subprocess.Popen(
-            [self.binary, *argv],
+            scoped(self.config, [self.binary, *argv], "wake", self.config["run_memory_max"]),
             cwd=str(cwd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1478,6 +1501,12 @@ class Claude:
                 terminate(child)
                 out, err = child.communicate()
                 err = (err or "") + f"\n(stopped after {timeout:.0f} s)"
+            else:
+                # What the run left behind (a watcher it started, background shells) ends with it. In a scope systemd
+                # has done so already; elsewhere its process group goes.
+                if not WINDOWS:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(child.pid, signal.SIGTERM)
         finally:
             self.sessions.own_pids.discard(child.pid)
         try:
@@ -1524,7 +1553,8 @@ class Claude:
         if info.effort:
             argv += ["--effort", info.effort]
         argv += [str(arg) for arg in self.config["resume_extra_args"] or []]
-        return self.run(argv, text, info.folder, self.config["resume_timeout_seconds"])
+        with self.resume_slots:
+            return self.run(argv, text, info.folder, self.config["resume_timeout_seconds"])
 
 
 @dataclass
@@ -1545,6 +1575,7 @@ def start_background(claude: "Claude", name: str, folder: Path, prompt: str) -> 
     if config["start_session_model"]:
         argv += ["--model", str(config["start_session_model"])]
     argv.append(prompt)
+    argv = scoped(config, argv, "background", config["background_memory_max"], keep=True)
     try:
         done = subprocess.run(argv, cwd=str(folder), capture_output=True, text=True, env=claude_env(config),
                               timeout=float(config["start_timeout_seconds"]), stdin=subprocess.DEVNULL,
@@ -1568,6 +1599,54 @@ def start_background(claude: "Claude", name: str, folder: Path, prompt: str) -> 
             break
         time.sleep(1)
     return Started(True, short_id, session_id, output[-600:])
+
+
+_SCOPES: dict[str, str | None] = {}
+
+
+def scope_runner(config: Config) -> str | None:
+    """systemd-run, when claude processes can run in transient scopes of the user's systemd (Linux), checked once."""
+    if not sys.platform.startswith("linux") or not config["run_scopes"]:
+        return None
+    if "runner" not in _SCOPES:
+        runner = shutil.which("systemd-run")
+        if runner:
+            try:
+                probe = subprocess.run([runner, "--user", "--scope", "--quiet", "--collect", "--", "true"],
+                                       capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+                runner = runner if probe.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired):
+                runner = None
+        _SCOPES["runner"] = runner
+        log.info("claude processes run %s", "in their own systemd scopes" if runner else "in the waker's own service")
+    return _SCOPES["runner"]
+
+
+def scoped(config: Config, argv: list[str], kind: str, memory_max: str | None, keep: bool = False) -> list[str]:
+    """argv run in a transient scope of its own (see run_scopes), or as it is where there are none. The scope ends with
+    its first process, and everything left in it with it; keep=True leaves what it started running in the scope
+    (claude --bg starts the background service that runs the sessions). Arguments are never expanded: a prompt may
+    hold "$"."""
+    runner = scope_runner(config)
+    if not runner:
+        return argv
+    prefix = [runner, "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+              f"--unit=thoughts-{kind}-{uuid.uuid4().hex[:10]}"]
+    if memory_max:
+        prefix += ["-p", f"MemoryMax={memory_max}"]
+    if keep:
+        prefix += ["-p", "KillMode=none"]
+    return [*prefix, "--", *argv]
+
+
+def stop_session(claude: "Claude", short_id: str) -> bool:
+    """Stops a background session (claude stop): its conversation is kept, and it can be resumed."""
+    try:
+        done = subprocess.run([claude.binary, "stop", short_id], capture_output=True, text=True, timeout=60,
+                              env=claude_env(claude.config), stdin=subprocess.DEVNULL, **text_options(), **no_window())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
 
 
 def stop_background(claude: "Claude", short_id: str) -> None:
@@ -1963,13 +2042,16 @@ class Waker:
         return answer
 
     def heartbeat_loop(self) -> None:
-        last_full, last_hash, last_notes = 0.0, None, 0.0
+        last_full, last_hash, last_notes, last_idle = 0.0, None, 0.0, 0.0
         while not self.stop.is_set():
             try:
                 now = time.time()
                 if now - last_notes >= self.config["notes_refresh_seconds"]:
                     self.refresh_conversations()
                     last_notes = now
+                if now - last_idle >= 300:
+                    self.stop_idle_background(now)
+                    last_idle = now
                 body = self.registration()
                 digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
                 full = digest != last_hash or now - last_full >= self.config["full_registration_seconds"]
@@ -2257,6 +2339,44 @@ class Waker:
             "skip", why="not this machine's" + (f" (wake target on {target.get('machine')})" if target else "")
         )
 
+    def track_background(self, started: Started) -> None:
+        """A background session this waker started, so it is stopped once idle (stop_idle_background)."""
+        if started.session_id and started.short_id:
+            tracked = dict(self.state.get("background_sessions") or {})
+            tracked[started.session_id] = {"short_id": started.short_id, "started_at": time.time()}
+            self.state.put("background_sessions", tracked)
+
+    def stop_idle_background(self, now: float | None = None) -> list[str]:
+        """Stops the background sessions this waker started that have been idle for background_idle_stop_minutes: each
+        holds about 400 MB (claude, its Thoughts tools, a watcher) for as long as it runs, and several piled up for
+        days on the server. claude stop keeps the conversation; the next item for it resumes it."""
+        minutes = float(self.config["background_idle_stop_minutes"] or 0)
+        tracked = dict(self.state.get("background_sessions") or {})
+        if minutes <= 0 or not tracked or self.claude is None:
+            return []
+        now = time.time() if now is None else now
+        live = self.sessions.live()
+        with self.busy_lock:
+            delivering = {key for key, thread in self.busy.items() if thread.is_alive()}
+        stopped = []
+        for session_id, entry in list(tracked.items()):
+            running = live.get(session_id)
+            if running is None:
+                del tracked[session_id]  # it ended (or was stopped) already
+                continue
+            idle_since = running.updated_at or entry.get("started_at") or now
+            if running.status != "idle" or session_id in delivering or now - idle_since < minutes * 60:
+                continue
+            if stop_session(self.claude, str(entry.get("short_id") or session_id[:8])):
+                log.info("stopped the background session %s (%s): idle for %d minutes", session_id,
+                         running.name or "unnamed", (now - idle_since) // 60)
+                del tracked[session_id]
+                stopped.append(session_id)
+            else:
+                log.warning("could not stop the idle background session %s", session_id)
+        self.state.put("background_sessions", tracked)
+        return stopped
+
     def standin(self, event, decision: Decision) -> Decision:
         """No study session can be woken: a new background session, named like the fallback, takes its place. It answers
         this item and, while it can be woken, every later item with no other home. No note says it started: the apps
@@ -2288,6 +2408,7 @@ class Waker:
                 return Decision("handled")
             session_id = started.session_id
             self.state.put("standin_fallback_id", session_id)
+            self.track_background(started)
             log.info("started %s (%s) in place of the study session", session_id, name)
             # It runs before anything is sent to it, and the server learns at once that it is the fallback now.
             deadline = time.time() + 30
@@ -2344,6 +2465,7 @@ class Waker:
                 stop_background(self.claude, started.short_id)
                 self.finish(event, "skipped", f"started elsewhere first; stopped {started.short_id}")
                 return
+            self.track_background(started)
         title = "Study session started"
         message = (f"“{name}” started on {self.config.machine} at {now:%H:%M}. It works from your prompt and answers "
                    f"with notes. On {self.config.machine}: claude attach {started.short_id}")
@@ -2886,7 +3008,7 @@ class Waker:
             budget = max(0.05, budget - (trim.cost or 0))
             if self.sessions.live().get(info.session_id) is not None:
                 return "retry", "the session was opened while it was trimmed"
-        run = self.claude.resume(info, text, budget)
+        run = self.claude.resume(info, text + "\n" + RESUMED_ONLY_TO_ANSWER, budget)
         entry["cost_usd"] = run.cost
         entry["num_turns"] = run.answer.get("num_turns")
         entry["result"] = str(run.answer.get("result") or "")[:1000]

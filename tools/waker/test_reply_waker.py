@@ -7,6 +7,8 @@ import json
 import os
 import sys
 import threading
+import signal
+import types
 import time
 from pathlib import Path
 
@@ -107,6 +109,7 @@ class FakeClaude(Claude):
     def __init__(self, config, sessions, deliver_to=None, results=None):
         self.config, self.sessions, self.stop = config, sessions, threading.Event()
         self.binary, self.version = "claude", "9.9.9"
+        self.resume_slots = threading.BoundedSemaphore(1)
         self.runs = []
         self.deliver_to = deliver_to  # transcript path the "messenger" writes into
         self.results = list(results or [])
@@ -540,6 +543,8 @@ def test_a_recently_active_closed_session_is_resumed_without_trimming(home):
     waker.claude = FakeClaude(waker.config, waker.sessions)
     assert waker.wake(reply_row(), json.loads(reply_row()["payload"]), Decision("deliver", STUDY, "x"), {})[0] == "done"
     assert len(waker.claude.runs) == 1 and waker.claude.runs[0]["argv"][-1] == "--strict-mcp-config"
+    # A resumed session is told to end its turn once it answered, never to keep a watcher running.
+    assert waker.claude.runs[0]["message"].endswith(waker_module.RESUMED_ONLY_TO_ANSWER)
 
 
 def test_a_resumed_session_that_cannot_use_its_thoughts_tools_is_handed_over(home):
@@ -1329,6 +1334,97 @@ def test_copy_for_agent_text_never_starts_a_new_study_session(home):
     thoughts.handlings[PAGE] = {"claim": None, "covered_by": [],
                                 "wake_target": target(None, machine="laptop", role="responder", new_session=True)}
     assert waker.decide(row).action == "tell"
+
+
+# --- memory (8 Dec 2026: the waker's service held 4.1 GB, mostly sessions it had started) ------------------------
+
+
+def test_claude_runs_in_scopes_of_their_own_on_linux(home, monkeypatch):
+    config = make_config(home)
+    monkeypatch.setattr(waker_module.sys, "platform", "linux")
+    monkeypatch.setitem(waker_module._SCOPES, "runner", "/usr/bin/systemd-run")
+    run = waker_module.scoped(config, ["claude", "-p", "costs $5"], "wake", "2G")
+    assert run[:6] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no"]
+    assert run[6].startswith("--unit=thoughts-wake-") and run[7:9] == ["-p", "MemoryMax=2G"]
+    assert run[-4:] == ["--", "claude", "-p", "costs $5"] and "KillMode=none" not in run
+    # A background session keeps what it starts (the background service) running in its scope.
+    kept = waker_module.scoped(config, ["claude", "--bg"], "background", "3G", keep=True)
+    assert kept[6].startswith("--unit=thoughts-background-") and "KillMode=none" in kept
+    # Elsewhere (the Mac), or turned off, or without systemd: as it is.
+    assert waker_module.scoped(make_config(home, run_scopes=False), ["claude"], "wake", "2G") == ["claude"]
+    monkeypatch.setattr(waker_module.sys, "platform", "darwin")
+    assert waker_module.scoped(config, ["claude"], "wake", "2G") == ["claude"]
+
+
+def bare_claude(config, binary):
+    claude = waker_module.Claude.__new__(waker_module.Claude)
+    claude.config, claude.sessions, claude.stop = config, types.SimpleNamespace(own_pids=set()), threading.Event()
+    claude.binary, claude.version = str(binary), "9.9.9"
+    claude.resume_slots = threading.BoundedSemaphore(max(1, int(config["max_resumes"] or 1)))
+    return claude
+
+
+def test_what_a_run_leaves_behind_ends_with_it(home):
+    pid_file = home / "leftover.pid"
+    script = home / "fake-claude"
+    # As a Monitor watcher a session starts: its output goes to a file, not to claude's.
+    script.write_text(f"#!/bin/sh\nsleep 37 >/dev/null 2>&1 &\necho $! > {pid_file}\necho '{{}}'\n")
+    script.chmod(0o755)
+    claude = bare_claude(make_config(home, run_scopes=False), script)
+    run = claude.run(["-p"], "hi", home, timeout=30)
+    assert run.code == 0 and run.seconds < 10  # it ended normally, not at the timeout
+    leftover = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(leftover, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(leftover, signal.SIGKILL)
+        pytest.fail("the run's background process outlived it")
+
+
+def test_resumed_sessions_run_one_at_a_time(home):
+    claude = bare_claude(make_config(home), "claude")
+    active, most = [0], [0]
+    lock = threading.Lock()
+
+    def run(argv, message, cwd, timeout):
+        with lock:
+            active[0] += 1
+            most[0] = max(most[0], active[0])
+        time.sleep(0.2)
+        with lock:
+            active[0] -= 1
+        return waker_module.Run(0, {}, "", 0.2)
+
+    claude.run = run
+    info = types.SimpleNamespace(session_id=STUDY, permission_mode="auto", model=None, effort=None, folder=str(home))
+    threads = [threading.Thread(target=claude.resume, args=(info, "pointer", 1.0)) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert most[0] == 1
+
+
+def test_idle_background_sessions_are_stopped_after_an_hour(home, monkeypatch):
+    waker = make_waker(home, FakeThoughts())
+    waker.claude = FakeClaude(waker.config, waker.sessions)
+    stopped = []
+    monkeypatch.setattr(waker_module, "stop_session", lambda claude, short_id: stopped.append(short_id) or True)
+    two_hours_ago = int((time.time() - 7200) * 1000)
+    live_session(home, STUDY, name="Study session · 06 Dec 14:24", entrypoint="cli", statusUpdatedAt=two_hours_ago)
+    live_session(home, DESK, name="Study session · 08 Dec 15:23", entrypoint="cli")  # active a moment ago
+    live_session(home, OWNER, name="Busy one", entrypoint="cli", status="busy", statusUpdatedAt=two_hours_ago)
+    for session_id, short in ((STUDY, "aaaa1111"), (DESK, "bbbb2222"), (OWNER, "cccc3333"), (ENDED, "dddd4444")):
+        waker.track_background(waker_module.Started(True, short, session_id, ""))
+    assert waker.stop_idle_background() == [STUDY] and stopped == ["aaaa1111"]
+    # The stopped one and the one that ended are no longer followed; the others are.
+    assert set(waker.state.get("background_sessions")) == {DESK, OWNER}
+    # Sessions this waker did not start are never stopped; 0 turns it off.
+    assert make_waker(home, FakeThoughts(), background_idle_stop_minutes=0).stop_idle_background() == []
 
 
 def test_a_start_session_page_is_started_once_by_the_waker_that_starts_sessions(home):
