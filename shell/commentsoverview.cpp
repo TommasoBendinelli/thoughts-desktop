@@ -384,15 +384,27 @@ constexpr int LibraryConversationRole = Qt::UserRole + 161;
 constexpr int LibraryUnpublishedRole = Qt::UserRole + 162;
 // A web page of the project's folder (<folder>/tex/support/html/<name>.html): its path from the docs root.
 constexpr int LibraryHtmlPageRole = Qt::UserRole + 163;
-enum LibraryDateTooltip { PlainDateTooltip = 0, BuiltDateTooltip = 1, ModifiedDateTooltip = 2 };
+// A Project document's source file (absolute path). The Date column shows when it last changed,
+// not when the server last built the PDF: a rebuild of a whole Project must not move every date.
+constexpr int LibraryContentPathRole = Qt::UserRole + 164;
+// On column 1: the last build (ms since epoch) that a content date's tooltip names too.
+constexpr int LibraryBuiltStampRole = Qt::UserRole + 165;
+// When an imported PDF came into the Library (imported or replaced): its content date.
+constexpr int LibraryImportedDateRole = Qt::UserRole + 166;
+enum LibraryDateTooltip { PlainDateTooltip = 0, BuiltDateTooltip = 1, ModifiedDateTooltip = 2, ChangedDateTooltip = 3 };
 
-QString libraryDateTooltip(qint64 stamp, int kind)
+QString libraryDateTooltip(qint64 stamp, int kind, qint64 builtStamp = -1)
 {
     if (stamp < 0) return i18n("Content modification date is unavailable.");
-    const QString date = QLocale().toString(QDateTime::fromMSecsSinceEpoch(stamp).toLocalTime(), QLocale::LongFormat);
+    const auto format = [](qint64 value) {
+        return QLocale().toString(QDateTime::fromMSecsSinceEpoch(value).toLocalTime(), QLocale::LongFormat);
+    };
+    const QString date = format(stamp);
     switch (kind) {
     case BuiltDateTooltip: return i18n("Last built: %1", date);
     case ModifiedDateTooltip: return i18n("Modified: %1", date);
+    case ChangedDateTooltip:
+        return builtStamp >= 0 ? i18n("Last changed: %1\nLast built: %2", date, format(builtStamp)) : i18n("Last changed: %1", date);
     default: return date;
     }
 }
@@ -591,7 +603,9 @@ public:
         if (!kind.isValid()) return QTreeWidgetItem::data(column, role);
         // The long format names the time zone, which macOS resolves slowly; formatting every
         // row on each Library refresh stalled the window for seconds.
-        return libraryDateTooltip(QTreeWidgetItem::data(1, LibrarySortValueRole).toLongLong(), kind.toInt());
+        const QVariant built = QTreeWidgetItem::data(1, LibraryBuiltStampRole);
+        return libraryDateTooltip(QTreeWidgetItem::data(1, LibrarySortValueRole).toLongLong(), kind.toInt(),
+                                  built.isValid() ? built.toLongLong() : qint64(-1));
     }
 
     bool operator<(const QTreeWidgetItem &other) const override
@@ -4269,7 +4283,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_libraryTree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_libraryTree->setMinimumHeight(300);
     m_libraryTree->headerItem()->setToolTip(LibraryFilesColumn, i18n("Number of source files included in Thoughts Sync, after .ThoughtIgnore rules."));
-    m_libraryTree->headerItem()->setToolTip(1, i18n("Last built for projects and combined PDFs; Modified for source files and folders."));
+    m_libraryTree->headerItem()->setToolTip(1, i18n("When the content last changed: a document's source, or when a PDF was imported. The tooltip also names the last build. Modified for source files and folders."));
     m_libraryTree->headerItem()->setToolTip(LibrarySourcePagesColumn, i18n("Pages of PDFs built from linked sources (LaTeX, Markdown)."));
     m_libraryTree->headerItem()->setToolTip(LibraryPdfPagesColumn, i18n("Pages of imported PDFs, which have no linked sources."));
     m_libraryTree->headerItem()->setToolTip(LibraryDueCardsColumn, i18n("Review cards due now, as the review queue counts them."));
@@ -13724,8 +13738,12 @@ void CommentsOverview::updateLibraryTree()
                 auto *child = add(container, doc.value(QStringLiteral("name")).toString(), id + QLatin1Char('/') + doc.value(QStringLiteral("id")).toString(), size, QStringLiteral("application-pdf"));
                 const auto *documentPublication = publications.value(doc.value(QStringLiteral("filename")).toString(), nullptr);
                 // A document of a project reading is built as its own PDF; show when that happened.
-                if (doc.value(QStringLiteral("start_page")).toInt() <= 0 || (documentPublication && target.endsWith(QLatin1String(".thoughts-project"))))
+                if (doc.value(QStringLiteral("start_page")).toInt() <= 0 || (documentPublication && target.endsWith(QLatin1String(".thoughts-project")))) {
                     child->setData(0, LibraryRecordedDateRole, documentPublication ? documentPublication->libraryBuiltAt : QDateTime());
+                    // A PDF that no build made (an imported one) changes only when it is imported or replaced.
+                    if (documentPublication && !documentPublication->libraryBuiltAt.isValid())
+                        child->setData(0, LibraryImportedDateRole, documentPublication->libraryPublishedAt);
+                }
                 const qint64 pages = doc.value(QStringLiteral("page_count")).toInteger(-1);
                 setCount(child, LibraryPagesColumn, pages >= 0 ? pages : doc.value(QStringLiteral("start_page")).toInt() <= 0 && documentPublication ? documentPublication->libraryPageCount : -1);
                 child->setData(0, LibraryCompositionIdRole, doc.value(QStringLiteral("id")));
@@ -13876,6 +13894,10 @@ void CommentsOverview::updateLibraryTree()
             }
             item->setData(0, LibraryModifiedPathRole, pending || unpublished ? QString() : item->data(0, Qt::UserRole).toString());
             item->setData(0, LibraryModifiedPdfRole, true);
+            // The date shows when the document's content last changed: its source file for a
+            // LaTeX or Markdown document (also before its first build, and when unpublished).
+            item->setData(0, LibraryContentPathRole, !unlinked && !source.isEmpty() ? QDir(m_docsRoot).filePath(source) : QString());
+            if (!unlinked) item->setData(0, LibraryImportedDateRole, QVariant());
             item->setSizeHint(0, QSize(0, 32));
             // A document's pages go to the column of its kind; "—" where the kind or the count is not known.
             const QVariant pageValue = item->data(LibraryPagesColumn, LibrarySortValueRole);
@@ -14111,7 +14133,8 @@ void CommentsOverview::applyLibraryModificationDates(const QList<QTreeWidgetItem
     const QLocale locale(systemLocale.name());
     const QDate today = QDate::currentDate();
     QHash<qint64, QString> formattedDates;
-    const auto setDate = [&](QTreeWidgetItem *item, const QDateTime &date, LibraryDateTooltip tooltip = PlainDateTooltip) {
+    const auto setDate = [&](QTreeWidgetItem *item, const QDateTime &date, LibraryDateTooltip tooltip = PlainDateTooltip,
+                             const QDateTime &built = {}) {
         const qint64 stamp = date.isValid() ? date.toMSecsSinceEpoch() : qint64(-1);
         QString formatted = QString::fromUtf8("—");
         if (date.isValid()) {
@@ -14128,8 +14151,10 @@ void CommentsOverview::applyLibraryModificationDates(const QList<QTreeWidgetItem
         item->setText(1, formatted);
         item->setData(1, LibrarySortValueRole, stamp);
         const int kind = date.isValid() ? tooltip : PlainDateTooltip;
+        const qint64 builtStamp = kind == ChangedDateTooltip && built.isValid() ? built.toMSecsSinceEpoch() : qint64(-1);
+        item->setData(1, LibraryBuiltStampRole, builtStamp >= 0 ? QVariant(builtStamp) : QVariant());
         if (dynamic_cast<LibraryTreeItem *>(item)) item->setData(1, LibraryDateTooltipRole, kind);
-        else item->setToolTip(1, libraryDateTooltip(stamp, kind));
+        else item->setToolTip(1, libraryDateTooltip(stamp, kind, builtStamp));
     };
     const auto update = [&](const auto &self, QTreeWidgetItem *item) -> QDateTime {
         if (const QVariant conversation = item->data(0, LibraryConversationRole); conversation.isValid()) {
@@ -14141,13 +14166,28 @@ void CommentsOverview::applyLibraryModificationDates(const QList<QTreeWidgetItem
         if (path.isEmpty()) { path = item->data(0, Qt::UserRole + 1).toString(); }
         const QDateTime recorded = item->data(0, LibraryRecordedDateRole).toDateTime();
         if (!item->parent() && item->data(0, Qt::UserRole + 140).isValid()) {
-            for (int i = 0; i < item->childCount(); ++i) self(self, item->child(i));
+            QDateTime documentsChanged;
+            for (int i = 0; i < item->childCount(); ++i) {
+                const QDateTime childDate = self(self, item->child(i));
+                // A project's date follows its documents, not downloaded build inputs.
+                if (i == 0) documentsChanged = childDate;
+            }
+            if (documentsChanged.isValid()) {
+                setDate(item, documentsChanged, ChangedDateTooltip, recorded);
+                return documentsChanged;
+            }
             setDate(item, recorded, BuiltDateTooltip);
             return recorded;
         }
         QDateTime latest = item->data(0, LibraryModifiedPdfRole).toBool()
             ? recorded : recorded.isValid() ? recorded : m_libraryModificationDates.value(path);
         if (item->data(0, LibraryModifiedPdfRole).toBool()) {
+            QDateTime changed = m_libraryModificationDates.value(item->data(0, LibraryContentPathRole).toString());
+            if (!changed.isValid()) changed = item->data(0, LibraryImportedDateRole).toDateTime();
+            if (changed.isValid()) {
+                setDate(item, changed, ChangedDateTooltip, recorded);
+                return changed;
+            }
             setDate(item, latest, BuiltDateTooltip);
             return latest;
         }
@@ -14282,6 +14322,7 @@ void CommentsOverview::requestLibraryModificationDates()
             pdf = QFileInfo(path).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0;
         }
         if (!path.isEmpty() && !pdf) { paths.insert(path, false); }
+        if (const QString content = (*it)->data(0, LibraryContentPathRole).toString(); !content.isEmpty()) paths.insert(content, false);
     }
     m_libraryModificationRequestRunning = true;
     const QString root = m_docsRoot;

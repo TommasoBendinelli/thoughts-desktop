@@ -587,6 +587,7 @@ private Q_SLOTS:
     void testLibraryListsSourcedDocumentsFirst();
     void testLibrarySortsEachGroupByName();
     void testLibraryPagesByKindAndDueCards();
+    void testLibraryDatesShowContentChanges();
     void testLibraryHeaderColumnsMenu();
     void testProjectPagesCountBuiltDocuments();
     void testLibraryContentModificationDates();
@@ -2248,6 +2249,68 @@ QAction *menuAction(QMenu *menu, const QString &text)
         if (action->text() == text) return action;
     return nullptr;
 }
+}
+
+void CommentsOverviewTest::testLibraryDatesShowContentChanges()
+{
+    // The Date column shows when a document's content last changed: its source file, or when an
+    // imported PDF came into the Library. A server rebuild of every PDF must not move the dates;
+    // the last build stays in the tooltip.
+    QTemporaryDir directory;
+    const QString root = directory.path();
+    QVERIFY(!writePageKindsProject(root).isEmpty());
+    const QDate today = QDate::currentDate();
+    const auto writeSource = [&](const QString &relative, const QDateTime &modified) {
+        const QString path = root + QLatin1Char('/') + relative;
+        if (!writeFile(path, QByteArrayLiteral("\\section{Notes}\n"))) return false;
+        QFile file(path);
+        return file.open(QIODevice::ReadWrite) && file.setFileTime(modified, QFileDevice::FileModificationTime);
+    };
+    const QDateTime lectureEdited(today.addDays(-40), QTime(10, 0));
+    const QDateTime draftEdited(today.addDays(-50), QTime(10, 0));
+    QVERIFY(writeSource(QStringLiteral("notes/lecture.tex"), lectureEdited));
+    QVERIFY(writeSource(QStringLiteral("notes/draft.tex"), draftEdited));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogPollTimer->stop();
+    Thoughts::TrackedCommentDocument lecture;
+    lecture.libraryFilename = QStringLiteral("kinds_lecture.pdf");
+    lecture.libraryBuiltAt = QDateTime(today.addDays(-1), QTime(12, 0));
+    lecture.libraryPublishedAt = lecture.libraryBuiltAt;
+    Thoughts::TrackedCommentDocument paper;
+    paper.libraryFilename = QStringLiteral("paper.pdf");
+    paper.libraryPublishedAt = QDateTime(today.addDays(-30), QTime(9, 0));
+    overview.m_documents = {lecture, paper};
+    overview.updateLibraryTree();
+    auto *tree = overview.m_libraryTree;
+    QTreeWidgetItem *lectureRow = nullptr, *paperRow = nullptr, *draftRow = nullptr;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        const QString id = (*it)->data(0, Qt::UserRole + 112).toString();
+        if (id == QLatin1String("notes/lecture.tex")) lectureRow = *it;
+        else if (id == QLatin1String("paper.pdf")) paperRow = *it;
+        else if (id == QLatin1String("notes/draft.tex")) draftRow = *it;
+    }
+    QVERIFY(lectureRow && paperRow && draftRow);
+    const QLocale locale(QLocale().name());
+    const auto shown = [&](const QDateTime &date) { return locale.toString(date.toLocalTime().date(), QStringLiteral("d MMM yyyy")); };
+    // The source's date, read in the background, replaces the build date.
+    QTRY_COMPARE(lectureRow->text(1), shown(lectureEdited));
+    QVERIFY(lectureRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QVERIFY(lectureRow->toolTip(1).contains(QStringLiteral("\nLast built: ")));
+    // An imported PDF changes when it is imported or replaced; no build made it.
+    QCOMPARE(paperRow->text(1), shown(paper.libraryPublishedAt));
+    QVERIFY(paperRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QVERIFY(!paperRow->toolTip(1).contains(QStringLiteral("Last built")));
+    // An unpublished document still shows when its source changed.
+    QCOMPARE(draftRow->text(1), shown(draftEdited));
+    // The project follows its newest document.
+    auto *projectRow = tree->topLevelItem(0);
+    QCOMPARE(projectRow->text(1), shown(paper.libraryPublishedAt));
+    QVERIFY(projectRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QCOMPARE(projectRow->data(1, Qt::UserRole + 100).toLongLong(), paper.libraryPublishedAt.toMSecsSinceEpoch());
+    // An edit to the source moves the date on the next refresh.
+    QVERIFY(writeSource(QStringLiteral("notes/lecture.tex"), QDateTime(today, QTime(0, 5))));
+    overview.updateLibraryTree();
+    QTRY_VERIFY(tree->topLevelItem(0)->text(1).startsWith(QStringLiteral("Today, ")));
 }
 
 void CommentsOverviewTest::testLibraryPagesByKindAndDueCards()
@@ -5393,8 +5456,14 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     const QString local = QStringLiteral("docs-paper/tex/source/local.tex");
     const QString imported = QStringLiteral("third_party/2402.pdf");
     const QString anotherImport = QStringLiteral("third_party/517f.pdf");
+    // The sources share one modification date, which the Date column shows, so sorting by
+    // date leaves the catalogue order alone.
+    const QDateTime sourcesChanged(QDate::currentDate().addDays(-3), QTime(9, 0));
     for (const QString &source : {first, second, local}) {
         QVERIFY(writeFile(root + QLatin1Char('/') + source, QByteArrayLiteral("Source.\n")));
+        QFile file(root + QLatin1Char('/') + source);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(sourcesChanged, QFileDevice::FileModificationTime));
     }
     QVERIFY(writeFile(root + QStringLiteral("/docs-paper/.ThoughtIgnore"), QByteArrayLiteral(".git/\ntmp/\nbuild/\n")));
     QVERIFY(writeFile(root + QStringLiteral("/docs-paper/README.md"), QByteArrayLiteral("Project readme.\n")));
@@ -5421,9 +5490,12 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
             {QStringLiteral("filename"), QStringLiteral("paper.pdf")}}).toJson()));
     }
     const auto document = [&](const QString &id, bool isImport) {
-        return QJsonObject {{QStringLiteral("id"), id}, {QStringLiteral("name"), QFileInfo(id).completeBaseName()},
+        QJsonObject entry {{QStringLiteral("id"), id}, {QStringLiteral("name"), QFileInfo(id).completeBaseName()},
             {QStringLiteral("filename"), isImport ? QFileInfo(id).fileName() : QStringLiteral("paper.pdf")},
             {QStringLiteral("imported"), isImport}};
+        // As the Library listing names it for every document built from a source.
+        if (!isImport) entry.insert(QStringLiteral("source_file"), id);
+        return entry;
     };
     const QString projectId = savedProjectId ? QStringLiteral("new:linked-after-creation") : QStringLiteral("source:docs-paper");
     const QJsonObject project {{QStringLiteral("id"), projectId},
@@ -5517,12 +5589,19 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     QVERIFY(Thoughts::ProjectConfiguration::save(configurationPath, configuration).isEmpty());
     overview.reload();
     QTRY_COMPARE(order(), expected);
-    // Sorting by build date keeps the Documents group and its alphabetical order.
+    // Sorting by date keeps the Documents group, and documents of one date keep their alphabetical
+    // order: the sources share theirs, while the imported PDFs have none here.
     QCOMPARE(tree->headerItem()->text(1), QStringLiteral("Date"));
+    const auto sourcesOnly = [](const QStringList &ids) {
+        QStringList result;
+        for (const QString &id : ids)
+            if (!id.startsWith(QLatin1String("third_party/"))) result.append(id);
+        return result;
+    };
     for (const Qt::SortOrder direction : {Qt::DescendingOrder, Qt::AscendingOrder}) {
         tree->sortItems(1, direction);
         QCOMPARE(tree->topLevelItem(0)->child(0)->text(0), QStringLiteral("Documents"));
-        QCOMPARE(order(), expected);
+        QCOMPARE(sourcesOnly(order()), sourcesOnly(expected));
     }
 }
 
