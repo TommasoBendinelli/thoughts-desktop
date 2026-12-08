@@ -2267,6 +2267,21 @@ class NoteCorrectionTest(FakeServerCase):
         self.assertNotIn('replaced_note_id', again)
         self.assertEqual(self.deletes(), [first['note_id']])
 
+    def test_a_version_mark_in_the_title_is_still_the_same_note(self):
+        # 8 Dec 2026: an agent sent "… · v2" after seeing a flaw in its picture, and the phone kept both copies.
+        self.assertEqual(agent_notes.base_title('Your pipeline sketch · v2'), 'Your pipeline sketch')
+        self.assertEqual(agent_notes.base_title('Points to decide · 2/2 · v2'), 'Points to decide · 2/2')
+        self.assertEqual(agent_notes.base_title('Sketch (corrected)'), 'Sketch')
+        self.assertEqual(agent_notes.base_title('Sketch v3 · fixed'), 'Sketch')
+        self.assertEqual(agent_notes.base_title('Ratio · 2/2'), 'Ratio · 2/2')
+        self.assertEqual(agent_notes.base_title('v2'), 'v2')
+        first = self.send(title='Points to decide · 2/2', conversation=self.CONVERSATION)
+        second = self.send(title='Points to decide · 2/2 · v2', conversation=self.CONVERSATION)
+        self.assertEqual(second['replaced_note_id'], first['note_id'])
+        self.assertEqual(self.deletes(), [first['note_id']])
+        # Another part of a series is another note.
+        self.assertNotIn('replaced_note_id', self.send(title='Points to decide · 1/2', conversation=self.CONVERSATION))
+
     def test_separate_notes_stay(self):
         other = dict(self.CONVERSATION, conversation_id='0d4b5a2e-0000-4000-8000-000000000001')
         first = self.send(title='Ratio', conversation=self.CONVERSATION)

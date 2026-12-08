@@ -2065,6 +2065,22 @@ def watch_loop(stop: threading.Event, client_factory: Callable[[], Client] = def
 # correction of it: it replaces the earlier note, so the phone does not show two copies (4 Dec 2026).
 REPLACE_WINDOW_SECONDS = 600
 NOT_REPLACEABLE_KINDS = ("phone_page", "overlay_mark")
+# A correction is often sent with a version mark added to its title ("… · v2", "… (corrected)"): it is still the
+# same note (8 Dec 2026: an agent's "· v2" kept both copies on the phone). A part number ("· 2/2") is no mark.
+_VERSION_MARK = re.compile(
+    r"\s*(?:(?:[·•\-–—,:]\s*|\()?v\s?\d+\)?|(?:[·•\-–—,:]\s*|\()(?:corrected|fixed|revised|updated|version\s+\d+)\)?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def base_title(title: str | None) -> str:
+    """@p title without the version marks at its end, its spaces collapsed: the note it corrects has the same."""
+    text = " ".join(str(title or "").split())
+    while True:
+        stripped = _VERSION_MARK.sub("", text)
+        if stripped == text or not stripped:
+            return text
+        text = stripped
 
 
 def not_replaceable(note: dict | None, note_id: str | None) -> str | None:
@@ -2085,7 +2101,8 @@ def not_replaceable(note: dict | None, note_id: str | None) -> str | None:
 def note_to_replace(client: Client, title: str, conversation_id: str | None, replaces_note_id: str | None,
                     note_id: str, now: dt.datetime | None = None) -> tuple[dict | None, list[str]]:
     """The note a new note replaces, and warnings: @p replaces_note_id, else the newest note this conversation
-    sent with the same title in the last REPLACE_WINDOW_SECONDS that has no reply yet."""
+    sent with the same title (version marks aside: base_title) in the last REPLACE_WINDOW_SECONDS that has no
+    reply yet."""
     if replaces_note_id:
         try:
             found = client.get_note(replaces_note_id)
@@ -2104,7 +2121,8 @@ def note_to_replace(client: Client, title: str, conversation_id: str | None, rep
         return None, []   # the note is sent all the same
     now = now or dt.datetime.now(dt.timezone.utc)
     for candidate in recent:   # newest first
-        if (not isinstance(candidate, dict) or candidate.get("note_id") == note_id or candidate.get("title") != title
+        if (not isinstance(candidate, dict) or candidate.get("note_id") == note_id
+                or base_title(candidate.get("title")) != base_title(title)
                 or (candidate.get("origin") or {}).get("conversation_id") != conversation_id):
             continue
         created = parse_time(candidate.get("created_at"))
