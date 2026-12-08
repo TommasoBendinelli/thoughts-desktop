@@ -3618,6 +3618,23 @@ void AgentNotesTest::answerLineSaysWhoWillBeWoken()
     line = answerLine(withWake(QStringLiteral("listening"), wakeRecord(woken, QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft"), QStringLiteral("busy")), responder), true, true);
     QCOMPARE(line->text, QStringLiteral("Chapter draft answers when it finishes its current task"));
     QCOMPARE(line->mark, AnswerLine::Mark::Woken);
+    // No study session can be woken (its process ended): the server's waker starts a new one, and the
+    // line says so before anything is sent, never that a session that cannot answer will be woken.
+    QJsonObject fresh = wakeRecord(woken, QStringLiteral("responder"), QStringLiteral("example-server"), {}, {});
+    fresh.insert(QStringLiteral("conversation_id"), QJsonValue());
+    fresh.insert(QStringLiteral("session_state"), QJsonValue());
+    fresh.insert(QStringLiteral("new_session"), true);
+    const ListeningAnswer started = withWake(QStringLiteral("listening"), fresh, responder);
+    QVERIFY(started.wake && started.wake->newSession);
+    line = answerLine(started, true, true);
+    QCOMPARE(line->text, QStringLiteral("No study session is running · a new session will start"));
+    QCOMPARE(line->mark, AnswerLine::Mark::Woken);
+    QVERIFY(!line->warning);
+    QCOMPARE(started.wake->sentText(), QStringLiteral("Sent ✓ · a new session will start"));
+    // Only the fallback's place can be a new session.
+    QJsonObject senderFresh = wakeRecord(woken, QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft"));
+    senderFresh.insert(QStringLiteral("new_session"), true);
+    QVERIFY(!withWake(QStringLiteral("not_listening"), senderFresh).wake->newSession);
 
     // An offline machine: when the study session answers instead, at the local time, in the muted look.
     const QDateTime fallbackAt = QDateTime::fromString(QStringLiteral("2026-11-15T02:14:00Z"), Qt::ISODate);

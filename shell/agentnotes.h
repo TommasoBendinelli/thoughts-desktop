@@ -124,16 +124,20 @@ struct Wake {
     QString sessionState;  // idle, busy (running a task) or closed
     QString label;  // an owner's topic
     QDateTime fallbackAt;  // UTC; invalid when the server gave none
+    // No session can answer (the study session is not running): the server's waker starts a new
+    // study session for it, so nothing goes to a session that cannot answer.
+    bool newSession = false;
 
     bool willBeWoken() const;
     // How the view names the session: the study session for the fallback, else its title, or its
     // agent's name when it has none.
     QString name() const;
     // What the line under the note says: "<title> will be woken on the Mac", "The study session will be
-    // woken", "<title> answers when it finishes its current task" while it runs a task, or "The Mac
-    // is offline; the study session answers at <local time> if it is still offline".
+    // woken", "<title> answers when it finishes its current task" while it runs a task, "No study
+    // session is running · a new session will start", or "The Mac is offline; the study session
+    // answers at <local time> if it is still offline".
     QString text() const;
-    // The reply box after Send: "Sent ✓ · <title> will be woken".
+    // The reply box after Send: "Sent ✓ · <title> will be woken" or "Sent ✓ · a new session will start".
     QString sentText() const;
     // Nothing for what the view cannot say (an unknown state or role, no machine).
     static std::optional<Wake> fromJson(const QJsonObject &json);

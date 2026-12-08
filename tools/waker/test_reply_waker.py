@@ -367,6 +367,7 @@ def test_a_target_elsewhere_is_left_alone_or_taken_by_the_fallback_waker(home):
     assert not [call for call in thoughts.calls if call[0] == "claim"]
 
     thoughts.claims[REPLY] = [(409, {"error_code": "agent_note_covered", "retry_after": 28000})]
+    transcript(home, DESK)  # a fallback the waker can resume
     fallback = make_waker(home, thoughts, fallback_session_id=DESK)
     decision = fallback.decide(reply_row())
     assert decision.action == "wait" and decision.seconds == 600  # asks again every 10 minutes at most
@@ -405,6 +406,7 @@ def test_a_wake_tried_again_finds_its_own_claim(home):
 def test_the_fallback_sessions_own_note_is_claimed_as_its_sender(home):
     thoughts = FakeThoughts()
     thoughts.handlings[REPLY] = {"claim": None, "wake_target": target(DESK), "covered_by": []}
+    transcript(home, DESK)  # a fallback the waker can resume
     decision = make_waker(home, thoughts, fallback_session_id=DESK).decide(reply_row())
     assert decision.session_id == DESK and thoughts.calls[-1] == ("claim", REPLY, {"conversation_id": DESK})
     assert decision.fallback is True  # the last session there is: never handed over to itself
@@ -423,6 +425,7 @@ def test_a_users_choice_is_named_to_the_woken_session(home):
 
 def test_captures_go_to_their_owner_or_the_fallback(home):
     thoughts = FakeThoughts()
+    transcript(home, DESK)  # a fallback the waker can resume
     waker = make_waker(home, thoughts, fallback_session_id=DESK)
     waker.registered = [{"session_id": OWNER, "wakeable": True}]
     capture = {"kind": "capture", "payload": {"name": "IMG_20260105_100000_1.jpg", "path": "/p", "media": "photo"}}
@@ -1153,6 +1156,7 @@ def test_a_lost_delivery_is_offered_again(home):
 def test_a_capture_its_owner_could_not_take_goes_to_the_fallback(home):
     thoughts = FakeThoughts()
     thoughts.owners_list = [{"captures": True, "live": False, "device_id": DEVICE, "conversation_id": OWNER}]
+    transcript(home, DESK)  # a fallback the waker can resume
     waker = make_waker(home, thoughts, fallback_session_id=DESK)
     waker.registered = [{"session_id": OWNER, "wakeable": True}]
     capture = {"kind": "capture", "payload": {"name": "IMG_20260105_100000_1.jpg", "path": "/p", "tried": [OWNER]}}
@@ -1200,6 +1204,7 @@ def test_copy_for_agent_text_goes_to_its_conversation_and_never_to_the_fallback(
     # Elsewhere: the fallback waker waits while that conversation's waker covers it...
     thoughts.handlings[PAGE] = {"claim": None, "wake_target": target(machine="server"), "covered_by": []}
     thoughts.claims[PAGE] = [(409, {"error_code": "agent_note_covered", "retry_after": 600})]
+    transcript(home, DESK)  # a fallback the waker can resume
     fallback = make_waker(home, thoughts, fallback_session_id=DESK)
     assert fallback.decide(copy_row()).action == "wait"
     # ...and when nobody covers it any more, tells the owner instead of taking it.
@@ -1236,6 +1241,94 @@ def start_row():
     event = page_event({"note_id": PAGE, "title": "Start a study session", "created_at": None,
                         "origin": {"kind": "phone_page", "start_session": True, "copy_for_agent": True}})
     return {**event, "attempts": 0, "event_at": None, "payload": json.dumps(event["payload"])}
+
+
+def ended_fallback_waker(home, thoughts):
+    """The server's waker whose fallback (Agent Study) is a Remote Control session that has ended: its process was
+    killed, so nothing can wake it (8 Dec 2026)."""
+    waker = make_waker(home, thoughts, fallback_session_id=ENDED, fallback_title="Study desk",
+                       resume_closed_kinds=["terminal", "headless"], start_session_folder=str(home / "study"))
+    transcript(home, ENDED)
+    waker.state.remember_session(
+        waker_module.LiveSession(ENDED, 1, str(home / "work"), "Study desk", "idle", "remote_control", None, None, None)
+    )
+    return waker
+
+
+def test_a_fallback_that_cannot_be_woken_is_not_named_and_a_new_session_is_offered(home):
+    thoughts = FakeThoughts()
+    waker = ended_fallback_waker(home, thoughts)
+    body = waker.registration()
+    assert "fallback" not in body and body["new_sessions"] is True
+    assert waker.usable_fallback() is None
+    # The Mac's waker (no fallback) never offers new sessions.
+    assert "new_sessions" not in make_waker(home, FakeThoughts()).registration()
+    # A fallback it can wake is named as before.
+    live_session(home, STUDY, name="Study desk")
+    named = make_waker(home, FakeThoughts(), fallback_title="Study desk").registration()
+    assert named["fallback"] == {"session_id": STUDY, "title": "Study desk"} and "new_sessions" not in named
+
+
+def test_with_the_fallback_gone_a_new_study_session_answers_and_later_items_go_to_it(home, monkeypatch):
+    thoughts = FakeThoughts()
+    waker = ended_fallback_waker(home, thoughts)
+    waker.claude = FakeClaude(waker.config, waker.sessions)
+    new_id = "c3d0acd8-0147-4cc0-aff3-012a22bd0e62"
+    calls = []
+
+    def started(claude, name, folder, prompt):
+        calls.append((name, folder, prompt))
+        live_session(home, new_id, name=name, entrypoint="sdk-cli")  # the background session runs
+        return waker_module.Started(True, "c3d0acd8", new_id, "backgrounded · c3d0acd8")
+
+    monkeypatch.setattr(waker_module, "start_background", started)
+    thoughts.handlings[REPLY] = {
+        "claim": None, "covered_by": [],
+        "wake_target": target(None, machine="laptop", role="responder", new_session=True),
+    }
+    decision = waker.decide(reply_row())
+    assert decision.action == "standin" and not [call for call in thoughts.calls if call[0] == "claim"]
+    decision = waker.standin(reply_row(), decision)
+    assert (decision.action, decision.session_id, decision.fallback) == ("deliver", new_id, True)
+    name, folder, prompt = calls[0]
+    assert name == "Study desk" and folder == home / "study" and folder.is_dir()
+    assert prompt.startswith("[Thoughts reply waker on laptop: the study session was not running")
+    assert thoughts.calls[-1] == ("claim", REPLY, {"conversation_id": new_id, "responder": True})
+    # The server learns at once that the new session is the fallback; no note says it started.
+    assert thoughts.registrations[-1][1]["fallback"] == {"session_id": new_id, "title": "Study desk"}
+    assert thoughts.sent == []
+    # The next item with no other home goes to it, not to a second new session.
+    assert waker.usable_fallback() == new_id
+    thoughts.handlings["r2"] = {"claim": None, "covered_by": [], "wake_target": target(new_id, machine="laptop", role="responder")}
+    later = waker.decide(reply_row("r2"))
+    assert (later.action, later.session_id) == ("deliver", new_id) and len(calls) == 1
+
+
+def test_a_new_study_session_that_cannot_start_is_told(home, monkeypatch):
+    thoughts = FakeThoughts()
+    waker = ended_fallback_waker(home, thoughts)
+    waker.claude = FakeClaude(waker.config, waker.sessions)
+    monkeypatch.setattr(waker_module, "start_background", lambda *a: waker_module.Started(False, output="no login"))
+    thoughts.handlings[REPLY] = {
+        "claim": None, "covered_by": [],
+        "wake_target": target(None, machine="laptop", role="responder", new_session=True),
+    }
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    waker.handle(waker.state.ready(set()), set())
+    assert "claude could not start one on laptop" in thoughts.sent[-1]["message"]
+    assert waker.state.event(row["id"])["status"] == "unanswered"
+
+
+def test_copy_for_agent_text_never_starts_a_new_study_session(home):
+    thoughts = FakeThoughts()
+    waker = ended_fallback_waker(home, thoughts)
+    event = page_event({"note_id": PAGE, "title": "Copy for agent: Notes", "created_at": None,
+                        "origin": {"kind": "phone_page", "copy_for_agent": True, "conversation_id": DESK}})
+    row = {**event, "attempts": 0, "event_at": None, "payload": json.dumps(event["payload"])}
+    thoughts.handlings[PAGE] = {"claim": None, "covered_by": [],
+                                "wake_target": target(None, machine="laptop", role="responder", new_session=True)}
+    assert waker.decide(row).action == "tell"
 
 
 def test_a_start_session_page_is_started_once_by_the_waker_that_starts_sessions(home):

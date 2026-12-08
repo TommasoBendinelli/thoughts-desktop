@@ -38,8 +38,12 @@ server named for it), whose waker answers as the responder. A waker acts only on
   5. after a delivery, check back after answer_wait_minutes (30): answered (a note of that session after the item
      arrived) ends it; a session that never took it up (no tool call about it in its transcript) is handed over; one
      that took it up gets taken_up_hours (4) more.
+The fallback is named to the server only while this waker can wake it. When it cannot (its process was killed, a
+closed Remote Control session), the waker registers new_sessions instead, and the next item with no other home comes
+with a wake_target marked new_session: the waker starts a new background session named like the fallback
+(standin_fallback_id), claims the item for it and delivers it; while that session can be woken, it is the fallback.
 When nobody can take an item (the fallback session itself failed or did not answer, claude cannot sign in), the
-waker tells the owner once with a short agent note (origin.kind "waker_notice"), instead of starting a new session.
+waker tells the owner once with a short agent note (origin.kind "waker_notice").
 Every outcome is a line in logs/wakes.jsonl.
 
 The pointer only points (note id, reply id): the woken session reads the owner's words itself with its Thoughts tool
@@ -1845,7 +1849,9 @@ def notice_image(title: str, message: str) -> bytes:
 
 @dataclass
 class Decision:
-    action: str  # deliver | wait | watch | skip | retry | finish (answered) | tell (the owner: nobody takes it)
+    # deliver | wait | watch | skip | retry | finish (answered) | tell (the owner: nobody takes it) | start (the phone's
+    # new session) | standin (a new study session, since none can be woken) | handled (nothing more to do)
+    action: str
     session_id: str | None = None
     why: str = ""
     seconds: float = 0
@@ -1883,6 +1889,23 @@ class Waker:
         remembered = self.state.get("fallback_session_id")
         return remembered
 
+    def usable_fallback(self, live: dict[str, LiveSession] | None = None) -> str | None:
+        """The fallback session while this waker can wake it: the configured or named one, else the session it started
+        in its place (standin_fallback_id). None when neither can be woken (its process was killed, a closed Remote
+        Control session): nothing is sent to it then; a new study session starts instead, since only agents that can
+        answer should get the owner's pages."""
+        live = self.sessions.live() if live is None else live
+        desktop = None
+        for candidate in (self.fallback_id(live), self.state.get("standin_fallback_id")):
+            if not candidate or not self.sessions.allowed(candidate):
+                continue
+            if desktop is None:
+                desktop = self.sessions.desktop()
+            info = self.sessions.info(candidate, live, desktop)
+            if info is not None and info.wakeable:
+                return candidate
+        return None
+
     def candidate_ids(self, live: dict[str, LiveSession]) -> list[str]:
         """The sessions worth registering: live ones, the senders of this device's recent notes, this device's topic
         owners, and the sessions seen live in the last 30 days."""
@@ -1890,8 +1913,7 @@ class Waker:
         ids += sorted(self.note_conversations) + sorted(self.owner_conversations)
         ids += self.state.remembered_since(30 * 86400)
         fallback = self.fallback_id(live)
-        if fallback:
-            ids.insert(0, fallback)
+        ids[:0] = [session_id for session_id in (fallback, self.state.get("standin_fallback_id")) if session_id]
         seen, out = set(), []
         for session_id in ids:
             if session_id and session_id not in seen and UUID_TEXT.match(session_id):
@@ -1923,10 +1945,13 @@ class Waker:
             "version": VERSION,
             "claude_version": self.claude.version if self.claude else None,
         }
-        fallback = self.fallback_id()
+        fallback = self.usable_fallback()
         if fallback:
             title = next((info.title for info in infos if info.session_id == fallback), None)
             body["fallback"] = {"session_id": fallback, "title": title or self.config["fallback_title"]}
+        elif self.config.is_fallback and self.config.starts_sessions:
+            # The fallback session cannot be woken: what has no other home comes here as a new study session.
+            body["new_sessions"] = True
         return body
 
     def register(self, full: bool = True) -> dict:
@@ -2141,7 +2166,7 @@ class Waker:
         handling = self.thoughts.handling(item)
         taken = handling.get("claim")
         target = handling.get("wake_target")
-        fallback = self.fallback_id() if self.config.is_fallback else None
+        fallback = self.usable_fallback() if self.config.is_fallback else None
         if taken and taken.get("role") != "answered":
             # Never answer twice: a claimed item whose claimant already sent its answer is done.
             answered = self.answered(handling, payload)
@@ -2223,9 +2248,64 @@ class Waker:
                     seconds=max(30.0, min(600.0, float(answer.get("retry_after") or 60))),
                 )
             return Decision("skip", why=f"not the fallback's: {code}")
+        if self.config.is_fallback and self.config.starts_sessions and self.mine(target) and target.get("new_session"):
+            if payload.get("copy_for_agent"):
+                # Copy for agent's text belongs to the conversation it was sent to.
+                return Decision("tell", why="the conversation it was sent to could not be woken")
+            return Decision("standin", why="The study session was not running, so a new study session answers it.")
         return Decision(
             "skip", why="not this machine's" + (f" (wake target on {target.get('machine')})" if target else "")
         )
+
+    def standin(self, event, decision: Decision) -> Decision:
+        """No study session can be woken: a new background session, named like the fallback, takes its place. It answers
+        this item and, while it can be woken, every later item with no other home. No note says it started: the apps
+        said a new session starts before the item was sent."""
+        payload = json.loads(event["payload"]) if isinstance(event["payload"], str) else event["payload"]
+        item = payload.get("reply_id") if event["kind"] == "reply" else payload.get("note_id")
+        session_id = self.usable_fallback()
+        if session_id is None:
+            if self.claude is None:
+                self.tell_owner(event, f"claude is not available on {self.config.machine}")
+                return Decision("handled")
+            folder = Path(os.path.expanduser(str(self.config["start_session_folder"])))
+            folder.mkdir(parents=True, exist_ok=True)
+            now = dt.datetime.now(self.config.zone())
+            name = self.config["fallback_title"] or self.config["start_session_name"]
+            prompt = (f"[Thoughts reply waker on {self.config.machine}: the study session was not running, so this "
+                      f"session started at {now:%H:%M} to take its place. The owner's replies and pages that no other "
+                      "session answers come to you as short messages from the waker: answer each with your Thoughts "
+                      "tools. There is nothing to do until the first one arrives.]")
+            started = start_background(self.claude, name, folder, prompt)
+            if not started.ok or not started.session_id:
+                why = (f"{folder} on {self.config.machine} is not trusted by Claude Code yet: run claude there once and "
+                       "accept" if "not trusted" in started.output
+                       else f"no study session was running and claude could not start one on {self.config.machine}: "
+                       f"{started.output[-300:]}")
+                if started.ok and started.short_id:
+                    stop_background(self.claude, started.short_id)
+                self.tell_owner(event, why)
+                return Decision("handled")
+            session_id = started.session_id
+            self.state.put("standin_fallback_id", session_id)
+            log.info("started %s (%s) in place of the study session", session_id, name)
+            # It runs before anything is sent to it, and the server learns at once that it is the fallback now.
+            deadline = time.time() + 30
+            while time.time() < deadline and session_id not in self.sessions.live():
+                time.sleep(1)
+            with contextlib.suppress(ThoughtsError):
+                self.register()
+        status, answer = self.thoughts.claim(item, {"conversation_id": session_id, "responder": True})
+        if status in (200, 201):
+            return Decision("deliver", session_id, decision.why, fallback=True)
+        code = answer.get("error_code")
+        if code == "agent_note_covered":
+            return Decision(
+                "wait",
+                why=answer.get("detail") or code,
+                seconds=max(30.0, min(600.0, float(answer.get("retry_after") or 60))),
+            )
+        return Decision("skip", why=f"claim for the new study session refused: {code}")
 
     def start_session(self, event) -> None:
         """The phone's "Start a new study session": a background session with the page's text as its prompt, the page
@@ -2365,7 +2445,7 @@ class Waker:
                     owner["conversation_id"],
                     f"It is yours: you own the glasses captures ({owner.get('label')}).",
                 )
-        fallback = self.fallback_id() if self.config.is_fallback else None
+        fallback = self.usable_fallback() if self.config.is_fallback else None
         if fallback and fallback not in tried:
             why = "Nobody owns the glasses captures, so it is yours."
             if tried:
@@ -2421,6 +2501,10 @@ class Waker:
             self.follow_up(event)
             return
         decision = self.decide(event)
+        if decision.action == "standin":
+            decision = self.standin(event, decision)
+        if decision.action == "handled":
+            return
         event_id = event["id"]
         if decision.action == "skip":
             log.info("skipped %s: %s", event_id, decision.why)

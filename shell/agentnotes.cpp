@@ -240,6 +240,7 @@ QString Wake::text() const
         return i18nc("@info a machine, a time of day", "%1 is offline; the study session answers at %2 if it is still offline", machineName,
                      QLocale::system().toString(fallbackAt.toLocalTime().time(), QLocale::ShortFormat));
     }
+    if (newSession) return i18nc("@info", "No study session is running · a new session will start");
     if (sessionState == QLatin1String("busy")) return i18nc("@info a session's title", "%1 answers when it finishes its current task", name());
     if (role == ResponderRole) return i18nc("@info a session's title", "%1 will be woken", name());
     return i18nc("@info a session's title, a machine", "%1 will be woken on %2", name(), wakerMachineName(machine));
@@ -247,6 +248,7 @@ QString Wake::text() const
 
 QString Wake::sentText() const
 {
+    if (newSession) return i18nc("@info", "Sent ✓ · a new session will start");
     return i18nc("@info a session's title", "Sent ✓ · %1 will be woken", name());
 }
 
@@ -263,6 +265,7 @@ std::optional<Wake> Wake::fromJson(const QJsonObject &json)
     wake.sessionState = json.value(QLatin1String("session_state")).toString();
     wake.label = agentLabel(json);
     wake.fallbackAt = parseTime(json.value(QLatin1String("fallback_at")));
+    wake.newSession = wake.role == ResponderRole && json.value(QLatin1String("new_session")).toBool();
     return wake;
 }
 
