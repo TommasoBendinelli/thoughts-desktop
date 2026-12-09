@@ -5147,6 +5147,31 @@ void PartTest::testReadingOverlayRequest()
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("It is to answer this question: [write your question here]\n")));
     QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("with the answer, linking the overlay")));
     QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("Reading Overlays")).readEntry("RequestKind", QString()), QStringLiteral("question"));
+    // The box under the kind (9 Dec 2026, "an overlay with a specific requirement"): for To Answer a
+    // Question it holds the question, for the other kinds a requirement that comes before the rest.
+    auto *requirement = bar->findChild<QPlainTextEdit *>(QStringLiteral("readingOverlayRequestRequirement"));
+    QVERIFY(requirement);
+    QTRY_VERIFY(requirement->isVisible());
+    QVERIFY(requirement->mapTo(bar, QPoint(0, 0)).y() > kind->mapTo(bar, QPoint(0, 0)).y());
+    QCOMPARE(requirement->placeholderText(), QStringLiteral("Your question"));
+    requirement->setPlainText(QStringLiteral("  Which loss do they train with?\n"));
+    copy->click();
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("It is to answer this question: Which loss do they train with?\nMark the passages")));
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("[write your question here]")));
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("My specific requirement")));
+    kind->setCurrentIndex(1);
+    QVERIFY(requirement->placeholderText().startsWith(QStringLiteral("Anything specific?")));
+    requirement->setPlainText(QStringLiteral("Only the parts I need for the reward model, and flag every assumption"));
+    copy->click();
+    const QString specific = QApplication::clipboard()->text();
+    QVERIFY(specific.contains(QStringLiteral("not on what I know")));
+    QVERIFY(specific.contains(QStringLiteral(
+        "\nMy specific requirement, which comes before everything above: Only the parts I need for the reward model, and flag every assumption\n"
+        "Mark sections and paragraphs")));
+    requirement->clear();
+    copy->click();
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("My specific requirement")));
+    kind->setCurrentIndex(3);
     Thoughts::ReadingOverlayRequestBar another;
     QCOMPARE(another.findChild<QComboBox *>(QStringLiteral("readingOverlayRequestKind"))->currentData().toString(), QStringLiteral("question"));
     // Side by side when they fit, else the button under the kind, both whole.

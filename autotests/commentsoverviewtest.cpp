@@ -14583,6 +14583,38 @@ void CommentsOverviewTest::testLibraryWebPages()
     QCOMPARE(opened.size(), 1);
     QCOMPARE(opened.first().at(0).toString(), pdf);
     QCOMPARE(opened.first().at(1).toString(), folder + QStringLiteral("/tex/support/html/results.html"));
+
+    // 9 Dec 2026 (docs-template): a folder's PDFs carry the pages of their own builds, and the
+    // first one carried 2 of the folder's 7 pages, so the others failed to open. A double click
+    // opens the page beside a PDF that carries it.
+    constexpr int pdfsRole = Qt::UserRole + 167;
+    const QString page = folder + QStringLiteral("/tex/support/html/results.html");
+    const QString other = temporary.filePath(QStringLiteral("current_pdfs/pages-appendix.pdf"));
+    const QDir bundle(temporary.filePath(QStringLiteral(".runtime/target/source-bundle")));
+    QVERIFY(bundle.mkpath(QStringLiteral("objects")) && bundle.mkpath(QStringLiteral("documents")));
+    const auto digest = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
+    const QByteArray html = "<!doctype html><title>Results table</title><p>Every run.</p>";
+    QVERIFY(writeFile(pdf, "%PDF-pages"));
+    QVERIFY(writeFile(other, "%PDF-appendix"));
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("objects/") + digest(html)), html));
+    const QJsonObject built {{QStringLiteral("filename"), QStringLiteral("pages-appendix.pdf")}, {QStringLiteral("pdf_sha256"), digest("%PDF-appendix")}};
+    const QJsonObject resource {{QStringLiteral("kind"), QStringLiteral("html_attachment")}, {QStringLiteral("path"), page},
+                                {QStringLiteral("sha256"), digest(html)}, {QStringLiteral("object"), digest(html)}, {QStringLiteral("bytes"), html.size()}};
+    const QByteArray manifest = QJsonDocument(QJsonObject {{QStringLiteral("pdf"), built}, {QStringLiteral("resources"), QJsonArray {resource}}}).toJson();
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("objects/") + digest(manifest)), manifest));
+    QJsonObject pointer = built;
+    pointer.insert(QStringLiteral("artifact_sha256"), digest(manifest));
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("documents/pages-appendix.pdf.json")), QJsonDocument(pointer).toJson()));
+    embedded->setData(0, pdfsRole, QStringList {pdf, other});
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 2);
+    QCOMPARE(opened.last().at(0).toString(), other);
+    QCOMPARE(opened.last().at(1).toString(), page);
+    // A page no PDF carries (written on this computer, not built yet): beside the first, as before.
+    embedded->setData(0, pageRole, QString(folder + QStringLiteral("/tex/support/html/new.html")));
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 3);
+    QCOMPARE(opened.last().at(0).toString(), pdf);
 }
 
 void CommentsOverviewTest::testLibraryAgentConversations()

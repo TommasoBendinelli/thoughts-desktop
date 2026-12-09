@@ -223,6 +223,7 @@ private Q_SLOTS:
     void figureLabelsInAnAreaAreSkipped();
     void tikzDrawingsAreSkippedByTheTextPlacement();
     void typographicQuotesMatchTheirTexSpelling();
+    void aWordSplitAtALineEndIsFoundWhole();
     void retiredTexLinkTargetsAreNotText();
     void repeatedTextIsNotPlaced();
     void shortTextIsNotPlaced();
@@ -7753,6 +7754,28 @@ void ReviewStoreTest::typographicQuotesMatchTheirTexSpelling()
     QVERIFY(wordArea(doc.pdfPath, 1, QStringLiteral("models'")).isEmpty());
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}}, id);
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, markReviewSourceRanges(doc.sourceId, source, {{3, 3}}, id).replacement);
+}
+
+void ReviewStoreTest::aWordSplitAtALineEndIsFoundWhole()
+{
+    // 9 December ("Formula simplification", Whole document): TeX split "order" as "evaluation or-" /
+    // "der, separated", and the area failed with "the historical source line could not be mapped
+    // safely (selected text: or-)". The passage is in the source twice, so the text fallback cannot
+    // place it either; only the whole word's line can.
+    const QByteArray source("\\documentclass{article}\n\\begin{document}\n"
+                            "The model writes every result in evaluation order, separated by commas.\n\n"
+                            "Lima mike.\n\n"
+                            "The model writes every result in evaluation order, separated by commas.\n"
+                            "\\end{document}\n");
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), source, {{{QStringLiteral("The model writes every result in evaluation or-"), 3, 100},
+        {QStringLiteral("der, separated by commas."), 3, 115}, {QStringLiteral("Lima mike."), 5, 200}}}));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QRectF area(LinkedDocument::band(100).topLeft(), LinkedDocument::band(115).bottomRight());
+    const auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, area}}, id);
     QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
     QCOMPARE(plan.replacement, markReviewSourceRanges(doc.sourceId, source, {{3, 3}}, id).replacement);
 }

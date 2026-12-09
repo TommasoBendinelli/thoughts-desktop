@@ -3,6 +3,7 @@
 
 #include "okularpart_export.h"
 
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QScrollArea>
 #include <QString>
@@ -75,8 +76,8 @@ private:
 };
 
 // Above the Overlay tab's list: a request to paste to an agent, which makes a reading overlay of
-// the open document. Pick its kind (readingoverlayrequests.h, remembered), then Copy Request puts
-// it on the clipboard.
+// the open document. Pick its kind (readingoverlayrequests.h, remembered), write a requirement or
+// question into the box under it if wanted, then Copy Request puts it on the clipboard.
 class OKULARPART_EXPORT ReadingOverlayRequestBar : public QWidget
 {
     Q_OBJECT
@@ -105,10 +106,13 @@ protected:
 private:
     // One row when the kind's longest name and the button fit side by side, else two.
     void arrange();
+    // The box's hint: the question for To Answer a Question, else a requirement.
+    void updateRequirementHint();
 
     QBoxLayout *m_layout = nullptr;
     QComboBox *m_kind = nullptr;
     QPushButton *m_copy = nullptr;
+    QPlainTextEdit *m_requirement = nullptr;
     std::function<Document()> m_provider;
 };
 }

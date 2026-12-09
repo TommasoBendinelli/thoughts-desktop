@@ -391,6 +391,8 @@ constexpr int LibraryContentPathRole = Qt::UserRole + 164;
 constexpr int LibraryBuiltStampRole = Qt::UserRole + 165;
 // When an imported PDF came into the Library (imported or replaced): its content date.
 constexpr int LibraryImportedDateRole = Qt::UserRole + 166;
+// A web page row: every PDF of its folder, to open it beside one that carries the page.
+constexpr int LibraryHtmlPagePdfsRole = Qt::UserRole + 167;
 enum LibraryDateTooltip { PlainDateTooltip = 0, BuiltDateTooltip = 1, ModifiedDateTooltip = 2, ChangedDateTooltip = 3 };
 
 QString libraryDateTooltip(qint64 stamp, int kind, qint64 builtStamp = -1)
@@ -5251,7 +5253,15 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
             return;
         }
         if (const QString page = item->data(0, LibraryHtmlPageRole).toString(); !page.isEmpty()) {
-            const QString pdf = item->data(0, Qt::UserRole).toString();
+            // Beside a PDF of the folder whose build carries the page, else the first (a page this
+            // computer wrote opens beside any of them).
+            QString pdf = item->data(0, Qt::UserRole).toString();
+            for (const QString &candidate : item->data(0, LibraryHtmlPagePdfsRole).toStringList()) {
+                if (Thoughts::resolveHtmlAttachment(page, candidate, nullptr).isValid()) {
+                    pdf = candidate;
+                    break;
+                }
+            }
             if (!pdf.isEmpty()) Q_EMIT htmlPageActivated(pdf, page);
             return;
         }
@@ -13538,6 +13548,7 @@ void CommentsOverview::updateLibraryTree()
         const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id, const QJsonArray &documentEntries) {
             struct Page {
                 QString path, title, detail, pdf;
+                QStringList pdfs; // every published PDF of the folder, pdf first
                 QFileInfo file;
                 bool live = false;
             };
@@ -13545,22 +13556,26 @@ void CommentsOverview::updateLibraryTree()
             for (const auto &entry : project.value(QStringLiteral("project_configuration")).toObject().value(QStringLiteral("source_folders")).toArray()) {
                 const QString folder = entry.toObject().value(QStringLiteral("path")).toString();
                 if (folder.isEmpty()) continue;
-                // A published PDF of the folder carries its pages (protocol/html-pages.md).
-                QString pdf;
+                // A published PDF of the folder carries its pages (protocol/html-pages.md). Each PDF
+                // carries the pages its last build had, so a double click looks for one that has the
+                // page (9 Dec 2026: the first PDF of docs-template carried 2 of its 7 pages).
+                QStringList pdfs;
                 for (const auto &value : documentEntries) {
                     const QJsonObject doc = value.toObject();
                     if (!doc.value(QStringLiteral("published")).toBool(true) || !doc.value(QStringLiteral("source_file")).toString().startsWith(folder + QLatin1Char('/'))) continue;
                     QString path = doc.value(QStringLiteral("local_path")).toString();
                     if (path.isEmpty() && !doc.value(QStringLiteral("filename")).toString().isEmpty())
                         path = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + doc.value(QStringLiteral("filename")).toString());
-                    if (!path.isEmpty() && QFileInfo::exists(path)) { pdf = path; break; }
+                    if (!path.isEmpty() && !pdfs.contains(path) && QFileInfo::exists(path)) pdfs.append(path);
                 }
+                const QString pdf = pdfs.value(0);
                 const QDir html(QDir(m_docsRoot).filePath(folder + QStringLiteral("/tex/support/html")));
                 for (const QFileInfo &file : html.entryInfoList({QStringLiteral("*.html")}, QDir::Files, QDir::Name)) {
                     Page page;
                     page.path = folder + QStringLiteral("/tex/support/html/") + file.fileName();
                     page.file = file;
                     page.pdf = pdf;
+                    page.pdfs = pdfs;
                     QByteArray head;
                     if (QFile in(file.absoluteFilePath()); in.open(QIODevice::ReadOnly)) head = in.read(256 * 1024);
                     const QUrl address = Thoughts::LivePage::stubAddress(head);
@@ -13589,6 +13604,7 @@ void CommentsOverview::updateLibraryTree()
                 row->setData(0, LibraryOrderRole, order++);
                 row->setData(0, LibraryHtmlPageRole, page.path);
                 row->setData(0, Qt::UserRole, page.pdf);
+                row->setData(0, LibraryHtmlPagePdfsRole, page.pdfs);
                 row->setData(0, LibraryTypeRole, page.live ? i18n("Live web page") : i18n("Web page"));
                 row->setData(0, LibraryDetailRole, page.detail);
                 row->setData(0, LibraryRecordedDateRole, page.file.lastModified());

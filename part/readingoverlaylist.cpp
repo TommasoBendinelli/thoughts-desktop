@@ -27,6 +27,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QTextDocument>
 #include <QScrollBar>
 #include <QStyle>
 #include <QTimer>
@@ -483,10 +484,14 @@ ReadingOverlayRequestBar::ReadingOverlayRequestBar(QWidget *parent)
     : QWidget(parent)
 {
     setObjectName(QStringLiteral("readingOverlayRequestBar"));
-    m_layout = new QBoxLayout(QBoxLayout::LeftToRight, this);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(4, 4, 4, 0);
+    outer->setSpacing(6);
+    m_layout = new QBoxLayout(QBoxLayout::LeftToRight);
     auto *layout = m_layout;
-    layout->setContentsMargins(4, 4, 4, 0);
+    layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(6);
+    outer->addLayout(layout);
     m_kind = new QComboBox(this);
     m_kind->setObjectName(QStringLiteral("readingOverlayRequestKind"));
     m_kind->setToolTip(i18n("What the agent bases the reading overlay on"));
@@ -504,6 +509,7 @@ ReadingOverlayRequestBar::ReadingOverlayRequestBar(QWidget *parent)
         KConfigGroup group(KSharedConfig::openConfig(), QStringLiteral("Reading Overlays"));
         group.writeEntry("RequestKind", m_kind->currentData().toString());
         group.sync();
+        updateRequirementHint();
     });
     layout->addWidget(m_kind, 1);
     m_copy = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Request"), this);
@@ -518,7 +524,28 @@ ReadingOverlayRequestBar::ReadingOverlayRequestBar(QWidget *parent)
     });
     m_copy->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     layout->addWidget(m_copy);
+    // What the user wants of this overlay, in their words: it goes into the request.
+    m_requirement = new QPlainTextEdit(this);
+    m_requirement->setObjectName(QStringLiteral("readingOverlayRequestRequirement"));
+    m_requirement->setTabChangesFocus(true);
+    const QFontMetrics metrics(m_requirement->font());
+    const int frame = 2 * m_requirement->frameWidth() + 2 * int(m_requirement->document()->documentMargin());
+    m_requirement->setFixedHeight(3 * metrics.lineSpacing() + frame);
+    m_requirement->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    outer->addWidget(m_requirement);
+    updateRequirementHint();
     arrange();
+}
+
+void ReadingOverlayRequestBar::updateRequirementHint()
+{
+    if (ReadingOverlayRequests::fromKey(m_kind->currentData().toString()) == ReadingOverlayRequests::Kind::Question) {
+        m_requirement->setPlaceholderText(i18n("Your question"));
+        m_requirement->setToolTip(i18n("The question the overlay answers: it goes into the request"));
+    } else {
+        m_requirement->setPlaceholderText(i18n("Anything specific? E.g. only what I need to follow the proofs (optional)"));
+        m_requirement->setToolTip(i18n("What this overlay must do above all, in your words: it goes into the request"));
+    }
 }
 
 void ReadingOverlayRequestBar::resizeEvent(QResizeEvent *event)
@@ -533,7 +560,7 @@ void ReadingOverlayRequestBar::arrange()
     for (int index = 0; index < m_kind->count(); ++index) longest = std::max(longest, m_kind->fontMetrics().horizontalAdvance(m_kind->itemText(index)));
     // The combo's arrow and frame take about three character heights.
     const int kindWidth = longest + 3 * m_kind->fontMetrics().height();
-    const QMargins margins = m_layout->contentsMargins();
+    const QMargins margins = layout()->contentsMargins();
     const int needed = margins.left() + kindWidth + m_layout->spacing() + m_copy->sizeHint().width() + margins.right();
     const auto direction = width() >= needed ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
     if (m_layout->direction() != direction) m_layout->setDirection(direction);
@@ -550,7 +577,7 @@ QString ReadingOverlayRequestBar::request() const
     const Document document = m_provider();
     if (document.filename.isEmpty() && document.documentId.isEmpty()) return QString();
     return ReadingOverlayRequests::text(ReadingOverlayRequests::fromKey(m_kind->currentData().toString()), document.name, document.filename,
-                                        document.documentId);
+                                        document.documentId, m_requirement->toPlainText());
 }
 
 bool ReadingOverlayRequestBar::copyRequest()

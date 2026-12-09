@@ -1503,6 +1503,35 @@ ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString 
                     && lines[contextual.line - 1].contains(box->text(), Qt::CaseInsensitive)) mapped = contextual;
             }
         }
+        if (!mapped.success && mapped.problem == Okular::DocsCommentSynchronizer::SourceResolutionResult::Problem::AmbiguousLocation) {
+            // A word TeX split at a line end ("evaluation or-" / "der, separated"): its half is in
+            // no source line, which has the whole word. Look the whole word up at this half's place,
+            // without the hyphen, or with it for a compound word ("fixed-" / "step").
+            const auto &all = boxesAt(pageNumber);
+            const auto at = std::find_if(all.cbegin(), all.cend(), [&box](const auto &other) { return other.get() == box.get(); });
+            const auto hyphenated = [](const QString &text) {
+                return text.size() > 1 && (text.back() == QLatin1Char('-') || text.back() == QChar(0x2010) || text.back() == QChar(0x00AD));
+            };
+            // The next word starts a later line: below the hyphenated half, not beside it.
+            const auto nextLine = [](const Poppler::TextBox &first, const Poppler::TextBox &second) {
+                return second.boundingBox().top() >= first.boundingBox().center().y();
+            };
+            QString head, tail;
+            if (at != all.cend() && hyphenated(box->text()) && std::next(at) != all.cend() && nextLine(*box, **std::next(at))) {
+                head = box->text();
+                tail = (*std::next(at))->text();
+            } else if (at != all.cend() && at != all.cbegin() && hyphenated((*std::prev(at))->text()) && nextLine(**std::prev(at), *box)) {
+                head = (*std::prev(at))->text();
+                tail = box->text();
+            }
+            if (!head.isEmpty() && !tail.trimmed().isEmpty()) {
+                const auto center = box->boundingBox().center();
+                for (const QString &word : QStringList {head.chopped(1) + tail, head + tail}) {
+                    const auto whole = resolver.resolveSource({stem, pageNumber, center.x(), center.y(), word, pdfPath, true});
+                    if (whole.success) { mapped = whole; break; }
+                }
+            }
+        }
         return mapped;
     };
     QHash<QString, QByteArray> sources;
