@@ -12528,6 +12528,19 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareLibraryGene
     const QJsonObject currentManifest = currentManifestFile.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(currentManifestFile.readAll()).object() : QJsonObject();
     bool currentIdentitiesValid = false;
     const auto currentIdentities = publicationArtifactIdentities(currentManifest.value(QStringLiteral("publications")).toArray(), &currentIdentitiesValid);
+    // The same bytes under a new name, such as a paper imported into a second Project: the reader
+    // plan leaves out an object this Mac already holds, so it is staged from the current copy, never
+    // waited for (every Sync failed on it, 9 Dec 2026).
+    QHash<QPair<QString, qint64>, QString> currentByContent;
+    if (currentIdentitiesValid) {
+        for (auto identity = currentIdentities.cbegin(); identity != currentIdentities.cend(); ++identity) currentByContent.insert(identity.value(), identity.key());
+    }
+    const auto sameBytesCopy = [&](const QString &digest, qint64 size) {
+        const QString name = currentByContent.value(qMakePair(digest, size));
+        if (name.isEmpty()) return QString();
+        const QString path = QDir(current).filePath(name);
+        return QFileInfo(path).isFile() && QFileInfo(path).size() == size && QString::fromLatin1(fileSha256(path)) == digest ? path : QString();
+    };
 
     for (const QJsonValue &value : library.value(QStringLiteral("publications")).toArray()) {
         const QJsonObject publication = value.toObject();
@@ -12551,6 +12564,13 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareLibraryGene
                 QDir(staging).removeRecursively();
                 return prepared;
             }
+        } else if (const QString copy = sameBytesCopy(digest, size); !copy.isEmpty()) {
+            if (!linkOrCopyFile(copy, destination)) {
+                prepared.error = QStringLiteral("The current Library PDF %1 could not be staged.").arg(filename);
+                QDir(staging).removeRecursively();
+                return prepared;
+            }
+            changedPdfs.append(filename);
         } else {
             pendingObjects.append(QJsonObject {{QStringLiteral("type"), QStringLiteral("pdf")}, {QStringLiteral("filename"), filename}, {QStringLiteral("sha256"), digest}, {QStringLiteral("size_bytes"), size}});
             changedPdfs.append(filename);

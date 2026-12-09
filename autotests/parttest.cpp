@@ -707,6 +707,7 @@ private Q_SLOTS:
     void testLibraryGenerationMetadataRepairsIncompleteMembershipIndex();
     void testTargetedGenerationRetainsUnrelatedPublicationWithoutLibraryRefresh();
     void testMetadataOnlyLibraryRevisionUsesFreshGeneration();
+    void testSameBytesUnderANewNameAreStagedFromTheCurrentCopy();
     void testPublicationOutsideCompleteRenderStateIsNoBuildTarget();
     void testLibraryRemovalQueuesAgainstReadOnlyGeneration();
     void testLibraryGenerationGarbageCollectionAndReadOnlyActivation();
@@ -13232,6 +13233,112 @@ void PartTest::testMetadataOnlyLibraryRevisionUsesFreshGeneration()
         QFile::setPermissions(child.absoluteFilePath(), child.isDir() ? QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner : QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
     QFile::setPermissions(active, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    repository->m_docsRoot = originalDocsRoot;
+    repository->m_stateRoot = originalStateRoot;
+    repository->m_cachedRepositoryStateValid = false;
+}
+
+void PartTest::testSameBytesUnderANewNameAreStagedFromTheCurrentCopy()
+{
+#ifdef Q_OS_WIN
+    QSKIP("This test runs POSIX shell scripts as helpers.");
+#endif
+    // A paper imported into a second Project has the bytes of a PDF this Mac already holds. The
+    // reader plan leaves that object out, so waiting for its download failed every Sync (9 Dec 2026).
+    const QTemporaryDir docsRoot;
+    const QTemporaryDir stateRoot;
+    QVERIFY(docsRoot.isValid());
+    QVERIFY(stateRoot.isValid());
+
+    Part part(nullptr, QVariantList());
+    QVERIFY(part.m_fedoraRepository);
+    FedoraRepository *repository = part.m_fedoraRepository;
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    repository->m_docsRoot = docsRoot.path();
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+
+    const QString oldRevision(64, QLatin1Char('a'));
+    const QString newRevision(64, QLatin1Char('b'));
+    const QString active = QDir(docsRoot.path()).filePath(QStringLiteral(".thoughts-library-stage-%1").arg(oldRevision));
+    QVERIFY(QDir().mkpath(active));
+    const QByteArray pdfContents("%PDF-1.7\nthe same paper in two Projects\n");
+    const QString pdfDigest = QString::fromLatin1(QCryptographicHash::hash(pdfContents, QCryptographicHash::Sha256).toHex());
+    QFile pdf(QDir(active).filePath(QStringLiteral("paper_first.pdf")));
+    QVERIFY(pdf.open(QIODevice::WriteOnly));
+    QCOMPARE(pdf.write(pdfContents), pdfContents.size());
+    pdf.close();
+
+    const QJsonObject sourceIndexRoot {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), QStringLiteral("paper_first.pdf")}, {QStringLiteral("pdf_sha256"), pdfDigest}}}},
+    };
+    const QByteArray sourceIndexContents = QJsonDocument(sourceIndexRoot).toJson(QJsonDocument::Compact);
+    const QString sourceIndexDigest = QString::fromLatin1(QCryptographicHash::hash(sourceIndexContents, QCryptographicHash::Sha256).toHex());
+    QFile sourceIndex(QDir(active).filePath(QStringLiteral(".thoughts-source-index.json")));
+    QVERIFY(sourceIndex.open(QIODevice::WriteOnly));
+    QCOMPARE(sourceIndex.write(sourceIndexContents), sourceIndexContents.size());
+    sourceIndex.close();
+
+    const auto publication = [&](const QString &filename, const QString &digest, qint64 size) {
+        return QJsonObject {
+            {QStringLiteral("filename"), filename},
+            {QStringLiteral("sha256"), digest},
+            {QStringLiteral("generation_id"), QString(64, QLatin1Char('c'))},
+            {QStringLiteral("size_bytes"), size},
+            {QStringLiteral("project"), QString()},
+            {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("kind"), QStringLiteral("unlinked")}}},
+        };
+    };
+    const QJsonObject oldLibrary {
+        {QStringLiteral("library_revision"), oldRevision},
+        {QStringLiteral("artifact_revision"), oldRevision},
+        {QStringLiteral("source_index_sha256"), sourceIndexDigest},
+        {QStringLiteral("publications"), QJsonArray {publication(QStringLiteral("paper_first.pdf"), pdfDigest, pdfContents.size())}},
+    };
+    bool wroteMetadata = false;
+    QVERIFY(QMetaObject::invokeMethod(repository, "writeLibraryGenerationMetadata", Qt::DirectConnection, Q_RETURN_ARG(bool, wroteMetadata), Q_ARG(QJsonObject, oldLibrary), Q_ARG(QString, active)));
+    QVERIFY(wroteMetadata);
+    const QString current = QDir(docsRoot.path()).filePath(QStringLiteral("current_pdfs"));
+    QVERIFY(linkDirectory(active, current));
+
+    const QJsonObject state {
+        {QStringLiteral("library"), oldLibrary},
+        {QStringLiteral("active_library_revision"), oldRevision},
+        {QStringLiteral("active_artifact_revision"), oldRevision},
+    };
+    const QByteArray stateContents = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    QFile stateFile(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));
+    QVERIFY(stateFile.open(QIODevice::WriteOnly));
+    QCOMPARE(stateFile.write(stateContents), stateContents.size());
+    stateFile.close();
+    repository->m_cachedRepositoryStateValid = false;
+
+    // The new name with the same bytes is staged from the current copy; a new name with other
+    // bytes still waits for its download.
+    const QString otherDigest(64, QLatin1Char('d'));
+    QJsonObject newLibrary = oldLibrary;
+    newLibrary.insert(QStringLiteral("library_revision"), newRevision);
+    newLibrary.insert(QStringLiteral("publications"),
+                      QJsonArray {publication(QStringLiteral("paper_first.pdf"), pdfDigest, pdfContents.size()), publication(QStringLiteral("paper_second.pdf"), pdfDigest, pdfContents.size()),
+                                  publication(QStringLiteral("other.pdf"), otherDigest, 10)});
+    QJsonObject prepared;
+    QVERIFY(QMetaObject::invokeMethod(repository, "prepareLibraryGenerationResult", Qt::DirectConnection, Q_RETURN_ARG(QJsonObject, prepared), Q_ARG(QJsonObject, newLibrary)));
+    QVERIFY2(prepared.value(QStringLiteral("success")).toBool(), qPrintable(prepared.value(QStringLiteral("error")).toString()));
+    const QJsonArray pending = prepared.value(QStringLiteral("pending_objects")).toArray();
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.first().toObject().value(QStringLiteral("filename")).toString(), QStringLiteral("other.pdf"));
+    const QJsonObject preparedGeneration = prepared.value(QStringLiteral("generation")).toObject();
+    QCOMPARE(preparedGeneration.value(QStringLiteral("changed_pdfs")).toArray(), (QJsonArray {QStringLiteral("paper_second.pdf"), QStringLiteral("other.pdf")}));
+    const QString staged = preparedGeneration.value(QStringLiteral("staging_path")).toString();
+    QFile second(QDir(staged).filePath(QStringLiteral("paper_second.pdf")));
+    QVERIFY(second.open(QIODevice::ReadOnly));
+    QCOMPARE(second.readAll(), pdfContents);
+    second.close();
+    QVERIFY(QFileInfo::exists(QDir(staged).filePath(QStringLiteral("paper_first.pdf"))));
+
+    QFile::remove(current);
     repository->m_docsRoot = originalDocsRoot;
     repository->m_stateRoot = originalStateRoot;
     repository->m_cachedRepositoryStateValid = false;
