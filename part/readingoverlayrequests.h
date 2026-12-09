@@ -11,8 +11,8 @@
 // makes a reading overlay of the open document (reading-overlays.md). Four kinds, and what the user
 // writes into the box under them: the question of To Answer a Question, else a requirement of their
 // own that comes before the kind's instructions. The request is in English for the agent, the labels
-// are the user's. The phone has the same kinds, keys and texts (ui/reader/ReadingOverlayRequests.kt):
-// change both together (its requests have no written requirement yet).
+// are the user's. The phone has the same kinds, keys, texts and box (ui/reader/ReadingOverlayRequests.kt):
+// change both together.
 namespace Thoughts::ReadingOverlayRequests
 {
 enum class Kind { MentalModel, Document, FirstPass, Question };

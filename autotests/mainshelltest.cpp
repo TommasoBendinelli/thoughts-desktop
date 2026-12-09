@@ -3479,7 +3479,13 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     }
     QVERIFY(toolsMenu);
     QVERIFY(!toolsMenu->actions().contains(areaSelectionAction));
-    QVERIFY(!toolsMenu->actions().contains(textSelectionAction));
+    // Text Selection, the reader's default pointer, is in Tools right after Browse (9 Dec 2026: with
+    // only Browse, Zoom and Magnifier there, the way back to it was hard to find).
+    QAction *toolsBrowseAction = firstPart->actionCollection()->action(QStringLiteral("mouse_drag"));
+    QVERIFY(toolsBrowseAction);
+    QCOMPARE(toolsMenu->actions().count(textSelectionAction), 1);
+    QCOMPARE(toolsMenu->actions().indexOf(textSelectionAction), toolsMenu->actions().indexOf(toolsBrowseAction) + 1);
+    QCOMPARE(textSelectionAction->text(), QStringLiteral("&Text Selection"));
     QVERIFY(!toolsMenu->actions().contains(tableSelectionAction));
     QAction *undoAction = firstPart->actionCollection()->action(QStringLiteral("edit_undo"));
     QAction *redoAction = firstPart->actionCollection()->action(QStringLiteral("edit_redo"));
