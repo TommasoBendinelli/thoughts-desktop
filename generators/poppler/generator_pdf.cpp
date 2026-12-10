@@ -751,6 +751,47 @@ PDFGenerator::~PDFGenerator()
     }
 }
 
+// Windows refuses to delete, rename or replace a file that is open without FILE_SHARE_DELETE, and
+// Poppler opens PDFs that way and keeps them open while they are shown. Another program (git pull,
+// a LaTeX build, a download) could then not replace a PDF Thoughts shows: git kept the old file and
+// said nothing. On Windows such a PDF is read into memory and the file is closed at once, so the
+// replacement succeeds and Thoughts shows the new version as it does on macOS.
+// A Library PDF stays open from its file: Sync never replaces it but writes each version to a new
+// generation folder, and the open file is what tells Library cleanup on Windows that the version
+// on screen is still in use (Thoughts::Platform::directoryHasFilesInUse).
+#ifdef Q_OS_WIN
+static bool inLibraryGeneration(const QString &path)
+{
+    for (const QString &candidate : {QFileInfo(path).absoluteFilePath(), QFileInfo(path).canonicalFilePath()}) {
+        for (QDir dir = QFileInfo(candidate).dir(); !candidate.isEmpty() && !dir.isRoot(); dir.setPath(QFileInfo(dir.path()).path())) {
+            if (dir.dirName().startsWith(QLatin1String(".thoughts-library-stage-"))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+static std::unique_ptr<Poppler::Document> loadPdfFile(const QString &path)
+{
+#ifdef Q_OS_WIN
+    constexpr qint64 inMemoryLimit = qint64(2) * 1024 * 1024 * 1024 - 1;
+    QFile file(path);
+    if (!inLibraryGeneration(path) && file.open(QIODevice::ReadOnly)) {
+        const qint64 size = file.size();
+        if (size > 0 && size <= inMemoryLimit) {
+            const QByteArray contents = file.readAll();
+            file.close();
+            if (contents.size() == size) {
+                return Poppler::Document::loadFromData(contents, nullptr, nullptr);
+            }
+        }
+    }
+#endif
+    return Poppler::Document::load(path, nullptr, nullptr);
+}
+
 // BEGIN Generator inherited functions
 Okular::Document::OpenResult PDFGenerator::loadDocumentWithPassword(const QString &filePath, QList<Okular::Page *> &pagesVector, const QString &password)
 {
@@ -786,7 +827,7 @@ Okular::Document::OpenResult PDFGenerator::loadDocumentWithPassword(const QStrin
         pdfdoc = std::move(readingDocuments.front());
         pdfdocFilePath = objects.filePath(projectReading->documents.constFirst().pdfSha256);
     } else {
-        pdfdoc = Poppler::Document::load(filePath, nullptr, nullptr);
+        pdfdoc = loadPdfFile(filePath);
         pdfdocFilePath = filePath;
     }
     documentFilePath = filePath;
@@ -2458,7 +2499,7 @@ void PDFGenerator::xrefReconstructionHandler()
     const QPointer<PDFGenerator> self(this);
     QThreadPool::globalInstance()->start([self, path] {
         const QFileInfo info(path);
-        const std::unique_ptr<Poppler::Document> fresh = Poppler::Document::load(path, nullptr, nullptr);
+        const std::unique_ptr<Poppler::Document> fresh = loadPdfFile(path);
         const bool damaged = !fresh || fresh->xrefWasReconstructed();
         const QString detail = QStringLiteral("size=%1 modified=%2").arg(info.size()).arg(info.lastModified().toUTC().toString(Qt::ISODateWithMs));
         QMetaObject::invokeMethod(

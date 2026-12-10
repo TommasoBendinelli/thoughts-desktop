@@ -718,6 +718,7 @@ private Q_SLOTS:
     void testNewerLibraryVersionKeepsShownVersion();
     void testOpeningShowsNewestLibraryVersion();
     void testOutsidePdfReloadsNewVersionAtOnce();
+    void testOnlyLibraryPdfsKeepTheirFileOpen();
     void testNewerVersionBarStaysDuringSync();
     void testKeptVersionListsCardsOfTheNewestVersion();
     void testCanceledReload();
@@ -14049,6 +14050,30 @@ void PartTest::testOutsidePdfReloadsNewVersionAtOnce()
     QVERIFY(!part.keepsEarlierVersion());
     QVERIFY(part.m_newerVersionMessage->isHidden());
     QCOMPARE(part.shownFilePath(), pdf);
+}
+
+// On Windows a PDF from outside the Library is read into memory, so another program (git pull, a
+// download) can replace it while it is shown. A Library PDF stays open from its generation's file:
+// that open file keeps Library cleanup from deleting the version on screen.
+void PartTest::testOnlyLibraryPdfsKeepTheirFileOpen()
+{
+    const QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const QString outside = QDir(folder.path()).filePath(QStringLiteral("outside"));
+    const QString generation = QDir(folder.path()).filePath(QStringLiteral(".thoughts-library-stage-") + QString(64, QLatin1Char('a')));
+    for (const QString &directory : {outside, generation}) {
+        QVERIFY(QDir().mkpath(directory));
+        const QString pdf = QDir(directory).filePath(QStringLiteral("paper.pdf"));
+        QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), pdf));
+        Part part(nullptr, QVariantList());
+        QVERIFY(openDocument(&part, pdf));
+        QCOMPARE(part.pages(), 2u);
+#ifdef Q_OS_WIN
+        QCOMPARE(Thoughts::Platform::directoryHasFilesInUse(directory), directory == generation);
+#else
+        QVERIFY(!Thoughts::Platform::directoryHasFilesInUse(directory));
+#endif
+    }
 }
 
 // The bar stays while Syncs run (the Mac syncs by itself, often). Show Newest Version during a
@@ -31938,6 +31963,10 @@ void PartTest::testAnnotationRelatedPanel()
     part.m_document->addPageAnnotation(0, annotation);
     QTRY_VERIFY_WITH_TIMEOUT(!part.isModified(), 2000);
     QTRY_COMPARE_WITH_TIMEOUT(DocsCommentSynchronizer::visibleSidecarComments(docsRoot.path(), QStringLiteral("related"), nullptr, nullptr).size(), 1, 3000);
+    // The refresh below is called directly, so it skips the wait Part keeps for a comment still on
+    // its way to the sidecar. That write's result, arriving after the refresh, would put the older
+    // record back, and the next refresh would replace the annotation and close its window.
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_docsCommentMutationStore->hasPending(docsRoot.path(), QStringLiteral("related")), 3000);
     part.m_document->clearHistory();
 
     const QJsonObject london {
