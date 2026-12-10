@@ -44,6 +44,7 @@
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QIcon>
+#include <QFileDialog>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -630,6 +631,7 @@ private Q_SLOTS:
     void testUnlinkedDocumentMenu();
     void testDocumentSettingsTransaction();
     void testProjectMenuHasNoCopyProjectName();
+    void testAddProjectAsksForItsPdfs();
     void testProjectMenuChoosesReviewCardKind();
     void testLibrarySummarySaysLoadingUntilFirstLoad();
     void testLibraryMenuSurvivesRefresh_data();
@@ -3873,6 +3875,66 @@ void CommentsOverviewTest::testProjectMenuHasNoCopyProjectName()
     QVERIFY2(labels.contains(QStringLiteral("Rename…")) && !labels.contains(QStringLiteral("Copy project name")), qPrintable(labels.join(QLatin1Char('|'))));
     // 25 Nov: its sources open in the editor from its first entry.
     QCOMPARE(labels.value(0), QStringLiteral("Open in VS Code"));
+}
+
+void CommentsOverviewTest::testAddProjectAsksForItsPdfs()
+{
+    // A new Project is empty, and its PDFs are added from the menu of its Documents row, which a
+    // first-time user does not find: Add project… asks for them at once, and each chosen PDF is
+    // queued for import after the Project itself.
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString pdf = temporary.filePath(QStringLiteral("incoming/Cell biology notes.pdf"));
+    QVERIFY(writeFile(pdf, QByteArrayLiteral("%PDF-1.4\n%%EOF\n")));
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    QString fileDialogTitle;
+    QTimer driver;
+    connect(&driver, &QTimer::timeout, &overview, [&] {
+        QWidget *modal = QApplication::activeModalWidget();
+        if (auto *input = qobject_cast<QInputDialog *>(modal)) {
+            input->setTextValue(QStringLiteral("Biology"));
+            input->accept();
+        } else if (auto *files = qobject_cast<QFileDialog *>(modal)) {
+            fileDialogTitle = files->windowTitle();
+            // The path goes straight into the dialog's name field: selectFile() leaves that field
+            // alone while it has focus, and accept() checks a directory listing that may not be
+            // loaded yet, so done() accepts.
+            auto *name = files->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+            QVERIFY(name);
+            name->setText(pdf);
+            static_cast<QDialog *>(files)->done(QDialog::Accepted);
+        }
+    });
+    driver.start(20);
+    QTimer::singleShot(10000, &overview, [] {
+        if (QWidget *modal = QApplication::activeModalWidget()) modal->close();
+    });
+    overview.createLibraryProject();
+    driver.stop();
+    QCOMPARE(fileDialogTitle, QStringLiteral("Add PDFs to “Biology”"));
+    const auto pending = Thoughts::LibraryProjectStore(temporary.path()).pending();
+    QCOMPARE(pending.size(), 2);
+    QCOMPARE(pending.at(0).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("create"));
+    QCOMPARE(pending.at(0).toObject().value(QStringLiteral("name")).toString(), QStringLiteral("Biology"));
+    QCOMPARE(pending.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("import"));
+    QCOMPARE(pending.at(1).toObject().value(QStringLiteral("name")).toString(), QStringLiteral("Cell biology notes"));
+    QCOMPARE(pending.at(1).toObject().value(QStringLiteral("project_id")).toString(), pending.at(0).toObject().value(QStringLiteral("project_id")).toString());
+    // Later PDFs are added from the Project's own menu.
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    auto *root = tree->topLevelItem(0);
+    QString addPdfs;
+    QTimer::singleShot(0, &overview, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        if (auto *action = menu->findChild<QAction *>(QStringLiteral("libraryProjectAddPdfsAction"))) addPdfs = action->text();
+        menu->close();
+    });
+    overview.showLibraryItemContextMenu(root, tree, tree->visualItemRect(root).center(), true);
+    QCOMPARE(addPdfs, QStringLiteral("Add PDFs…"));
 }
 
 // A Project's Review cards menu (review-card-kinds.md §2.3, §6.4): the kind its cards follow, as a

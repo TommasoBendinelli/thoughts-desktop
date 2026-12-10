@@ -8876,6 +8876,29 @@ void CommentsOverview::createLibraryProject()
     if (!error.isEmpty()) { KMessageBox::error(this, error); return; }
     updateLibraryTree();
     Q_EMIT projectAttachmentChangedLocally({});
+    // A new Project is empty, and its PDFs are added from the menu of its Documents row, which a
+    // first-time user does not find: ask for them now. Cancel keeps the empty Project.
+    for (const auto &value : LibraryProjectStore(m_docsRoot).projects(false)) {
+        if (value.toObject().value(QStringLiteral("id")) != project.value(QStringLiteral("id"))) continue;
+        importLibraryPdfs(value.toObject(), i18n("Add PDFs to “%1”", name));
+        break;
+    }
+}
+
+void CommentsOverview::importLibraryPdfs(const QJsonObject &project, const QString &title)
+{
+    const QStringList paths = QFileDialog::getOpenFileNames(this, title, {}, i18n("PDF documents (*.pdf)"));
+    if (paths.isEmpty()) return;
+    QJsonObject current = project;
+    for (const QString &path : paths) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly) || file.read(5) != QByteArrayLiteral("%PDF-")) { KMessageBox::error(this, i18n("Choose a readable PDF document.")); continue; }
+        file.close();
+        const QString error = LibraryProjectStore(m_docsRoot).importPdf(current, path, QFileInfo(path).completeBaseName().left(150));
+        if (!error.isEmpty()) { KMessageBox::error(this, error); break; }
+        current.insert(QStringLiteral("revision"), current.value(QStringLiteral("revision")).toInt() + 1);
+    }
+    updateLibraryTree(); Q_EMIT projectAttachmentChangedLocally({});
 }
 
 void CommentsOverview::setLibraryProjectReviewKind(const QJsonObject &project, const QString &kind)
@@ -8992,17 +9015,8 @@ void CommentsOverview::editLibraryProject(const QJsonObject &project, const QStr
         values = Thoughts::prepareSourcesImport(m_docsRoot, this);
         if (values.isEmpty()) return;
     } else if (action == QLatin1String("import")) {
-        const QStringList paths = QFileDialog::getOpenFileNames(this, i18n("Import document"), {}, i18n("PDF documents (*.pdf)"));
-        QJsonObject current = project;
-        for (const QString &path : paths) {
-            QFile file(path);
-            if (!file.open(QIODevice::ReadOnly) || file.read(5) != QByteArrayLiteral("%PDF-")) { KMessageBox::error(this, i18n("Choose a readable PDF document.")); continue; }
-            file.close();
-            const QString error = LibraryProjectStore(m_docsRoot).importPdf(current, path, QFileInfo(path).completeBaseName().left(150));
-            if (!error.isEmpty()) { KMessageBox::error(this, error); break; }
-            current.insert(QStringLiteral("revision"), current.value(QStringLiteral("revision")).toInt() + 1);
-        }
-        updateLibraryTree(); Q_EMIT projectAttachmentChangedLocally({}); return;
+        importLibraryPdfs(project, i18n("Import document"));
+        return;
     } else if (action == QLatin1String("order")) {
         manageDocuments(project);
         return;
@@ -9931,6 +9945,14 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 openInCode->setObjectName(QStringLiteral("libraryProjectOpenInVSCodeAction"));
                 openInCode->setEnabled(!folderPath.isEmpty());
                 connect(openInCode, &QAction::triggered, this, [this, folderPath] { Q_EMIT openSourceRequested(folderPath, 0); });
+                // PDFs are what a new Project needs first, and the Documents row, whose menu also has
+                // Import PDF…, is easy to miss.
+                auto *addPdfs = menu.addAction(QIcon::fromTheme(QStringLiteral("document-import")), i18n("Add PDFs…"));
+                addPdfs->setObjectName(QStringLiteral("libraryProjectAddPdfsAction"));
+                addPdfs->setEnabled(!m_syncOperationRunning);
+                connect(addPdfs, &QAction::triggered, this, [this, project] {
+                    importLibraryPdfs(project, i18n("Add PDFs to “%1”", project.value(QStringLiteral("name")).toString()));
+                });
                 // Who has the project, and sharing it with a username or an email address (project-links.md 14).
                 auto *share = menu.addAction(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share…"));
                 share->setObjectName(QStringLiteral("libraryProjectShareAction"));
