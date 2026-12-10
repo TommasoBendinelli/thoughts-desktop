@@ -5265,10 +5265,7 @@ QString PageView::passageChangeFeedbackId() const
 void PageView::showPassageChangeBanner()
 {
     if (d->passageBanner) d->passageBanner->deleteLater();
-    auto *banner = new QFrame(viewport());
-    banner->setObjectName(QStringLiteral("feedbackPassageBanner"));
-    banner->setAttribute(Qt::WA_StyledBackground, true);
-    banner->setStyleSheet(QStringLiteral("QFrame#feedbackPassageBanner { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }"));
+    auto *banner = newBottomBanner(QStringLiteral("feedbackPassageBanner"));
     auto *layout = new QHBoxLayout(banner);
     layout->setContentsMargins(12, 6, 8, 6);
     layout->setSpacing(8);
@@ -5286,11 +5283,30 @@ void PageView::showPassageChangeBanner()
     layout->addWidget(cancel);
     connect(save, &QPushButton::clicked, this, [this] { savePassageChange(); });
     connect(cancel, &QPushButton::clicked, this, [this] { cancelPassageChange(); });
-    banner->adjustSize();
-    banner->move((viewport()->width() - banner->width()) / 2, std::max(0, viewport()->height() - banner->height() - 24));
+    d->passageBanner = banner;
+    placeBottomBanners();
     banner->show();
     banner->raise();
-    d->passageBanner = banner;
+}
+
+QFrame *PageView::newBottomBanner(const QString &objectName)
+{
+    auto *banner = new QFrame(this);
+    banner->setObjectName(objectName);
+    banner->setAttribute(Qt::WA_StyledBackground, true);
+    banner->setStyleSheet(QStringLiteral("QFrame#%1 { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }").arg(objectName));
+    return banner;
+}
+
+void PageView::placeBottomBanners()
+{
+    // The visible pages' area, in this widget's coordinates (the viewport sits inside the frame).
+    const QRect area = viewport()->geometry();
+    for (QWidget *banner : {d->passageBanner.data(), d->reviewFeedbackBanner.data()}) {
+        if (!banner) continue;
+        banner->adjustSize();
+        banner->move(area.left() + (area.width() - banner->width()) / 2, area.top() + std::max(0, area.height() - banner->height() - 24));
+    }
 }
 
 void PageView::cancelPassageChange()
@@ -6052,10 +6068,7 @@ void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write
         if (taken) return;
     }
     if (d->reviewFeedbackBanner) d->reviewFeedbackBanner->deleteLater();
-    auto *banner = new QFrame(viewport());
-    banner->setObjectName(QStringLiteral("reviewFeedbackUndoBanner"));
-    banner->setAttribute(Qt::WA_StyledBackground, true);
-    banner->setStyleSheet(QStringLiteral("QFrame#reviewFeedbackUndoBanner { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }"));
+    auto *banner = newBottomBanner(QStringLiteral("reviewFeedbackUndoBanner"));
     auto *layout = new QHBoxLayout(banner);
     layout->setContentsMargins(12, 6, 8, 6);
     layout->setSpacing(8);
@@ -6075,11 +6088,10 @@ void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write
             d->messageWindow->display(i18n("The feedback could not be restored: %1", error), QString(), PageViewMessage::Error, 5000);
         banner->deleteLater();
     });
-    banner->adjustSize();
-    banner->move((viewport()->width() - banner->width()) / 2, std::max(0, viewport()->height() - banner->height() - 24));
+    d->reviewFeedbackBanner = banner;
+    placeBottomBanners();
     banner->show();
     banner->raise();
-    d->reviewFeedbackBanner = banner;
     QTimer::singleShot(5000, banner, &QObject::deleteLater);
 }
 
@@ -6950,6 +6962,9 @@ void PageView::hideEvent(QHideEvent *event)
 
 void PageView::resizeEvent(QResizeEvent *e)
 {
+    // The banners stay over the bottom of the visible pages; scroll bars that come or go move it again.
+    placeBottomBanners();
+    QTimer::singleShot(0, this, &PageView::placeBottomBanners);
     if (d->items.isEmpty()) {
         resizeContentArea(e->size());
         return;

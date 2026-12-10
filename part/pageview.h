@@ -533,6 +533,11 @@ private:
     // Ends a passage change whose highlight, card or answer is gone.
     void endPassageChangeIfStale();
     void showPassageChangeBanner();
+    // A banner over the bottom of the visible pages, centred. Banners are children of the page view, not of
+    // its viewport: the viewport scrolls by copying its pixels (scrollContentsBy), which left copies of a
+    // banner travelling with the page, all over it.
+    QFrame *newBottomBanner(const QString &objectName);
+    void placeBottomBanners();
     void paintDocumentFeedback(QPainter *painter, const QRect &contentsRect) const;
     // The reading overlays of the PDF (under the user's own markup) and the mark being flashed.
     void paintReadingOverlays(QPainter *painter, const QRect &contentsRect) const;

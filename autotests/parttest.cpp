@@ -2670,9 +2670,20 @@ void PartTest::testReviewCardFeedbackFromTheSelection()
     // Delete and Undo are not stamped: the record keeps its stamp.
     feedback->setReviewVersion(shown);
     QCOMPARE(written.last().value(QStringLiteral("review_version")).toObject(), later);
-    auto *undo = part.m_pageView->viewport()->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
+    auto *undo = part.m_pageView->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
     QVERIFY(undo);
-    QCOMPARE(part.m_pageView->viewport()->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Feedback deleted"));
+    QCOMPARE(part.m_pageView->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Feedback deleted"));
+    // The banner is not inside the viewport, which scrolls by copying its pixels: copies of it travelled with
+    // the page, all over it. It stays over the bottom of the visible pages while they scroll.
+    auto *undoBanner = part.m_pageView->findChild<QFrame *>(QStringLiteral("reviewFeedbackUndoBanner"));
+    QVERIFY(undoBanner);
+    QVERIFY(!part.m_pageView->viewport()->isAncestorOf(undoBanner));
+    QCOMPARE(undoBanner->parentWidget(), static_cast<QWidget *>(part.m_pageView));
+    QVERIFY(part.m_pageView->viewport()->geometry().contains(undoBanner->geometry()));
+    const QPoint bannerAt = undoBanner->pos();
+    QScrollBar *pages = part.m_pageView->verticalScrollBar();
+    pages->setValue(pages->value() + std::min(40, pages->maximum() - pages->value()));
+    QCOMPARE(undoBanner->pos(), bannerAt);
     undo->click();
     QCOMPARE(written.size(), 5);
     QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 4);
@@ -2739,7 +2750,7 @@ void PartTest::testReviewCardFeedbackChangePassage()
     };
     const auto editorOf = [&part](const QString &id) { return part.m_pageView->openReviewFeedbackEditor(id); };
     const auto changeButton = [](Thoughts::ReviewFeedbackEditor *editor) { return editor->findChild<QPushButton *>(QStringLiteral("reviewFeedbackChangePassage")); };
-    const auto banner = [&part] { return part.m_pageView->viewport()->findChild<QFrame *>(QStringLiteral("feedbackPassageBanner")); };
+    const auto banner = [&part] { return part.m_pageView->findChild<QFrame *>(QStringLiteral("feedbackPassageBanner")); };
     const auto quoteOf = [](const QJsonObject &record) {
         return record.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("quote")).toObject().value(QStringLiteral("exact")).toString();
     };
@@ -2837,9 +2848,9 @@ void PartTest::testReviewCardFeedbackChangePassage()
     // Shown at once: the new one, not the old one.
     QCOMPARE(part.reviewFeedbackItems().size(), 1);
     QCOMPARE(part.reviewFeedbackItems().first().toMap().value(QStringLiteral("feedback_id")).toString(), created.value(QStringLiteral("feedback_id")).toString());
-    auto *undo = part.m_pageView->viewport()->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
+    auto *undo = part.m_pageView->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
     QVERIFY(undo);
-    QCOMPARE(part.m_pageView->viewport()->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Passage changed"));
+    QCOMPARE(part.m_pageView->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Passage changed"));
     // Undo: the new record deleted and the old one back, in one write.
     undo->click();
     QCOMPARE(batches.size(), 2);
@@ -3054,8 +3065,8 @@ void PartTest::testDocumentFeedbackChangePassage()
     QVERIFY(created.value(QStringLiteral("anchor")).toObject() != question.value(QStringLiteral("anchor")).toObject());
     QCOMPARE(batches.first().at(1).value(QStringLiteral("feedback_id")).toString(), questionId);
     QVERIFY(batches.first().at(1).value(QStringLiteral("deleted")).toBool());
-    QCOMPARE(part.m_pageView->viewport()->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Passage changed"));
-    part.m_pageView->viewport()->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"))->click();
+    QCOMPARE(part.m_pageView->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Passage changed"));
+    part.m_pageView->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"))->click();
     QCOMPARE(batches.size(), 2);
     QVERIFY(batches.last().at(0).value(QStringLiteral("deleted")).toBool());
     QCOMPARE(batches.last().at(1).value(QStringLiteral("feedback_id")).toString(), questionId);
@@ -3185,7 +3196,7 @@ void PartTest::testReviewCardFeedbackSharedAcrossCards()
     QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 3);
     items = part.reviewFeedbackItems();
     QVERIFY(item(id(exact)).isEmpty());
-    auto *undo = part.m_pageView->viewport()->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
+    auto *undo = part.m_pageView->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
     QVERIFY(undo);
     undo->click();
     QCOMPARE(written.size(), 3);
@@ -5969,9 +5980,9 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     QVERIFY(written.last().value(QStringLiteral("deleted")).toBool());
     QCOMPARE(feedback->states().size(), 1);
     QVERIFY(feedback->rectsOf(likedId).isEmpty());
-    auto *undo = part.m_pageView->viewport()->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
+    auto *undo = part.m_pageView->findChild<QPushButton *>(QStringLiteral("reviewFeedbackUndoButton"));
     QVERIFY(undo);
-    QCOMPARE(part.m_pageView->viewport()->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Feedback deleted"));
+    QCOMPARE(part.m_pageView->findChild<QLabel *>(QStringLiteral("reviewFeedbackUndoLabel"))->text(), QStringLiteral("Feedback deleted"));
     undo->click();
     QCOMPARE(written.size(), 5);
     QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 4);
