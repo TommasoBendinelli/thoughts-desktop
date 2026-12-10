@@ -5,17 +5,30 @@
 #include "../part/claudecode.h"
 #include "../part/thoughtsplatform.h"
 
+#include "../part/glassescamera.h"
 #include "agentnotecomposer.h"
+#include "developerlog.h"
 #include "commentcodexlauncher.h"
 #include "sessionstarter.h"
 
 #include <KLocalizedString>
 
+#include <algorithm>
 #include <cmath>
 
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QGuiApplication>
+#include <QImageReader>
+#include <QMimeData>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QComboBox>
 #include <QSignalBlocker>
 #include <QToolTip>
@@ -656,6 +669,20 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
     });
     auto *sendShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), m_replyField, nullptr, nullptr, Qt::WidgetShortcut);
     connect(sendShortcut, &QShortcut::activated, m_sendReply, &QPushButton::click);
+    connect(m_addPicture, &QToolButton::clicked, this, &AgentNotesView::choosePictures);
+    connect(m_glassesPicture, &QToolButton::clicked, this, &AgentNotesView::takeGlassesPicture);
+    // Pictures dropped on the note, on the reply or in its field; pasted into the field.
+    m_detail->setAcceptDrops(true);
+    m_replyBox->setAcceptDrops(true);
+    m_detail->installEventFilter(this);
+    m_replyBox->installEventFilter(this);
+    m_replyField->installEventFilter(this);
+    m_replyField->viewport()->installEventFilter(this);
+    m_glasses = new Thoughts::GlassesCamera(this);
+    m_glassesTimer = new QTimer(this);
+    m_glassesTimer->setObjectName(QStringLiteral("agentNoteGlassesTimer"));
+    m_glassesTimer->setInterval(GlassesRefreshMs);
+    connect(m_glassesTimer, &QTimer::timeout, this, &AgentNotesView::refreshGlasses);
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_list, &QListWidget::customContextMenuRequested, this, &AgentNotesView::showListMenu);
     m_confirmDelete = [this](const QString &title) {
@@ -793,7 +820,33 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     setSecondary(m_replyStatus);
     m_sendReply = new QPushButton(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send Reply"), m_replyBox);
     m_sendReply->setObjectName(QStringLiteral("agentNoteSend"));
-    m_sendReply->setToolTip(i18n("Send the comment (and the drawing) to the agent (%1)", QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText)));
+    m_sendReply->setToolTip(i18n("Send the comment, the drawing and the pictures to the agent (%1)", QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText)));
+    // Pictures with the reply, as the phone's +: dropped on the note or the reply, pasted, chosen,
+    // or taken with the glasses when they answer on the network (10 Dec 2026).
+    m_addPicture = new QToolButton(m_replyBox);
+    m_addPicture->setObjectName(QStringLiteral("agentNoteAddPicture"));
+    m_addPicture->setIcon(QIcon::fromTheme(QStringLiteral("insert-image")));
+    m_addPicture->setText(i18nc("@action:button add a picture to the reply", "Picture…"));
+    m_addPicture->setToolTip(i18n("Add a picture to your reply. You can also drop pictures here or paste one (%1).",
+                                  QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+    m_addPicture->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_addPicture->setAutoRaise(true);
+    m_glassesPicture = new QToolButton(m_replyBox);
+    m_glassesPicture->setObjectName(QStringLiteral("agentNoteGlassesPicture"));
+    m_glassesPicture->setIcon(QIcon::fromTheme(QStringLiteral("camera-photo")));
+    m_glassesPicture->setText(i18nc("@action:button take a picture with the glasses", "Glasses"));
+    m_glassesPicture->setToolTip(i18n("Take a picture with your glasses and add it to your reply"));
+    m_glassesPicture->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_glassesPicture->setAutoRaise(true);
+    m_glassesPicture->hide();
+    m_photoStrip = new QWidget(m_replyBox);
+    m_photoStrip->setObjectName(QStringLiteral("agentNotePhotoStrip"));
+    m_photoStripLayout = new QHBoxLayout(m_photoStrip);
+    m_photoStripLayout->setContentsMargins(0, 0, 0, 0);
+    m_photoStripLayout->setSpacing(8);
+    m_photoStripLayout->addStretch(1);
+    m_photoStrip->hide();
+    replyLayout->addWidget(m_photoStrip);
     // What the answering agent may use: kept for every reply until changed.
     m_sourcesBox = new QComboBox(m_replyBox);
     m_sourcesBox->setObjectName(QStringLiteral("agentNoteReplySources"));
@@ -819,6 +872,11 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     setSecondary(m_continuesConversation);
     m_continuesConversation->hide();
     if (sidebar) {
+        auto *pictureRow = new QHBoxLayout;
+        pictureRow->addWidget(m_addPicture);
+        pictureRow->addWidget(m_glassesPicture);
+        pictureRow->addStretch(1);
+        replyButtons->addLayout(pictureRow);
         auto *sourcesRow = new QHBoxLayout;
         sourcesRow->addWidget(m_sourcesLabel);
         sourcesRow->addWidget(m_sourcesBox, 1);
@@ -830,6 +888,8 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
         replyButtons->addLayout(row);
         replyButtons->addWidget(m_replyStatus);
     } else {
+        replyButtons->addWidget(m_addPicture);
+        replyButtons->addWidget(m_glassesPicture);
         replyButtons->addWidget(m_replyStatus, 1);
         replyButtons->addWidget(m_sourcesLabel);
         replyButtons->addWidget(m_sourcesBox);
@@ -1051,6 +1111,11 @@ void AgentNotesView::showEvent(QShowEvent *event)
         m_workingTimer->start();
         if (m_center->isForeground()) m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
     }
+    // Whether the glasses answer: asked now and every 20 s while on screen.
+    if (m_glassesTimer) {
+        m_glassesTimer->start();
+        refreshGlasses();
+    }
     updatePulse();
     QTimer::singleShot(0, this, &AgentNotesView::fitImages);
 }
@@ -1061,6 +1126,7 @@ void AgentNotesView::hideEvent(QHideEvent *event)
     if (m_center && !isVisible()) m_center->setWatching(this, false);
     if (!isVisible()) {
         if (m_workingTimer) m_workingTimer->stop();
+        if (m_glassesTimer) m_glassesTimer->stop();
         updatePulse();
     }
 }
@@ -1068,6 +1134,35 @@ void AgentNotesView::hideEvent(QHideEvent *event)
 bool AgentNotesView::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_scroll && event->type() == QEvent::Resize) fitImages();
+    const bool dropTarget = watched == m_detail || watched == m_replyBox || (m_replyField && watched == m_replyField->viewport());
+    if (dropTarget && !m_shownNoteId.isEmpty() && !m_replyBox->isHidden()) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto *drag = static_cast<QDropEvent *>(event);
+            if (holdsPictures(drag->mimeData())) {
+                drag->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto *drop = static_cast<QDropEvent *>(event);
+            if (holdsPictures(drop->mimeData())) {
+                drop->acceptProposedAction();
+                addPictures(drop->mimeData());
+                return true;
+            }
+        }
+    }
+    if (watched == m_replyField && event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Paste)) {
+        const QMimeData *clipboard = QGuiApplication::clipboard()->mimeData();
+        if (!m_replyField->isReadOnly() && clipboard && holdsPictures(clipboard)) {
+            // Picture files copied in the Finder or Explorer (their names come as text too), or a
+            // picture alone or with its address; a copied passage of a web page is pasted as text.
+            const QList<QUrl> urls = clipboard->urls();
+            const bool files = std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) { return url.isLocalFile() && !QImageReader::imageFormat(url.toLocalFile()).isEmpty(); });
+            const QString text = clipboard->text().trimmed();
+            const bool address = !text.contains(QRegularExpression(QStringLiteral("\\s"))) && (text.startsWith(QLatin1String("http://")) || text.startsWith(QLatin1String("https://")));
+            if (files || !clipboard->hasText() || address) return addPictures(clipboard);
+        }
+    }
     if (watched == m_list && event->type() == QEvent::KeyPress && m_layout == Layout::Sidebar) {
         const int key = static_cast<QKeyEvent *>(event)->key();
         if ((key == Qt::Key_Return || key == Qt::Key_Enter) && !currentNoteId().isEmpty()) {
@@ -1274,7 +1369,10 @@ void AgentNotesView::markSeenSoon(const Note &note)
 void AgentNotesView::showDetail(const Note &note, bool sameNote)
 {
     if (m_layout == Layout::Split) m_detailStack->setCurrentWidget(m_notePane);
+    // Another note: what was said about the last one's picture is not about this one.
+    if (m_shownNoteId != note.id && !(m_glasses && m_glasses->busy())) m_glassesStatus.clear();
     m_shownNoteId = note.id;
+    refreshGlasses();
     const QDateTime now = QDateTime::currentDateTimeUtc();
     m_title->setText(note.title);
     QStringList meta{AgentNotes::relativeTime(note.createdAt, now), note.senderLabel()};
@@ -1660,13 +1758,185 @@ void AgentNotesView::updateReplyBox()
     QString status;
     if (sending) status = i18n("Sending…");
     else if (draft && !draft->error.isEmpty()) status = i18n("Not sent: %1", draft->error);
+    else if (!m_glassesStatus.isEmpty()) status = m_glassesStatus;
     else if (drawn) status = i18np("With your drawing (1 mark).", "With your drawing (%1 marks).", int(draft->drawing.strokes().size() + draft->drawing.markers().size()));
     // The last reply went out: who a reply waker wakes for it ("Sent ✓ · … will be woken").
     else if (!draft) status = m_center->sentStatus(m_shownNoteId);
     m_replyStatus->setText(status);
     m_replyStatus->setVisible(!status.isEmpty());
     m_replyField->setReadOnly(sending);
-    m_sendReply->setEnabled(!sending && (drawn || !message.trimmed().isEmpty()));
+    const bool pictured = draft && !draft->photos.isEmpty();
+    m_sendReply->setEnabled(!sending && (drawn || pictured || !message.trimmed().isEmpty()));
+    m_addPicture->setEnabled(!sending);
+    m_glassesPicture->setEnabled(!sending && !(m_glasses && m_glasses->busy()));
+    rebuildPhotoStrip();
+}
+
+void AgentNotesView::rebuildPhotoStrip()
+{
+    const auto draft = m_center && !m_shownNoteId.isEmpty() ? m_center->existingDraft(m_shownNoteId) : nullptr;
+    const QList<AgentNotes::ReplyPhoto> photos = draft ? draft->photos : QList<AgentNotes::ReplyPhoto>();
+    // Unchanged pictures keep their widgets (a typed letter changes the draft too).
+    QStringList keys;
+    for (const AgentNotes::ReplyPhoto &photo : photos) keys.append(QString::fromLatin1(QCryptographicHash::hash(photo.bytes, QCryptographicHash::Sha1).toHex()));
+    const bool sending = draft && draft->sending;
+    if (m_photoStrip->property("photoKeys").toStringList() == keys && m_photoStrip->property("photoSending").toBool() == sending) return;
+    m_photoStrip->setProperty("photoKeys", keys);
+    m_photoStrip->setProperty("photoSending", sending);
+    while (m_photoStripLayout->count() > 1) {
+        QLayoutItem *item = m_photoStripLayout->takeAt(0);
+        if (item->widget()) item->widget()->deleteLater();
+        delete item;
+    }
+    const int height = m_layout == Layout::Sidebar ? 56 : 72;
+    for (int index = 0; index < photos.size(); ++index) {
+        const AgentNotes::ReplyPhoto &photo = photos.at(index);
+        auto *box = new QWidget(m_photoStrip);
+        box->setObjectName(QStringLiteral("agentNoteReplyPicture"));
+        auto *row = new QHBoxLayout(box);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(0);
+        auto *thumbnail = new QLabel(box);
+        const qreal ratio = devicePixelRatioF();
+        QPixmap pixmap = QPixmap::fromImage(photo.thumbnail.scaledToHeight(qMin(photo.thumbnail.height(), int(height * ratio)), Qt::SmoothTransformation));
+        pixmap.setDevicePixelRatio(ratio);
+        thumbnail->setPixmap(pixmap);
+        thumbnail->setToolTip(photo.capture.isEmpty() ? i18n("Picture, %1 × %2", photo.size.width(), photo.size.height())
+                                                      : i18n("Picture from the glasses (%1), %2 × %3", photo.capture, photo.size.width(), photo.size.height()));
+        row->addWidget(thumbnail, 0, Qt::AlignTop);
+        auto *remove = new QToolButton(box);
+        remove->setObjectName(QStringLiteral("agentNoteRemovePicture"));
+        remove->setIcon(QIcon::fromTheme(QStringLiteral("edit-delete-remove"), QIcon::fromTheme(QStringLiteral("edit-delete"))));
+        // Without an icon theme the cross is its text.
+        remove->setText(QStringLiteral("✕"));
+        remove->setAccessibleName(i18n("Remove picture"));
+        remove->setToolTip(i18n("Remove this picture from the reply"));
+        remove->setAutoRaise(true);
+        remove->setEnabled(!sending);
+        connect(remove, &QToolButton::clicked, this, [this, index] {
+            if (m_center && !m_shownNoteId.isEmpty()) m_center->removeDraftPhoto(m_shownNoteId, index);
+        });
+        row->addWidget(remove, 0, Qt::AlignTop);
+        m_photoStripLayout->insertWidget(index, box);
+    }
+    m_photoStrip->setVisible(!photos.isEmpty());
+}
+
+bool AgentNotesView::holdsPictures(const QMimeData *mime)
+{
+    if (!mime) return false;
+    if (mime->hasImage()) return true;
+    const QList<QUrl> urls = mime->urls();
+    return std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) { return url.isLocalFile() && !QImageReader::imageFormat(url.toLocalFile()).isEmpty(); });
+}
+
+bool AgentNotesView::addPictures(const QMimeData *mime)
+{
+    if (!mime || !m_center || m_shownNoteId.isEmpty()) return false;
+    bool any = false;
+    for (const QUrl &url : mime->urls()) {
+        if (!url.isLocalFile() || QImageReader::imageFormat(url.toLocalFile()).isEmpty()) continue;
+        QFile file(url.toLocalFile());
+        // A picture larger than this could not be made small enough to send.
+        if (file.size() > 200 * 1024 * 1024 || !file.open(QIODevice::ReadOnly)) {
+            m_glassesStatus = i18n("Not added: %1 cannot be read.", QFileInfo(file).fileName());
+            updateReplyBox();
+            any = true;
+            continue;
+        }
+        addPictureBytes(file.readAll(), QString());
+        any = true;
+    }
+    if (!any && mime->hasImage()) {
+        QString error;
+        const auto photo = AgentNotes::ReplyPhoto::fromImage(qvariant_cast<QImage>(mime->imageData()), &error);
+        m_glassesStatus = photo && m_center->addDraftPhoto(m_shownNoteId, *photo, &error) ? QString() : i18n("Not added: %1", error);
+        updateReplyBox();
+        any = true;
+    }
+    return any;
+}
+
+void AgentNotesView::addPictureBytes(const QByteArray &bytes, const QString &capture)
+{
+    if (!m_center || m_shownNoteId.isEmpty()) return;
+    QString error;
+    const auto photo = AgentNotes::ReplyPhoto::fromBytes(bytes, capture, &error);
+    m_glassesStatus = photo && m_center->addDraftPhoto(m_shownNoteId, *photo, &error) ? QString() : i18n("Not added: %1", error);
+    updateReplyBox();
+}
+
+void AgentNotesView::choosePictures()
+{
+    if (!m_center || m_shownNoteId.isEmpty()) return;
+    QStringList patterns;
+    for (const QByteArray &format : QImageReader::supportedImageFormats()) patterns.append(QStringLiteral("*.") + QString::fromLatin1(format));
+    const QString noteId = m_shownNoteId;
+    const QStringList files = QFileDialog::getOpenFileNames(this, i18n("Add Pictures to the Reply"), QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),
+                                                            i18n("Pictures (%1)", patterns.join(QLatin1Char(' '))));
+    if (files.isEmpty() || noteId != m_shownNoteId) return;
+    QMimeData chosen;
+    QList<QUrl> urls;
+    for (const QString &file : files) urls.append(QUrl::fromLocalFile(file));
+    chosen.setUrls(urls);
+    addPictures(&chosen);
+}
+
+void AgentNotesView::takeGlassesPicture()
+{
+    if (!m_center || m_shownNoteId.isEmpty() || !m_glasses || m_glasses->busy()) return;
+    const QString noteId = m_shownNoteId;
+    m_glassesStatus = i18n("Taking a picture with the glasses…");
+    updateReplyBox();
+    QPointer<AgentNotesView> guard(this);
+    m_glasses->takePhoto([guard, noteId](const Thoughts::GlassesCamera::Photo &photo, Thoughts::GlassesCamera::Problem problem, const QString &detail) {
+        if (!guard) return;
+        DeveloperLog::record(QStringLiteral("agent_notes.reply.glasses_picture"),
+                             {{QStringLiteral("ok"), problem == Thoughts::GlassesCamera::Problem::None}, {QStringLiteral("detail"), detail}, {QStringLiteral("bytes"), photo.jpeg.size()}});
+        guard->m_glassesStatus.clear();
+        if (problem != Thoughts::GlassesCamera::Problem::None) {
+            guard->m_glassesStatus = i18n("No picture: %1", Thoughts::GlassesCamera::problemText(problem));
+            if (problem == Thoughts::GlassesCamera::Problem::NotConnected) {
+                guard->m_glassesReachable = false;
+                guard->m_glassesPicture->hide();
+            }
+            guard->updateReplyBox();
+            return;
+        }
+        // The note shown may have changed meanwhile: the picture goes with the reply it was taken for.
+        QString error;
+        const auto added = AgentNotes::ReplyPhoto::fromBytes(photo.jpeg, photo.capture, &error);
+        if (!added || !guard->m_center->addDraftPhoto(noteId, *added, &error)) guard->m_glassesStatus = i18n("Not added: %1", error);
+        guard->updateReplyBox();
+    });
+}
+
+void AgentNotesView::refreshGlasses()
+{
+    if (!m_glasses || !m_glassesPicture) return;
+    const QString address = Thoughts::GlassesCamera::address();
+    if (address.isEmpty() || !Thoughts::GlassesCamera::baseUrl(address).isValid()) {
+        m_glassesReachable = false;
+        m_glassesCheckedAddress = address;
+        m_glassesPicture->hide();
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool changed = address != m_glassesCheckedAddress;
+    if (m_glassesChecking || m_glasses->busy() || (!changed && now - m_glassesCheckedAtMs < GlassesRefreshMs - 2000)) return;
+    // Asked only while someone looks: Thoughts in front, the notes on screen.
+    if (!changed && m_center && (!m_center->isForeground() || !readsNow())) return;
+    m_glassesChecking = true;
+    QPointer<AgentNotesView> guard(this);
+    m_glasses->checkReachable([guard, address](Thoughts::GlassesCamera::Problem problem) {
+        if (!guard) return;
+        guard->m_glassesChecking = false;
+        guard->m_glassesCheckedAddress = address;
+        guard->m_glassesCheckedAtMs = QDateTime::currentMSecsSinceEpoch();
+        // A camera that refuses this computer still shows the button: its message says what to do.
+        guard->m_glassesReachable = problem == Thoughts::GlassesCamera::Problem::None || problem == Thoughts::GlassesCamera::Problem::NotAllowed;
+        guard->m_glassesPicture->setVisible(guard->m_glassesReachable);
+    });
 }
 
 void AgentNotesView::setLibraryProvider(LibraryProvider provider)
@@ -1899,7 +2169,11 @@ void AgentNotesView::rebuildReplies(const Note &note)
         setSecondary(meta);
         QStringList parts{AgentNotes::relativeTime(reply.createdAt, now), reply.deviceId.isEmpty() ? i18n("from the phone") : i18n("from %1", reply.deviceId)};
         if (reply.strokeCount > 0) parts.append(i18np("1 stroke drawn", "%1 strokes drawn", reply.strokeCount));
-        if (reply.hasPhoto()) parts.append(i18n("with a photo from the glasses"));
+        if (!reply.photos.isEmpty()) {
+            const bool glasses = std::all_of(reply.photos.cbegin(), reply.photos.cend(), [](const Reply::Photo &photo) { return !photo.capture.isEmpty(); });
+            parts.append(glasses ? i18np("with a photo from the glasses", "with %1 photos from the glasses", int(reply.photos.size()))
+                                 : i18np("with a picture", "with %1 pictures", int(reply.photos.size())));
+        }
         // What the agent could use, when the reply narrowed it.
         if (!reply.sources.isEmpty() && reply.sources != AgentNotes::ReplySources::defaultValue()
             && !AgentNotes::ReplySources::label(reply.sources).isEmpty())
@@ -1931,17 +2205,17 @@ void AgentNotesView::rebuildReplies(const Note &note)
             }
             layout->addWidget(image);
         }
-        // Send with picture: the photo the user's words are about.
-        if (reply.hasPhoto()) {
+        // Send with picture, the phone's + and the Mac's pictures: what the user's words are about.
+        for (const Reply::Photo &each : reply.photos) {
             auto *photo = new AgentNoteImageView(box);
             photo->setObjectName(QStringLiteral("agentNoteReplyPhoto"));
-            photo->setToolTip(reply.photoCapture.isEmpty() ? i18n("Photo from the glasses") : i18n("Photo from the glasses (%1)", reply.photoCapture));
-            photo->setSource(reply.photoSha256, QSize(reply.photoWidth, reply.photoHeight));
-            if (!reply.photoSha256.isEmpty() && shown.contains(reply.photoSha256)) {
-                photo->setImage(shown.value(reply.photoSha256));
-                if (m_center) photo->setCachedPath(m_center->client()->cachedImagePath(reply.photoSha256, reply.photoMediaType));
+            photo->setToolTip(each.capture.isEmpty() ? i18n("Picture sent with the reply") : i18n("Photo from the glasses (%1)", each.capture));
+            photo->setSource(each.sha256, QSize(each.width, each.height));
+            if (!each.sha256.isEmpty() && shown.contains(each.sha256)) {
+                photo->setImage(shown.value(each.sha256));
+                if (m_center) photo->setCachedPath(m_center->client()->cachedImagePath(each.sha256, each.mediaType));
             } else {
-                loadImage(photo, reply.photoUrl, reply.photoSha256, reply.photoMediaType);
+                loadImage(photo, each.url, each.sha256, each.mediaType);
             }
             layout->addWidget(photo);
         }

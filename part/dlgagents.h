@@ -11,8 +11,13 @@
 
 class QCheckBox;
 class QLabel;
+class QLineEdit;
 class QNetworkAccessManager;
 class QPushButton;
+namespace Thoughts
+{
+class GlassesCamera;
+}
 
 // Settings › Agents: the reply wakers of the person's Library, one per computer, each waking the
 // agents of its own computer when the person replies to their notes or sends them a page: whether
@@ -21,7 +26,8 @@ class QPushButton;
 // whether its agents answer (AgentSessions::answerHere(); the app runs the waker, Windows and macOS,
 // shell/wakersupervisor.h), what keeps its waker from running, and on Windows Set up Claude Code,
 // which registers the installation's Thoughts tools at once (claudecode.h). The choice is saved
-// through PreferencesDialog's OK/Apply; Set up Claude Code acts when it is chosen.
+// through PreferencesDialog's OK/Apply; Set up Claude Code acts when it is chosen. Under them, the
+// address of the glasses whose camera a reply to an agent note may use (GlassesCamera), with Test.
 class OKULARPART_EXPORT DlgAgents : public QWidget
 {
     Q_OBJECT
@@ -61,6 +67,8 @@ private:
     void showThisComputer(bool listedLive);
     void setUpClaudeCode();
     void showClaudeCodeState();
+    // Test: whether the glasses at the address typed answer (GlassesCamera::checkReachable).
+    void testGlasses();
 
     QCheckBox *m_answerHere = nullptr;  // null where the app runs no waker (Linux)
     QLabel *m_thisComputer = nullptr;
@@ -71,6 +79,11 @@ private:
     QPushButton *m_setUpClaudeCode = nullptr;
     QLabel *m_claudeCodeState = nullptr;
     QDateTime m_listedAt;
+    // The glasses camera of replies to agent notes: its address (GlassesCamera::address()).
+    QLineEdit *m_glassesAddress = nullptr;
+    QPushButton *m_testGlasses = nullptr;
+    QLabel *m_glassesState = nullptr;
+    Thoughts::GlassesCamera *m_glasses = nullptr;
 };
 
 #endif

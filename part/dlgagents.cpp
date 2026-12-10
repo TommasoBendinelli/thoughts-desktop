@@ -3,6 +3,7 @@
 
 #include "agentsessionsettings.h"
 #include "claudecode.h"
+#include "glassescamera.h"
 #include "thoughtsplatform.h"
 #include "thoughtsserveraddress.h"
 
@@ -18,6 +19,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -174,6 +176,41 @@ DlgAgents::DlgAgents(QWidget *parent)
     allLayout->addLayout(refreshRow);
     connect(m_refresh, &QPushButton::clicked, this, &DlgAgents::refresh);
     layout->addWidget(all);
+
+    // The glasses camera of a reply (part/glassescamera.h).
+    auto *glasses = new QGroupBox(i18n("Glasses camera"), content);
+    auto *glassesLayout = new QVBoxLayout(glasses);
+    auto *glassesHelp = new QLabel(i18n("With your glasses' address here, replies to agent notes offer Glasses while the glasses answer on the network: "
+                                        "it takes a picture and adds it to your reply, as the phone's Send with picture does. The glasses must let this "
+                                        "computer in (their camera allow-list)."),
+                                   glasses);
+    glassesHelp->setWordWrap(true);
+    glassesLayout->addWidget(glassesHelp);
+    auto *glassesRow = new QHBoxLayout;
+    auto *glassesLabel = new QLabel(i18nc("the network address of the glasses", "Address:"), glasses);
+    m_glassesAddress = new QLineEdit(glasses);
+    m_glassesAddress->setObjectName(QStringLiteral("glassesCameraAddress"));
+    m_glassesAddress->setPlaceholderText(i18n("e.g. 192.168.1.40 (port 8089 unless you give one)"));
+    m_glassesAddress->setClearButtonEnabled(true);
+    glassesLabel->setBuddy(m_glassesAddress);
+    m_testGlasses = new QPushButton(i18n("Test"), glasses);
+    m_testGlasses->setObjectName(QStringLiteral("testGlassesCamera"));
+    glassesRow->addWidget(glassesLabel);
+    glassesRow->addWidget(m_glassesAddress, 1);
+    glassesRow->addWidget(m_testGlasses);
+    glassesLayout->addLayout(glassesRow);
+    m_glassesState = new QLabel(glasses);
+    m_glassesState->setObjectName(QStringLiteral("glassesCameraState"));
+    m_glassesState->setWordWrap(true);
+    m_glassesState->hide();
+    glassesLayout->addWidget(m_glassesState);
+    layout->addWidget(glasses);
+    connect(m_glassesAddress, &QLineEdit::textChanged, this, [this] {
+        m_glassesState->hide();
+        m_testGlasses->setEnabled(GlassesCamera::baseUrl(m_glassesAddress->text()).isValid());
+        Q_EMIT changed();
+    });
+    connect(m_testGlasses, &QPushButton::clicked, this, &DlgAgents::testGlasses);
     layout->addStretch(1);
 
     load();
@@ -185,27 +222,54 @@ void DlgAgents::load()
         const QSignalBlocker answer(m_answerHere);
         m_answerHere->setChecked(AgentSessions::answerHere());
     }
+    {
+        const QSignalBlocker address(m_glassesAddress);
+        m_glassesAddress->setText(GlassesCamera::address());
+        m_testGlasses->setEnabled(GlassesCamera::baseUrl(m_glassesAddress->text()).isValid());
+    }
     showThisComputer(false);
 }
 
 void DlgAgents::save()
 {
     if (m_answerHere) AgentSessions::setAnswerHere(m_answerHere->isChecked());
+    if (m_glassesAddress->text().trimmed() != GlassesCamera::address()) GlassesCamera::setAddress(m_glassesAddress->text());
 }
 
 void DlgAgents::setDefaults()
 {
     if (m_answerHere) m_answerHere->setChecked(AgentSessions::answerHereByDefault());
+    m_glassesAddress->clear();
 }
 
 bool DlgAgents::hasChanged() const
 {
-    return m_answerHere && m_answerHere->isChecked() != AgentSessions::answerHere();
+    return (m_answerHere && m_answerHere->isChecked() != AgentSessions::answerHere()) || m_glassesAddress->text().trimmed() != GlassesCamera::address();
 }
 
 bool DlgAgents::isDefault() const
 {
-    return !m_answerHere || m_answerHere->isChecked() == AgentSessions::answerHereByDefault();
+    return (!m_answerHere || m_answerHere->isChecked() == AgentSessions::answerHereByDefault()) && m_glassesAddress->text().trimmed().isEmpty();
+}
+
+void DlgAgents::testGlasses()
+{
+    const QUrl base = GlassesCamera::baseUrl(m_glassesAddress->text());
+    if (!base.isValid()) return;
+    if (!m_glasses) m_glasses = new GlassesCamera(this);
+    m_glasses->setBaseUrl(base);
+    m_testGlasses->setEnabled(false);
+    m_glassesState->setText(i18n("Asking the glasses…"));
+    m_glassesState->show();
+    QPointer<DlgAgents> guard(this);
+    const QString typed = m_glassesAddress->text();
+    m_glasses->checkReachable([guard, typed](GlassesCamera::Problem problem) {
+        if (!guard) return;
+        guard->m_testGlasses->setEnabled(true);
+        if (guard->m_glassesAddress->text() != typed) return;  // typed again meanwhile
+        guard->m_glassesState->setText(problem == GlassesCamera::Problem::None ? i18n("The glasses answer. Glasses shows in the reply box while they do.")
+                                                                               : GlassesCamera::problemText(problem));
+    });
 }
 
 void DlgAgents::showEvent(QShowEvent *event)

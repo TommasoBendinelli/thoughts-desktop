@@ -60,9 +60,41 @@ struct Reply {
     int photoHeight = 0;
     // What the answering agent may use (ReplySources); empty when the sender did not say.
     QString sources;
+    // Every photo of the reply, the first one too (server agent_note_reply_photo_lists_v1: the
+    // phone's + and the Mac's dropped, pasted or glasses pictures); a server before it: the one photo.
+    struct Photo {
+        QString url;
+        QString sha256;
+        QString mediaType;
+        QString capture;
+        int width = 0;
+        int height = 0;
+    };
+    QList<Photo> photos;
 
     bool hasPhoto() const { return !photoUrl.isEmpty(); }
     static std::optional<Reply> fromJson(const QJsonObject &json);
+};
+
+// A picture the person adds to a reply on this computer: dropped, pasted, chosen or taken with the
+// glasses. As the server takes it (agent_note_reply_photos_v1): JPEG or PNG, at most 20 MB, 8192 px
+// a side and 40 megapixels. Pictures already in that form, up to 4 MB, go as they are; others
+// (HEIC, TIFF, …, larger, or turned by their EXIF orientation) are drawn upright, at most 3072 px a
+// side (a glasses photo is 3264×2448), as JPEG (PNG when they have transparency).
+struct ReplyPhoto {
+    QByteArray bytes;
+    QString mediaType;  // image/jpeg or image/png
+    QString capture;  // the glasses' capture name (IMG_…), else empty
+    QSize size;
+    QImage thumbnail;  // for the reply box, at most 160 px high
+    static constexpr qint64 MaxBytes = 20 * 1024 * 1024;
+    static constexpr int MaxSide = 8192;
+    static constexpr qint64 MaxPixels = 40000000;
+    // Above this a picture is drawn again (smaller) rather than sent as it is.
+    static constexpr qint64 KeptBytes = 4 * 1024 * 1024;
+    static constexpr int DrawnSide = 3072;
+    static std::optional<ReplyPhoto> fromBytes(const QByteArray &bytes, const QString &capture, QString *error);
+    static std::optional<ReplyPhoto> fromImage(const QImage &image, QString *error);
 };
 
 // What the agent answering a reply may use to ground its answer, sent with every reply
@@ -648,7 +680,16 @@ public:
         QString error;  // the last failure, until the next try
         QString replyId;  // kept for a retry of the same reply (the server answers it once)
         QByteArray sentContent;
+        QList<ReplyPhoto> photos;  // pictures added to the reply, in order
     };
+    // A reply carries at most this many pictures (the server's limit), and this many bytes of
+    // them: the whole request, the note's picture and base64 included, stays under the server's
+    // 32 MB.
+    static constexpr int MaxReplyPhotos = 8;
+    static constexpr qint64 MaxReplyPhotoBytes = 16 * 1024 * 1024;
+    // Adds @p photo to the note's reply draft; false, with the reason, when it may not take more.
+    bool addDraftPhoto(const QString &noteId, const ReplyPhoto &photo, QString *error = nullptr);
+    void removeDraftPhoto(const QString &noteId, int index);
     // The note's draft, made on first use. The pointer stays valid until the reply is sent.
     std::shared_ptr<Draft> draft(const QString &noteId);
     std::shared_ptr<Draft> existingDraft(const QString &noteId) const { return m_drafts.value(noteId); }

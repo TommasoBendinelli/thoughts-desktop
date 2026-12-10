@@ -34,6 +34,10 @@
         <key>NSAllowsArbitraryLoadsInWebContent</key>
         <true/>
     </dict>
+    <!-- The glasses camera of an agent note's reply (part/glassescamera.h) is on the local
+         network: macOS asks once whether Thoughts may reach it, with this text. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Thoughts takes a picture with your glasses on this network when you ask for one in a reply to an agent.</string>
 
     <key>CFBundleIconFile</key>
     <string>${MACOSX_BUNDLE_ICON_FILE}</string>

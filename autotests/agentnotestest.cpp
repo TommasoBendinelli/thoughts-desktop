@@ -3,9 +3,15 @@
 #include "../shell/agentnotecomposer.h"
 #include "../shell/agentnoteswindow.h"
 #include "../part/agentsessionsettings.h"
+#include "../part/glassescamera.h"
 #include "../part/thoughtsplatform.h"
 
 #include <QBuffer>
+#include <QClipboard>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QGuiApplication>
+#include <QMimeData>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QJsonArray>
@@ -541,6 +547,10 @@ private Q_SLOTS:
     void continuedConversationIsTheSendersOwn();
     void notesListHidesLikeTheReadersSidebar();
     void replyToTheSendingConversationSaysSoInsteadOfSources();
+    void replyPhotosArePreparedForTheServer();
+    void replyCarriesPicturesDroppedOrPasted();
+    void replyShowsEveryPhoto();
+    void glassesShowWhileTheyAnswer();
     void noteLinksOpenWhenClicked();
     void drawnReplySendsTheComposite();
     void highlightOnTheNoteItself();
@@ -4089,6 +4099,229 @@ void AgentNotesTest::replyPhotoIsShownWithTheReply()
     const QString meta = window.findChild<QLabel *>(QStringLiteral("agentNoteReplyMeta"))->text();
     QVERIFY2(meta.contains(QStringLiteral("with a photo from the glasses")), qPrintable(meta));
     QVERIFY(server.requests.contains(QStringLiteral("GET /v1/agent-notes/replies/r1/photo")));
+}
+
+void AgentNotesTest::replyPhotosArePreparedForTheServer()
+{
+    // A small PNG goes as it is.
+    QImage clear(300, 200, QImage::Format_ARGB32);
+    clear.fill(QColor(10, 200, 30, 120));
+    QByteArray pngBytes;
+    {
+        QBuffer buffer(&pngBytes);
+        buffer.open(QIODevice::WriteOnly);
+        clear.save(&buffer, "PNG");
+    }
+    QString error;
+    auto photo = AgentNotes::ReplyPhoto::fromBytes(pngBytes, QString(), &error);
+    QVERIFY2(photo, qPrintable(error));
+    QCOMPARE(photo->bytes, pngBytes);
+    QCOMPARE(photo->mediaType, QStringLiteral("image/png"));
+    QCOMPARE(photo->size, QSize(300, 200));
+    QVERIFY(!photo->thumbnail.isNull());
+    // Another format, or too large: drawn again as JPEG, at most 3072 px a side.
+    QImage wide(5000, 400, QImage::Format_RGB32);
+    wide.fill(QColor(200, 40, 40));
+    QByteArray bmp;
+    {
+        QBuffer buffer(&bmp);
+        buffer.open(QIODevice::WriteOnly);
+        wide.save(&buffer, "BMP");
+    }
+    photo = AgentNotes::ReplyPhoto::fromBytes(bmp, QStringLiteral("IMG_1"), &error);
+    QVERIFY2(photo, qPrintable(error));
+    QCOMPARE(photo->mediaType, QStringLiteral("image/jpeg"));
+    QCOMPARE(photo->size.width(), AgentNotes::ReplyPhoto::DrawnSide);
+    QCOMPARE(photo->capture, QStringLiteral("IMG_1"));
+    QVERIFY(photo->bytes.startsWith("\xff\xd8\xff"));
+    QVERIFY(photo->thumbnail.height() <= 160);
+    // Not a picture.
+    QVERIFY(!AgentNotes::ReplyPhoto::fromBytes(QByteArrayLiteral("hello"), QString(), &error));
+    QVERIFY(!error.isEmpty());
+}
+
+void AgentNotesTest::replyCarriesPicturesDroppedOrPasted()
+{
+    FakeServer server;
+    const QByteArray picture = png(QSize(120, 300), QColor(30, 90, 200));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    server.notes.append(noteRecord(QStringLiteral("n1"), 1, now.addSecs(-60), QStringLiteral("A figure"), picture));
+    server.files.insert(QStringLiteral("/v1/agent-notes/n1/image"), picture);
+    server.listening.insert(QStringLiteral("n1"), QStringLiteral("not_listening"));
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    AgentNotesWindow window(&center, {}, {}, {});
+    window.resize(1200, 900);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QVERIFY(waitFor([&] { return window.listedCount() == 1; }));
+    window.selectNote(QStringLiteral("n1"));
+    auto *field = window.findChild<QPlainTextEdit *>(QStringLiteral("agentNoteReplyField"));
+    auto *send = window.findChild<QPushButton *>(QStringLiteral("agentNoteSend"));
+    auto *strip = window.findChild<QWidget *>(QStringLiteral("agentNotePhotoStrip"));
+    QVERIFY(field && send && strip);
+    QVERIFY(waitFor([&] { return field->isVisible(); }));
+    QVERIFY(!strip->isVisible());
+    QVERIFY(!send->isEnabled());
+    // As a drag delivers it: the drop goes to the widget that accepted its entering.
+    const auto dropOn = [](QWidget *target, QMimeData *mime) {
+        QDragEnterEvent enter(QPoint(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(target, &enter);
+        QDropEvent drop(QPointF(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(target, &drop);
+        return enter.isAccepted() && drop.isAccepted();
+    };
+
+    // A picture file dropped on the reply field: as it is (a PNG), not its path as text.
+    QTemporaryDir directory;
+    const QString file = directory.filePath(QStringLiteral("figure.png"));
+    {
+        QFile out(file);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(picture);
+    }
+    QMimeData files;
+    files.setUrls({QUrl::fromLocalFile(file)});
+    QDragEnterEvent enter(QPoint(10, 10), Qt::CopyAction, &files, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(field->viewport(), &enter);
+    QVERIFY(enter.isAccepted());
+    QDropEvent drop(QPointF(10, 10), Qt::CopyAction, &files, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(field->viewport(), &drop);
+    QVERIFY(field->toPlainText().isEmpty());
+    QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.size(), 1);
+    QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.first().bytes, picture);
+    QVERIFY(waitFor([&] { return strip->isVisible() && send->isEnabled(); }));
+
+    // A picture pasted into the field (a screenshot in the clipboard).
+    QImage screenshot(640, 400, QImage::Format_RGB32);
+    screenshot.fill(QColor(250, 250, 240));
+    QGuiApplication::clipboard()->setImage(screenshot);
+    field->setFocus();
+    if (QGuiApplication::clipboard()->mimeData() && QGuiApplication::clipboard()->mimeData()->hasImage()) {
+        QTest::keySequence(field, QKeySequence::Paste);
+        QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.size(), 2);
+        QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.last().mediaType, QStringLiteral("image/jpeg"));
+        QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.last().size, QSize(640, 400));
+    } else {
+        // No clipboard on this platform plugin: the same picture, dropped.
+        QMimeData image;
+        image.setImageData(screenshot);
+        QVERIFY(dropOn(field->viewport(), &image));
+        QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.size(), 2);
+    }
+    QVERIFY(waitFor([&] { return window.findChildren<QToolButton *>(QStringLiteral("agentNoteRemovePicture")).size() == 2; }));
+
+    // Removed again, then sent: words and the two pictures, as "photos".
+    window.findChildren<QToolButton *>(QStringLiteral("agentNoteRemovePicture")).first()->click();
+    QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.size(), 1);
+    // Dropped on the note's picture this time.
+    QVERIFY(dropOn(window.findChild<QWidget *>(QStringLiteral("agentNoteImage")), &files));
+    QCOMPARE(center.existingDraft(QStringLiteral("n1"))->photos.size(), 2);
+    QTest::keyClicks(field, QStringLiteral("See these"));
+    const int posted = int(server.bodies.size());
+    send->click();
+    QVERIFY(waitFor([&] { return field->toPlainText().isEmpty() && server.bodies.size() > posted; }));
+    const QJsonObject body = server.bodies.last();
+    QCOMPARE(body.value(QStringLiteral("message")).toString(), QStringLiteral("See these"));
+    QVERIFY(!body.contains(QStringLiteral("photo")));
+    const QJsonArray photos = body.value(QStringLiteral("photos")).toArray();
+    QCOMPARE(photos.size(), 2);
+    QCOMPARE(photos.at(1).toObject().value(QStringLiteral("media_type")).toString(), QStringLiteral("image/png"));
+    QCOMPARE(QByteArray::fromBase64(photos.at(1).toObject().value(QStringLiteral("data_base64")).toString().toLatin1()), picture);
+    QVERIFY(waitFor([&] { return !strip->isVisible(); }));
+    QVERIFY(!center.existingDraft(QStringLiteral("n1")));
+
+    // One picture alone, no words: sent as "photo", which every server with reply photos takes.
+    QVERIFY(dropOn(field->viewport(), &files));
+    QVERIFY(waitFor([&] { return send->isEnabled(); }));
+    send->click();
+    QVERIFY(waitFor([&] { return !center.existingDraft(QStringLiteral("n1")); }));
+    QVERIFY(server.bodies.last().contains(QStringLiteral("photo")));
+    QVERIFY(!server.bodies.last().contains(QStringLiteral("photos")));
+    QVERIFY(!server.bodies.last().contains(QStringLiteral("message")));
+}
+
+void AgentNotesTest::replyShowsEveryPhoto()
+{
+    FakeServer server;
+    const QByteArray picture = png(QSize(120, 300), QColor(30, 90, 200));
+    const QByteArray first = png(QSize(80, 60), QColor(200, 10, 10));
+    const QByteArray second = png(QSize(60, 80), QColor(10, 200, 10));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QJsonObject record = noteRecord(QStringLiteral("n1"), 1, now.addSecs(-120), QStringLiteral("A figure"), picture);
+    QJsonObject reply = replyRecord(QStringLiteral("r1"), QStringLiteral("n1"), 2, now.addSecs(-60), QStringLiteral("Both"), 0, picture);
+    const auto photoRecord = [](const QString &url, const QByteArray &bytes, const QSize &size) {
+        return QJsonObject {{QStringLiteral("url"), url},        {QStringLiteral("media_type"), QStringLiteral("image/png")}, {QStringLiteral("width"), size.width()},
+                            {QStringLiteral("height"), size.height()}, {QStringLiteral("sha256"), sha(bytes)},             {QStringLiteral("capture"), QJsonValue()}};
+    };
+    const QJsonObject one = photoRecord(QStringLiteral("/v1/agent-notes/replies/r1/photo"), first, QSize(80, 60));
+    reply.insert(QStringLiteral("photo"), one);
+    reply.insert(QStringLiteral("photos"), QJsonArray {one, photoRecord(QStringLiteral("/v1/agent-notes/replies/r1/photos/1"), second, QSize(60, 80))});
+    record.insert(QStringLiteral("replies"), QJsonArray {reply});
+    server.notes.append(record);
+    server.files.insert(QStringLiteral("/v1/agent-notes/n1/image"), picture);
+    server.files.insert(QStringLiteral("/v1/agent-notes/replies/r1/image"), picture);
+    server.files.insert(QStringLiteral("/v1/agent-notes/replies/r1/photo"), first);
+    server.files.insert(QStringLiteral("/v1/agent-notes/replies/r1/photos/1"), second);
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    QVERIFY(waitFor([&] {
+        center.refresh();
+        return center.notes().size() == 1;
+    }));
+    QCOMPARE(center.notes().first().replies.first().photos.size(), 2);
+    AgentNotesWindow window(&center, {}, {}, {});
+    window.resize(1200, 900);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QVERIFY(waitFor([&] { return window.listedCount() == 1; }));
+    window.selectNote(QStringLiteral("n1"));
+    QVERIFY(waitFor([&] { return window.findChildren<AgentNoteImageView *>(QStringLiteral("agentNoteReplyPhoto")).size() == 2; }));
+    QVERIFY(waitFor([&] { return server.requests.contains(QStringLiteral("GET /v1/agent-notes/replies/r1/photos/1")); }));
+    auto *meta = window.findChild<QLabel *>(QStringLiteral("agentNoteReplyMeta"));
+    QVERIFY(meta->text().contains(QStringLiteral("2 pictures")));
+}
+
+void AgentNotesTest::glassesShowWhileTheyAnswer()
+{
+    const auto restore = qScopeGuard([] { Thoughts::GlassesCamera::setAddress(QString()); });
+    FakeServer server;
+    const QByteArray picture = png(QSize(120, 300), QColor(30, 90, 200));
+    server.notes.append(noteRecord(QStringLiteral("n1"), 1, QDateTime::currentDateTimeUtc().addSecs(-60), QStringLiteral("A figure"), picture));
+    server.files.insert(QStringLiteral("/v1/agent-notes/n1/image"), picture);
+    server.listening.insert(QStringLiteral("n1"), QStringLiteral("not_listening"));
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    AgentNotesWindow window(&center, {}, {}, {});
+    window.resize(1200, 900);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QVERIFY(waitFor([&] { return window.listedCount() == 1; }));
+    auto *glasses = window.findChild<QToolButton *>(QStringLiteral("agentNoteGlassesPicture"));
+    QVERIFY(glasses);
+    // No address: nothing is asked, no button.
+    window.selectNote(QStringLiteral("n1"));
+    QTest::qWait(200);
+    QVERIFY(!glasses->isVisible());
+    QVERIFY(!server.requests.contains(QStringLiteral("GET /api/health")));
+    // Glasses that answer (here: a server that wants a token, as glasses that refuse this
+    // computer do: the button shows, and its message says what to do).
+    Thoughts::GlassesCamera::setAddress(server.url().toString());
+    AgentNotesView *view = &window;
+    view->refreshGlasses();
+    QVERIFY(waitFor([&] { return glasses->isVisible(); }));
+    QVERIFY(server.requests.contains(QStringLiteral("GET /api/health")));
+    // Glasses that no longer answer: the button goes.
+    QTcpServer closed;
+    QVERIFY(closed.listen(QHostAddress::LocalHost));
+    const quint16 port = closed.serverPort();
+    closed.close();
+    Thoughts::GlassesCamera::setAddress(QStringLiteral("127.0.0.1:%1").arg(port));
+    view->refreshGlasses();
+    QVERIFY(waitFor([&] { return !glasses->isVisible(); }));
 }
 
 QTEST_MAIN(AgentNotesTest)

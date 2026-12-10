@@ -20,6 +20,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
@@ -83,6 +84,7 @@ QByteArray signatureOf(const QList<Note> &notes)
         }
         for (const Reply &reply : note.replies) {
             for (const QString &field : {reply.id, reply.message, reply.imageSha256, QString::number(reply.strokeCount), reply.photoSha256}) add(field);
+            for (const Reply::Photo &photo : reply.photos) add(photo.sha256);
         }
         hash.addData(QByteArrayView("\x1e", 1));
     }
@@ -122,7 +124,100 @@ std::optional<Reply> Reply::fromJson(const QJsonObject &json)
         reply.photoWidth = intValue(photo, "width");
         reply.photoHeight = intValue(photo, "height");
     }
+    const auto photoOf = [](const QJsonObject &record) {
+        Reply::Photo each;
+        each.url = record.value(QLatin1String("url")).toString();
+        each.sha256 = record.value(QLatin1String("sha256")).toString();
+        each.mediaType = record.value(QLatin1String("media_type")).toString(QStringLiteral("image/jpeg"));
+        each.capture = record.value(QLatin1String("capture")).toString();
+        each.width = intValue(record, "width");
+        each.height = intValue(record, "height");
+        return each;
+    };
+    for (const QJsonValue &value : json.value(QLatin1String("photos")).toArray()) {
+        const Reply::Photo each = photoOf(value.toObject());
+        if (!each.url.isEmpty()) reply.photos.append(each);
+    }
+    // A server before photo lists: its one photo.
+    if (reply.photos.isEmpty() && !photo.isEmpty() && !reply.photoUrl.isEmpty()) reply.photos.append(photoOf(photo));
     return reply;
+}
+
+std::optional<ReplyPhoto> ReplyPhoto::fromBytes(const QByteArray &bytes, const QString &capture, QString *error)
+{
+    QBuffer buffer;
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    reader.setAutoTransform(true);
+    const QByteArray format = reader.format().toLower();
+    const QSize size = reader.size();
+    const bool upright = reader.transformation() == QImageIOHandler::TransformationNone;
+    const bool kept = (format == "jpeg" || format == "jpg" || format == "png") && upright && size.isValid() && size.width() <= MaxSide && size.height() <= MaxSide
+        && qint64(size.width()) * size.height() <= MaxPixels && bytes.size() <= KeptBytes;
+    if (kept) {
+        ReplyPhoto photo;
+        photo.bytes = bytes;
+        photo.mediaType = format == "png" ? QStringLiteral("image/png") : QStringLiteral("image/jpeg");
+        photo.capture = capture;
+        photo.size = size;
+        reader.setScaledSize(size.height() > 160 ? size.scaled(QSize(size.width(), 160), Qt::KeepAspectRatio) : size);
+        photo.thumbnail = reader.read();
+        if (photo.thumbnail.isNull()) {
+            if (error) *error = i18n("This picture cannot be read.");
+            return std::nullopt;
+        }
+        return photo;
+    }
+    const QImage image = reader.read();
+    if (image.isNull()) {
+        if (error) *error = format.isEmpty() ? i18n("This file is not a picture Thoughts can read.") : i18n("This picture cannot be read.");
+        return std::nullopt;
+    }
+    auto photo = fromImage(image, error);
+    if (photo) photo->capture = capture;
+    return photo;
+}
+
+std::optional<ReplyPhoto> ReplyPhoto::fromImage(const QImage &source, QString *error)
+{
+    if (source.isNull()) {
+        if (error) *error = i18n("This picture cannot be read.");
+        return std::nullopt;
+    }
+    QImage image = source;
+    if (image.width() > DrawnSide || image.height() > DrawnSide) image = image.scaled(DrawnSide, DrawnSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    image.setDevicePixelRatio(1.0);
+    const auto encode = [](const QImage &picture, const char *format, int quality) {
+        QByteArray encoded;
+        QBuffer out(&encoded);
+        out.open(QIODevice::WriteOnly);
+        picture.save(&out, format, quality);
+        return encoded;
+    };
+    ReplyPhoto photo;
+    // Transparency (a screenshot of a window, a diagram) stays as PNG while it is not too large.
+    if (image.hasAlphaChannel()) {
+        photo.bytes = encode(image, "PNG", -1);
+        photo.mediaType = QStringLiteral("image/png");
+    }
+    if (photo.bytes.isEmpty() || photo.bytes.size() > KeptBytes) {
+        QImage flat(image.size(), QImage::Format_RGB32);
+        flat.fill(Qt::white);
+        {
+            QPainter painter(&flat);
+            painter.drawImage(0, 0, image);
+        }
+        photo.bytes = encode(flat, "JPEG", 90);
+        photo.mediaType = QStringLiteral("image/jpeg");
+    }
+    if (photo.bytes.isEmpty() || photo.bytes.size() > MaxBytes) {
+        if (error) *error = i18n("This picture is too large to send.");
+        return std::nullopt;
+    }
+    photo.size = image.size();
+    photo.thumbnail = image.height() > 160 ? image.scaledToHeight(160, Qt::SmoothTransformation) : image;
+    return photo;
 }
 
 Listening listeningFromJson(const QJsonObject &json)
@@ -1614,6 +1709,41 @@ void Center::setDraftMessage(const QString &noteId, const QString &message)
     Q_EMIT draftChanged(noteId);
 }
 
+bool Center::addDraftPhoto(const QString &noteId, const ReplyPhoto &photo, QString *error)
+{
+    if (!note(noteId)) {
+        if (error) *error = i18n("This note is no longer listed.");
+        return false;
+    }
+    const auto current = draft(noteId);
+    if (current->sending) {
+        if (error) *error = i18n("The reply is being sent.");
+        return false;
+    }
+    if (current->photos.size() >= MaxReplyPhotos) {
+        if (error) *error = i18np("A reply carries at most 1 picture.", "A reply carries at most %1 pictures.", MaxReplyPhotos);
+        return false;
+    }
+    qint64 total = photo.bytes.size();
+    for (const ReplyPhoto &added : std::as_const(current->photos)) total += added.bytes.size();
+    if (total > MaxReplyPhotoBytes) {
+        if (error) *error = i18n("The pictures are too large together for one reply (at most %1 MB).", MaxReplyPhotoBytes / (1024 * 1024));
+        return false;
+    }
+    current->photos.append(photo);
+    current->error.clear();
+    Q_EMIT draftChanged(noteId);
+    return true;
+}
+
+void Center::removeDraftPhoto(const QString &noteId, int index)
+{
+    const auto current = existingDraft(noteId);
+    if (!current || current->sending || index < 0 || index >= current->photos.size()) return;
+    current->photos.removeAt(index);
+    Q_EMIT draftChanged(noteId);
+}
+
 void Center::draftDrawingChanged(const QString &noteId)
 {
     if (m_drafts.contains(noteId)) Q_EMIT draftChanged(noteId);
@@ -1719,7 +1849,7 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
     const bool pictured = !image.isEmpty();
     const AnnotationDocument strokes = !current->drawing.isNull() ? current->drawing : AnnotationDocument(size.width(), size.height());
     const QString message = current->message.trimmed();
-    if (!pictured && message.isEmpty()) {
+    if (!pictured && message.isEmpty() && current->photos.isEmpty()) {
         finishReply(noteId, false, i18n("Write something to send."));
         return;
     }
@@ -1731,6 +1861,10 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
     if (pictured) hash.addData(strokes.toJson());
     hash.addData(message.toUtf8());
     hash.addData(sources.toUtf8());
+    for (const ReplyPhoto &photo : std::as_const(current->photos)) {
+        hash.addData(photo.bytes);
+        hash.addData(photo.capture.toUtf8());
+    }
     const QByteArray content = hash.result();
     // A retry of the same reply keeps its id: the server answers it once.
     if (current->replyId.isEmpty() || current->sentContent != content) current->replyId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1741,6 +1875,16 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
         body.insert(QStringLiteral("strokes"), QJsonDocument::fromJson(strokes.toJson()).object());
     }
     if (!message.isEmpty()) body.insert(QStringLiteral("message"), message);
+    // One picture as "photo", which every server with reply photos takes; several as "photos"
+    // (agent_note_reply_photo_lists_v1).
+    QJsonArray photos;
+    for (const ReplyPhoto &photo : std::as_const(current->photos)) {
+        QJsonObject record{{QStringLiteral("media_type"), photo.mediaType}, {QStringLiteral("data_base64"), QString::fromLatin1(photo.bytes.toBase64())}};
+        if (!photo.capture.isEmpty()) record.insert(QStringLiteral("capture"), photo.capture);
+        photos.append(record);
+    }
+    if (photos.size() == 1) body.insert(QStringLiteral("photo"), photos.first());
+    else if (!photos.isEmpty()) body.insert(QStringLiteral("photos"), photos);
     // A server before agent_note_reply_sources_v1 ignores it, and its agents use everything.
     body.insert(QStringLiteral("sources"), sources);
     m_client->post(QStringLiteral("/v1/agent-notes/%1/replies").arg(noteId), body, this, [this, noteId](const Client::WriteResult &result) {

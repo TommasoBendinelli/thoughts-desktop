@@ -16,6 +16,8 @@ class QAbstractButton;
 class QAction;
 class QComboBox;
 class QDialog;
+class QHBoxLayout;
+class QMimeData;
 class QLabel;
 class QPlainTextEdit;
 class QListWidget;
@@ -33,6 +35,7 @@ class MainShellTest;
 
 namespace Thoughts
 {
+class GlassesCamera;
 
 // A note's or reply's picture at the width of its view (at most MaxWidth), crisp on Retina.
 class AgentNoteImageView : public QWidget
@@ -178,6 +181,8 @@ public:
     static constexpr int ListeningRefreshMs = 60 * 1000;
     // How often a view on screen asks which sessions are at work (their wakers report every 30 s).
     static constexpr int WorkingRefreshMs = 10 * 1000;
+    // How often the reply box asks whether the glasses answer, while Thoughts is in front.
+    static constexpr int GlassesRefreshMs = 20 * 1000;
     // How long the line says that a choice was not saved.
     static constexpr int AnswerFailureShownMs = 12 * 1000;
 
@@ -198,6 +203,18 @@ private:
     void showPlaceholder(const QString &text);
     void rebuildReplies(const AgentNotes::Note &note);
     void loadImage(AgentNoteImageView *view, const QString &url, const QString &sha256, const QString &mediaType);
+    // Pictures for the reply: dropped, pasted (⌘V), chosen with Picture…, or taken with Glasses.
+    // Whether @p mime holds pictures (image data, or files that are pictures).
+    static bool holdsPictures(const QMimeData *mime);
+    // Adds the pictures of @p mime to the shown note's reply draft; false when it holds none.
+    bool addPictures(const QMimeData *mime);
+    void addPictureBytes(const QByteArray &bytes, const QString &capture);
+    void choosePictures();
+    void takeGlassesPicture();
+    // Shows Glasses while the glasses at the address in Settings › Agents answer: asked when a note
+    // shows and every GlassesRefreshMs while Thoughts is in front, at once when the address changed.
+    void refreshGlasses();
+    void rebuildPhotoStrip();
     void fitImages();
     bool readsNow() const;
     void openLarge();
@@ -311,6 +328,18 @@ private:
     QPlainTextEdit *m_replyField = nullptr;
     QLabel *m_replyStatus = nullptr;
     QPushButton *m_sendReply = nullptr;
+    // The pictures added to the reply, each with its remove button; hidden while there are none.
+    QWidget *m_photoStrip = nullptr;
+    QHBoxLayout *m_photoStripLayout = nullptr;
+    QToolButton *m_addPicture = nullptr;
+    QToolButton *m_glassesPicture = nullptr;
+    Thoughts::GlassesCamera *m_glasses = nullptr;
+    QTimer *m_glassesTimer = nullptr;
+    QString m_glassesStatus;  // "Taking a picture…", or why none came, until the next picture
+    QString m_glassesCheckedAddress;
+    qint64 m_glassesCheckedAtMs = 0;
+    bool m_glassesChecking = false;
+    bool m_glassesReachable = false;
     // What the agent may use when it answers (AgentNotes::ReplySources), sent with every reply.
     QComboBox *m_sourcesBox = nullptr;
     QLabel *m_sourcesLabel = nullptr;

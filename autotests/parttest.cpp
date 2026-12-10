@@ -1,5 +1,6 @@
 #include "part/repositoryprojectionstore.h"
 #include "../part/dlgagents.h"
+#include "../part/glassescamera.h"
 #include "../part/thoughtsplatform.h"
 #include "part/verifiedartifactcache.h"
 /*
@@ -1198,6 +1199,26 @@ void PartTest::testAgentsSettingsPage()
     QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_ChooseGenerators")));
     QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_EnhanceThinLines")));
     QVERIFY(dialog->findChild<QWidget *>(QStringLiteral("kcfg_ViewContinuous")));
+    // The glasses camera of replies: its address is saved with Apply; Test asks the glasses.
+    auto *glassesAddress = dialog->findChild<QLineEdit *>(QStringLiteral("glassesCameraAddress"));
+    auto *testGlasses = dialog->findChild<QPushButton *>(QStringLiteral("testGlassesCamera"));
+    auto *glassesState = dialog->findChild<QLabel *>(QStringLiteral("glassesCameraState"));
+    QVERIFY(glassesAddress && testGlasses && glassesState);
+    const auto forgetGlasses = qScopeGuard([] { Thoughts::GlassesCamera::setAddress(QString()); });
+    QVERIFY(glassesAddress->text().isEmpty());
+    QVERIFY(!testGlasses->isEnabled());
+    QTcpServer closed;
+    QVERIFY(closed.listen(QHostAddress::LocalHost));
+    const QString address = QStringLiteral("127.0.0.1:%1").arg(closed.serverPort());
+    closed.close();
+    glassesAddress->setText(address);
+    QVERIFY(testGlasses->isEnabled());
+    auto *apply = dialog->button(QDialogButtonBox::Apply);
+    QVERIFY(apply && apply->isEnabled());
+    apply->click();
+    QCOMPARE(Thoughts::GlassesCamera::address(), address);
+    testGlasses->click();
+    QTRY_COMPARE(glassesState->text(), Thoughts::GlassesCamera::problemText(Thoughts::GlassesCamera::Problem::NotConnected));
     dialog->close();
     QTRY_VERIFY(!dialog);
 }
