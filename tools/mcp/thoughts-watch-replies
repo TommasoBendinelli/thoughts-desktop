@@ -90,9 +90,11 @@ def say_rules(client):
         return
     if not rules.get("text"):
         return
-    say(f"RULES the user's answering rules ({rules.get('source_path')}); follow them when you answer a reply or page:")
-    for line in rules["text"].rstrip().split("\n"):
-        say("RULES| " + line)
+    # One line, so a session has no reason to filter this output: a grep in the pipe holds each line back
+    # until the next one comes (Claude Code's grep is ugrep), and the session then sees every reply one
+    # reply late (29 Nov 2026).
+    text = " / ".join(line.strip() for line in rules["text"].strip().split("\n") if line.strip())
+    say(f"RULES the user's answering rules ({rules.get('source_path')}); follow them when you answer a reply or page: {text}")
 
 
 def owned_pages(client, conversation_id):

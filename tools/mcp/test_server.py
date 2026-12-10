@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'own_topic', 'release_topic',
@@ -170,6 +170,17 @@ print(json.dumps(result))
                         self.assertTrue((await session.call_tool('list_review_cards', invalid)).isError)
                     for value in (0, True, 1.5, '2'):
                         self.assertTrue((await session.call_tool('create_review_card', {**request, 'start_line': value})).isError)
+                    # A card's kind (review-card-kinds.md §8): passed on when given, never otherwise.
+                    project_card = {**request, 'request_id': str(uuid.uuid4()), 'kind': 'project'}
+                    created = await session.call_tool('create_review_card', project_card)
+                    self.assertFalse(created.isError, created.content)
+                    self.assertEqual(created.structuredContent['echo'], project_card)
+                    self.assertTrue((await session.call_tool('create_review_card', {**request, 'kind': 'draft'})).isError)
+                    listed = await session.call_tool('list_review_cards', {'document': 'notes.pdf', 'kind': 'project'})
+                    self.assertEqual(listed.structuredContent['echo'], {'document': 'notes.pdf', 'kind': 'project'})
+                    create_tool = next(t for t in tools if t.name == 'create_review_card')
+                    self.assertEqual(create_tool.inputSchema['properties']['kind']['anyOf'][0]['enum'], ['knowledge', 'project'])
+                    self.assertNotIn('kind', create_tool.inputSchema.get('required', []))
                     listed = await session.call_tool('list_todos', {})
                     self.assertFalse(listed.isError, listed.content)
                     self.assertEqual(listed.structuredContent['echo'], {'include_hidden': False})
@@ -834,6 +845,42 @@ class KnowledgeToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile['counts']['unreviewed'], 1)
         self.assertEqual(profile['cards']['unreviewed'][0]['reason'], 'never answered; retired')
 
+    def test_project_cards(self):
+        """Project cards (review-card-kinds.md §8): their kind, the capped due time, and apart from what the user knows."""
+        import sqlite3
+        catalogue = dict(projects=[dict(id='project-a', name='Project A', revision=1, target='', review_kind='project',
+                                        documents=[dict(id='rl_grpo.pdf', filename='rl_grpo.pdf', document_id='c1e62ecc-2dfb-4259-97cc-e319b1186848')],
+                                        unpublished_documents=[])], pending=[])
+        (self.home / 'docs/.thoughts').mkdir(parents=True, exist_ok=True)
+        (self.home / 'docs/.thoughts/library-projects.json').write_text(json.dumps(catalogue))
+        # The baseline card was made a knowledge card by hand; the GRPO card follows its project Project.
+        kind = dict(schema_version=3, event_id='0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', card_id=NEW_CARD, queue_action='set_review_kind',
+                    review_kind='knowledge', reviewed_at='2026-10-02T09:00:00.000Z', origin_id='android-pixel')
+        database = sqlite3.connect(self.data / 'thoughts-server/review-query.sqlite')
+        database.execute('INSERT INTO review_events VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                         (kind['event_id'], NEW_CARD, kind['reviewed_at'], 'android-pixel', '', '', 'set_review_kind', '', '', 0, json.dumps(kind)))
+        database.commit()
+        database.close()
+        code, found = self.cli('search-review-cards', request={'query': 'GRPO baseline'})
+        self.assertEqual(code, 0, found)
+        cards = {c['card_id']: c for c in found['cards']}
+        self.assertEqual((cards[GRPO_CARD]['review_kind'], cards[GRPO_CARD]['review_kind_source']), ('project', 'project'))
+        self.assertIs(cards[GRPO_CARD]['passage_changed'], False)
+        # Answered on 1 October with a due time in 2099: a project card is due a week after its answer.
+        self.assertEqual(cards[GRPO_CARD]['due_at'], '2026-10-08T12:00:00.000Z')
+        self.assertEqual((cards[NEW_CARD]['review_kind'], cards[NEW_CARD]['review_kind_source']), ('knowledge', 'card'))
+        self.assertNotIn('passage_changed', cards[NEW_CARD])
+        code, projects = self.cli('search-review-cards', request={'kind': 'project'})
+        self.assertEqual([c['card_id'] for c in projects['cards']], [GRPO_CARD])
+        code, profile = self.cli('knowledge-profile', request={'topic': 'GRPO', 'learner': False})
+        self.assertEqual(code, 0, profile)
+        self.assertEqual(profile['counts'], {'solid': 0, 'shaky': 0, 'unknown': 0, 'unreviewed': 1})
+        self.assertEqual(profile['project_cards']['count'], 1)
+        self.assertEqual(profile['project_cards']['cards'][0]['card_id'], GRPO_CARD)
+        self.assertEqual(profile['project_cards']['cards'][0]['question'], 'How does GRPO compute the advantage?')
+        self.assertIn('Project cards on this topic (work in progress, not what the user knows): How does GRPO compute the advantage?',
+                      profile['summary'].splitlines())
+
     def test_levels_file_only_on_init(self):
         code, levels = self.cli('knowledge-levels')
         self.assertEqual(code, 0, levels)
@@ -1224,6 +1271,74 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.server.merge_review_cards(**merge)
 
+    async def test_create_pdf_review_card_goes_through_the_app(self):
+        """create_pdf_review_card: one thoughtsctl create-pdf-review-card request; the conversation follows the new card."""
+        card = '5ef4cd0f-6a8a-4b7a-ac7b-1e9f51cd3139'
+        self.claude_session(name='alex-62', nameSource='derived')
+        replies = []
+
+        async def command(*args, payload=None, timeout=25):
+            self.calls.append((args, payload, timeout))
+            if args[0] == 'create-pdf-review-card':
+                if replies:
+                    raise replies.pop(0)
+                return {'schema_version': 1, 'accepted': True, 'state': 'card_created', 'card_id': card,
+                        'source_link_state': 'pdf_without_source'}
+            return {'schema_version': 1, 'accepted': True, 'written': True}
+        self.patch(self.server, 'command', command)
+        request = dict(document='attention-paper.pdf', page=3, question='What does calibration error measure?',
+                       due_at='2026-12-10T09:00:00+01:00', request_id=card)
+        created = await self.server.create_pdf_review_card(**request, text='calibration error measures')
+        self.assertFalse(created.isError, created.content)
+        args, payload, timeout = self.calls[0]
+        self.assertEqual(args, ('create-pdf-review-card',))
+        self.assertEqual(payload, {**request, 'text': 'calibration error measures'})
+        self.assertEqual(timeout, 25)
+        await self.settle()
+        links = [payload for args, payload, timeout in self.calls if args == ('link-conversation',)]
+        self.assertEqual(len(links), 1)
+        self.assertEqual((links[0]['review_card_id'], links[0]['tool']), (card, 'create_pdf_review_card'))
+        # A rectangle and a kind go as given; text and rect together never reach the app.
+        self.calls.clear()
+        await self.server.create_pdf_review_card(**request, rect=[0.1, 0.2, 0.9, 0.5], kind='project')
+        self.assertEqual(self.calls[0][1], {**request, 'rect': [0.1, 0.2, 0.9, 0.5], 'kind': 'project'})
+        self.calls.clear()
+        both = await self.server.create_pdf_review_card(**request, text='calibration', rect=[0.1, 0.2, 0.9, 0.5])
+        self.assertTrue(both.isError)
+        self.assertEqual(both.structuredContent['error_code'], 'invalid_request')
+        self.assertEqual(self.calls, [])
+        # A Thoughts build without the command says so.
+        replies.append(RuntimeError('Thoughts command failed: error: usage: thoughtsctl <open PDF [--page N]|sync|status OPERATION_ID>'))
+        old = await self.server.create_pdf_review_card(**request)
+        self.assertEqual(old.structuredContent['error_code'], 'app_update_required')
+        replies.append(RuntimeError('Thoughts did not respond in time'))
+        with self.assertRaises(RuntimeError):
+            await self.server.create_pdf_review_card(**request)
+
+    async def test_document_tools_go_through_the_app(self):
+        """remove_document and set_document_published use the Library's Remove… and Publish/Unpublish."""
+        self.fake_command({'schema_version': 1, 'accepted': True, 'terminal': True, 'state': 'preview', 'review_cards': 2})
+        result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
+        self.assertEqual(result.structuredContent['state'], 'preview')
+        await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md', confirm=True, delete_file=True)
+        await self.server.set_document_published(project='Distillation', document='paper.tex', published=False, user_request='hide paper.tex')
+        await self.server.add_document(project='Distillation', source='docs-distillation/tex/source/new.tex')
+        requests = [(args[0], payload) for args, payload in self.calls if args[0] != 'link-conversation']
+        self.assertEqual([name for name, _ in requests], ['remove-document', 'remove-document', 'set-document-published', 'add-document'])
+        self.assertEqual(requests[3][1], {'project': 'Distillation', 'source': 'docs-distillation/tex/source/new.tex'})
+        await self.server.accept_proposals(proposal_ids=['agent-1a2b3c4d'], user_request='go ahead and apply it')
+        self.assertEqual(self.calls[-1], (('accept-proposals',), {'proposal_ids': ['agent-1a2b3c4d'], 'user_request': 'go ahead and apply it'}))
+        self.assertEqual(requests[0][1], {'project': 'Distillation', 'document': 'notes.md', 'confirm': False, 'delete_file': False,
+                                          'user_request': 'please delete notes.md'})
+        self.assertEqual((requests[1][1]['confirm'], requests[1][1]['delete_file']), (True, True))
+        self.assertEqual(requests[2][1]['published'], False)
+        # An older app answers with its usage line: the agent is told to update, not to delete files.
+        self.calls.clear()
+        self.fake_command(error=RuntimeError('error: usage: thoughtsctl <open PDF ...>'))
+        result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
+        self.assertEqual(result.structuredContent['error_code'], 'app_update_required')
+        self.assertIn('Do not change the files', result.structuredContent['message'])
+
     async def test_project_tools_go_through_the_app(self):
         """create_project and import_pdf use the app's Add project and Import document, never the files."""
         project = 'new:5ef4cd0f-6a8a-4b7a-ac7b-1e9f51cd3139'
@@ -1295,7 +1410,7 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
             return lambda host, port, type=None: [(None, None, None, '', (address, port)) for address in addresses]
         self.assertEqual(server.public_addresses('example.org', 443, resolver(['93.184.215.14', '2606:2800:21f:cb07:6820:80da:af6b:8b2c'])),
                          ['2606:2800:21f:cb07:6820:80da:af6b:8b2c', '93.184.215.14'])
-        for address in ('127.0.0.1', '127.8.8.8', '::1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::',
+        for address in ('127.0.0.1', '127.8.8.8', '::1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.0', '0.0.0.0', '::',
                         'fe80::1%en0', 'fd00::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '224.0.0.1', '255.255.255.255', '192.0.2.1'):
             with self.assertRaises(ValueError, msg=address):
                 server.public_addresses('host.example', 443, resolver([address]))

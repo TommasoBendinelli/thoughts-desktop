@@ -109,6 +109,73 @@ private:
 
 class DocumentManagementDialog : public QDialog {
 public:
+    // Manage documents' tick and Apply for one file, for agents (thoughtsctl add-document, 4 Dec 2026):
+    // the file at @p source (its Library path) becomes an included document of the Project, declared
+    // as the dialog declares a row it lists. "already" when it was one, "included" when it was declared
+    // but unticked, "added" when it was only a candidate; empty with @p error (and @p code) otherwise.
+    static QString includeDocument(const QString &root, const QJsonObject &project, const QString &source, QString *error, QString *code = nullptr) {
+        const auto fail = [error, code](const QString &which, const QString &message) {
+            if (error) *error = message;
+            if (code) *code = which;
+            return QString();
+        };
+        const auto path = ProjectConfiguration::path(root, project.value(QStringLiteral("id")).toString());
+        if (!QFileInfo::exists(path))
+            return fail(QStringLiteral("unsupported_project"), i18n("This project keeps its documents in an older layout: tick the file in Manage documents."));
+        DocumentSettingsTransaction transaction;
+        QString problem = transaction.watch(path);
+        if (!problem.isEmpty()) return fail(QStringLiteral("library_change_failed"), problem);
+        auto configuration = ProjectConfiguration::read(path, &problem);
+        if (!problem.isEmpty()) return fail(QStringLiteral("library_change_failed"), problem);
+        auto documents = configuration.value(QStringLiteral("documents")).toArray();
+        QSet<QString> identities;
+        for (int i = 0; i < documents.size(); ++i) {
+            auto document = documents.at(i).toObject();
+            identities.insert(document.value(QStringLiteral("document_id")).toString());
+            if (ProjectConfiguration::documentAlias(configuration, document) != source) continue;
+            if (document.value(QStringLiteral("included")).toBool()) return QStringLiteral("already");
+            document.insert(QStringLiteral("included"), true);
+            documents[i] = document;
+            configuration.insert(QStringLiteral("documents"), documents);
+            problem = transaction.commit({{path, configuration}});
+            return problem.isEmpty() ? QStringLiteral("included") : fail(QStringLiteral("library_change_failed"), problem);
+        }
+        // The rows the dialog adds: the candidates of the connected folders and of the default folder.
+        auto owners = DocumentBuildSelection::owners(project);
+        const auto defaultOwner = DocumentBuildSelection::defaultFolder(configuration);
+        if (!defaultOwner.isEmpty() && !owners.contains(defaultOwner)) owners.append(defaultOwner);
+        const auto removed = project.value(QStringLiteral("removed_identities")).toObject();
+        for (const auto &owner : std::as_const(owners)) {
+            const auto entries = DocumentBuildSelection::candidates(root, owner, &problem);
+            if (!problem.isEmpty()) return fail(QStringLiteral("library_change_failed"), problem);
+            for (const auto &raw : entries) {
+                const auto entry = raw.toObject();
+                if (entry.value(QStringLiteral("id")).toString() != source) continue;
+                QString folderId;
+                for (const auto &folder : configuration.value(QStringLiteral("source_folders")).toArray())
+                    if (folder.toObject().value(QStringLiteral("path")).toString() == owner) folderId = folder.toObject().value(QStringLiteral("folder_id")).toString();
+                if (folderId.isEmpty()) return fail(QStringLiteral("library_change_failed"), i18n("The connected source folder has no identity."));
+                // A removed document keeps its identity: the server refuses its PDF name for any other.
+                auto identifier = removed.value(source).toString();
+                if (!DocumentIdentityStore::validId(identifier) || identities.contains(identifier)) identifier = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                auto rendering = configuration.value(QStringLiteral("rendering")).toObject();
+                QJsonObject options;
+                for (const auto &key : {QStringLiteral("output"), QStringLiteral("stylesheet"), QStringLiteral("working_directory")})
+                    if (entry.contains(key)) options.insert(key, entry.value(key));
+                if (!options.isEmpty()) rendering.insert(identifier, options);
+                documents.append(QJsonObject{{QStringLiteral("document_id"), identifier}, {QStringLiteral("format"), entry.value(QStringLiteral("format"))},
+                                             {QStringLiteral("included"), true},
+                                             {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), entry.value(QStringLiteral("source"))}}}});
+                configuration.insert(QStringLiteral("documents"), documents);
+                configuration.insert(QStringLiteral("rendering"), rendering);
+                problem = transaction.commit({{path, configuration}});
+                return problem.isEmpty() ? QStringLiteral("added") : fail(QStringLiteral("library_change_failed"), problem);
+            }
+        }
+        return fail(QStringLiteral("not_a_candidate"),
+                    i18n("%1 is not a document Manage documents offers in this project: it must be a .tex, .md or .markdown file of one of the project's folders, not excluded by .ThoughtIgnore.", source));
+    }
+
     DocumentManagementDialog(const QString &root, const QJsonObject &project, QWidget *parent = nullptr)
         : QDialog(parent), m_root(root), m_project(project), m_owners(DocumentBuildSelection::owners(project)) {
         setObjectName(QStringLiteral("thoughtsManageDocumentsDialog"));
@@ -148,6 +215,27 @@ public:
         load(project);
         connect(m_list, &QListWidget::itemChanged, this, [this] { validate(); });
         validate();
+    }
+    // Ticks and selects the row of the source file @p absolutePath (Add as Document…); false when the
+    // folder offers no such document (not a complete LaTeX or Markdown document).
+    bool selectSource(const QString &absolutePath) {
+        const QString wanted = QFileInfo(absolutePath).canonicalFilePath();
+        for (int i = 0; !wanted.isEmpty() && i < m_list->count(); ++i) {
+            auto *row = m_list->item(i);
+            const auto entry = row->data(Qt::UserRole).toJsonObject();
+            // A folder's candidate names its owner and source; a Project configuration's row has the
+            // document's Library path (its alias) as its tooltip.
+            const QString owner = entry.value(QStringLiteral("owner")).toString();
+            const QJsonValue source = entry.value(QStringLiteral("source"));
+            const QString relative = !owner.isEmpty() && source.isString() ? owner + QLatin1Char('/') + source.toString()
+                                                                           : row->toolTip().section(QLatin1Char('\n'), 0, 0);
+            if (relative.isEmpty() || QFileInfo(QDir(m_root).filePath(relative)).canonicalFilePath() != wanted) continue;
+            if (row->flags() & Qt::ItemIsUserCheckable) row->setCheckState(Qt::Checked);
+            m_list->setCurrentItem(row);
+            m_list->scrollToItem(row);
+            return true;
+        }
+        return false;
     }
 private:
     static constexpr int RemovedRole = Qt::UserRole + 1;

@@ -29,6 +29,7 @@
 #include <QPainter>
 #include <poppler-qt6.h>
 #include "../shell/reviewdocumenttools.h"
+#include "reviewlinkeddocument.h"
 #include "../shell/agentproposalparser.h"
 #include <functional>
 #include <QUuid>
@@ -37,6 +38,7 @@
 #include <iterator>
 
 #include "../shell/reviewstore.h"
+#include "../shell/agentdocumentdescription.h"
 #include "../core/htmlattachment.h"
 #include "../part/reviewcardfeedback.h"
 #include "../part/feedbackversion.h"
@@ -89,99 +91,7 @@ QJsonObject readObject(const QString &path)
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
-// A built TeX document as Sync installs it: a PDF whose pages show the given lines, its source,
-// and a verified source bundle whose reverse-SyncTeX lookup maps each drawn line to its source
-// line (0: drawn content that maps to no authored line, such as a generated table).
-struct LinkedDocument {
-    struct Line { QString text; int sourceLine = 0; double baseline = 0; };
-    QString root, pdfPath, bundle, sourceId, sourcePath, pdfSha;
-    QByteArray source;
-    QVariantMap document;
-    bool build(const QString &directory, const QByteArray &sourceText, const QList<QList<Line>> &pages,
-               const QList<QPair<int, QRectF>> &drawings = {}, const QByteArray &builtSource = {})
-    {
-        root = directory;
-        pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/paper.pdf"));
-        bundle = QDir(root).filePath(QStringLiteral("bundle"));
-        sourceId = QStringLiteral("docs-test/tex/source/main.tex");
-        sourcePath = QDir(root).filePath(sourceId);
-        source = sourceText;
-        if (!QDir().mkpath(QFileInfo(pdfPath).absolutePath())) return false;
-        {
-            QPdfWriter writer(pdfPath);
-            writer.setResolution(72);
-            writer.setPageSize(QPageSize(QPageSize::A4));
-            writer.setPageMargins(QMarginsF(0, 0, 0, 0));
-            QPainter painter(&writer);
-            for (int page = 0; page < pages.size(); ++page) {
-                if (page) writer.newPage();
-                for (const auto &line : pages[page]) painter.drawText(QPointF(30, line.baseline), line.text);
-                for (const auto &drawing : drawings)
-                    if (drawing.first == page + 1) painter.drawRect(drawing.second);
-            }
-        }
-        const auto put = [](const QString &path, const QByteArray &bytes) {
-            QDir().mkpath(QFileInfo(path).absolutePath());
-            QFile f(path);
-            return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
-        };
-        const auto digest = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
-        if (!put(sourcePath, source)) return false;
-        const QByteArray built = builtSource.isEmpty() ? source : builtSource;
-        const QString sourceSha = digest(built);
-        const QString lookupPath = QDir(root).filePath(QStringLiteral("lookup.zip"));
-        {
-            KZip zip(lookupPath);
-            if (!zip.open(QIODevice::WriteOnly)) return false;
-            zip.writeFile(QStringLiteral("format.json"), QByteArrayLiteral("{\"schema_version\":1,\"format\":\"thoughts-reverse-synctex\"}"));
-            for (int page = 0; page < pages.size(); ++page) {
-                QString entries;
-                for (const auto &line : pages[page]) {
-                    if (line.sourceLine > 0)
-                        entries += QStringLiteral("h\t%1\t%2\t0\t%3\t600\t14\t4\n").arg(sourceId).arg(line.sourceLine).arg(line.baseline);
-                }
-                zip.writeFile(QStringLiteral("pages/%1.tsv").arg(page + 1), entries.toUtf8());
-            }
-            if (!zip.close()) return false;
-        }
-        QFile lookup(lookupPath);
-        if (!lookup.open(QIODevice::ReadOnly)) return false;
-        const auto lookupBytes = lookup.readAll();
-        const auto lookupSha = digest(lookupBytes);
-        QFile pdf(pdfPath);
-        if (!pdf.open(QIODevice::ReadOnly)) return false;
-        pdfSha = digest(pdf.readAll());
-        if (!put(bundle + QStringLiteral("/objects/") + sourceSha, built) || !put(bundle + QStringLiteral("/objects/") + lookupSha, lookupBytes)) return false;
-        const QJsonObject segment {{QStringLiteral("start_page"), 1}, {QStringLiteral("page_count"), int(pages.size())},
-            {QStringLiteral("source_available"), true}, {QStringLiteral("lookup_format"), QStringLiteral("thoughts-reverse-synctex-v1")},
-            {QStringLiteral("lookup_object"), lookupSha}, {QStringLiteral("lookup_sha256"), lookupSha},
-            {QStringLiteral("inputs"), QJsonArray{QJsonObject{{QStringLiteral("synctex_path"), sourceId}, {QStringLiteral("source_file"), sourceId}, {QStringLiteral("source_sha256"), sourceSha}}}}};
-        const QJsonObject manifest {{QStringLiteral("schema_version"), 1}, {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
-            {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-            {QStringLiteral("pdf"), QJsonObject{{QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfSha},
-                {QStringLiteral("page_count"), int(pages.size())}, {QStringLiteral("project"), QStringLiteral("docs-test")}, {QStringLiteral("segments"), QJsonArray{segment}}}},
-            {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("path"), sourceId}, {QStringLiteral("sha256"), sourceSha}, {QStringLiteral("object"), sourceSha}}}}};
-        const auto artifact = QJsonDocument(manifest).toJson();
-        const auto artifactSha = digest(artifact);
-        if (!put(bundle + QStringLiteral("/objects/") + artifactSha, artifact)) return false;
-        if (!writeObject(bundle + QStringLiteral("/documents/paper.pdf.json"), {{QStringLiteral("artifact_sha256"), artifactSha}, {QStringLiteral("schema_version"), 1},
-                {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact-pointer")}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-                {QStringLiteral("pdf_sha256"), pdfSha}})) return false;
-        document = prepareBasicReviewCards(pdfPath);
-        document.insert(QStringLiteral("source_bundle_root"), bundle);
-        return document.value(QStringLiteral("pdf_sha256")).toString() == pdfSha;
-    }
-    // A band around the line drawn at @p baseline, normalized to an A4 page.
-    static QRectF band(double baseline, double left = 0.0, double right = 1.0)
-    {
-        return QRectF(QPointF(left, (baseline - 18) / 842.0), QPointF(right, (baseline + 8) / 842.0));
-    }
-    QByteArray current() const
-    {
-        QFile f(sourcePath);
-        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
-    }
-};
+using ReviewTestFixtures::LinkedDocument;
 
 }
 
@@ -196,6 +106,7 @@ private Q_SLOTS:
     void wholeDocumentCardsBecomeDocumentNotes();
     void reviewEventsRecordThePdfVersion();
     void agentVersionFeedbackKeepsOnlyTheVersionOnScreen();
+    void agentHtmlPageFeedbackKeepsThisPageVersion();
     void cardWritesRecordThePdfVersion();
     void sourceSelectionCreationAndRetries();
     void pdfOnlyCardMovesIntoASourceDocumentWithItsHistory();
@@ -225,6 +136,8 @@ private Q_SLOTS:
     void tagPlanSetsKeepsAndClearsSections();
     void tagGroupPhasesSurviveEveryRewrite();
     void tagPlanSetsKeepsAndClearsPhases();
+    void tagGroupCardKindsAskGroupsOnOneKindOfCard();
+    void tagGroupRangesAreNumberRows();
     void groupNotesAreRecordedWithTheAnswer();
     void reviewPhasesAreRecordedWithTheAnswer();
     void desktopSkipScopesNotesAndOutbox();
@@ -250,6 +163,8 @@ private Q_SLOTS:
     void importCreatesActiveCardsAndPersistsEdits();
     void manualCardIsApprovedDueAndRejectsDuplicates();
     void importedCardKeepsIdentityAcrossPublication();
+    void agentCardOnImportedPdf();
+    void agentCardOnSourcePdfWaitsForServerLink();
     void manualDocumentSelectionInIsolatedCopy();
     void manualLinkingOutcomes_data();
     void manualLinkingOutcomes();
@@ -272,9 +187,14 @@ private Q_SLOTS:
     void skippedCardKeepsItsDueDateAndReturnsToItsPlace();
     void dueFromIsWhenIsDueNowStarts();
     void severalAreasOnTwoPagesMarkOneSegmentEach();
+    void removingAPartOfAMarkedCardMovesItsMarkers();
     void rectangleAroundFloatMarksTheWholeEnvironment();
+    void areaOverTikzFiguresMarksTheWholePage();
+    void titleWordsKeepTheirLineAgainstNearerMarksBelow();
+    void projectDiaryReadsEachAnswer();
     void unmappableAreaIsRefusedAndNothingIsWritten();
     void placingAgainMovesTheCardsMarkers();
+    void editingACardWhoseSourceChangedSinceItWasPlaced();
     void deletingACardWithSeveralPassagesRemovesAllMarkers();
     void mergingCardsGivesTheKeptCardEveryPassage();
     void mergingCardsFollowsReadingOrderAndTheChosenCard();
@@ -294,17 +214,26 @@ private Q_SLOTS:
     void htmlCardHasNoPdfGeometryAndWaitsForTheServer();
     void htmlAttachmentCardIsFoundByItsText();
     void areaOfAProposalAcceptedSinceTheBuildIsPlacedByText();
+    void cardOnAnOlderBuildIsPlacedWhereItsPassageIsNow();
+    void passageChangedSinceTheBuildWaitsForTheNewPdf();
+    void placingAgainOnAnOlderBuildFollowsUnrelatedChanges();
     void areasIgnoreRunningHeadersFootersAndPageNumbers();
     void wordOnTwoNearbyLinesIsPlacedByTheAreasText();
     void mathAreaIsPlacedByItsProse();
     void figureLabelsInAnAreaAreSkipped();
+    void tikzDrawingsAreSkippedByTheTextPlacement();
     void typographicQuotesMatchTheirTexSpelling();
+    void aWordSplitAtALineEndIsFoundWhole();
     void retiredTexLinkTargetsAreNotText();
     void repeatedTextIsNotPlaced();
     void shortTextIsNotPlaced();
     void retireFoldMatchesTheConformanceCases();
     void retireAndRestoreKeepTheScheduleAndLeaveTheQueue();
     void retireUndoAndIndex();
+    void thoughtsRetiresACardWhosePassageWasRemoved();
+    void reviewKindsMatchTheConformanceCases();
+    void projectCardsAreDueWithinAWeek();
+    void answersRecordTheirPassage();
 };
 
 void ReviewStoreTest::intervalSelectionsChangeScheduleWithoutAddingReviews()
@@ -1476,12 +1405,13 @@ void ReviewStoreTest::groupNotesAreRecordedWithTheAnswer()
     const QDateTime at(QDate(2026, 10, 10), QTime(20, 0), QTimeZone::UTC);
     QString error;
 
-    // Notes are trimmed and cut to 500 characters (code points); empty ones are left out.
+    // Notes are trimmed and cut to 20000 characters (code points); empty ones are left out.
     const QString emoji = QString::fromUtf8("\xF0\x9F\x99\x82");
     QString longNote;
-    for (int index = 0; index < 501; ++index) longNote += emoji;
-    QCOMPARE(ReviewTags::cleanGroupNote(longNote).size(), 1000);
-    QCOMPARE(ReviewTags::cutGroupNote(QString(600, QLatin1Char('x'))).size(), 500);
+    for (int index = 0; index < 20001; ++index) longNote += emoji;
+    QCOMPARE(ReviewTags::cleanGroupNote(longNote).size(), 40000);
+    QCOMPARE(ReviewTags::cutGroupNote(QString(20600, QLatin1Char('x'))).size(), 20000);
+    QCOMPARE(ReviewTags::cutGroupNote(QString(600, QLatin1Char('x'))).size(), 600);
     const QHash<QString, QString> notes{{QStringLiteral("u"), QStringLiteral("  Mostly there\nproof still fuzzy  ")},
                                         {ReviewTags::otherGroupNoteKey(), longNote},
                                         {ReviewTags::answerNoteKey(), QStringLiteral(" Check the proof again ")},
@@ -2214,6 +2144,181 @@ void ReviewStoreTest::tagPlanSetsKeepsAndClearsPhases()
     QVERIFY(!ReviewTagPlan::parse(planOf(1, QJsonValue(QJsonValue::Null)), &plan, &error));
 }
 
+void ReviewStoreTest::tagGroupCardKindsAskGroupsOnOneKindOfCard()
+{
+    // A project card is asked how far the work is and what others said instead of Confidence
+    // (4 Dec 2026): a group's card_kind limits it to one kind of card.
+    const auto s = [](const char *text) { return QString::fromUtf8(text); };
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QJsonObject projection;
+    ReviewStore store(root.path(), [&projection] { return projection; }, QDir(root.path()).filePath(QStringLiteral("sync")));
+    QJsonObject confidence = tagGroup(s("c"), s("Confidence"), {s("Blank"), s("Sure")});
+    confidence.insert(QStringLiteral("scale"), QJsonArray{s("Blank"), s("Sure")});
+    confidence.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    confidence.insert(QStringLiteral("card_kind"), ReviewKinds::knowledge());
+    QJsonObject completion = tagGroup(s("d"), s("Completion"), {s("Not started"), s("Done")});
+    completion.insert(QStringLiteral("scale"), QJsonArray{s("Not started"), s("Done")});
+    completion.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    completion.insert(QStringLiteral("card_kind"), ReviewKinds::project());
+    QJsonObject feeling = tagGroup(s("f"), s("Feeling"), {s("Meh"), s("Good")});
+    feeling.insert(QStringLiteral("scale"), QJsonArray{s("Meh"), s("Good")});
+    // A newer client's kind: kept as it is, the group asked on every card.
+    QJsonObject later = tagGroup(s("l"), s("Later"), {s("Soon")});
+    later.insert(QStringLiteral("card_kind"), s("both"));
+    projection.insert(QStringLiteral("review_tag_groups\nreview-tags\ngroups"), tagGroupsRecord({confidence, completion, feeling, later}));
+    QStringList errors;
+    const auto groups = store.tagGroups(&errors);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QLatin1Char('\n'))));
+    QStringList kinds;
+    for (const auto &group : groups) kinds.append(group.cardKind);
+    QCOMPARE(kinds, (QStringList{s("knowledge"), s("project"), QString(), QString()}));
+    QVERIFY(!groups.at(0).extra.contains(QStringLiteral("card_kind")));
+    QCOMPARE(groups.at(3).extra.value(QStringLiteral("card_kind")).toString(), s("both"));
+    const auto names = [](const QList<ReviewTags::TagGroup> &list) {
+        QStringList result;
+        for (const auto &group : list) result.append(group.name);
+        return result;
+    };
+    QCOMPARE(names(ReviewTags::groupsFor(groups, ReviewKinds::knowledge())), (QStringList{s("Confidence"), s("Feeling"), s("Later")}));
+    QCOMPARE(names(ReviewTags::groupsFor(groups, ReviewKinds::project())), (QStringList{s("Completion"), s("Feeling"), s("Later")}));
+    QCOMPARE(ReviewTags::sections(groups, {}).at(1).cardKind, s("project"));
+
+    // Cards sets a kind and replaces a newer client's value; every other edit keeps the kinds.
+    QString error;
+    auto edited = groups;
+    QVERIFY2(ReviewTags::renameGroup(edited, s("d"), s("Progress"), &error), qPrintable(error));
+    QVERIFY2(ReviewTags::setPhase(edited, s("d"), QString(), &error), qPrintable(error));
+    QCOMPARE(edited.at(1).cardKind, s("project"));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("f"), ReviewKinds::project(), &error), qPrintable(error));
+    QCOMPARE(edited.at(2).cardKind, s("project"));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("f"), QString(), &error), qPrintable(error));
+    QVERIFY(edited.at(2).cardKind.isEmpty());
+    QVERIFY(!ReviewTags::setCardKind(edited, s("gone"), ReviewKinds::project(), &error));
+    QVERIFY(!ReviewTags::setCardKind(edited, s("f"), s("both"), &error));
+    QVERIFY2(ReviewTags::setCardKind(edited, s("l"), ReviewKinds::knowledge(), &error), qPrintable(error));
+    QVERIFY(!edited.at(3).extra.contains(QStringLiteral("card_kind")));
+
+    // Saving writes "card_kind" for the groups that have one; it needs review_tag_card_kinds_v1.
+    QVERIFY2(store.saveTagGroups(edited, &error), qPrintable(error));
+    DesktopSyncOutbox outbox(QDir(root.path()).filePath(QStringLiteral("sync/desktop-sync.sqlite")));
+    QJsonObject payload;
+    for (const auto &operation : outbox.operations())
+        if (operation.value(QStringLiteral("entity_type")).toString() == QLatin1String("review_tag_groups")) payload = operation.value(QStringLiteral("payload")).toObject();
+    const QJsonArray saved = payload.value(QStringLiteral("groups")).toArray();
+    QCOMPARE(saved.size(), 4);
+    QCOMPARE(saved.at(0).toObject().value(QStringLiteral("card_kind")).toString(), s("knowledge"));
+    QCOMPARE(saved.at(1).toObject().value(QStringLiteral("card_kind")).toString(), s("project"));
+    QVERIFY(!saved.at(2).toObject().contains(QStringLiteral("card_kind")));
+    QCOMPARE(saved.at(3).toObject().value(QStringLiteral("card_kind")).toString(), s("knowledge"));
+    QVERIFY(ReviewTags::recordHasCardKind(payload));
+    QVERIFY(!ReviewTags::recordHasCardKind(tagGroupsRecord({feeling})));
+    QCOMPARE(ReviewTags::cardKindCapability(), s("review_tag_card_kinds_v1"));
+    QList<ReviewTags::TagGroup> parsed;
+    QVERIFY2(ReviewTags::parseGroups(payload, &parsed, &error), qPrintable(error));
+    QCOMPARE(parsed, edited);
+
+    // A plan sets a kind, keeps it when it names none, and "all" (or null) asks on every card.
+    const auto planOf = [&](const QJsonValue &confidenceKind, const QJsonValue &completionKind) {
+        QJsonObject confidenceGroup{{QStringLiteral("group_id"), s("c")}, {QStringLiteral("name"), s("Confidence")},
+                                    {QStringLiteral("scale"), QJsonArray{s("Blank"), s("Sure")}}};
+        if (!confidenceKind.isUndefined()) confidenceGroup.insert(QStringLiteral("card_kind"), confidenceKind);
+        QJsonObject completionGroup{{QStringLiteral("group_id"), s("d")}, {QStringLiteral("name"), s("Progress")},
+                                    {QStringLiteral("scale"), QJsonArray{s("Not started"), s("Done")}}};
+        if (!completionKind.isUndefined()) completionGroup.insert(QStringLiteral("card_kind"), completionKind);
+        return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("groups"), QJsonArray{confidenceGroup, completionGroup}}};
+    };
+    ReviewTagPlan::Plan plan;
+    QVERIFY2(ReviewTagPlan::parse(planOf(QJsonValue(QJsonValue::Undefined), s("all")), &plan, &error), qPrintable(error));
+    QVERIFY(!plan.groups.at(0).cardKind.has_value());
+    const QJsonObject report = ReviewTagPlan::evaluate(plan, store.cards(), store.tagMerges(), store.tagGroups());
+    QVERIFY2(report.value(QStringLiteral("accepted")).toBool(), QJsonDocument(report).toJson().constData());
+    const QString text = ReviewTagPlan::formatReport(report);
+    QVERIFY2(text.contains(QStringLiteral("[knowledge cards only]")) && text.contains(QStringLiteral("was asked on project cards"))
+                 && text.contains(QStringLiteral("review_tag_card_kinds_v1")), qPrintable(text));
+    QVERIFY(ReviewTagPlan::apply(plan, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QCOMPARE(store.tagGroups().at(0).cardKind, s("knowledge"));
+    QVERIFY(store.tagGroups().at(1).cardKind.isEmpty());
+    QVERIFY2(ReviewTagPlan::parse(planOf(QJsonValue(QJsonValue::Null), s("project")), &plan, &error), qPrintable(error));
+    QVERIFY(ReviewTagPlan::apply(plan, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QVERIFY(store.tagGroups().at(0).cardKind.isEmpty());
+    QCOMPARE(store.tagGroups().at(1).cardKind, s("project"));
+    QVERIFY(!ReviewTagPlan::parse(planOf(s("projects"), QJsonValue(QJsonValue::Null)), &plan, &error));
+    QVERIFY2(error.contains(QStringLiteral("\"card_kind\" must be")), qPrintable(error));
+}
+
+void ReviewStoreTest::tagGroupRangesAreNumberRows()
+{
+    // Completion as any whole number from 0 to 100 (4 Dec 2026): a group's range makes it a number row
+    // whose values are the tags "0%" … "100%", listed nowhere.
+    const auto s = [](const char *text) { return QString::fromUtf8(text); };
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QJsonObject projection;
+    ReviewStore store(root.path(), [&projection] { return projection; }, QDir(root.path()).filePath(QStringLiteral("sync")));
+    QJsonObject completion = tagGroup(s("c"), s("Completion"), {});
+    completion.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), s("%")}});
+    completion.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    QJsonObject goal = tagGroup(s("g"), s("Goal"), {});
+    goal.insert(QStringLiteral("phase"), ReviewTags::beforePhase());
+    QJsonObject feeling = tagGroup(s("f"), s("Feeling"), {s("Meh"), s("Good")});
+    feeling.insert(QStringLiteral("scale"), QJsonArray{s("Meh"), s("Good")});
+    // A range this client cannot show is kept as it is, the group shown as a free-text row.
+    QJsonObject odd = tagGroup(s("o"), s("Odd"), {});
+    odd.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 5}, {QStringLiteral("max"), 1}});
+    projection.insert(QStringLiteral("review_tag_groups\nreview-tags\ngroups"), tagGroupsRecord({completion, goal, feeling, odd}));
+    QStringList errors;
+    const auto groups = store.tagGroups(&errors);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QLatin1Char('\n'))));
+    QVERIFY(ReviewTags::isRangeGroup(groups.at(0)) && !ReviewTags::isTextGroup(groups.at(0)));
+    QVERIFY(ReviewTags::isTextGroup(groups.at(1)) && !ReviewTags::isRangeGroup(groups.at(1)));
+    QVERIFY(!ReviewTags::isRangeGroup(groups.at(3)));
+    QCOMPARE(groups.at(3).extra.value(QStringLiteral("range")).toObject().value(QStringLiteral("min")).toInt(), 5);
+    QCOMPARE(ReviewTags::rangeTag(groups.at(0), 37), s("37%"));
+    QCOMPARE(ReviewTags::rangeValue(groups.at(0), s("37%")), std::optional<int>(37));
+    QCOMPARE(ReviewTags::rangeValue(groups.at(0), s("0%")), std::optional<int>(0));
+    for (const char *other : {"101%", "-1%", "37", "37.5%", "037%", "x%"}) QVERIFY2(!ReviewTags::rangeValue(groups.at(0), s(other)), other);
+    QCOMPARE(ReviewTags::groupOf(groups, s("37%")), s("c"));
+    QCOMPARE(ReviewTags::onlySteps({s("37%"), s("Good"), s("Loose"), s("200%")}, groups, {}), (QStringList{s("37%"), s("Good")}));
+    // Written back unchanged; a group cannot be a slider and a number row.
+    QString error;
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+    DesktopSyncOutbox outbox(QDir(root.path()).filePath(QStringLiteral("sync/desktop-sync.sqlite")));
+    QJsonObject payload;
+    for (const auto &operation : outbox.operations())
+        if (operation.value(QStringLiteral("entity_type")).toString() == QLatin1String("review_tag_groups")) payload = operation.value(QStringLiteral("payload")).toObject();
+    QCOMPARE(payload.value(QStringLiteral("groups")).toArray().at(0).toObject().value(QStringLiteral("range")).toObject(), completion.value(QStringLiteral("range")).toObject());
+    QVERIFY(!payload.value(QStringLiteral("groups")).toArray().at(1).toObject().contains(QStringLiteral("range")));
+    QCOMPARE(ReviewTags::rangeCapability(), s("review_tag_ranges_v1"));
+    auto both = groups;
+    both[2].range = completion.value(QStringLiteral("range")).toObject();
+    QVERIFY(!ReviewTags::groupsError(both).isEmpty());
+    // A plan makes a slider a number row and keeps the range of a group it names without one.
+    const QJsonObject plan{{QStringLiteral("schema_version"), 1}, {QStringLiteral("groups"), QJsonArray{
+        QJsonObject{{QStringLiteral("group_id"), s("c")}, {QStringLiteral("name"), s("Completion")}},
+        QJsonObject{{QStringLiteral("group_id"), s("g")}, {QStringLiteral("name"), s("Goal")}},
+        QJsonObject{{QStringLiteral("group_id"), s("f")}, {QStringLiteral("name"), s("Feeling")},
+                    {QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 1}, {QStringLiteral("max"), 5}}}},
+        QJsonObject{{QStringLiteral("group_id"), s("o")}, {QStringLiteral("name"), s("Odd")}}}}};
+    ReviewTagPlan::Plan parsed;
+    QVERIFY2(ReviewTagPlan::parse(plan, &parsed, &error), qPrintable(error));
+    const QJsonObject report = ReviewTagPlan::evaluate(parsed, store.cards(), store.tagMerges(), store.tagGroups());
+    QVERIFY2(report.value(QStringLiteral("accepted")).toBool(), QJsonDocument(report).toJson().constData());
+    QVERIFY2(ReviewTagPlan::formatReport(report).contains(QStringLiteral("[number 0–100%]")), qPrintable(ReviewTagPlan::formatReport(report)));
+    QVERIFY(ReviewTagPlan::apply(parsed, store).value(QStringLiteral("applied")).toObject().value(QStringLiteral("groups_saved")).toBool());
+    QVERIFY(ReviewTags::isRangeGroup(store.tagGroups().at(0)));
+    QCOMPARE(store.tagGroups().at(2).range.value(QStringLiteral("max")).toInt(), 5);
+    QVERIFY(store.tagGroups().at(2).scale.isEmpty());
+    QJsonObject bad = plan;
+    QJsonArray badGroups = bad.value(QStringLiteral("groups")).toArray();
+    QJsonObject badGroup = badGroups.at(0).toObject();
+    badGroup.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("min"), 3}, {QStringLiteral("max"), 2}});
+    badGroups[0] = badGroup;
+    bad.insert(QStringLiteral("groups"), badGroups);
+    QVERIFY(!ReviewTagPlan::parse(bad, &parsed, &error));
+    QVERIFY2(error.contains(QStringLiteral("\"range\" must be")), qPrintable(error));
+}
+
 void ReviewStoreTest::syncedTagMergesApplyWhereTagsAreRead()
 {
     QTemporaryDir root;
@@ -2737,6 +2842,155 @@ void ReviewStoreTest::importedCardKeepsIdentityAcrossPublication()
 
 namespace
 {
+// A Library with current_pdfs/<name> holding @p lines (text at x 60, baseline y, in points) as one
+// document of @p kind (unlinked: an imported paper; source_linked: built from a source).
+QString writeLibraryPdf(const QString &root, const QString &name, const QString &kind, const QList<QPair<qreal, QString>> &lines)
+{
+    if (!QDir(root).mkpath(QStringLiteral("current_pdfs"))) return {};
+    const QString path = QDir(root).filePath(QStringLiteral("current_pdfs/") + name);
+    {
+        QPdfWriter writer(path);
+        writer.setResolution(72);
+        writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+        QPainter painter(&writer);
+        for (const auto &line : lines) painter.drawText(QPointF(60, line.first), line.second);
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QString sha = QString::fromLatin1(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256).toHex());
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString index = QDir(root).filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json"));
+    QJsonObject listing{{QStringLiteral("schema_version"), 1}};
+    QFile existing(index);
+    if (existing.open(QIODevice::ReadOnly)) listing = QJsonDocument::fromJson(existing.readAll()).object();
+    existing.close();
+    QJsonArray pdfs = listing.value(QStringLiteral("pdfs")).toArray();
+    pdfs.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("filename"), name}, {QStringLiteral("kind"), kind}, {QStringLiteral("pdf_sha256"), sha}});
+    listing.insert(QStringLiteral("pdfs"), pdfs);
+    return writeObject(index, listing) ? id : QString();
+}
+
+QJsonObject pdfCardRequest(const QJsonObject &fields)
+{
+    QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("create-pdf-review-card")},
+                        {QStringLiteral("document"), QStringLiteral("paper.pdf")}, {QStringLiteral("page"), 1},
+                        {QStringLiteral("question"), QStringLiteral("What does calibration error measure?")},
+                        {QStringLiteral("due_at"), QDateTime::currentDateTimeUtc().addDays(2).toString(Qt::ISODateWithMs)},
+                        {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}};
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        if (it.value().isNull()) request.remove(it.key());
+        else request.insert(it.key(), it.value());
+    }
+    return request;
+}
+}
+
+void ReviewStoreTest::agentCardOnImportedPdf()
+{
+    // thoughtsctl create-pdf-review-card on an imported paper: the card Add Review Card makes on its area.
+    QTemporaryDir dir;
+    const QString documentId = writeLibraryPdf(dir.path(), QStringLiteral("paper.pdf"), QStringLiteral("unlinked"),
+        {{100, QStringLiteral("Calibration error measures the gap")}, {120, QStringLiteral("between confidence and accuracy.")},
+         {160, QStringLiteral("A useful repre-")}, {180, QStringLiteral("sentation of it.")},
+         {220, QStringLiteral("Repeated words here.")}, {260, QStringLiteral("Repeated words here.")}});
+    QVERIFY(DocumentIdentityStore::validId(documentId));
+    const QString bundle = dir.filePath(QStringLiteral("bundle"));
+    ReviewStore store(dir.path());
+    // By its words, in other case and spacing.
+    const auto request = pdfCardRequest({{QStringLiteral("text"), QStringLiteral("calibration ERROR measures the gap\n between confidence")}});
+    const auto created = store.sourceCardCommand(request, bundle);
+    QVERIFY2(created.value(QStringLiteral("accepted")).toBool(), QJsonDocument(created).toJson().constData());
+    QCOMPARE(created.value(QStringLiteral("state")).toString(), QStringLiteral("card_created"));
+    QCOMPARE(created.value(QStringLiteral("card_id")).toString(), request.value(QStringLiteral("request_id")).toString());
+    QCOMPARE(created.value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pdf_without_source"));
+    QCOMPARE(created.value(QStringLiteral("review_kind")).toString(), QStringLiteral("knowledge"));
+    const auto regions = created.value(QStringLiteral("regions")).toArray();
+    QCOMPARE(regions.size(), 1);
+    const auto rect = regions.first().toObject().value(QStringLiteral("rect")).toArray();
+    // Around both lines (baselines 100 and 120 of 842 points), from x 60 of 595.
+    QVERIFY(rect[0].toDouble() < 60.0 / 595 && rect[0].toDouble() > 50.0 / 595);
+    QVERIFY(rect[1].toDouble() < 100.0 / 842 && rect[1].toDouble() > 80.0 / 842);
+    QVERIFY(rect[3].toDouble() > 118.0 / 842 && rect[3].toDouble() < 140.0 / 842);
+    QVERIFY(rect[2].toDouble() < 0.6);
+    auto cards = ReviewStore(dir.path()).cards();
+    QCOMPARE(cards.size(), 1);
+    const auto primary = cards.first().record.value(QStringLiteral("primary")).toObject();
+    QCOMPARE(primary.value(QStringLiteral("document_id")).toString(), documentId);
+    QCOMPARE(primary.value(QStringLiteral("pdf_stem")).toString(), QStringLiteral("paper"));
+    QCOMPARE(primary.value(QStringLiteral("source_kind")).toString(), QStringLiteral("pdf"));
+    QCOMPARE(primary.value(QStringLiteral("page")).toInt(), 1);
+    QCOMPARE(primary.value(QStringLiteral("question")).toString(), QStringLiteral("What does calibration error measure?"));
+    QCOMPARE(primary.value(QStringLiteral("answer_anchor")).toObject().value(QStringLiteral("normalized_text")).toString(),
+             QStringLiteral("Calibration error measures the gap between confidence and accuracy."));
+    QCOMPARE(cards.first().linkingState(), QStringLiteral("pdf_without_source"));
+    QCOMPARE(QDateTime::fromString(cards.first().record.value(QStringLiteral("initial_due_at")).toString(), Qt::ISODateWithMs).toSecsSinceEpoch(),
+             QDateTime::fromString(request.value(QStringLiteral("due_at")).toString(), Qt::ISODateWithMs).toSecsSinceEpoch());
+    // The identical retry finds the card; other arguments under its ID are refused.
+    const auto replay = store.sourceCardCommand(request, bundle);
+    QVERIFY(replay.value(QStringLiteral("replayed")).toBool());
+    QCOMPARE(replay.value(QStringLiteral("card_id")).toString(), created.value(QStringLiteral("card_id")).toString());
+    auto changed = request;
+    changed.insert(QStringLiteral("question"), QStringLiteral("Something else?"));
+    QCOMPARE(store.sourceCardCommand(changed, bundle).value(QStringLiteral("error_code")).toString(), QStringLiteral("request_conflict"));
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 1);
+    // A word broken at a line end is found whole.
+    const auto hyphen = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("text"), QStringLiteral("useful representation of it")}}), bundle);
+    QVERIFY2(hyphen.value(QStringLiteral("accepted")).toBool(), QJsonDocument(hyphen).toJson().constData());
+    const auto hyphenRect = hyphen.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray();
+    QVERIFY(hyphenRect[1].toDouble() < 160.0 / 842 && hyphenRect[3].toDouble() > 178.0 / 842);
+    // A rectangle as a project card, due now.
+    const auto project = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("rect"), QJsonArray{0.5, 0.6, 0.9, 0.9}},
+        {QStringLiteral("kind"), QStringLiteral("project")}, {QStringLiteral("due_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}}), bundle);
+    QVERIFY2(project.value(QStringLiteral("accepted")).toBool(), QJsonDocument(project).toJson().constData());
+    QCOMPARE(project.value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    QCOMPARE(project.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray(), (QJsonArray{0.5, 0.6, 0.9, 0.9}));
+    QJsonObject projectCard;
+    for (const auto &card : ReviewStore(dir.path()).cards())
+        if (card.id() == project.value(QStringLiteral("card_id")).toString()) projectCard = card.record;
+    QCOMPARE(projectCard.value(ReviewKinds::field()).toString(), QStringLiteral("project"));
+    QVERIFY(!projectCard.contains(QStringLiteral("initial_due_at")));
+    // The same area again is refused, as in the app.
+    QCOMPARE(store.sourceCardCommand(pdfCardRequest({{QStringLiteral("rect"), QJsonArray{0.5, 0.6, 0.9, 0.9}}}), bundle).value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("duplicate_area"));
+    // Neither text nor rect: the page's text.
+    const auto whole = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("document"), QStringLiteral("paper")}}), bundle);
+    QVERIFY2(whole.value(QStringLiteral("accepted")).toBool(), QJsonDocument(whole).toJson().constData());
+    const auto wholeRect = whole.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray();
+    QVERIFY(wholeRect[1].toDouble() < 100.0 / 842 && wholeRect[3].toDouble() > 258.0 / 842);
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 4);
+    // Refusals that make no card.
+    const auto code = [&](const QJsonObject &fields) { return store.sourceCardCommand(pdfCardRequest(fields), bundle).value(QStringLiteral("error_code")).toString(); };
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("Repeated words here.")}}), QStringLiteral("ambiguous_text"));
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("not on this page")}}), QStringLiteral("text_not_found"));
+    QCOMPARE(code({{QStringLiteral("page"), 2}}), QStringLiteral("invalid_page"));
+    QCOMPARE(code({{QStringLiteral("page"), 0}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("text"), QStringLiteral("gap")}, {QStringLiteral("rect"), QJsonArray{0.1, 0.1, 0.2, 0.2}}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("rect"), QJsonArray{0.3, 0.1, 0.2, 0.2}}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("other.pdf")}}), QStringLiteral("document_not_found"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("../current_pdfs/paper.pdf")}}), QStringLiteral("document_not_found"));
+    QCOMPARE(code({{QStringLiteral("due_at"), QStringLiteral("2026-12-24T10:00:00")}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("source"), QStringLiteral("notes.tex")}}), QStringLiteral("invalid_request"));
+    QCOMPARE(ReviewStore(dir.path()).cards().size(), 4);
+}
+
+void ReviewStoreTest::agentCardOnSourcePdfWaitsForServerLink()
+{
+    // A PDF built from a source, without this device's source map: saved for the server to link, as Link at next Sync.
+    QTemporaryDir dir;
+    QVERIFY(DocumentIdentityStore::validId(writeLibraryPdf(dir.path(), QStringLiteral("notes.pdf"), QStringLiteral("source_linked"),
+        {{100, QStringLiteral("The key idea of the note.")}})));
+    ReviewStore store(dir.path());
+    const auto created = store.sourceCardCommand(pdfCardRequest({{QStringLiteral("document"), QStringLiteral("notes.pdf")},
+        {QStringLiteral("text"), QStringLiteral("key idea")}}), dir.filePath(QStringLiteral("bundle")));
+    QVERIFY2(created.value(QStringLiteral("accepted")).toBool(), QJsonDocument(created).toJson().constData());
+    QCOMPARE(created.value(QStringLiteral("source_link_state")).toString(), QStringLiteral("pending_server_link"));
+    const auto cards = ReviewStore(dir.path()).cards();
+    QCOMPARE(cards.size(), 1);
+    QCOMPARE(cards.first().record.value(QStringLiteral("source_link")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("pending_server_link"));
+}
+
+namespace
+{
 // A whole-document card as clients made them before context notes: every page hidden, no markers.
 QJsonObject wholeDocumentCard(const QString &cardId, const QString &documentId, const QString &pdfStem, const QString &question, int pageCount = 3)
 {
@@ -3057,6 +3311,67 @@ void ReviewStoreTest::wholeDocumentCardsBecomeDocumentNotes()
 
 // A reader tab's Copy for agent: only the cards answered, and the feedback given, on the PDF version
 // on screen; answers, answer feedback and text feedback of other versions are left out.
+void ReviewStoreTest::agentHtmlPageFeedbackKeepsThisPageVersion()
+{
+    const QString path = QStringLiteral("docs-ideas/tex/support/html/plots.html");
+    const QString page(64, QLatin1Char('c'));
+    const QString older(64, QLatin1Char('d'));
+    // A record made in a page: no PDF regions, the page's path and version in its anchor.
+    const auto inPage = [](const QString &id, const QString &created, const QString &polarity, const QString &kind, const QString &quote, const QString &comment,
+                           const QString &pagePath, const QString &pageSha) {
+        QJsonObject record{{QStringLiteral("feedback_id"), id}, {QStringLiteral("created_at"), created}, {QStringLiteral("polarity"), polarity},
+                           {QStringLiteral("comment"), comment}, {QStringLiteral("view"), Thoughts::DocumentFeedback::attachmentView()},
+                           {QStringLiteral("anchor"), QJsonObject{{QStringLiteral("quote"), QJsonObject{{QStringLiteral("exact"), quote}}},
+                                                                  {QStringLiteral("pdf"), QJsonObject{{QStringLiteral("pdf_sha256"), QString(64, QLatin1Char('a'))},
+                                                                                                      {QStringLiteral("regions"), QJsonArray()}}},
+                                                                  {QStringLiteral("html_attachment"), QJsonObject{{QStringLiteral("path"), pagePath},
+                                                                                                                  {QStringLiteral("sha256"), pageSha}}}}}};
+        if (!kind.isEmpty()) record.insert(QStringLiteral("kind"), kind);
+        return record;
+    };
+    const QString positive = Thoughts::ReviewCardFeedback::positive();
+    const QString neutral = Thoughts::ReviewCardFeedback::neutral();
+    const QJsonObject liked = inPage(QStringLiteral("p1"), QStringLiteral("2026-11-18T10:00:00Z"), positive, {}, QStringLiteral("the curve flattens"), QStringLiteral("Clear"), path, page);
+    const QJsonObject drawing = inPage(QStringLiteral("p2"), QStringLiteral("2026-11-18T11:00:00Z"), neutral, Thoughts::DocumentFeedback::drawing(),
+                                       QStringLiteral("Drawing"), QStringLiteral("This bump"), path, page);
+    const QJsonObject question = inPage(QStringLiteral("p3"), QStringLiteral("2026-11-18T12:00:00Z"), neutral, Thoughts::DocumentFeedback::question(),
+                                        QStringLiteral("24.0"), QStringLiteral("Which run?"), path, page);
+    // Left out: a comment (never for agents), an older version of the page, another page, a
+    // deleted record and feedback on the PDF.
+    const QJsonObject comment = inPage(QStringLiteral("p4"), QStringLiteral("2026-11-18T13:00:00Z"), neutral, Thoughts::DocumentFeedback::other(),
+                                       QStringLiteral("legend"), QStringLiteral("note to self"), path, page);
+    const QJsonObject stale = inPage(QStringLiteral("p5"), QStringLiteral("2026-11-17T10:00:00Z"), positive, {}, QStringLiteral("old"), {}, path, older);
+    const QJsonObject other = inPage(QStringLiteral("p6"), QStringLiteral("2026-11-18T14:00:00Z"), positive, {}, QStringLiteral("other page"), {},
+                                     QStringLiteral("docs-ideas/tex/support/html/other.html"), page);
+    QJsonObject deleted = inPage(QStringLiteral("p7"), QStringLiteral("2026-11-18T15:00:00Z"), positive, {}, QStringLiteral("gone"), {}, path, page);
+    deleted.insert(QStringLiteral("deleted"), true);
+    QJsonObject onPdf = liked;
+    onPdf.remove(QStringLiteral("view"));
+    onPdf.insert(QStringLiteral("feedback_id"), QStringLiteral("p8"));
+
+    QCOMPARE(Thoughts::agentHtmlPageFeedback({question, comment, stale, other, deleted, onPdf, drawing, liked}, path, page),
+             QStringLiteral("Feedback on this version of the page:\n"
+                            "- Liked: \"the curve flattens\" — Clear\n"
+                            "- Drawing on a snapshot of the page (the Thoughts document_feedback tool shows it as a picture) — This bump\n"
+                            "- Question: \"24.0\" — Which run?\n"
+                            "A Question asks you something; it is not a request to change the text, so make no proposal for it unless I ask for one.\n"
+                            "Liked and Disliked passages say what to keep and what to change; a change goes in a proposal.\n"
+                            "Make proposals for my feedback above, and answer my questions with agent notes (send_note, attached to this document).\n"));
+    QCOMPARE(Thoughts::agentHtmlPageFeedback({comment, stale, other, deleted}, path, page), QString());
+    QCOMPARE(Thoughts::agentHtmlPageFeedback({liked}, path, QString()), QString());
+
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QCOMPARE(Thoughts::agentHtmlPageDescription(root.path(), path, QStringLiteral("Searcher training"), QStringLiteral("#curves"), QStringLiteral("  24.0\n fact ")),
+             QStringLiteral("HTML page: \"Searcher training\"\nPage source: %1\nPart of the page on screen: #curves\nSelected text: \"24.0 fact\"\n").arg(path));
+    QVERIFY(QDir(root.path()).mkpath(QFileInfo(path).path()));
+    QFile file(QDir(root.path()).filePath(path));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.close();
+    QCOMPARE(Thoughts::agentHtmlPageDescription(root.path(), path, QString(), QString(), QString()),
+             QStringLiteral("HTML page: \"plots.html\"\nPage source: %1\n").arg(QDir(root.path()).filePath(path)));
+}
+
 void ReviewStoreTest::agentVersionFeedbackKeepsOnlyTheVersionOnScreen()
 {
     const QString current(64, QLatin1Char('a'));
@@ -3148,8 +3463,29 @@ void ReviewStoreTest::agentVersionFeedbackKeepsOnlyTheVersionOnScreen()
                                   "- Disliked (page 5): \"beta is set to 0.1\" — Should be 0.05\n"
                                   "- Question (page 6): \"the learning rate\" — Why 0.1? (resolved)\n"
                                   "- Text box (page 8) — check this\n"
-                                  "- Drawing (page 3)\n")
+                                  "- Drawing (page 3)\n"
+                                  "Liked and Disliked passages say what to keep and what to change; a change goes in a proposal.\n"
+                                  "Make proposals for my feedback above.\n")
                        .arg(at1, at2));
+    // An open question asks for an answer, not an edit; a closed one asks nothing.
+    auto open = question;
+    open.remove(QStringLiteral("resolved_at"));
+    QCOMPARE(Thoughts::agentVersionFeedback({}, {}, {open}, groups, current),
+             QStringLiteral("Text feedback on this PDF version:\n"
+                            "- Question (page 6): \"the learning rate\" — Why 0.1?\n"
+                            "A Question asks you something; it is not a request to change the text, so make no proposal for it unless I ask for one.\n"
+                            "Answer my questions above with agent notes (send_note, attached to this document).\n"));
+    // Pictures on a comment (document-feedback.md §12): counted, and the tool that shows them named.
+    const QJsonObject pictured = Thoughts::DocumentFeedback::withPictures(
+        feedback(QStringLiteral("t9"), {}, Thoughts::ReviewCardFeedback::negative(), QStringLiteral("the routes"), QStringLiteral("Like this"), current, 4),
+        {Thoughts::DocumentFeedback::snapshotJson(QString(64, QLatin1Char('a')), QStringLiteral("image/jpeg"), 10, 10)});
+    QCOMPARE(Thoughts::agentVersionFeedback({}, {}, {pictured}, groups, current),
+             QStringLiteral("Text feedback on this PDF version:\n"
+                            "- Disliked (page 4): \"the routes\" — Like this [1 picture: the Thoughts document_feedback tool shows it]\n"
+                            "Liked and Disliked passages say what to keep and what to change; a change goes in a proposal.\n"
+                            "Make proposals for my feedback above.\n"));
+    QCOMPARE(Thoughts::agentVersionFeedback({}, {}, {question}, groups, current),
+             QStringLiteral("Text feedback on this PDF version:\n- Question (page 6): \"the learning rate\" — Why 0.1? (resolved)\n"));
     // The user's rule (10 November): likes, dislikes and questions belong to the version they were
     // given on, as do drawings, text boxes and a card's answer feedback, so what was given on
     // another build stays with it, even where the reader would find its passage again.
@@ -4284,6 +4620,385 @@ void ReviewStoreTest::sourceCommandsAcceptGeneratedCardIds()
     QVERIFY(store.sourceCardCommand(request, {}).value(QStringLiteral("replayed")).toBool());
 }
 
+
+namespace
+{
+QList<QJsonObject> objectsOf(const QJsonArray &array)
+{
+    QList<QJsonObject> objects;
+    for (const auto &value : array) objects.append(value.toObject());
+    return objects;
+}
+
+// .thoughts/library-projects.json as Sync keeps it: the server's catalogue and the queued changes.
+bool writeCatalogue(const QString &root, const QJsonArray &projects, const QJsonArray &pending = {})
+{
+    return writeObject(QDir(root).filePath(QStringLiteral(".thoughts/library-projects.json")),
+                       {{QStringLiteral("projects"), projects}, {QStringLiteral("pending"), pending}});
+}
+
+QJsonObject catalogueProject(const QString &id, const QString &kind, const QJsonArray &documents)
+{
+    QJsonObject project{{QStringLiteral("id"), id}, {QStringLiteral("name"), QString(QStringLiteral("Project ") + id.right(1).toUpper())},
+                        {QStringLiteral("revision"), 3}, {QStringLiteral("target"), QString()}, {QStringLiteral("documents"), documents},
+                        {QStringLiteral("unpublished_documents"), QJsonArray{}}};
+    if (!kind.isEmpty()) project.insert(QStringLiteral("review_kind"), kind);
+    return project;
+}
+
+QJsonObject catalogueDocument(const QString &filename, const QString &documentId = {})
+{
+    QJsonObject document{{QStringLiteral("id"), filename}, {QStringLiteral("filename"), filename}};
+    if (!documentId.isEmpty()) document.insert(QStringLiteral("document_id"), documentId);
+    return document;
+}
+
+QJsonObject answerEvent(const QString &eventId, const QString &cardId, const QDateTime &at, const QDateTime &due)
+{
+    return {{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), cardId},
+            {QStringLiteral("rating"), QStringLiteral("custom_interval")}, {QStringLiteral("review_tags"), QJsonArray{QStringLiteral("Recalled")}},
+            {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)}, {QStringLiteral("scheduled_due_at"), due.toString(Qt::ISODateWithMs)}};
+}
+
+QJsonObject kindEvent(const QString &eventId, const QString &cardId, const QString &kind, const QDateTime &at)
+{
+    return {{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), cardId},
+            {QStringLiteral("queue_action"), QStringLiteral("set_review_kind")}, {QStringLiteral("review_kind"), kind},
+            {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)}, {QStringLiteral("origin_id"), QStringLiteral("test")}};
+}
+}
+
+// thoughts-server protocol/fixtures/review-card-kinds.json (sections 3, 4 and 6): every case in the
+// given order and reversed.
+void ReviewStoreTest::reviewKindsMatchTheConformanceCases()
+{
+    QFile file(QStringLiteral(KDESRCDIR "data/review-card-kinds.json"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QJsonObject fixture = QJsonDocument::fromJson(file.readAll()).object();
+    const auto orders = [](const QJsonObject &testCase) {
+        const QList<QJsonObject> events = objectsOf(testCase.value(QStringLiteral("events")).toArray());
+        return QList<QList<QJsonObject>>{events, QList<QJsonObject>(events.crbegin(), events.crend())};
+    };
+    const QJsonArray kindCases = fixture.value(QStringLiteral("kind_cases")).toArray();
+    QCOMPARE(kindCases.size(), 25);
+    for (const auto &value : kindCases) {
+        const QJsonObject testCase = value.toObject();
+        const QString name = testCase.value(QStringLiteral("name")).toString();
+        const QJsonObject expected = testCase.value(QStringLiteral("expected")).toObject();
+        QStringList expectedProjects;
+        for (const auto &id : expected.value(QStringLiteral("project_ids")).toArray()) expectedProjects.append(id.toString());
+        for (const auto &events : orders(testCase)) {
+            const ReviewKinds::Kind kind = ReviewKinds::fold(testCase.value(QStringLiteral("card")).toObject(), events,
+                                                             testCase.value(QStringLiteral("projects")).toArray());
+            QVERIFY2(kind.kind == expected.value(QStringLiteral("review_kind")).toString(), qPrintable(name));
+            QVERIFY2(kind.source == expected.value(QStringLiteral("source")).toString(), qPrintable(name));
+            QVERIFY2(kind.projectIds == expectedProjects, qPrintable(name));
+        }
+    }
+    const QJsonArray passageCases = fixture.value(QStringLiteral("passage_cases")).toArray();
+    QCOMPARE(passageCases.size(), 12);
+    for (const auto &value : passageCases) {
+        const QJsonObject testCase = value.toObject();
+        const QString name = testCase.value(QStringLiteral("name")).toString();
+        const QJsonObject card = testCase.value(QStringLiteral("card")).toObject();
+        const QJsonObject expected = testCase.value(QStringLiteral("expected")).toObject();
+        const QJsonObject stamp = ReviewKinds::passageStamp(card);
+        QVERIFY2((stamp.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(stamp)) == expected.value(QStringLiteral("stamp")), qPrintable(name));
+        for (const auto &events : orders(testCase))
+            QVERIFY2(ReviewKinds::passageChanged(card, events) == expected.value(QStringLiteral("passage_changed")).toBool(), qPrintable(name));
+    }
+    const QJsonArray dueCases = fixture.value(QStringLiteral("due_cases")).toArray();
+    QCOMPARE(dueCases.size(), 10);
+    for (const auto &value : dueCases) {
+        const QJsonObject testCase = value.toObject();
+        const QString name = testCase.value(QStringLiteral("name")).toString();
+        const QJsonObject card = testCase.value(QStringLiteral("card")).toObject();
+        const QJsonObject expected = testCase.value(QStringLiteral("expected")).toObject();
+        const QDateTime scheduled = QDateTime::fromString(testCase.value(QStringLiteral("scheduled_due_at")).toString(), Qt::ISODateWithMs);
+        for (const auto &events : orders(testCase)) {
+            const ReviewKinds::Kind kind = ReviewKinds::fold(card, events, testCase.value(QStringLiteral("projects")).toArray());
+            QVERIFY2(kind.kind == expected.value(QStringLiteral("review_kind")).toString(), qPrintable(name));
+            const QDateTime due = kind.isProject() ? ReviewKinds::projectDueAt(card, events, scheduled) : scheduled;
+            const QJsonValue expectedDue = expected.value(QStringLiteral("due_at"));
+            if (expectedDue.isNull()) QVERIFY2(!due.isValid(), qPrintable(name));
+            else QVERIFY2(due == QDateTime::fromString(expectedDue.toString(), Qt::ISODateWithMs), qPrintable(name + QStringLiteral(": ") + due.toString(Qt::ISODateWithMs)));
+            // The mark is shown for project cards only.
+            if (expected.contains(QStringLiteral("passage_changed")))
+                QVERIFY2((kind.isProject() && ReviewKinds::passageChanged(card, events)) == expected.value(QStringLiteral("passage_changed")).toBool(), qPrintable(name));
+        }
+    }
+}
+
+// Cards follow their Projects' kind, or their own; only project cards are capped at a week, and
+// every other card keeps its schedule (also through the queue, the browser and the answers).
+void ReviewStoreTest::projectCardsAreDueWithinAWeek()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = temporary.path();
+    const QDateTime now(QDate(2026, 11, 17), QTime(9, 0), QTimeZone::UTC);
+    const QString studied = QStringLiteral("00000000-0000-4000-8000-0000000000a1");  // in a knowledge Project
+    const QString drafted = QStringLiteral("00000000-0000-4000-8000-0000000000a2");  // in a project Project
+    const QString loose = QStringLiteral("00000000-0000-4000-8000-0000000000a3");    // in no Project
+    const QString madeAs = QStringLiteral("00000000-0000-4000-8000-0000000000a4");   // made as a project card
+    const QString fresh = QStringLiteral("00000000-0000-4000-8000-0000000000a5");    // never answered, project Project
+    const QString never = QStringLiteral("00000000-0000-4000-8000-0000000000a6");    // "Never", project Project
+    const QString hash(64, QLatin1Char('a'));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(studied)), reviewCard(studied, QStringLiteral("notes-a"), hash)));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(drafted)), reviewCard(drafted, QStringLiteral("notes-b"), hash)));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(loose)), reviewCard(loose, QStringLiteral("notes-c"), hash)));
+    QJsonObject madeAsProject = reviewCard(madeAs, QStringLiteral("notes-a"), hash);
+    madeAsProject.insert(QStringLiteral("review_kind"), QStringLiteral("project"));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(madeAs)), madeAsProject));
+    QJsonObject freshCard = reviewCard(fresh, QStringLiteral("notes-b"), hash);
+    freshCard.insert(QStringLiteral("initial_due_at"), now.addDays(30).toString(Qt::ISODateWithMs));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(fresh)), freshCard));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(never)), reviewCard(never, QStringLiteral("notes-b"), hash)));
+    // Answered ten days ago with a sixty-day interval.
+    int index = 0;
+    for (const QString &id : {studied, drafted, loose, madeAs}) {
+        QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/events/test/answer-%1.json").arg(++index)),
+                            answerEvent(QStringLiteral("00000000-0000-4000-8000-0000000000b%1").arg(index), id, now.addDays(-10), now.addDays(50))));
+    }
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("reviews/events/test/never.json")),
+                        QJsonObject{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-0000000000b9")},
+                                    {QStringLiteral("card_id"), never}, {QStringLiteral("rating"), QStringLiteral("retained")},
+                                    {QStringLiteral("reviewed_at"), now.addDays(-2).toString(Qt::ISODateWithMs)}}));
+    ReviewStore store(root);
+    const auto cardOf = [&store](const QString &id) {
+        const auto cards = store.cards();
+        const auto found = std::find_if(cards.cbegin(), cards.cend(), [&id](const ReviewCard &card) { return card.id() == id; });
+        return found == cards.cend() ? ReviewCard{} : *found;
+    };
+    const auto dueIds = [&store](const QDateTime &at) {
+        QStringList ids;
+        for (const auto &card : store.dueCards(at)) ids.append(card.id());
+        ids.sort();
+        return ids;
+    };
+    // Without a catalogue every card is a knowledge card, as before; the record's kind counts.
+    QCOMPARE(cardOf(drafted).reviewKind, QStringLiteral("knowledge"));
+    QCOMPARE(cardOf(drafted).reviewKindSource, QStringLiteral("default"));
+    QCOMPARE(cardOf(drafted).schedule.dueAt, now.addDays(50));
+    QVERIFY(cardOf(never).schedule.retained);
+    QCOMPARE(cardOf(madeAs).reviewKind, QStringLiteral("project"));
+    QCOMPARE(cardOf(madeAs).reviewKindSource, QStringLiteral("card"));
+    QCOMPARE(cardOf(madeAs).schedule.dueAt, now.addDays(-3));
+    QCOMPARE(dueIds(now), QStringList{madeAs});
+
+    QVERIFY(writeCatalogue(root, {catalogueProject(QStringLiteral("project-a"), QStringLiteral("knowledge"), {catalogueDocument(QStringLiteral("notes-a.pdf"))}),
+                                  catalogueProject(QStringLiteral("project-b"), QStringLiteral("project"), {catalogueDocument(QStringLiteral("notes-b.pdf"))})}));
+    const ReviewCard knowledge = cardOf(studied);
+    QCOMPARE(knowledge.reviewKind, QStringLiteral("knowledge"));
+    QCOMPARE(knowledge.reviewKindSource, QStringLiteral("project"));
+    QCOMPARE(knowledge.kindProjectIds, QStringList{QStringLiteral("project-a")});
+    QCOMPARE(knowledge.schedule.dueAt, now.addDays(50));
+    const ReviewCard project = cardOf(drafted);
+    QVERIFY(project.isProjectCard());
+    QCOMPARE(project.reviewKindSource, QStringLiteral("project"));
+    QCOMPARE(project.projectsKind, QStringLiteral("project"));
+    QCOMPARE(project.scheduledDueAt, now.addDays(50));
+    QCOMPARE(project.schedule.dueAt, now.addDays(-3)); // answered ten days ago: due three days ago
+    QCOMPARE(ReviewStore::dueFrom(project), now.addDays(-3));
+    QCOMPARE(cardOf(loose).reviewKindSource, QStringLiteral("default"));
+    QCOMPARE(cardOf(loose).schedule.dueAt, now.addDays(50));
+    // A project card never answered is due as a new card; "Never" still comes back within a week.
+    QCOMPARE(cardOf(fresh).schedule.dueAt, now.addDays(30));
+    QVERIFY(!cardOf(never).schedule.retained);
+    QCOMPARE(cardOf(never).schedule.dueAt, now.addDays(5));
+    QCOMPARE(dueIds(now), (QStringList{drafted, madeAs}));
+    QCOMPARE(dueIds(now.addDays(6)), (QStringList{drafted, madeAs, never}));
+    const auto browser = store.browserCards(now);
+    const auto item = std::find_if(browser.cbegin(), browser.cend(), [&](const ReviewBrowserCard &card) { return card.card.id() == drafted; });
+    QCOMPARE(item->state, ReviewBrowserState::Review);
+
+    // Kind events: the card's own choice wins over its Project's, and Follow the Project drops it.
+    QString error, eventId;
+    QVERIFY2(store.setCardKind(drafted, QStringLiteral("knowledge"), &error, now, &eventId), qPrintable(error));
+    const QJsonObject event = readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/%1.json").arg(eventId)));
+    QCOMPARE(event.value(QStringLiteral("schema_version")).toInt(), 3);
+    QCOMPARE(QUuid(eventId).version(), QUuid::Random);
+    QCOMPARE(event.value(QStringLiteral("card_id")).toString(), drafted);
+    QCOMPARE(event.value(QStringLiteral("queue_action")).toString(), QStringLiteral("set_review_kind"));
+    QCOMPARE(event.value(QStringLiteral("review_kind")).toString(), QStringLiteral("knowledge"));
+    QCOMPARE(event.value(QStringLiteral("reviewed_at")).toString(), QStringLiteral("2026-11-17T09:00:00.000Z"));
+    QVERIFY(!event.value(QStringLiteral("origin_id")).toString().isEmpty());
+    for (const auto &key : {QStringLiteral("rating"), QStringLiteral("review_tags"), QStringLiteral("skip_id"), QStringLiteral("skip_until"),
+                            QStringLiteral("interval_action"), QStringLiteral("retracted_event_id")})
+        QVERIFY2(!event.contains(key), qPrintable(key));
+    QCOMPARE(cardOf(drafted).reviewKind, QStringLiteral("knowledge"));
+    QCOMPARE(cardOf(drafted).reviewKindSource, QStringLiteral("card"));
+    QCOMPARE(cardOf(drafted).schedule.dueAt, now.addDays(50)); // the knowledge schedule again
+    // A clock behind the card's last kind event still records after it.
+    QVERIFY2(store.setCardKind(drafted, QStringLiteral("follow_project"), &error, now.addSecs(-60), &eventId), qPrintable(error));
+    QCOMPARE(readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/%1.json").arg(eventId))).value(QStringLiteral("reviewed_at")).toString(),
+             QStringLiteral("2026-11-17T09:00:00.001Z"));
+    QCOMPARE(cardOf(drafted).reviewKind, QStringLiteral("project"));
+    QCOMPARE(cardOf(drafted).reviewKindSource, QStringLiteral("project"));
+    QVERIFY(!store.setCardKind(drafted, QStringLiteral("draft"), &error, now));
+    QVERIFY(!store.setCardKind(QStringLiteral("00000000-0000-4000-8000-0000000000ff"), QStringLiteral("project"), &error, now));
+    // A Project's queued kind counts at once.
+    QVERIFY(writeCatalogue(root, {catalogueProject(QStringLiteral("project-a"), QStringLiteral("knowledge"), {catalogueDocument(QStringLiteral("notes-a.pdf"))}),
+                                  catalogueProject(QStringLiteral("project-b"), QStringLiteral("project"), {catalogueDocument(QStringLiteral("notes-b.pdf"))})},
+                           {QJsonObject{{QStringLiteral("operation_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("project_id"), QStringLiteral("project-a")},
+                                        {QStringLiteral("base_revision"), 3}, {QStringLiteral("action"), QStringLiteral("set_review_kind")}, {QStringLiteral("review_kind"), QStringLiteral("project")}}}));
+    QVERIFY(cardOf(studied).isProjectCard());
+    QCOMPARE(cardOf(studied).schedule.dueAt, now.addDays(-3));
+
+    // Retire project cards…: the Project's active project cards, all at one time; knowledge cards stay.
+    QCOMPARE(ReviewStore::activeProjectCards(store.cards(), QStringLiteral("project-b")).size(), 3);
+    QStringList retired;
+    QVERIFY2(store.retireProjectCards(QStringLiteral("project-b"), &error, now, &retired), qPrintable(error));
+    retired.sort();
+    QCOMPARE(retired, (QStringList{drafted, fresh, never}));
+    QSet<QString> times;
+    for (const QString &name : QDir(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular"))).entryList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QJsonObject written = readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/") + name));
+        if (written.value(QStringLiteral("queue_action")).toString() == QLatin1String("retire")) times.insert(written.value(QStringLiteral("reviewed_at")).toString());
+    }
+    QCOMPARE(times.size(), 1);
+    QVERIFY(cardOf(drafted).schedule.retired);
+    QVERIFY(cardOf(drafted).isProjectCard()); // a retired card keeps its kind
+    QVERIFY(!cardOf(loose).schedule.retired);
+    QVERIFY(ReviewStore::activeProjectCards(store.cards(), QStringLiteral("project-b")).isEmpty());
+    QVERIFY(!store.retireProjectCards(QStringLiteral("project-b"), &error, now));
+}
+
+// Every answer records the passage it was given on; a project card whose passage changed since is
+// due at once, and the next answer clears the mark.
+void ReviewStoreTest::answersRecordTheirPassage()
+{
+    QTemporaryDir temporary;
+    const QString root = temporary.path();
+    const QString relative = QStringLiteral("docs-test/markdown/source/answer.md");
+    const QString path = QDir(root).filePath(relative);
+    QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+    const QByteArray original("# Topic\n\nAn exact answer.\n\nNext paragraph.\n");
+    QFile source(path); QVERIFY(source.open(QIODevice::WriteOnly)); source.write(original); source.close();
+    const auto digest = [](const QByteArray &value) { return QString::fromLatin1(QCryptographicHash::hash(value, QCryptographicHash::Sha256).toHex()); };
+    const auto documentId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json")),
+        {{QStringLiteral("pdfs"), QJsonArray{QJsonObject{{QStringLiteral("filename"), QStringLiteral("test.pdf")}, {QStringLiteral("document_id"), documentId}}}}}));
+    const QString pdfHash(64, QLatin1Char('a'));
+    const QJsonObject artifact{{QStringLiteral("pdf"), QJsonObject{{QStringLiteral("pdf_sha256"), pdfHash}}},
+        {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("path"), relative}, {QStringLiteral("sha256"), digest(original)}}}}};
+    const auto bytes = QJsonDocument(artifact).toJson(QJsonDocument::Compact);
+    const QString bundle = QDir(root).filePath(QStringLiteral("bundle"));
+    QVERIFY(writeObject(QDir(bundle).filePath(QStringLiteral("objects/") + digest(bytes)), artifact));
+    QVERIFY(writeObject(QDir(root).filePath(QStringLiteral("current_pdfs/.thoughts-source-index.json")),
+        {{QStringLiteral("pdfs"), QJsonArray{QJsonObject{{QStringLiteral("filename"), QStringLiteral("test.pdf")},
+            {QStringLiteral("project"), QStringLiteral("docs-test")}, {QStringLiteral("pdf_sha256"), pdfHash},
+            {QStringLiteral("source_artifact_sha256"), digest(bytes)}}}}}));
+    // A knowledge Project holds the document.
+    QVERIFY(writeCatalogue(root, {catalogueProject(QStringLiteral("project-a"), QStringLiteral("knowledge"), {catalogueDocument(QStringLiteral("test.pdf"), documentId)})}));
+    ReviewStore store(root);
+    const QString due = QDateTime::currentDateTimeUtc().addDays(2).toString(Qt::ISODate);
+    QJsonObject request{{QStringLiteral("command"), QStringLiteral("create-review-card")}, {QStringLiteral("source"), path},
+        {QStringLiteral("expected_source_sha256"), digest(original)}, {QStringLiteral("start_line"), 3}, {QStringLiteral("end_line"), 4},
+        {QStringLiteral("question"), QStringLiteral("What is the answer?")}, {QStringLiteral("due_at"), due},
+        {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("kind"), QStringLiteral("project")}};
+    auto invalid = request; invalid.insert(QStringLiteral("kind"), QStringLiteral("draft"));
+    QCOMPARE(store.sourceCardCommand(invalid, bundle).value(QStringLiteral("error_code")).toString(), QStringLiteral("invalid_request"));
+    const auto result = store.sourceCardCommand(request, bundle);
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    // The answer says which kind the card has; the record keeps the kind it was made with.
+    QCOMPARE(result.value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    QCOMPARE(result.value(QStringLiteral("review_kind_source")).toString(), QStringLiteral("card"));
+    const QString id = result.value(QStringLiteral("card_id")).toString();
+    QCOMPARE(readObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(id))).value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    // Without a kind the card follows its Project and the record has none.
+    auto following = request;
+    following.remove(QStringLiteral("kind"));
+    following.insert(QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces));
+    QVERIFY(source.open(QIODevice::ReadOnly)); const QByteArray marked = source.readAll(); source.close();
+    following.insert(QStringLiteral("expected_source_sha256"), digest(marked));
+    const int nextLine = int(marked.left(marked.indexOf("Next paragraph.")).count('\n')) + 1;
+    following.insert(QStringLiteral("start_line"), nextLine);
+    following.insert(QStringLiteral("end_line"), nextLine + 1);
+    const auto followed = store.sourceCardCommand(following, bundle);
+    QVERIFY2(followed.value(QStringLiteral("accepted")).toBool(), QJsonDocument(followed).toJson().constData());
+    QCOMPARE(followed.value(QStringLiteral("review_kind")).toString(), QStringLiteral("knowledge"));
+    QCOMPARE(followed.value(QStringLiteral("review_kind_source")).toString(), QStringLiteral("project"));
+    QVERIFY(!readObject(QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(followed.value(QStringLiteral("card_id")).toString()))).contains(QStringLiteral("review_kind")));
+
+    const auto cardOf = [&store](const QString &cardId) {
+        const auto cards = store.cards();
+        return *std::find_if(cards.cbegin(), cards.cend(), [&cardId](const ReviewCard &card) { return card.id() == cardId; });
+    };
+    ReviewCard card = cardOf(id);
+    QVERIFY(card.isProjectCard());
+    const QJsonObject stamp = ReviewKinds::passageStamp(card.record);
+    QCOMPARE(stamp.value(QStringLiteral("segments")).toArray().size(), 1);
+    // An answer (and an interval change) records the passage; a deletion never does.
+    const QDateTime answeredAt = QDateTime::currentDateTimeUtc().addSecs(-3600);
+    QString error, eventId;
+    QVERIFY2(store.recordRating(id, QStringLiteral("custom_interval"), answeredAt, &error, answeredAt.addDays(60), &eventId, {}, {QStringLiteral("Recalled")},
+                                {}, {}, &card.record), qPrintable(error));
+    const QJsonObject answer = readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/%1.json").arg(eventId)));
+    QCOMPARE(answer.value(QStringLiteral("passage")).toObject(), stamp);
+    card = cardOf(id);
+    QVERIFY(!card.passageChanged);
+    QCOMPARE(card.scheduledDueAt, answeredAt.addDays(60));
+    QCOMPARE(card.schedule.dueAt, ReviewKinds::parseTime(answer.value(QStringLiteral("reviewed_at")).toString()).addDays(7));
+    QVERIFY2(store.setInterval(id, {2, ReviewInterval::Weeks, {}}, false, QDateTime::currentDateTimeUtc(), &error), qPrintable(error));
+    bool intervalStamped = false;
+    for (const QString &name : QDir(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular"))).entryList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QJsonObject written = readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/") + name));
+        if (written.value(QStringLiteral("interval_action")).toString() == QLatin1String("set")) intervalStamped = written.value(QStringLiteral("passage")).toObject() == stamp;
+    }
+    QVERIFY(intervalStamped);
+    // The agents' interval change says when the project card is due: a week after its answer.
+    const auto agentInterval = store.sourceCardCommand({{QStringLiteral("command"), QStringLiteral("set-review-card-interval")}, {QStringLiteral("card_id"), id},
+                                                        {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                                        {QStringLiteral("interval_unit"), QStringLiteral("weeks")}, {QStringLiteral("interval_amount"), 3}}, bundle);
+    QVERIFY2(agentInterval.value(QStringLiteral("accepted")).toBool(), QJsonDocument(agentInterval).toJson().constData());
+    QCOMPARE(agentInterval.value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    QCOMPARE(ReviewKinds::parseTime(agentInterval.value(QStringLiteral("due_at")).toString()).toSecsSinceEpoch(),
+             ReviewKinds::parseTime(answer.value(QStringLiteral("reviewed_at")).toString()).addDays(7).toSecsSinceEpoch());
+    // The listing reports the kind, the mark and the capped due time.
+    const auto listed = store.sourceCardCommand({{QStringLiteral("command"), QStringLiteral("list-review-cards")}, {QStringLiteral("document"), QStringLiteral("test.pdf")}}, bundle);
+    QVERIFY2(listed.value(QStringLiteral("accepted")).toBool(), QJsonDocument(listed).toJson().constData());
+    QCOMPARE(listed.value(QStringLiteral("cards")).toArray().size(), 2);
+    for (const auto &value : listed.value(QStringLiteral("cards")).toArray()) {
+        const QJsonObject listedCard = value.toObject();
+        const bool isProject = listedCard.value(QStringLiteral("card_id")).toString() == id;
+        QCOMPARE(listedCard.value(QStringLiteral("review_kind")).toString(), isProject ? QStringLiteral("project") : QStringLiteral("knowledge"));
+        QCOMPARE(listedCard.value(QStringLiteral("review_kind_source")).toString(), isProject ? QStringLiteral("card") : QStringLiteral("project"));
+        QCOMPARE(listedCard.contains(QStringLiteral("passage_changed")), isProject);
+        if (isProject) QCOMPARE(listedCard.value(QStringLiteral("due_at")).toString(), card.schedule.dueAt.toString(Qt::ISODate));
+    }
+    const auto onlyProject = store.sourceCardCommand({{QStringLiteral("command"), QStringLiteral("list-review-cards")}, {QStringLiteral("document"), QStringLiteral("test.pdf")},
+                                                      {QStringLiteral("kind"), QStringLiteral("project")}}, bundle);
+    QCOMPARE(onlyProject.value(QStringLiteral("cards")).toArray().size(), 1);
+
+    // The passage is edited and the card's record follows the source (as after a Sync): changed
+    // since the answer, so due at once.
+    const QString recordPath = QDir(root).filePath(QStringLiteral("reviews/cards/%1.json").arg(id));
+    QJsonObject saved = readObject(recordPath);
+    QJsonObject primary = saved.value(QStringLiteral("primary")).toObject();
+    QJsonObject anchor = primary.value(QStringLiteral("source_anchor")).toObject();
+    QJsonArray segments = anchor.value(QStringLiteral("segments")).toArray();
+    QJsonObject segment = segments.at(0).toObject();
+    segment.insert(QStringLiteral("content_sha256"), QString(64, QLatin1Char('c')));
+    segments.replace(0, segment);
+    anchor.insert(QStringLiteral("segments"), segments);
+    primary.insert(QStringLiteral("source_anchor"), anchor);
+    saved.insert(QStringLiteral("primary"), primary);
+    saved.insert(QStringLiteral("updated_at"), QDateTime::currentDateTimeUtc().addSecs(-60).toString(Qt::ISODateWithMs));
+    QVERIFY(writeObject(recordPath, saved));
+    card = cardOf(id);
+    QVERIFY(ReviewKinds::passageStamp(card.record) != stamp);
+    QVERIFY(card.passageChanged);
+    QVERIFY(card.schedule.dueAt <= QDateTime::currentDateTimeUtc());
+    // Answering records the new passage: the mark goes.
+    QVERIFY2(store.recordRating(id, QStringLiteral("custom_interval"), QDateTime::currentDateTimeUtc(), &error, QDateTime::currentDateTimeUtc().addDays(3), &eventId, {},
+                                {QStringLiteral("Recalled")}, {}, {}, &card.record), qPrintable(error));
+    QVERIFY(!cardOf(id).passageChanged);
+    // A deletion carries no passage.
+    QVERIFY2(store.recordRating(id, QStringLiteral("delete"), QDateTime::currentDateTimeUtc(), &error, {}, &eventId, {}, {}, {}, {}, &card.record), qPrintable(error));
+    QVERIFY(!readObject(QDir(root).filePath(QStringLiteral("reviews/events/mac-okular/%1.json").arg(eventId))).contains(QStringLiteral("passage")));
+}
+
 QTEST_MAIN(ReviewStoreTest)
 #include "reviewstoretest.moc"
 
@@ -4396,7 +5111,9 @@ void ReviewStoreTest::manualLinkingOutcomes()
     if (linked) QVERIFY(currentBytes.contains(card.id().toUtf8()));
     else QCOMPARE(currentBytes, mode == QLatin1String("stale_answer") ? rewritten : mode == QLatin1String("changed_after_preparation") ? source + "Another author edit.\n" : source);
     if (mode == QLatin1String("stale_source")) QVERIFY(currentBytes.startsWith(QByteArray("\\ReviewCardMaskStart{" + card.id().toUtf8() + "}{0}%\n" + answer.toUtf8() + "\n\\ReviewCardMaskEnd{")));
-    if (mode == QLatin1String("stale_answer")) QVERIFY2(card.linkingReason().contains(QStringLiteral("could not be mapped safely")), qPrintable(card.linkingReason()));
+    // The answer's own line changed since the build: the card waits for the new PDF.
+    if (mode == QLatin1String("stale_answer"))
+        QCOMPARE(card.linkingReason(), QStringLiteral("This passage changed since the PDF was built. Wait for the new PDF (it arrives with the next Sync), then create the card."));
     if (mode == QLatin1String("ambiguous")) QVERIFY(card.linkingReason().contains(QStringLiteral("historical source line")));
     if (mode == QLatin1String("citation_only")) QVERIFY2(card.linkingReason().contains(QStringLiteral("could not be mapped safely (selected text: [3],)")), qPrintable(card.linkingReason()));
     ReviewStore reopened(dir.path());
@@ -5057,6 +5774,166 @@ void ReviewStoreTest::rectangleAroundFloatMarksTheWholeEnvironment()
     QVERIFY2(noFloat.error.contains(QStringLiteral("Kilo")), qPrintable(noFloat.error));
 }
 
+// A note page with two TikZ figures, each a centre and minipage around the drawing and a
+// \captionof (1 December: the whole page was refused as "not one continuous passage"). The
+// drawing commands print no words, so the build maps none of their lines; nor does \bigskip
+// or \begin{minipage}.
+const QByteArray tikzNote(
+    "\\documentclass{article}\n"                                                       // 1
+    "\\begin{document}\n"                                                              // 2
+    "{\\centering\\LARGE\\bfseries Notes on the lens\\par}\n"                         // 3
+    "\\bigskip\n"                                                                      // 4
+    "\n"                                                                               // 5
+    "These are our notes on the lens.\n"                                               // 6
+    "\\section{What the lens reads}\\SourceLabel{sec:reads}\n"                       // 7
+    "The lens reads the stream (Figure~\\ref{fig:block}).\\begin{center}\n"           // 8
+    "\\begin{minipage}{\\linewidth}\n"                                                 // 9
+    "\\centering\n"                                                                    // 10
+    "\\begin{tikzpicture}\n"                                                           // 11
+    "\\draw[very thick,->] (0,4.6) -- (0,-0.6);\n"                                    // 12
+    "\\node[above] at (0,4.6) {\\small block};\n"                                     // 13
+    "\\node[box,draw=grayM] (att) at (2.6,3.3) {attention};\n"                        // 14
+    "\\draw[->,grayM,thick] (att.south) |- (0,2.5);\n"                                // 15
+    "\\fill[blueM] (0,0) circle (0.09);\n"                                            // 16
+    "\\end{tikzpicture}\n"                                                             // 17
+    "\\captionof{figure}{One transformer block on the stream.}\\label{fig:block}\n"   // 18
+    "\\end{minipage}\n"                                                                // 19
+    "\\end{center}\n"                                                                  // 20
+    "With two numbers per vector, the lens reads the sum.\n"                           // 21
+    "\n"                                                                               // 22
+    "\\section{From the logit lens}\n"                                                 // 23
+    "At the end of the model, the unembedding gives scores.\n"                         // 24
+    "\\begin{center}\n"                                                                // 25
+    "\\begin{minipage}{\\linewidth}\n"                                                 // 26
+    "\\centering\n"                                                                    // 27
+    "\\begin{tikzpicture}\n"                                                           // 28
+    "\\node[box,very thick] (a) at (0,0) {activation};\n"                             // 29
+    "\\draw[->,thick] (a) -- (3,0);\n"                                                 // 30
+    "\\end{tikzpicture}\n"                                                             // 31
+    "\\captionof{figure}{A middle-layer activation reaches the words.}\n"             // 32
+    "\\end{minipage}\n"                                                                // 33
+    "\\end{center}\n"                                                                  // 34
+    "\n"                                                                               // 35
+    "\\section{The lens on a toy model}\n"                                             // 36
+    "Take a model that holds two numbers.\n"                                           // 37
+    "\\end{document}\n");
+const QList<QList<LinkedDocument::Line>> tikzNotePages {
+    {{QStringLiteral("Notes on the lens"), 3, 60}, {QStringLiteral("These are our notes on the lens."), 6, 100},
+     {QStringLiteral("1 What the lens reads"), 7, 140}, {QStringLiteral("The lens reads the stream (Figure 1)."), 8, 170},
+     {QStringLiteral("block"), 13, 200}, {QStringLiteral("attention"), 14, 230},
+     {QStringLiteral("Figure 1: One transformer block on the stream."), 18, 300},
+     {QStringLiteral("With two numbers per vector, the lens reads the sum."), 21, 340},
+     {QStringLiteral("2 From the logit lens"), 23, 380}, {QStringLiteral("At the end of the model, the unembedding gives scores."), 24, 410},
+     {QStringLiteral("activation"), 29, 450}, {QStringLiteral("Figure 2: A middle-layer activation reaches the words."), 32, 500}},
+    {{QStringLiteral("3 The lens on a toy model"), 36, 90}, {QStringLiteral("Take a model that holds two numbers."), 37, 130}}};
+
+// A word takes the line of its own line of type (7 Dec 2026: a \LARGE title "Expected calibration error"
+// above a paragraph starting with the same words; the title's few marks were farther from the middle of
+// "calibration" than a mark of the paragraph, so the title's card took the paragraph's line too and was
+// refused: "The selection covers only part of a source line").
+// A project card's diary (7 Dec 2026): each answer still in effect, newest first, with its number rows
+// (Completion), its text rows (Goal, Feedback from people, What I think now) and its notes; skips and
+// answers taken back are not entries.
+void ReviewStoreTest::projectDiaryReadsEachAnswer()
+{
+    using namespace Thoughts;
+    ReviewTags::TagGroup goal{QStringLiteral("g-goal"), QStringLiteral("Goal"), {}};
+    goal.phase = ReviewTags::beforePhase();
+    goal.cardKind = ReviewKinds::project();
+    ReviewTags::TagGroup completion{QStringLiteral("g-done"), QStringLiteral("Completion"), {}};
+    completion.phase = ReviewTags::beforePhase();
+    completion.cardKind = ReviewKinds::project();
+    completion.range = {{QStringLiteral("min"), 0}, {QStringLiteral("max"), 100}, {QStringLiteral("unit"), QStringLiteral("%")}};
+    ReviewTags::TagGroup now{QStringLiteral("g-now"), QStringLiteral("What I think now"), {}};
+    now.cardKind = ReviewKinds::project();
+    const QList<ReviewTags::TagGroup> groups{goal, completion, now};
+    const auto answer = [](const QString &id, const QString &at, const QStringList &tags, const QJsonObject &notes) {
+        return QJsonObject{{QStringLiteral("event_id"), id}, {QStringLiteral("card_id"), QStringLiteral("k1")}, {QStringLiteral("rating"), QStringLiteral("custom_interval")},
+                           {QStringLiteral("reviewed_at"), at}, {QStringLiteral("scheduled_due_at"), QStringLiteral("2027-01-01T00:00:00Z")},
+                           {QStringLiteral("review_tags"), QJsonArray::fromStringList(tags)}, {QStringLiteral("review_group_notes"), notes}};
+    };
+    ReviewCard card;
+    card.record = QJsonObject{{QStringLiteral("card_id"), QStringLiteral("k1")}};
+    card.history = {
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000001"), QStringLiteral("2026-12-01T09:00:00Z"), {QStringLiteral("10%")},
+               {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {ReviewTags::answerNoteKey(), QStringLiteral("slow start")}}),
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000002"), QStringLiteral("2026-12-04T09:00:00Z"), {QStringLiteral("40%")},
+               {{QStringLiteral("g-goal"), QStringLiteral("Ship the first version")}, {QStringLiteral("g-now"), QStringLiteral("Going well")}}),
+        // A skip is no answer, and an answer taken back is not one any more.
+        QJsonObject{{QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-000000000003")}, {QStringLiteral("card_id"), QStringLiteral("k1")},
+                    {QStringLiteral("queue_action"), QStringLiteral("skip")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-12-05T09:00:00Z")}},
+        answer(QStringLiteral("00000000-0000-4000-8000-000000000004"), QStringLiteral("2026-12-06T09:00:00Z"), {QStringLiteral("90%")}, {}),
+        QJsonObject{{QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-000000000005")}, {QStringLiteral("card_id"), QStringLiteral("k1")},
+                    {QStringLiteral("rating"), QStringLiteral("custom_interval")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-12-06T09:01:00Z")},
+                    {QStringLiteral("retracted_event_id"), QStringLiteral("00000000-0000-4000-8000-000000000004")}}};
+    const QList<ReviewProgress::Entry> diary = ReviewProgress::diary(card, groups);
+    QCOMPARE(diary.size(), 2);
+    QCOMPARE(diary.at(0).at, QDateTime(QDate(2026, 12, 4), QTime(9, 0), QTimeZone::UTC));
+    QCOMPARE(ReviewProgress::numberOf(diary.at(0), QStringLiteral("g-done"))->value, 40);
+    QCOMPARE(ReviewProgress::numberOf(diary.at(0), QStringLiteral("g-done"))->unit, QStringLiteral("%"));
+    QCOMPARE(ReviewProgress::textOf(diary.at(0), QStringLiteral("g-now")), QStringLiteral("Going well"));
+    QCOMPARE(ReviewProgress::numberOf(diary.at(1), QStringLiteral("g-done"))->value, 10);
+    QCOMPARE(ReviewProgress::textOf(diary.at(1), QStringLiteral("g-goal")), QStringLiteral("Ship the first version"));
+    QCOMPARE(diary.at(1).note, QStringLiteral("slow start"));
+    QVERIFY(diary.at(1).texts.constFirst().before && !diary.at(0).texts.constLast().before);
+    // The step being answered: what its picks and boxes hold.
+    const ReviewProgress::Entry today = ReviewProgress::entryOf({QStringLiteral("57%"), QStringLiteral("Good")},
+                                                                {{QStringLiteral("g-goal"), QStringLiteral("Ship it to the lab")}}, groups);
+    QCOMPARE(ReviewProgress::numberOf(today, QStringLiteral("g-done"))->value, 57);
+    QCOMPARE(ReviewProgress::textOf(today, QStringLiteral("g-goal")), QStringLiteral("Ship it to the lab"));
+    QVERIFY(!ReviewProgress::numberOf(ReviewProgress::Entry{}, QStringLiteral("g-done")));
+}
+
+void ReviewStoreTest::titleWordsKeepTheirLineAgainstNearerMarksBelow()
+{
+    const QByteArray titled("\\documentclass{article}\n\\begin{document}\nExpected calibration error\n\nExpected calibration error is a measure.\n\\end{document}\n");
+    const QList<QList<LinkedDocument::Line>> titledPages {
+        {{QStringLiteral("Expected calibration error"), 3, 100}, {QStringLiteral("Expected calibration error is a measure."), 5, 118}}};
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    // The title's marks at its ends only; the paragraph's every 15 points, one right under "calibration".
+    QString marks = QStringLiteral("x\t%SOURCE%\t3\t30\t100\t0\t0\t0\nx\t%SOURCE%\t3\t220\t100\t0\t0\t0\n");
+    for (int x = 30; x <= 240; x += 15) marks += QStringLiteral("x\t%SOURCE%\t5\t%1\t118\t0\t0\t0\n").arg(x);
+    doc.extraLookupRows.insert(1, marks);
+    QVERIFY(doc.build(dir.path(), titled, titledPages));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto title = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 84 / 842.0), QPointF(1.0, 104 / 842.0))}}, id);
+    QVERIFY2(title.error.isEmpty(), qPrintable(title.error));
+    QCOMPARE(title.replacement, markReviewSourceRanges(doc.sourceId, titled, {{3, 3}}, id).replacement);
+}
+
+void ReviewStoreTest::areaOverTikzFiguresMarksTheWholePage()
+{
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), tikzNote, tikzNotePages));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The whole page: the passage runs from the title to the end of the second figure's centre.
+    const auto page = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 30 / 842.0), QPointF(1.0, 520 / 842.0))}}, id);
+    QVERIFY2(page.error.isEmpty(), qPrintable(page.error));
+    QCOMPARE(page.replacement, markReviewSourceRanges(doc.sourceId, tikzNote, {{3, 34}}, id).replacement);
+    // A rectangle around the second figure, drawing and caption, takes its centre whole.
+    const auto figure = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 430 / 842.0), QPointF(1.0, 515 / 842.0))}}, id);
+    QVERIFY2(figure.error.isEmpty(), qPrintable(figure.error));
+    QCOMPARE(figure.replacement, markReviewSourceRanges(doc.sourceId, tikzNote, {{25, 34}}, id).replacement);
+
+    // A float TeX set on the next page is no part of the paragraphs around its source: its
+    // caption is not in the area, so the area still covers two separate passages.
+    const QByteArray floated("\\documentclass{article}\n\\begin{document}\nAlpha bravo charlie delta.\n\\begin{figure}[t]\n\\centering\n"
+                             "\\begin{tikzpicture}\n\\draw (0,0) -- (1,1);\n\\end{tikzpicture}\n\\caption{Kilo lima mike.}\n\\end{figure}\n"
+                             "Echo foxtrot golf hotel.\n\\end{document}\n");
+    QTemporaryDir other;
+    LinkedDocument floatDoc;
+    QVERIFY(floatDoc.build(other.path(), floated, {{{QStringLiteral("Alpha bravo charlie delta."), 3, 100}, {QStringLiteral("Echo foxtrot golf hotel."), 11, 130}},
+        {{QStringLiteral("Figure 1: Kilo lima mike."), 9, 200}}}));
+    const auto apart = planReviewSourceAnchors(other.path(), floatDoc.bundle, floatDoc.pdfPath, floatDoc.pdfSha,
+        {{1, QRectF(QPointF(0.0, 70 / 842.0), QPointF(1.0, 140 / 842.0))}}, id);
+    QCOMPARE(apart.error, QStringLiteral("A card must contain one continuous source passage. Create separate cards for separated passages."));
+}
+
 void ReviewStoreTest::unmappableAreaIsRefusedAndNothingIsWritten()
 {
     QTemporaryDir dir;
@@ -5080,6 +5957,115 @@ void ReviewStoreTest::unmappableAreaIsRefusedAndNothingIsWritten()
     QVERIFY2(partial.failedArea == 1, qPrintable(partial.error));
     QVERIFY(!partial.error.isEmpty());
     QCOMPARE(ReviewStore(dir.path()).cards().size(), 0);
+}
+
+// The bin in Edit Review Card (30 Nov 2026): a part of a card marked in a note leaves the card by the
+// lines only that part shows. The kept parts are not linked again, so it works with the tight areas
+// the server draws, which cut words and which linking them again refused.
+void ReviewStoreTest::removingAPartOfAMarkedCardMovesItsMarkers()
+{
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QByteArray start = "\\ReviewCardMaskStart{" + id.toUtf8() + "}{0}%\n", end = "\\ReviewCardMaskEnd{" + id.toUtf8() + "}{0}%\n";
+    // Line 7 is one source line that runs on past the page break.
+    const QByteArray unmarked("\\documentclass{article}\n\\begin{document}\nOpening sentence outside the card.\nAlpha bravo charlie delta.\n\n"
+                              "Echo foxtrot golf hotel, which runs on past the page break.\n\nIndia juliet kilo lima.\nClosing sentence after the card.\n\\end{document}\n");
+    const QByteArray marked("\\documentclass{article}\n\\begin{document}\nOpening sentence outside the card.\n" + start + "Alpha bravo charlie delta.\n\n"
+                            "Echo foxtrot golf hotel, which runs on past the page break.\n\nIndia juliet kilo lima.\n" + end
+                            + "Closing sentence after the card.\n\\end{document}\n");
+    const QList<QList<LinkedDocument::Line>> pages {
+        {{QStringLiteral("Opening sentence outside the card."), 3, 100}, {QStringLiteral("Alpha bravo charlie delta."), 5, 200},
+         {QStringLiteral("Echo foxtrot golf hotel,"), 7, 300}},
+        {{QStringLiteral("which runs on past the page break."), 7, 100}, {QStringLiteral("India juliet kilo lima."), 9, 200},
+         {QStringLiteral("Closing sentence after the card."), 11, 300}}};
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), marked, pages));
+    // The card's parts as the editor shows them: tight blocks whose right edge cuts words.
+    const auto block = [](double from, double to) { return QRectF(QPointF(0.0, (from - 18) / 842.0), QPointF(0.2, (to + 8) / 842.0)); };
+    const ReviewArea first{1, block(200, 300)}, runOn{2, block(100, 100)}, last{2, block(200, 200)};
+    const auto expected = [&](const QList<QPair<int, int>> &ranges) { return markReviewSourceRanges(doc.sourceId, unmarked, ranges, id).replacement; };
+    // Linking the kept parts again, as Save did before, is refused: they cut words.
+    QVERIFY(planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {first, runOn}, id, true).error.contains(QStringLiteral("complete words")));
+
+    // The last part: its line goes, the paragraph that runs on stays whole.
+    bool all = true;
+    auto plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last}, &all);
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QVERIFY(!all);
+    QCOMPARE(plan.original, marked);
+    QCOMPARE(plan.replacement, expected({{4, 6}}));
+    QCOMPARE(plan.path, doc.sourcePath);
+    QCOMPARE(plan.regions.size(), 2);
+    QCOMPARE(plan.regions.first().toObject().value(QStringLiteral("page")).toInt(), 1);
+    QVERIFY(!plan.pageVisualSha256.isEmpty());
+    QCOMPARE(plan.anchor.value(QStringLiteral("segments")).toArray().size(), 1);
+    // The first part: the card starts with the paragraph that runs on.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn, last}, {first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, expected({{6, 8}}));
+    // The first and the last part at once, in any order.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn}, {last, first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, expected({{6, 6}}));
+    // A part whose every line the card's other parts show too: nothing would change.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, last}, {runOn});
+    QVERIFY2(plan.error.contains(QStringLiteral("also shows in the card's other parts")), qPrintable(plan.error));
+    QVERIFY(plan.replacement.isEmpty());
+    // Every part: nothing would remain, which the editor asks about instead.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {}, {first, runOn, last}, &all);
+    QVERIFY(all);
+    QVERIFY(!plan.error.isEmpty());
+    // A PDF without editable source keeps the kept areas as they are.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, QString(), {first}, {last});
+    QVERIFY2(plan.error.isEmpty() && plan.withoutSource, qPrintable(plan.error));
+    QCOMPARE(doc.current(), marked);
+
+    // Saved as Edit Areas saves a placement: the markers move and the card keeps the kept areas.
+    QVERIFY(writeObject(dir.filePath(QStringLiteral("reviews/cards/%1.json").arg(id)), [&] {
+        auto record = reviewCard(id, QStringLiteral("paper"), doc.pdfSha);
+        auto primary = record.value(QStringLiteral("primary")).toObject();
+        primary.insert(QStringLiteral("source_anchor"), readReviewSourceAnchor(doc.sourceId, marked, id).anchor);
+        record.insert(QStringLiteral("primary"), primary);
+        return record;
+    }()));
+    ReviewStore store(dir.path());
+    const ReviewCard card = store.cards().first();
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last});
+    QString error;
+    QVERIFY2(store.replaceCardAreas(card, doc.pdfSha, QStringLiteral("What is hidden now?"), plan, &error), qPrintable(error));
+    QCOMPARE(doc.current(), expected({{4, 6}}));
+    const auto primary = store.cards().first().record.value(QStringLiteral("primary")).toObject();
+    QCOMPARE(primary.value(QStringLiteral("regions")).toArray(), plan.regions);
+    QCOMPARE(primary.value(QStringLiteral("source_anchor")).toObject(), plan.anchor);
+    QCOMPARE(primary.value(QStringLiteral("question")).toString(), QStringLiteral("What is hidden now?"));
+
+    // Right after that, before the next build: only the card's own markers differ from the PDF's
+    // source, and its lines are still found.
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {runOn}, {first});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.original, expected({{4, 6}}));
+    QCOMPARE(plan.replacement, expected({{6, 6}}));
+    // Any other change since the build: refused until the new PDF arrives.
+    QFile edited(doc.sourcePath);
+    QVERIFY(edited.open(QIODevice::WriteOnly));
+    edited.write(QByteArray(marked).replace("Opening sentence", "Opening words"));
+    edited.close();
+    plan = planReviewPartRemoval(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, id, doc.sourceId, {first, runOn}, {last});
+    QVERIFY2(plan.error.contains(QStringLiteral("main.tex changed since this PDF was built")), qPrintable(plan.error));
+
+    // A picture with its caption: only the caption shows words, and the picture goes whole with it.
+    const QByteArray pictureUnmarked("\\documentclass{article}\n\\begin{document}\nAlpha bravo charlie delta.\n\\begin{center}\n\\includegraphics{picture}\n"
+                                     "\\captionof{figure}{Echo foxtrot golf hotel.}\n\\end{center}\n\nIndia juliet kilo lima.\n\\end{document}\n");
+    const QByteArray picture("\\documentclass{article}\n\\begin{document}\n" + start + "Alpha bravo charlie delta.\n\\begin{center}\n\\includegraphics{picture}\n"
+                             "\\captionof{figure}{Echo foxtrot golf hotel.}\n\\end{center}\n\nIndia juliet kilo lima.\n" + end + "\\end{document}\n");
+    QTemporaryDir pictureDir;
+    LinkedDocument pictureDoc;
+    QVERIFY(pictureDoc.build(pictureDir.path(), picture, {{{QStringLiteral("Alpha bravo charlie delta."), 4, 100}, {QStringLiteral("Echo foxtrot golf hotel."), 7, 300}},
+                                                          {{QStringLiteral("India juliet kilo lima."), 10, 100}}}));
+    plan = planReviewPartRemoval(pictureDir.path(), pictureDoc.bundle, pictureDoc.pdfPath, pictureDoc.pdfSha, id, pictureDoc.sourceId,
+                                 {{1, block(100, 100)}, {2, block(100, 100)}}, {{1, block(300, 300)}});
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, markReviewSourceRanges(pictureDoc.sourceId, pictureUnmarked, {{3, 3}, {9, 9}}, id).replacement);
 }
 
 void ReviewStoreTest::placingAgainMovesTheCardsMarkers()
@@ -5159,6 +6145,54 @@ void ReviewStoreTest::placingAgainMovesTheCardsMarkers()
     ReviewStore rebuiltStore(rebuilt.path());
     QVERIFY2(rebuiltStore.replaceCardAreas(rebuiltStore.cards().first(), marked.pdfSha, QStringLiteral("Which words?"), again, &error), qPrintable(error));
     QCOMPARE(marked.current(), again.replacement);
+}
+
+// The note was edited inside the card's passage after the card was placed (an accepted proposal,
+// say), and no Sync has placed the card again: the card shown follows the source as it is now. Its
+// editor saved nothing ("This card changed during editing") however often it was reopened.
+void ReviewStoreTest::editingACardWhoseSourceChangedSinceItWasPlaced()
+{
+    QTemporaryDir root;
+    QTemporaryDir sync;
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString relative = QStringLiteral("docs-test/tex/source/main.tex");
+    const QString path = root.filePath(relative);
+    QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+    QFile source(path);
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    const QByteArray text = QStringLiteral("\\ReviewCardMaskStart{%1}{0}%\nAn answer edited since.\n\\ReviewCardMaskEnd{%1}{0}%\n").arg(id).toUtf8();
+    QCOMPARE(source.write(text), text.size());
+    source.close();
+    auto card = reviewCard(id, QStringLiteral("paper"), QString(64, QLatin1Char('a')));
+    auto primary = card.value(QStringLiteral("primary")).toObject();
+    const QJsonObject placedAnchor{{QStringLiteral("version"), 2}, {QStringLiteral("kind"), QStringLiteral("source_markers")},
+                                   {QStringLiteral("segments"), QJsonArray{QJsonObject{{QStringLiteral("segment_id"), QStringLiteral("0")},
+                                                                                       {QStringLiteral("source_file"), relative},
+                                                                                       {QStringLiteral("content_sha256"), QString(64, QLatin1Char('f'))}}}}};
+    primary.insert(QStringLiteral("source_anchor"), placedAnchor);
+    card.insert(QStringLiteral("primary"), primary);
+    auto scanned = Okular::DocsCommentSynchronizer::sourceCommentFileIndex(path, {});
+    QVERIFY(scanned.value(QStringLiteral("valid")).toBool());
+    scanned.insert(QStringLiteral("project"), QStringLiteral("docs-test"));
+    const QJsonObject files{{relative, scanned}};
+    Thoughts::installSourceLocationIndex(root.path(), {{QStringLiteral("schema_version"), 1},
+        {QStringLiteral("files"), files}, {QStringLiteral("projects"), QJsonObject{{QStringLiteral("docs-test"), true}}}}, files);
+    QJsonObject projection{{QStringLiteral("review_card\ncards\n") + id, card}};
+    ReviewStore store(root.path(), [&projection]() { return projection; }, sync.path());
+
+    const ReviewCard shown = store.cards().first();
+    // The card shown follows the source as it is now; the card as stored is what the server placed.
+    QVERIFY(shown.record.value(QStringLiteral("primary")) != shown.stored().value(QStringLiteral("primary")));
+    QCOMPARE(shown.stored(), card);
+    QString error;
+    QVERIFY2(store.updateCardContent(shown, shown.rect(), QStringLiteral("How does it work?"), &error), qPrintable(error));
+    const ReviewCard saved = store.cards().first();
+    QCOMPARE(saved.question(), QStringLiteral("How does it work?"));
+    // The view never goes into the card: its source place stays as stored, for the server to place again.
+    QCOMPARE(saved.stored().value(QStringLiteral("primary")).toObject().value(QStringLiteral("source_anchor")).toObject(), placedAnchor);
+    // A card that really changed since the editor opened is still refused.
+    QVERIFY(!store.updateCardContent(shown, shown.rect(), QStringLiteral("Stale edit"), &error));
+    QCOMPARE(error, QStringLiteral("This card changed during editing. Reopen the editor and try again."));
 }
 
 void ReviewStoreTest::deletingACardWithSeveralPassagesRemovesAllMarkers()
@@ -6408,6 +7442,192 @@ void ReviewStoreTest::areaOfAProposalAcceptedSinceTheBuildIsPlacedByText()
     QCOMPARE(moved.replacement, markReviewSourceRanges(doc.sourceId, current, {{64, 69}}, id).replacement);
 }
 
+namespace {
+// A note's PDF built before two proposals were accepted: one added a line above the heading, one
+// rewrote the paragraph below it. Accepting changes the TeX at once; the new PDF comes with a
+// later Sync.
+const QByteArray olderBuild("\\documentclass{article}\n\\begin{document}\n"
+                            "\\section*{Alpha bravo charlie}\n"                     // 3
+                            "\n"
+                            "Delta echo foxtrot golf.\n"                            // 5
+                            "\n"
+                            "Hotel india juliet kilo.\n"                            // 7
+                            "\\end{document}\n");
+const QByteArray acceptedSince("\\documentclass{article}\n\\begin{document}\n"
+                               "Lima mike november oscar.\n"                        // 3, added
+                               "\\section*{Alpha bravo charlie}\n"                  // 4
+                               "\n"
+                               "Delta echo foxtrot golf, rewritten with more words.\n" // 6, rewritten
+                               "\n"
+                               "Hotel india juliet kilo.\n"                         // 8
+                               "\\end{document}\n");
+const QList<QList<LinkedDocument::Line>> olderBuildPages {
+    {{QStringLiteral("Alpha bravo charlie"), 3, 100}, {QStringLiteral("Delta echo foxtrot golf."), 5, 200},
+     {QStringLiteral("Hotel india juliet kilo."), 7, 300}}};
+const QString passageChanged = QStringLiteral("This passage changed since the PDF was built. Wait for the new PDF (it arrives with the next Sync), then create the card.");
+bool overwrite(const QString &path, const QByteArray &bytes)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+}
+}
+
+void ReviewStoreTest::cardOnAnOlderBuildIsPlacedWhereItsPassageIsNow()
+{
+    // 19 November: a card on a note's title, made while the PDF on screen was still the build
+    // from before the accepted proposals, was refused with "The TeX changed since this PDF was
+    // built. Sync before creating the card." The title had not changed.
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), acceptedSince, olderBuildPages, {}, olderBuild));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The heading is line 3 of the build and line 4 now: the markers go around line 4.
+    const auto heading = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}}, id);
+    QVERIFY2(heading.error.isEmpty(), qPrintable(heading.error));
+    const auto expected = markReviewSourceRanges(doc.sourceId, acceptedSince, {{4, 4}}, id);
+    QVERIFY2(expected.error.isEmpty(), qPrintable(expected.error));
+    QCOMPARE(heading.original, acceptedSince);
+    QCOMPARE(heading.replacement, expected.replacement);
+    QCOMPARE(heading.anchor, expected.anchor);
+    QCOMPARE(heading.regions.size(), 1);
+    // The paragraph after the rewritten one: line 7 of the build, line 8 now.
+    const auto last = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(300)}}, id);
+    QVERIFY2(last.error.isEmpty(), qPrintable(last.error));
+    QCOMPARE(last.replacement, markReviewSourceRanges(doc.sourceId, acceptedSince, {{8, 8}}, id).replacement);
+    // Both, as two passages of one card.
+    const auto both = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+        {{1, LinkedDocument::band(300)}, {1, LinkedDocument::band(100)}}, id);
+    QVERIFY2(both.error.isEmpty(), qPrintable(both.error));
+    QCOMPARE(both.replacement, markReviewSourceRanges(doc.sourceId, acceptedSince, {{4, 4}, {8, 8}}, id).replacement);
+    QCOMPARE(doc.current(), acceptedSince);
+
+    ReviewStore store(dir.path());
+    ReviewCard card;
+    QString error;
+    QVERIFY2(store.createManualCard(doc.document, 1, rectList(LinkedDocument::band(100)), QStringLiteral("What is the heading?"),
+        heading.pageVisualSha256, &card, &error, 0, {}, &heading, id), qPrintable(error));
+    QCOMPARE(card.linkingState(), QStringLiteral("linked"));
+    QCOMPARE(doc.current(), heading.replacement);
+    QCOMPARE(stripReviewCardMarkers(doc.sourceId, doc.current(), id).text, acceptedSince);
+}
+
+void ReviewStoreTest::passageChangedSinceTheBuildWaitsForTheNewPdf()
+{
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), acceptedSince, olderBuildPages, {}, olderBuild));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The rewritten paragraph itself.
+    auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(200)}}, id);
+    QCOMPARE(plan.error, passageChanged);
+    QCOMPARE(plan.failedArea, 0);
+    QVERIFY(plan.replacement.isEmpty());
+    // One area from the unchanged heading into it.
+    const QRectF headingAndParagraph(QPointF(0.0, 82 / 842.0), QPointF(1.0, 208 / 842.0));
+    plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, headingAndParagraph}}, id);
+    QCOMPARE(plan.error, passageChanged);
+    QCOMPARE(plan.failedArea, 0);
+    // A second area on it.
+    plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}, {1, LinkedDocument::band(200)}}, id);
+    QCOMPARE(plan.error, passageChanged);
+    QCOMPARE(plan.failedArea, 1);
+    QCOMPARE(doc.current(), acceptedSince);
+
+    // Every line of the passage is unchanged, but a line was added between them.
+    {
+        QByteArray inserted = olderBuild;
+        inserted.replace("Delta echo foxtrot golf.\n", "Delta echo foxtrot golf.\nPapa quebec romeo sierra.\n");
+        QTemporaryDir other;
+        LinkedDocument added;
+        QVERIFY(added.build(other.path(), inserted, olderBuildPages, {}, olderBuild));
+        const QRectF paragraphs(QPointF(0.0, 182 / 842.0), QPointF(1.0, 308 / 842.0));
+        const auto split = planReviewSourceAnchors(other.path(), added.bundle, added.pdfPath, added.pdfSha, {{1, paragraphs}}, id);
+        QCOMPARE(split.error, passageChanged);
+        // Each paragraph alone is unchanged.
+        const auto first = planReviewSourceAnchors(other.path(), added.bundle, added.pdfPath, added.pdfSha, {{1, LinkedDocument::band(200)}}, id);
+        QVERIFY2(first.error.isEmpty(), qPrintable(first.error));
+        QCOMPARE(first.replacement, markReviewSourceRanges(added.sourceId, inserted, {{5, 5}}, id).replacement);
+        QCOMPARE(added.current(), inserted);
+    }
+
+    // Without the build's text in the bundle the source cannot be compared: as before.
+    QVERIFY(QFile::remove(QDir(doc.bundle).filePath(QStringLiteral("objects/") + sha256Hex(olderBuild))));
+    plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}}, id);
+    QCOMPARE(plan.error, QStringLiteral("the mapped source snapshot is unavailable (selected text: Alpha)"));
+    QVERIFY(plan.replacement.isEmpty());
+    QCOMPARE(doc.current(), acceptedSince);
+}
+
+void ReviewStoreTest::placingAgainOnAnOlderBuildFollowsUnrelatedChanges()
+{
+    // Since the PDF was built a proposal added a paragraph before the last one.
+    const QByteArray added("\\documentclass{article}\n\\begin{document}\nAlpha bravo charlie.\n\nDelta echo foxtrot.\n\nGolf hotel india.\n\n"
+                           "Mike november oscar.\n\nJuliet kilo lima.\n\\end{document}\n");
+    const QString sourceId = QStringLiteral("docs-test/tex/source/main.tex");
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The card was made on this PDF (built before its markers), then the paragraph was added.
+    {
+        QTemporaryDir dir;
+        LinkedDocument doc;
+        QVERIFY(doc.build(dir.path(), fourParagraphs, fourParagraphPages));
+        const auto first = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}}, id);
+        QVERIFY2(first.error.isEmpty(), qPrintable(first.error));
+        ReviewStore store(dir.path());
+        ReviewCard card;
+        QString error;
+        QVERIFY2(store.createManualCard(doc.document, 1, rectList(LinkedDocument::band(100)), QStringLiteral("Which words?"),
+            first.pageVisualSha256, &card, &error, 0, {}, &first, id), qPrintable(error));
+        card = store.cards().first();
+        const QByteArray accepted = markReviewSourceRanges(sourceId, added, {{3, 3}}, id).replacement;
+        QCOMPARE(stripReviewCardMarkers(sourceId, doc.current(), id).text, fourParagraphs);
+        QVERIFY(overwrite(doc.sourcePath, accepted));
+        // Placing it on the last paragraph: line 9 of the build, line 11 now.
+        const auto moved = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{2, LinkedDocument::band(200)}}, id, true);
+        QVERIFY2(moved.error.isEmpty(), qPrintable(moved.error));
+        QCOMPARE(moved.original, accepted);
+        QCOMPARE(moved.replacement, markReviewSourceRanges(sourceId, added, {{11, 11}}, id).replacement);
+        QVERIFY2(store.replaceCardAreas(card, doc.pdfSha, QStringLiteral("Which words now?"), moved, &error), qPrintable(error));
+        QCOMPARE(doc.current(), moved.replacement);
+        QCOMPARE(store.cards().first().record.value(QStringLiteral("primary")).toObject().value(QStringLiteral("source_anchor")).toObject(), moved.anchor);
+    }
+    // A PDF built after the markers were placed (its lines count them), before the paragraph.
+    const QByteArray builtMarked = markReviewSourceRanges(sourceId, fourParagraphs, {{3, 3}}, id).replacement;
+    const QList<QList<LinkedDocument::Line>> shifted {
+        {{QStringLiteral("Alpha bravo charlie."), 4, 100}, {QStringLiteral("Delta echo foxtrot."), 7, 200}},
+        {{QStringLiteral("Golf hotel india."), 9, 100}, {QStringLiteral("Juliet kilo lima."), 11, 200}}};
+    {
+        QTemporaryDir dir;
+        LinkedDocument doc;
+        const QByteArray accepted = markReviewSourceRanges(sourceId, added, {{3, 3}}, id).replacement;
+        QVERIFY(doc.build(dir.path(), accepted, shifted, {}, builtMarked));
+        // The card's own passage and the last paragraph.
+        const auto moved = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha,
+            {{1, LinkedDocument::band(100)}, {2, LinkedDocument::band(200)}}, id, true);
+        QVERIFY2(moved.error.isEmpty(), qPrintable(moved.error));
+        QCOMPARE(moved.original, accepted);
+        QCOMPARE(moved.replacement, markReviewSourceRanges(sourceId, added, {{3, 3}, {11, 11}}, id).replacement);
+        QCOMPARE(doc.current(), accepted);
+    }
+    // Onto a paragraph rewritten since: refused, with the message for placing.
+    {
+        QByteArray rewritten = fourParagraphs;
+        rewritten.replace("Golf hotel india.\n", "Golf hotel india, and more words since the build.\n");
+        QTemporaryDir dir;
+        LinkedDocument doc;
+        const QByteArray accepted = markReviewSourceRanges(sourceId, rewritten, {{3, 3}}, id).replacement;
+        QVERIFY(doc.build(dir.path(), accepted, shifted, {}, builtMarked));
+        const auto moved = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{2, LinkedDocument::band(100)}}, id, true);
+        QCOMPARE(moved.error, QStringLiteral("This passage changed since the PDF was built. Wait for the new PDF (it arrives with the next Sync), then place the card."));
+        QCOMPARE(moved.failedArea, 0);
+        QVERIFY(moved.replacement.isEmpty());
+        // The unchanged last paragraph still can.
+        const auto last = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{2, LinkedDocument::band(200)}}, id, true);
+        QVERIFY2(last.error.isEmpty(), qPrintable(last.error));
+        QCOMPARE(last.replacement, markReviewSourceRanges(sourceId, rewritten, {{9, 9}}, id).replacement);
+        QCOMPARE(doc.current(), accepted);
+    }
+}
+
 void ReviewStoreTest::wordOnTwoNearbyLinesIsPlacedByTheAreasText()
 {
     // The PDF rebuilt from the accepted source: the build's source is the current one. SyncTeX
@@ -6519,6 +7739,22 @@ void ReviewStoreTest::figureLabelsInAnAreaAreSkipped()
     QCOMPARE(locateReviewTextInSource(path, noPicture, area).first, 0);
 }
 
+void ReviewStoreTest::tikzDrawingsAreSkippedByTheTextPlacement()
+{
+    // The same page placed by its text (the source changed since the build): the drawing's
+    // commands and options are no text of the PDF, and its labels no text of the source.
+    const QString path = QStringLiteral("docs-concepts/tex/source/lens.tex");
+    const QStringList area = pdfWords(QStringLiteral(
+        "The lens reads the stream (Figure 1). block attention Figure 1: One transformer block on the stream. "
+        "With two numbers per vector, the lens reads the sum."));
+    const auto placed = locateReviewTextInSource(path, tikzNote, area);
+    QCOMPARE(placed.first, 8);
+    QCOMPARE(placed.last, 21);
+    QVERIFY(!placed.ambiguous);
+    // Words that are in neither still refuse it.
+    QCOMPARE(locateReviewTextInSource(path, tikzNote, area + pdfWords(QStringLiteral("Something nobody ever wrote here."))).first, 0);
+}
+
 void ReviewStoreTest::typographicQuotesMatchTheirTexSpelling()
 {
     // 11 November ("Model Merging"): TeX prints models' as models’, and the word failed with
@@ -6534,6 +7770,28 @@ void ReviewStoreTest::typographicQuotesMatchTheirTexSpelling()
     QVERIFY(wordArea(doc.pdfPath, 1, QStringLiteral("models'")).isEmpty());
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, LinkedDocument::band(100)}}, id);
+    QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
+    QCOMPARE(plan.replacement, markReviewSourceRanges(doc.sourceId, source, {{3, 3}}, id).replacement);
+}
+
+void ReviewStoreTest::aWordSplitAtALineEndIsFoundWhole()
+{
+    // 9 December ("Formula simplification", Whole document): TeX split "order" as "evaluation or-" /
+    // "der, separated", and the area failed with "the historical source line could not be mapped
+    // safely (selected text: or-)". The passage is in the source twice, so the text fallback cannot
+    // place it either; only the whole word's line can.
+    const QByteArray source("\\documentclass{article}\n\\begin{document}\n"
+                            "The model writes every result in evaluation order, separated by commas.\n\n"
+                            "Lima mike.\n\n"
+                            "The model writes every result in evaluation order, separated by commas.\n"
+                            "\\end{document}\n");
+    QTemporaryDir dir;
+    LinkedDocument doc;
+    QVERIFY(doc.build(dir.path(), source, {{{QStringLiteral("The model writes every result in evaluation or-"), 3, 100},
+        {QStringLiteral("der, separated by commas."), 3, 115}, {QStringLiteral("Lima mike."), 5, 200}}}));
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QRectF area(LinkedDocument::band(100).topLeft(), LinkedDocument::band(115).bottomRight());
+    const auto plan = planReviewSourceAnchors(dir.path(), doc.bundle, doc.pdfPath, doc.pdfSha, {{1, area}}, id);
     QVERIFY2(plan.error.isEmpty(), qPrintable(plan.error));
     QCOMPARE(plan.replacement, markReviewSourceRanges(doc.sourceId, source, {{3, 3}}, id).replacement);
 }
@@ -6841,4 +8099,141 @@ void ReviewStoreTest::retireUndoAndIndex()
     const QJsonObject listedCard = listed.value(QStringLiteral("cards")).toArray().at(0).toObject();
     QVERIFY(listedCard.value(QStringLiteral("retired")).toBool());
     QCOMPARE(listedCard.value(QStringLiteral("retired_at")).toString(), QStringLiteral("2026-10-27T09:00:10.000Z"));
+}
+
+// Thoughts retires a card whose whole passage was removed from its note (server
+// review_card_auto_retire_v1): an ordinary retire event of origin thoughts-passage-check. The card
+// is retired and out of the queue, overdue as it was; the Library tells it once (pendingNotices,
+// remembered in a file of this Mac, also across restarts), never for a retirement older than a
+// week when first seen; the user's Restore to review brings it back.
+void ReviewStoreTest::thoughtsRetiresACardWhosePassageWasRemoved()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QDateTime now(QDate(2026, 11, 23), QTime(10, 0), QTimeZone::UTC);
+    const QString cardId = QStringLiteral("00000000-0000-4000-8000-0000000000f1");
+    const QString oldCardId = QStringLiteral("00000000-0000-4000-8000-0000000000f2");
+    const QString userCardId = QStringLiteral("00000000-0000-4000-8000-0000000000f3");
+    for (const QString &id : {cardId, oldCardId, userCardId})
+        QVERIFY(writeObject(QDir(temporary.path()).filePath(QStringLiteral("reviews/cards/%1.json").arg(id)),
+                            reviewCard(id, QStringLiteral("grpo"), QString(64, QLatin1Char('a')))));
+    // Answered ten days ago with a five-day interval: overdue.
+    QVERIFY(writeObject(QDir(temporary.path()).filePath(QStringLiteral("reviews/events/test/answer.json")),
+                        QJsonObject{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), QStringLiteral("00000000-0000-4000-8000-0000000000a1")},
+                                    {QStringLiteral("card_id"), cardId}, {QStringLiteral("rating"), QStringLiteral("custom_interval")},
+                                    {QStringLiteral("review_tags"), QJsonArray{QStringLiteral("Recalled")}},
+                                    {QStringLiteral("reviewed_at"), now.addDays(-10).toString(Qt::ISODateWithMs)},
+                                    {QStringLiteral("scheduled_due_at"), now.addDays(-5).toString(Qt::ISODateWithMs)}}));
+    // The server's events, as Sync brings them.
+    const auto serverEvent = [&temporary](const QString &eventId, const QString &id, const QString &action, const QDateTime &at) {
+        QJsonObject event{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), id},
+                          {QStringLiteral("queue_action"), action}, {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)},
+                          {QStringLiteral("origin_id"), QStringLiteral("thoughts-passage-check")},
+                          {QStringLiteral("reason"), action == QLatin1String("retire") ? QStringLiteral("passage_removed") : QStringLiteral("passage_returned")}};
+        if (action == QLatin1String("retire"))
+            event.insert(QStringLiteral("passage_removed"), QJsonObject{{QStringLiteral("source_files"), QJsonArray{QStringLiteral("docs-concepts-a6fe5d/tex/source/grpo.tex")}},
+                                                                        {QStringLiteral("pdf"), QStringLiteral("grpo.pdf")}});
+        return writeObject(QDir(temporary.path()).filePath(QStringLiteral("reviews/events/thoughts-passage-check/%1.json").arg(eventId)), event);
+    };
+    ReviewStore store(temporary.path());
+    const auto cardOf = [&store](const QString &id) {
+        const auto cards = store.cards();
+        return *std::find_if(cards.cbegin(), cards.cend(), [&id](const ReviewCard &card) { return card.id() == id; });
+    };
+    const auto dueIds = [&store, &now] {
+        QStringList ids;
+        for (const auto &card : store.dueCards(now)) ids.append(card.id());
+        ids.sort();
+        return ids;
+    };
+    QCOMPARE(dueIds(), (QStringList{cardId, oldCardId, userCardId}));
+    const ReviewSchedule before = cardOf(cardId).schedule;
+    QVERIFY(before.dueAt < now);
+
+    const QString retireId = QStringLiteral("6f1c0000-0000-4000-8000-0000000000b1");
+    QVERIFY(serverEvent(retireId, cardId, QStringLiteral("retire"), now.addSecs(-3600)));
+    // Thoughts retired this one eight days ago: a fresh Mac syncing history is not told.
+    QVERIFY(serverEvent(QStringLiteral("6f1c0000-0000-4000-8000-0000000000b2"), oldCardId, QStringLiteral("retire"), now.addDays(-8)));
+    // The user's own retire is no notice.
+    QString error;
+    QVERIFY2(store.retireCard(userCardId, &error, now.addSecs(-60)), qPrintable(error));
+
+    // Retired like any retired card: schedule kept, out of the queue and its overdue count.
+    const ReviewCard retired = cardOf(cardId);
+    QVERIFY(retired.schedule.retired);
+    QCOMPARE(retired.schedule.retireEventId, retireId);
+    QCOMPARE(retired.schedule.retiredAt, now.addSecs(-3600));
+    QCOMPARE(retired.schedule.dueAt, before.dueAt);
+    QVERIFY(!ReviewStore::isDueNow(retired, now));
+    QCOMPARE(dueIds(), QStringList{});
+    const auto browser = store.browserCards(now);
+    const auto item = std::find_if(browser.cbegin(), browser.cend(), [&](const ReviewBrowserCard &card) { return card.card.id() == cardId; });
+    QVERIFY(item != browser.cend());
+    QCOMPARE(item->state, ReviewBrowserState::Retired);
+    QVERIFY(item->matchesFilter(QStringLiteral("retired")));
+    QVERIFY(ReviewAutoRetire::isAutomatic(retired.history.constLast()));
+    QVERIFY(!ReviewAutoRetire::isAutomatic(cardOf(userCardId).history.constLast()));
+
+    // Exactly one notice, with what it names.
+    const QString shownPath = QDir(temporary.path()).filePath(QStringLiteral("application-data/review-auto-retire-notices.json"));
+    QVERIFY(ReviewAutoRetire::shownNotices(shownPath).isEmpty());
+    QList<ReviewAutoRetire::Notice> pending = ReviewAutoRetire::pendingNotices(store.cards(), ReviewAutoRetire::shownNotices(shownPath), now);
+    QCOMPARE(pending.size(), 1);
+    const ReviewAutoRetire::Notice notice = pending.constFirst();
+    QCOMPARE(notice.eventId, retireId);
+    QCOMPARE(notice.cardId, cardId);
+    QCOMPARE(notice.question, QStringLiteral("What is hidden?"));
+    QCOMPARE(notice.retiredAt, now.addSecs(-3600));
+    QCOMPARE(notice.pdf, QStringLiteral("grpo.pdf"));
+    QCOMPARE(notice.sourceFiles, QStringList{QStringLiteral("docs-concepts-a6fe5d/tex/source/grpo.tex")});
+    // The note: its Project document's name, else its source's file name.
+    const QJsonArray projects{QJsonObject{{QStringLiteral("name"), QStringLiteral("Concepts")},
+                                          {QStringLiteral("documents"), QJsonArray{QJsonObject{{QStringLiteral("filename"), QStringLiteral("other.pdf")}, {QStringLiteral("name"), QStringLiteral("Other")}},
+                                                                                   QJsonObject{{QStringLiteral("filename"), QStringLiteral("grpo.pdf")}, {QStringLiteral("name"), QStringLiteral("GRPO")}}}}}};
+    QCOMPARE(ReviewAutoRetire::noteName(notice, projects), QStringLiteral("GRPO"));
+    QCOMPARE(ReviewAutoRetire::noteName(notice, {}), QStringLiteral("grpo.tex"));
+    ReviewAutoRetire::Notice withoutSource = notice;
+    withoutSource.sourceFiles.clear();
+    QCOMPARE(ReviewAutoRetire::noteName(withoutSource, {}), QStringLiteral("grpo.pdf"));
+    // Only its age keeps the older retirement out.
+    QCOMPARE(ReviewAutoRetire::pendingNotices(store.cards(), {}, now.addDays(-2)).size(), 2);
+
+    // Shown once: not again on the next read, nor after a restart (the record is read again).
+    QVERIFY(ReviewAutoRetire::rememberShown(pending, now, shownPath));
+    QCOMPARE(ReviewAutoRetire::shownNotices(shownPath).value(retireId), now);
+    QVERIFY(ReviewAutoRetire::pendingNotices(store.cards(), ReviewAutoRetire::shownNotices(shownPath), now.addSecs(60)).isEmpty());
+    {
+        ReviewStore restarted(temporary.path());
+        QVERIFY(ReviewAutoRetire::pendingNotices(restarted.cards(), ReviewAutoRetire::shownNotices(shownPath), now.addSecs(120)).isEmpty());
+    }
+    // Remembering it again keeps when it was first shown.
+    QVERIFY(ReviewAutoRetire::rememberShown(pending, now.addSecs(300), shownPath));
+    QCOMPARE(ReviewAutoRetire::shownNotices(shownPath).value(retireId), now);
+
+    // Restore to review (a restore of this computer): active and overdue again, no notice.
+    QString restoreId;
+    QVERIFY2(store.restoreRetiredCard(cardId, &error, now.addSecs(600), &restoreId), qPrintable(error));
+    const ReviewCard restored = cardOf(cardId);
+    QVERIFY(!restored.schedule.retired);
+    QCOMPARE(restored.schedule.dueAt, before.dueAt);
+    QVERIFY(ReviewStore::isDueNow(restored, now.addSecs(601)));
+    QCOMPARE(restored.history.constLast().value(QStringLiteral("event_id")).toString(), restoreId);
+    QVERIFY(!ReviewAutoRetire::isAutomatic(restored.history.constLast()));
+    QVERIFY(ReviewAutoRetire::pendingNotices(store.cards(), {}, now.addSecs(601)).isEmpty());
+
+    // Thoughts retires it again later: a new retirement, told again; its restore when the passage is back ends it.
+    const QString againId = QStringLiteral("6f1c0000-0000-4000-8000-0000000000b3");
+    QVERIFY(serverEvent(againId, cardId, QStringLiteral("retire"), now.addSecs(900)));
+    pending = ReviewAutoRetire::pendingNotices(store.cards(), ReviewAutoRetire::shownNotices(shownPath), now.addSecs(960));
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.constFirst().eventId, againId);
+    QVERIFY(serverEvent(QStringLiteral("6f1c0000-0000-4000-8000-0000000000b4"), cardId, QStringLiteral("restore"), now.addSecs(1200)));
+    QVERIFY(!cardOf(cardId).schedule.retired);
+    QVERIFY(ReviewAutoRetire::pendingNotices(store.cards(), {}, now.addSecs(1260)).isEmpty());
+
+    // The record forgets what it showed more than 30 days ago.
+    QVERIFY(ReviewAutoRetire::rememberShown(pending, now.addDays(31), shownPath));
+    const auto shown = ReviewAutoRetire::shownNotices(shownPath);
+    QVERIFY(!shown.contains(retireId));
+    QCOMPARE(shown.value(againId), now.addDays(31));
 }

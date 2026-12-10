@@ -54,6 +54,12 @@
 #include "../part/reviewcardfeedback.h"
 #include "../part/documentfeedback.h"
 #include "../part/documentfeedbackoverlay.h"
+#include "../part/readingoverlays.h"
+#include "../part/readingoverlaylayer.h"
+#include "../part/readingoverlaylist.h"
+#include "../part/readingoverlayrequests.h"
+#include "../part/projectfeedback.h"
+#include "../part/projectreadingcontext.h"
 #include "../part/agentconversations.h"
 #include "../part/reviewfeedbackeditor.h"
 #include "../part/reviewfeedbackoverlay.h"
@@ -61,6 +67,9 @@
 #include "../part/reviewmaskgeometry.h"
 #include "../part/part.h"
 #include "../part/agentpromptsettings.h"
+#include "../part/agentsessionsettings.h"
+#include "../part/agentproposalwindow.h"
+#include "../part/proposalworddiff.h"
 #include "../part/presentationwidget.h"
 #include "../part/side_reviews.h"
 #include "../part/ktreeviewsearchline.h"
@@ -70,6 +79,7 @@
 #include "../part/toc.h"
 #include "../settings.h"
 #include "closedialoghelper.h"
+#include "handmadepdf.h"
 
 #include <KActionCollection>
 #include <KActionMenu>
@@ -83,7 +93,9 @@
 
 #include <QAbstractItemModelTester>
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QClipboard>
+#include <QKeyEvent>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -114,12 +126,17 @@
 #include <QMimeDatabase>
 #include <QPainterPath>
 #include <QPainter>
+#include <QPdfWriter>
+#include <QScreen>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QCheckBox>
 #include <QScopeGuard>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QTextBrowser>
+#include <QTextTable>
 #include <QSemaphore>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -156,6 +173,20 @@
 
 namespace
 {
+// A question as one was kept before 27 Nov 2026 (questions are asked now, never kept): the
+// selected passage with the text.
+QJsonObject keptQuestion(PageView *view, const QString &text)
+{
+    QJsonObject record = Thoughts::DocumentFeedback::withKind(view->documentFeedbackForSelection(Thoughts::ReviewCardFeedback::positive(), QString(), nullptr, true),
+                                                              Thoughts::DocumentFeedback::question());
+    record.insert(QStringLiteral("polarity"), Thoughts::ReviewCardFeedback::neutral());
+    record.insert(QStringLiteral("comment"), text);
+    const QString now = Thoughts::ReviewCardFeedback::timestamp(QDateTime::currentDateTimeUtc());
+    record.insert(QStringLiteral("created_at"), now);
+    record.insert(QStringLiteral("updated_at"), now);
+    return record;
+}
+
 
 struct ScriptedHttpRequest {
     QByteArray method;
@@ -465,6 +496,35 @@ bool writeLibraryCatalogue(const QString &docsRoot, const QMap<QString, QString>
         && file.write(QJsonDocument(QJsonObject {{QStringLiteral("projects"), projects}}).toJson()) > 0;
 }
 
+// One Library document, open.pdf, with a version per source PDF, each in its own Library
+// generation folder with its own index (one document ID); current_pdfs points at the first.
+struct VersionedLibraryPdf {
+    QString current; // current_pdfs
+    QString pdf;     // current_pdfs/open.pdf
+    QStringList generations;
+    QStringList sha256;
+};
+
+bool makeVersionedLibraryPdf(const QString &docsRoot, const QStringList &sources, VersionedLibraryPdf *library)
+{
+    const QDir root(docsRoot);
+    library->current = root.filePath(QStringLiteral("current_pdfs"));
+    library->pdf = QDir(library->current).filePath(QStringLiteral("open.pdf"));
+    for (int version = 0; version < sources.size(); ++version) {
+        const QString generation = root.filePath(QStringLiteral(".thoughts-library-stage-%1").arg(QString(64, QLatin1Char("abcdef"[version]))));
+        if (!QDir().mkpath(generation) || !QFile::copy(sources.at(version), QDir(generation).filePath(QStringLiteral("open.pdf")))) return false;
+        // The same document ID in every generation: the index of the one before, then these bytes.
+        if (version > 0
+            && !QFile::copy(QDir(library->generations.constLast()).filePath(QStringLiteral(".thoughts-library-index.json")),
+                            QDir(generation).filePath(QStringLiteral(".thoughts-library-index.json"))))
+            return false;
+        if (!linkDirectory(generation, library->current) || !registerLibraryPdf(docsRoot, library->pdf)) return false;
+        library->generations.append(generation);
+        library->sha256.append(Thoughts::FeedbackVersion::cachedFileSha256(QDir(generation).filePath(QStringLiteral("open.pdf"))));
+    }
+    return linkDirectory(library->generations.constFirst(), library->current);
+}
+
 // Copies a test PDF into current_pdfs/ as a registered Library PDF.
 bool addLibraryPdf(const QString &docsRoot, const QString &source, const QString &filename)
 {
@@ -515,6 +575,8 @@ private Q_SLOTS:
     void init();
 
     void testAgentPromptsSettingsPage();
+    void testPhoneSessionsSetting();
+    void testClaudeCodeOnThisComputer();
     void testReadAloudSettingsPage();
 
     void testFedoraRepositoryStartupDoesNotQueueLibraryPruning();
@@ -541,17 +603,33 @@ private Q_SLOTS:
     void testReviewCardFeedbackFromTheSelection();
     void testReviewCardFeedbackChangePassage();
     void testDocumentFeedbackChangePassage();
+    void testDocumentFeedbackStar();
     void testReviewCardFeedbackSharedAcrossCards();
     void testDocumentFeedbackWaitsForServerSupport();
     void testAttachmentFeedbackWaitsForItsOwnCapability();
+    void testHtmlDrawingUploadsItsSnapshotFirst();
+    void testCommentPicturesUploadFirst();
+    void testFeedbackEditorPictures();
     void testDocumentSyncScopesDocumentFeedback();
     void testDocumentFeedbackInNormalReading();
+    void testLibraryFeedbackIsDrawn();
     void testDocumentFeedbackFromTheSelection();
+    void testDocumentFeedbackInAProjectReadAsOnePdf();
     void testDocumentFeedbackFollowsTheLibraryIdentity();
+    void testReadingOverlayEditsWaitForServerSupport();
+    void testDocumentSyncScopesReadingOverlays();
+    void testReadingOverlaysOnThePage();
+    void testReadingOverlayTab();
+    void testReadingOverlayQuestion();
+    void testReadingOverlayRequest();
+    void testReadingOverlayLink();
     void testExistingLibraryObjectSkipsPdfUpload();
     void testUnchangedBuildReusesVerifiedPdfPublication();
     void testTargetedActivationFailureKeepsExplicitTarget();
     void testAgentProposalResolutionPersistence();
+    void testAcceptedSourcesPublication();
+    void testRefusedImportForGood();
+    void testRefusedImportLetsTheRestOfTheQueueSync();
     void testSyncCoordinatorLifecycleResetsTransientState();
     void testManualSyncResumesAfterSourceArtifactRefresh();
     void testManualSyncRetriesAfterBackgroundLibraryActivity();
@@ -629,6 +707,7 @@ private Q_SLOTS:
     void testLibraryGenerationMetadataRepairsIncompleteMembershipIndex();
     void testTargetedGenerationRetainsUnrelatedPublicationWithoutLibraryRefresh();
     void testMetadataOnlyLibraryRevisionUsesFreshGeneration();
+    void testSameBytesUnderANewNameAreStagedFromTheCurrentCopy();
     void testPublicationOutsideCompleteRenderStateIsNoBuildTarget();
     void testLibraryRemovalQueuesAgainstReadOnlyGeneration();
     void testLibraryGenerationGarbageCollectionAndReadOnlyActivation();
@@ -636,6 +715,11 @@ private Q_SLOTS:
     void testFedoraLiveUnchangedBuildActivation();
     void testLibraryActivationReloadsOnlyChangedOpenPdf();
     void testLibraryStageUrlNormalizesAndActivationRebinds();
+    void testNewerLibraryVersionKeepsShownVersion();
+    void testOpeningShowsNewestLibraryVersion();
+    void testOutsidePdfReloadsNewVersionAtOnce();
+    void testNewerVersionBarStaysDuringSync();
+    void testKeptVersionListsCardsOfTheNewestVersion();
     void testCanceledReload();
     void testTOCReload();
     void testSameFileSaveIgnoresOwnWatcherEvents();
@@ -745,6 +829,7 @@ private Q_SLOTS:
     void testClickUrlLinkWhileLinkTextIsSelected();
     void testTOCSourceMenu();
     void testTextSelectionMenu();
+    void testOpenSourceAfterTheDocumentReloadedUnderTheMenu();
     void testReadAloudSelection();
     void testStrikethroughSelection_data();
     void testStrikethroughSelection();
@@ -754,6 +839,7 @@ private Q_SLOTS:
     void testeRectSelectionStartingOnLinks();
     void testRectSelectionCreatesManualReviewRequest();
     void testRectangleGivesFeedback();
+    void testTextDragOverNoTextGivesAreaFeedback();
     void testFeedbackInAnnotations();
     void testDrawingWithThePencil();
     void testPencilColoursAndEraser();
@@ -761,8 +847,11 @@ private Q_SLOTS:
     void testFeedbackEditorKeepsWhatWasWritten();
     void testProposalListDecidesSeveral();
     void testCommentKindsAndVersions();
+    void testQuestionsAreAskedNotKept();
     void testTextSelectionCreatesManualReviewRequest();
     void testTextSelectionOverAPageBreakCreatesOneMultiAreaRequest();
+    void testSectionHeadingRightClickOffersSectionReviewCard();
+    void testPdfPlaceLinkScrollsToAndMarksThePassage();
     void testCheckBoxReadOnly();
     void testCrashTextEditDestroy();
     void testAnnotWindow();
@@ -797,9 +886,18 @@ private Q_SLOTS:
     void testAgentProposalCopyUsesFocusedField();
     void testAgentProposalAcceptLatency();
     void testAgentProposalQuickDecisions();
+    void testAgentProposalWindowGoesBesideItsPassage();
+    void testAgentProposalWordDiffPairs();
+    void testAgentProposalWordDiffReadableLatex();
+    void testAgentProposalWindowWordView();
+    void testOpenedProposalShowsWithItsMarkupOff();
+    void testAgentProposalActivationTiming();
     void testAgentProposalHoverActions();
     void testAgentProposalCheckMarker();
     void testAgentProposalReviewRecoversFromOverviewSource();
+    void testAgentProposalsAreListedInReadingOrder();
+    void testProposalDecisionsUndoAndRedo();
+    void testFeedbackEditorOpensOnScreenForALongPassage();
     void testAgentProposalReviewWaitsForUiDelivery();
     void testAgentProposalOverlayPreservesTextSelectionMode();
     void testAgentProposalOverlayRendersContinuousLines();
@@ -935,6 +1033,111 @@ void PartTest::testAgentPromptsSettingsPage()
     QCOMPARE(savedTemplate(Kind::Agent), defaultTemplate(Kind::Agent));
     const KConfigGroup group(KSharedConfig::openConfig(), configGroup());
     QVERIFY(!group.hasKey(configKey(Kind::Agent)));
+    QTRY_VERIFY(!dialog);
+}
+
+// Settings > Agent prompts: whether this computer starts the study sessions the phone asks for
+// (Ask each time, Always, Never), saved by OK/Apply; Ask, the default, is no entry at all.
+void PartTest::testPhoneSessionsSetting()
+{
+    using Thoughts::AgentSessions::PhoneStart;
+    Thoughts::AgentSessions::setPhoneStartChoice(PhoneStart::Ask);
+    Okular::Part part(nullptr, {});
+    QPointer<KConfigDialog> dialog = part.realSlotPreferences();
+    QVERIFY(dialog);
+    auto *choice = dialog->findChild<QComboBox *>(QStringLiteral("phoneSessionStart"));
+    QVERIFY(choice);
+    QCOMPARE(choice->count(), 3);
+    QCOMPARE(choice->currentIndex(), int(PhoneStart::Ask));
+    QCOMPARE(choice->itemText(0), QStringLiteral("Ask each time"));
+
+    choice->setCurrentIndex(int(PhoneStart::Never));
+    QVERIFY(dialog->button(QDialogButtonBox::Apply)->isEnabled());
+    dialog->button(QDialogButtonBox::Apply)->click();
+    QCOMPARE(Thoughts::AgentSessions::phoneStartChoice(), PhoneStart::Never);
+
+    // Defaults puts Ask back; OK saves it, which removes the entry.
+    dialog->button(QDialogButtonBox::RestoreDefaults)->click();
+    QCOMPARE(choice->currentIndex(), int(PhoneStart::Ask));
+    dialog->button(QDialogButtonBox::Ok)->click();
+    QCOMPARE(Thoughts::AgentSessions::phoneStartChoice(), PhoneStart::Ask);
+    QVERIFY(!KConfigGroup(KSharedConfig::openConfig(), Thoughts::AgentSessions::configGroup()).hasKey(Thoughts::AgentSessions::phoneStartKey()));
+    QTRY_VERIFY(!dialog);
+
+    // A choice made elsewhere (the question's Always) shows when Settings opens.
+    Thoughts::AgentSessions::setPhoneStartChoice(PhoneStart::Always);
+    dialog = part.realSlotPreferences();
+    QVERIFY(dialog);
+    QCOMPARE(dialog->findChild<QComboBox *>(QStringLiteral("phoneSessionStart"))->currentIndex(), int(PhoneStart::Always));
+    dialog->close();
+    Thoughts::AgentSessions::setPhoneStartChoice(PhoneStart::Ask);
+}
+
+// Settings > Agent prompts > Claude Code on this computer: only where the installation brings the
+// Thoughts tools (THOUGHTS_AGENT_TOOLS names a fake one here); its answer setting is on once Set up
+// Claude Code registered them, and a choice saved by OK/Apply. Set up is never chosen here: it
+// would register the tools for this computer's own Claude Code.
+void PartTest::testClaudeCodeOnThisComputer()
+{
+    using namespace Thoughts;
+    AgentSessions::setRegisteredTools(QString());
+    KConfigGroup(KSharedConfig::openConfig(), AgentSessions::configGroup()).deleteEntry(AgentSessions::answerHereKey());
+    Okular::Part part(nullptr, {});
+    {
+        // This build brings no tools: nothing about it.
+        QPointer<KConfigDialog> dialog = part.realSlotPreferences();
+        QVERIFY(dialog);
+        QVERIFY(!dialog->findChild<QPushButton *>(QStringLiteral("setUpClaudeCode")));
+        dialog->close();
+        QTRY_VERIFY(!dialog);
+    }
+    QTemporaryDir installation;
+    QVERIFY(installation.isValid());
+    const QDir root(installation.path());
+    QVERIFY(root.mkpath(QStringLiteral("python-1a2b3c4d5e6f")) && root.mkpath(QStringLiteral("tools/mcp")) && root.mkpath(QStringLiteral("bin")));
+    for (const QString &file : {QStringLiteral("python-1a2b3c4d5e6f/python.exe"), QStringLiteral("tools/mcp/server.py")}) {
+        QFile created(root.filePath(file));
+        QVERIFY(created.open(QIODevice::WriteOnly));
+    }
+    QFile described(root.filePath(QStringLiteral("tools/agent-tools.json")));
+    QVERIFY(described.open(QIODevice::WriteOnly));
+    described.write(R"({"python": "python-1a2b3c4d5e6f/python.exe", "mcp_server": "tools/mcp/server.py"})");
+    described.close();
+    qputenv("THOUGHTS_AGENT_TOOLS", root.absolutePath().toUtf8());
+    const auto restore = qScopeGuard([] {
+        qunsetenv("THOUGHTS_AGENT_TOOLS");
+        AgentSessions::setRegisteredTools(QString());
+        KConfigGroup(KSharedConfig::openConfig(), AgentSessions::configGroup()).deleteEntry(AgentSessions::answerHereKey());
+    });
+    QPointer<KConfigDialog> dialog = part.realSlotPreferences();
+    QVERIFY(dialog);
+    auto *setUp = dialog->findChild<QPushButton *>(QStringLiteral("setUpClaudeCode"));
+    auto *state = dialog->findChild<QLabel *>(QStringLiteral("claudeCodeState"));
+    auto *answer = dialog->findChild<QCheckBox *>(QStringLiteral("answerOnThisComputer"));
+    QVERIFY(setUp && state && answer);
+    QCOMPARE(setUp->text(), QStringLiteral("Set up Claude Code"));
+    QVERIFY(state->text().contains(QStringLiteral("does not have the Thoughts tools yet")));
+    QVERIFY(!answer->isChecked());  // not set up yet
+    dialog->close();
+    QTRY_VERIFY(!dialog);
+
+    // Set up before: on, and Claude Code has them; turning it off is saved by Apply.
+    AgentSessions::setRegisteredTools(QStringLiteral("python\nserver"));
+    dialog = part.realSlotPreferences();
+    QVERIFY(dialog);
+    answer = dialog->findChild<QCheckBox *>(QStringLiteral("answerOnThisComputer"));
+    QVERIFY(answer->isChecked());
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("claudeCodeState"))->text(), QStringLiteral("Claude Code has the Thoughts tools."));
+    answer->setChecked(false);
+    QVERIFY(dialog->button(QDialogButtonBox::Apply)->isEnabled());
+    dialog->button(QDialogButtonBox::Apply)->click();
+    QVERIFY(!AgentSessions::answerHere());
+    // Defaults: on again (it follows Set up), which OK saves as no entry.
+    dialog->button(QDialogButtonBox::RestoreDefaults)->click();
+    QVERIFY(answer->isChecked());
+    dialog->button(QDialogButtonBox::Ok)->click();
+    QVERIFY(AgentSessions::answerHere());
+    QVERIFY(!KConfigGroup(KSharedConfig::openConfig(), AgentSessions::configGroup()).hasKey(AgentSessions::answerHereKey()));
     QTRY_VERIFY(!dialog);
 }
 
@@ -2383,7 +2586,8 @@ void PartTest::testReviewCardFeedbackFromTheSelection()
     select(inside);
     QVERIFY(part.m_pageView->reviewFeedbackVisible());
     QVERIFY(part.m_pageView->reviewFeedbackSelectionQualifies());
-    QCOMPARE(actionNames(), (QStringList{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")}));
+    QCOMPARE(actionNames(), (QStringList{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("AgentNoteFromPage"),
+                                         QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")}));
     select(partly);
     QVERIFY(!part.m_pageView->reviewFeedbackSelectionQualifies());
     QVERIFY(actionNames().isEmpty());
@@ -2686,6 +2890,82 @@ void PartTest::testReviewCardFeedbackChangePassage()
     part.clearReviewMask();
 }
 
+void PartTest::testDocumentFeedbackStar()
+{
+    // The star (document-feedback.md §14): off for new feedback, offered in the editor of a like, a
+    // dislike, a question, a drawing or a text box, never on a comment; the sidebar stars too.
+    const QString documentId = QStringLiteral("c1e62ecc-2dfb-4259-97cc-e319b1186848");
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    auto *feedback = part.m_pageView->documentFeedback();
+    QList<QJsonObject> written;
+    feedback->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    feedback->setDocument(documentId, shownSha);
+    auto area = std::make_unique<Okular::RegularAreaRect>();
+    area->appendShape(Okular::NormalizedRect(0.29, 0.162, 0.43, 0.171));
+    part.m_document->setPageTextSelection(0, std::move(area), QColor(Qt::blue));
+
+    // A new one: the star is there and off; starred, a like is kept even without text.
+    auto *editor = part.m_pageView->openNewDocumentFeedbackEditor();
+    QVERIFY(editor);
+    auto *star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && !star->isChecked());
+    // Comment hides it: a comment never goes to agents.
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackOther"))->click();
+    QVERIFY(!star->isVisibleTo(editor) && !editor->starred());
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackLike"))->click();
+    QVERIFY(star->isVisibleTo(editor));
+    star->click();
+    QVERIFY(editor->starred());
+    editor->close();
+    QTRY_COMPARE(written.size(), 1);
+    QCOMPARE(written.last().value(QStringLiteral("polarity")).toString(), QStringLiteral("positive"));
+    QVERIFY(Thoughts::DocumentFeedback::isStarred(written.last()));
+    const QString likeId = written.last().value(QStringLiteral("feedback_id")).toString();
+
+    // An existing one: the editor shows its star; taking it away is a new revision.
+    editor = part.m_pageView->openDocumentFeedbackEditor(likeId);
+    star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && star->isChecked());
+    star->click();
+    editor->close();
+    QTRY_COMPARE(written.size(), 2);
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(written.last()));
+    QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 2);
+
+    // A drawing has no passage, but a star; so does starDocumentFeedback (the sidebar's Star).
+    const QJsonObject drawing = Thoughts::DocumentFeedback::createDrawing(1, {{{QPointF(0.1, 0.5), QPointF(0.3, 0.6)}}}, documentId, shownSha, QStringLiteral("mac-okular"));
+    QVERIFY(feedback->write(drawing));
+    const QString drawingId = drawing.value(QStringLiteral("feedback_id")).toString();
+    editor = part.m_pageView->openDocumentFeedbackEditor(drawingId);
+    star = editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackStar"));
+    QVERIFY(star && star->isVisibleTo(editor) && !star->isChecked());
+    star->click();
+    editor->close();
+    QTRY_VERIFY(Thoughts::DocumentFeedback::isStarred(feedback->record(drawingId)));
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(feedback->record(drawingId)).size(), 1);
+    QVERIFY(part.m_pageView->starDocumentFeedback(drawingId, false));
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(feedback->record(drawingId)));
+    QVERIFY(part.m_pageView->starDocumentFeedback(likeId, true));
+    QVERIFY(Thoughts::DocumentFeedback::isStarred(feedback->record(likeId)));
+    // Never a comment.
+    const QJsonObject comment = Thoughts::DocumentFeedback::withKind(feedback->record(likeId), Thoughts::DocumentFeedback::other());
+    QVERIFY(feedback->write(Thoughts::DocumentFeedback::edit(comment, comment.value(QStringLiteral("polarity")).toString(), QStringLiteral("A note"), QStringLiteral("mac-okular"))));
+    QVERIFY(!part.m_pageView->starDocumentFeedback(likeId, true));
+    QVERIFY(!Thoughts::DocumentFeedback::isStarred(feedback->record(likeId)));
+}
+
 void PartTest::testDocumentFeedbackChangePassage()
 {
     // Change passage for document feedback: the new record keeps the kind and resolved_at, has no
@@ -2722,13 +3002,17 @@ void PartTest::testDocumentFeedbackChangePassage()
     const Okular::NormalizedRect inside(0.29, 0.162, 0.43, 0.171);
     const Okular::NormalizedRect later(0.44, 0.162, 0.7, 0.171);
 
-    // A resolved question on the passage.
+    // A resolved question on the passage. Questions are asked, never kept (27 Nov 2026): one kept
+    // before is written directly.
     select(inside);
     auto *editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
     QVERIFY(editor);
     QVERIFY(!editor->findChild<QPushButton *>(QStringLiteral("reviewFeedbackChangePassage")));
     editor->findChild<QPlainTextEdit *>(QStringLiteral("reviewFeedbackComment"))->setPlainText(QStringLiteral("Why random?"));
     editor->close();
+    QVERIFY(written.isEmpty());
+    select(inside);
+    QVERIFY(feedback->write(keptQuestion(part.m_pageView, QStringLiteral("Why random?"))));
     QCOMPARE(written.size(), 1);
     const QString questionId = written.last().value(QStringLiteral("feedback_id")).toString();
     QVERIFY(part.m_pageView->resolveDocumentFeedback(questionId, true));
@@ -3186,6 +3470,7 @@ namespace
 {
 const QString kDocumentFeedbackDocument = QStringLiteral("c1e62ecc-2dfb-4259-97cc-e319b1186848");
 
+
 // A document feedback record of @p documentId (document-feedback.md §1) on page 1.
 QJsonObject testDocumentFeedback(const QString &polarity, const QString &quote, const QString &comment, const QString &createdAt,
                                  const QString &pdfSha256 = QString(64, QLatin1Char('e')), const QRectF &rect = QRectF(QPointF(0.2, 0.16), QPointF(0.5, 0.17)),
@@ -3193,6 +3478,42 @@ QJsonObject testDocumentFeedback(const QString &polarity, const QString &quote, 
 {
     const QJsonObject anchor = Thoughts::ReviewCardFeedback::anchor(quote, QString(), QString(), documentId, pdfSha256, Thoughts::ReviewCardFeedback::regionsJson({{1, rect}}));
     return Thoughts::DocumentFeedback::create(polarity, comment, anchor, QStringLiteral("android-cph2719"), QDateTime::fromString(createdAt, Qt::ISODateWithMs));
+}
+
+// A reading overlay as the server writes it (reading-overlays.md §1) on @p documentId's PDF
+// @p pdfSha256: one mark per entry of @p marks (kind, quote, comment, page, rect), m1, m2, ….
+struct TestOverlayMark {
+    QString kind;
+    QString quote;
+    QString comment;
+    int page = 1;
+    QRectF rect;
+};
+QJsonObject testReadingOverlay(const QString &overlayId, const QString &title, const QList<TestOverlayMark> &marks, const QString &createdAt,
+                               const QString &pdfSha256 = QString(64, QLatin1Char('e')), const QString &documentId = kDocumentFeedbackDocument)
+{
+    QJsonArray array;
+    for (int index = 0; index < marks.size(); ++index) {
+        const TestOverlayMark &mark = marks.at(index);
+        array.append(QJsonObject{{QStringLiteral("mark_id"), QStringLiteral("m%1").arg(index + 1)}, {QStringLiteral("kind"), mark.kind}, {QStringLiteral("comment"), mark.comment},
+                                 {QStringLiteral("anchor"), Thoughts::ReviewCardFeedback::anchor(mark.quote, QString(), QString(), documentId, pdfSha256,
+                                                                                                 Thoughts::ReviewCardFeedback::regionsJson({{mark.page, mark.rect}}))}});
+    }
+    return QJsonObject{{QStringLiteral("schema_version"), 1},
+                       {QStringLiteral("overlay_id"), overlayId},
+                       {QStringLiteral("title"), title},
+                       {QStringLiteral("summary"), QStringLiteral("Read the second half closely.")},
+                       {QStringLiteral("document"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                                                                {QStringLiteral("filename"), QStringLiteral("file1.pdf")}}},
+                       {QStringLiteral("author"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("claude")}, {QStringLiteral("label"), QStringLiteral("Agent Study")},
+                                                              {QStringLiteral("conversation_url"), QStringLiteral("https://claude.ai/code/session_01ExampleSessionAbcdEfgh")}}},
+                       {QStringLiteral("marks"), array},
+                       {QStringLiteral("revision"), 1},
+                       {QStringLiteral("created_at"), createdAt},
+                       {QStringLiteral("updated_at"), createdAt},
+                       {QStringLiteral("created_origin_id"), QStringLiteral("example-connector")},
+                       {QStringLiteral("origin_id"), QStringLiteral("example-connector")},
+                       {QStringLiteral("deleted"), false}};
 }
 }
 
@@ -3421,6 +3742,409 @@ void PartTest::testAttachmentFeedbackWaitsForItsOwnCapability()
     QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
     QCOMPARE(repository.m_documentFeedbackTextSupport, 1);
     QVERIFY(repository.m_outbox->operations().isEmpty());
+}
+
+void PartTest::testHtmlDrawingUploadsItsSnapshotFirst()
+{
+    // A drawing in an HTML attachment is made on a snapshot of the page (document-feedback.md 10.1):
+    // it waits for document_feedback_html_drawing_v1, and its picture reaches the server before it.
+    QTemporaryDir temporary;
+    Part part(nullptr, QVariantList());
+    auto &repository = *part.m_fedoraRepository;
+    const auto originalDocsRoot = repository.m_docsRoot;
+    const auto originalStateRoot = repository.m_stateRoot;
+    const auto originalOutboxPath = repository.m_outboxPath;
+    const auto originalTrace = repository.m_activeTraceId;
+    const bool originalReady = repository.m_outboxReady;
+    const bool originalProjectSyncReady = repository.m_projectSyncReady;
+    auto originalClient = std::move(repository.m_client);
+    auto originalOutbox = std::move(repository.m_outbox);
+    auto originalCoordinator = std::move(repository.m_syncCoordinator);
+    const auto cleanup = qScopeGuard([&] {
+        repository.m_client.reset();
+        repository.m_client = std::move(originalClient);
+        repository.m_outbox = std::move(originalOutbox);
+        repository.m_docsRoot = originalDocsRoot;
+        repository.m_stateRoot = originalStateRoot;
+        repository.m_outboxPath = originalOutboxPath;
+        repository.m_outboxReady = originalReady;
+        repository.m_activeTraceId = originalTrace;
+        repository.m_syncCoordinator = std::move(originalCoordinator);
+        repository.m_projectSyncReady = originalProjectSyncReady;
+        repository.forgetServerSupport();
+        repository.m_uploadedFeedbackSnapshots.clear();
+        repository.m_missingFeedbackSnapshots.clear();
+        repository.m_cachedRepositoryStateValid = false;
+    });
+    repository.m_docsRoot = temporary.path();
+    repository.m_stateRoot = temporary.path();
+    repository.m_outboxPath = temporary.filePath(QStringLiteral("outbox.json"));
+    repository.m_outbox = testSyncOutbox(temporary.path());
+    repository.m_outboxReady = false;
+    repository.m_projectSyncReady = true;
+    repository.m_cachedRepositoryStateValid = false;
+
+    // The picture is kept here under its SHA-256 before the record is queued, and read back only as itself.
+    const QByteArray picture = QByteArrayLiteral("\x89PNG\r\n\x1a\nsnapshot of the plots");
+    QString error;
+    const QString pictureSha = repository.keepFeedbackSnapshot(picture, &error);
+    QVERIFY2(!pictureSha.isEmpty(), qPrintable(error));
+    QCOMPARE(pictureSha, QString::fromLatin1(QCryptographicHash::hash(picture, QCryptographicHash::Sha256).toHex()));
+    QVERIFY(QFile::exists(temporary.filePath(QStringLiteral("feedback-snapshots/") + pictureSha)));
+    QCOMPARE(repository.feedbackSnapshot(pictureSha), picture);
+    QCOMPARE(repository.keepFeedbackSnapshot(picture, &error), pictureSha);
+    QVERIFY(repository.keepFeedbackSnapshot(QByteArray(), &error).isEmpty());
+    const QString lostSha(64, QLatin1Char('d'));
+    {
+        // A file under another picture's name is not that picture.
+        QFile wrong(temporary.filePath(QStringLiteral("feedback-snapshots/") + lostSha));
+        QVERIFY(wrong.open(QIODevice::WriteOnly));
+        wrong.write("not the picture");
+    }
+    QVERIFY(repository.feedbackSnapshot(lostSha).isEmpty());
+
+    const QJsonObject placement{{QStringLiteral("html_attachment"), QJsonObject{{QStringLiteral("path"), QStringLiteral("docs-x/html/plots.html")}, {QStringLiteral("sha256"), QString(64, QLatin1Char('a'))}}},
+                                {QStringLiteral("page_state"), QJsonObject{{QStringLiteral("hash"), QStringLiteral("#plots")}}}};
+    const QList<Thoughts::DocumentFeedback::Stroke> strokes{{{QPointF(0.41, 0.22), QPointF(0.47, 0.25)}, QString()}};
+    const QJsonObject drawn = Thoughts::DocumentFeedback::createAttachmentDrawing(placement, Thoughts::DocumentFeedback::snapshotJson(pictureSha, QStringLiteral("image/png"), 1600, 1000),
+                                                                                 strokes, kDocumentFeedbackDocument, QString(64, QLatin1Char('e')), QStringLiteral("mac"));
+    // Another one whose picture is neither here nor on the server: it waits and holds nothing back.
+    const QJsonObject lost = Thoughts::DocumentFeedback::createAttachmentDrawing(placement, Thoughts::DocumentFeedback::snapshotJson(lostSha, QStringLiteral("image/png"), 1600, 1000),
+                                                                                strokes, kDocumentFeedbackDocument, QString(64, QLatin1Char('e')), QStringLiteral("mac"));
+    QVERIFY2(repository.enqueueDocumentFeedback(drawn, &error), qPrintable(error));
+    QVERIFY2(repository.enqueueDocumentFeedback(lost, &error), qPrintable(error));
+    const QString drawnId = drawn.value(QStringLiteral("feedback_id")).toString();
+    // Shown before it is uploaded.
+    QCOMPARE(part.effectiveFedoraProjections().value(Thoughts::DocumentFeedback::projectionKey(drawnId)).toObject(), drawn);
+
+    ScriptedHttpServer server;
+    QVERIFY2(server.error().isEmpty(), qPrintable(server.error()));
+    QStringList requests;
+    QList<QStringList> batches;
+    QSet<QString> stored;
+    QByteArray uploadedType;
+    bool htmlDrawingSupported = false;
+    server.setHandler([&](const ScriptedHttpRequest &request) {
+        const auto json = [](const QJsonObject &value, int status = 200) { return ScriptedHttpResponse{status, QByteArrayLiteral("application/json"), QJsonDocument(value).toJson(), {}}; };
+        if (request.target == QByteArrayLiteral("/v1/ready")) {
+            QJsonArray capabilities{QStringLiteral("client_review_sources_v1"), QStringLiteral("review_tag_groups_v1"), QStringLiteral("pdf_link_overrides_v1"),
+                                    QStringLiteral("review_card_feedback_v1"), QStringLiteral("agent_conversations_v1"), QStringLiteral("document_feedback_v1"),
+                                    QStringLiteral("document_feedback_html_attachment_v1"), QStringLiteral("document_feedback_kinds_v1"),
+                                    QStringLiteral("document_feedback_drawing_v1"), QStringLiteral("document_feedback_text_v1")};
+            if (htmlDrawingSupported) capabilities.append(Thoughts::DocumentFeedback::htmlDrawingCapability());
+            return json({{QStringLiteral("capabilities"), capabilities}});
+        }
+        if (request.target.startsWith(QByteArrayLiteral("/v1/objects"))) requests.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.method == QByteArrayLiteral("HEAD") && request.target.startsWith(QByteArrayLiteral("/v1/objects/"))) {
+            const QString sha = QString::fromLatin1(request.target.mid(QByteArrayLiteral("/v1/objects/").size()));
+            ScriptedHttpResponse response = json({{QStringLiteral("detail"), QStringLiteral("Object not found")}}, stored.contains(sha) ? 200 : 404);
+            response.body.clear();
+            return response;
+        }
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/objects")) {
+            const QString sha = QString::fromLatin1(QCryptographicHash::hash(request.body, QCryptographicHash::Sha256).toHex());
+            stored.insert(sha);
+            uploadedType = request.headers.value(QByteArrayLiteral("content-type"));
+            return json({{QStringLiteral("sha256"), sha}, {QStringLiteral("size_bytes"), request.body.size()}, {QStringLiteral("media_type"), QString::fromLatin1(uploadedType)}});
+        }
+        if (request.target == QByteArrayLiteral("/v1/operations")) {
+            QStringList ids;
+            QJsonArray results;
+            for (const auto &value : QJsonDocument::fromJson(request.body).object().value(QStringLiteral("operations")).toArray()) {
+                const auto operation = value.toObject();
+                ids.append(operation.value(QStringLiteral("entity_id")).toString());
+                // The server keeps no drawing whose picture it does not have.
+                const QString sha = Thoughts::DocumentFeedback::snapshotSha256(operation.value(QStringLiteral("payload")).toObject());
+                if (!sha.isEmpty() && !stored.contains(sha)) return json({{QStringLiteral("detail"), QStringLiteral("The drawing came before its picture")}}, 400);
+                results.append(QJsonObject{{QStringLiteral("operation_id"), operation.value(QStringLiteral("operation_id"))},
+                    {QStringLiteral("entity_type"), operation.value(QStringLiteral("entity_type"))}, {QStringLiteral("outcome"), QStringLiteral("applied")},
+                    {QStringLiteral("entity_revision"), 1}, {QStringLiteral("server_sequence"), results.size() + 1}});
+            }
+            requests.append(QStringLiteral("operations"));
+            batches.append(ids);
+            return json({{QStringLiteral("results"), results}, {QStringLiteral("latest_server_sequence"), results.size()}});
+        }
+        return ScriptedHttpResponse{409, QByteArrayLiteral("application/json"), QByteArrayLiteral("{\"detail\":\"Test stops after the outbox\"}"), {}};
+    });
+    repository.m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("test-token"), &repository);
+    const auto drain = [&](const QString &trace) {
+        repository.forgetServerSupport(); // As at the start of every Sync.
+        repository.m_syncCoordinator.begin(QString(), false, trace);
+        repository.m_activeTraceId = trace;
+        repository.m_syncCoordinator.phase = FedoraRepository::ManualSyncPhase::DrainOutbox;
+        QVERIFY(QMetaObject::invokeMethod(&repository, "advanceManualSync", Qt::DirectConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.phase != FedoraRepository::ManualSyncPhase::DrainOutbox
+                                     || repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+    };
+
+    // A server that takes drawings on the PDF but not in pages: nothing is sent, not even the picture.
+    drain(QStringLiteral("html-drawing-unsupported"));
+    QCOMPARE(repository.m_documentFeedbackDrawingSupport, 1);
+    QCOMPARE(repository.m_documentFeedbackHtmlDrawingSupport, 0);
+    QVERIFY(batches.isEmpty());
+    QVERIFY2(requests.isEmpty(), qPrintable(requests.join(QStringLiteral(", "))));
+    QCOMPARE(repository.m_outbox->operations().size(), 2);
+    QCOMPARE(part.effectiveFedoraProjections().value(Thoughts::DocumentFeedback::projectionKey(drawnId)).toObject(), drawn);
+
+    // Once it takes them: the picture is asked for and uploaded, then the drawing goes. The lost one,
+    // whose picture is nowhere, stays queued.
+    htmlDrawingSupported = true;
+    drain(QStringLiteral("html-drawing-supported"));
+    QTRY_COMPARE_WITH_TIMEOUT(batches, QList<QStringList>({{drawnId}}), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+    QCOMPARE(repository.m_documentFeedbackHtmlDrawingSupport, 1);
+    QCOMPARE(requests, QStringList({QStringLiteral("HEAD /v1/objects/") + pictureSha, QStringLiteral("POST /v1/objects"), QStringLiteral("HEAD /v1/objects/") + lostSha,
+                                    QStringLiteral("operations")}));
+    QVERIFY(stored.contains(pictureSha));
+    QCOMPARE(uploadedType, QByteArrayLiteral("image/png"));
+    QVERIFY(repository.m_missingFeedbackSnapshots.contains(lostSha));
+    QCOMPARE(repository.m_outbox->operations().size(), 1);
+    QCOMPARE(repository.m_outbox->operations().constFirst().value(QStringLiteral("entity_id")).toString(), lost.value(QStringLiteral("feedback_id")).toString());
+
+    // A later revision of the drawing whose picture the server has: no second upload.
+    const QJsonObject more = Thoughts::DocumentFeedback::withStrokes(drawn, strokes + strokes, QStringLiteral("mac"));
+    QVERIFY2(repository.enqueueDocumentFeedback(more, &error), qPrintable(error));
+    requests.clear();
+    batches.clear();
+    drain(QStringLiteral("html-drawing-revision"));
+    QTRY_COMPARE_WITH_TIMEOUT(batches, QList<QStringList>({{drawnId}}), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+    QVERIFY2(!requests.contains(QStringLiteral("POST /v1/objects")), qPrintable(requests.join(QStringLiteral(", "))));
+    QCOMPARE(repository.m_outbox->operations().size(), 1);
+}
+
+void PartTest::testCommentPicturesUploadFirst()
+{
+    // Pictures on a comment (document-feedback.md §12): the record waits for
+    // document_feedback_pictures_v1, and each picture reaches the server before it.
+    QTemporaryDir temporary;
+    Part part(nullptr, QVariantList());
+    auto &repository = *part.m_fedoraRepository;
+    const auto originalDocsRoot = repository.m_docsRoot;
+    const auto originalStateRoot = repository.m_stateRoot;
+    const auto originalOutboxPath = repository.m_outboxPath;
+    const auto originalTrace = repository.m_activeTraceId;
+    const bool originalReady = repository.m_outboxReady;
+    const bool originalProjectSyncReady = repository.m_projectSyncReady;
+    auto originalClient = std::move(repository.m_client);
+    auto originalOutbox = std::move(repository.m_outbox);
+    auto originalCoordinator = std::move(repository.m_syncCoordinator);
+    const auto cleanup = qScopeGuard([&] {
+        repository.m_client.reset();
+        repository.m_client = std::move(originalClient);
+        repository.m_outbox = std::move(originalOutbox);
+        repository.m_docsRoot = originalDocsRoot;
+        repository.m_stateRoot = originalStateRoot;
+        repository.m_outboxPath = originalOutboxPath;
+        repository.m_outboxReady = originalReady;
+        repository.m_activeTraceId = originalTrace;
+        repository.m_syncCoordinator = std::move(originalCoordinator);
+        repository.m_projectSyncReady = originalProjectSyncReady;
+        repository.forgetServerSupport();
+        repository.m_uploadedFeedbackSnapshots.clear();
+        repository.m_missingFeedbackSnapshots.clear();
+        repository.m_cachedRepositoryStateValid = false;
+    });
+    repository.m_docsRoot = temporary.path();
+    repository.m_stateRoot = temporary.path();
+    repository.m_outboxPath = temporary.filePath(QStringLiteral("outbox.json"));
+    repository.m_outbox = testSyncOutbox(temporary.path());
+    repository.m_outboxReady = false;
+    repository.m_projectSyncReady = true;
+    repository.m_cachedRepositoryStateValid = false;
+
+    QString error;
+    const QByteArray photo = QByteArrayLiteral("\xff\xd8\xff photo of the notebook");
+    const QByteArray screenshot = QByteArrayLiteral("\x89PNG\r\n\x1a\nscreenshot");
+    const QString photoSha = repository.keepFeedbackSnapshot(photo, &error);
+    const QString screenshotSha = repository.keepFeedbackSnapshot(screenshot, &error);
+    QVERIFY2(!photoSha.isEmpty() && !screenshotSha.isEmpty(), qPrintable(error));
+    const QJsonObject disliked = Thoughts::DocumentFeedback::withPictures(
+        testDocumentFeedback(QStringLiteral("negative"), QStringLiteral("the routes"), QStringLiteral("Draw it like this"), QStringLiteral("2026-11-20T15:00:00.000Z")),
+        {Thoughts::DocumentFeedback::snapshotJson(photoSha, QStringLiteral("image/jpeg"), 2048, 1536),
+         Thoughts::DocumentFeedback::snapshotJson(screenshotSha, QStringLiteral("image/png"), 800, 600)});
+    QVERIFY2(repository.enqueueDocumentFeedback(disliked, &error), qPrintable(error));
+    const QString dislikedId = disliked.value(QStringLiteral("feedback_id")).toString();
+    // Shown before it is uploaded.
+    QCOMPARE(part.effectiveFedoraProjections().value(Thoughts::DocumentFeedback::projectionKey(dislikedId)).toObject(), disliked);
+
+    ScriptedHttpServer server;
+    QVERIFY2(server.error().isEmpty(), qPrintable(server.error()));
+    QStringList requests;
+    QList<QStringList> batches;
+    QSet<QString> stored;
+    QList<QByteArray> uploadedTypes;
+    bool picturesSupported = false;
+    server.setHandler([&](const ScriptedHttpRequest &request) {
+        const auto json = [](const QJsonObject &value, int status = 200) { return ScriptedHttpResponse{status, QByteArrayLiteral("application/json"), QJsonDocument(value).toJson(), {}}; };
+        if (request.target == QByteArrayLiteral("/v1/ready")) {
+            QJsonArray capabilities{QStringLiteral("client_review_sources_v1"), QStringLiteral("review_tag_groups_v1"), QStringLiteral("pdf_link_overrides_v1"),
+                                    QStringLiteral("review_card_feedback_v1"), QStringLiteral("agent_conversations_v1"), QStringLiteral("document_feedback_v1"),
+                                    QStringLiteral("document_feedback_html_attachment_v1"), QStringLiteral("document_feedback_kinds_v1"),
+                                    QStringLiteral("document_feedback_drawing_v1"), QStringLiteral("document_feedback_text_v1"),
+                                    QStringLiteral("document_feedback_html_drawing_v1")};
+            if (picturesSupported) capabilities.append(Thoughts::DocumentFeedback::picturesCapability());
+            return json({{QStringLiteral("capabilities"), capabilities}});
+        }
+        if (request.target.startsWith(QByteArrayLiteral("/v1/objects"))) requests.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.method == QByteArrayLiteral("HEAD") && request.target.startsWith(QByteArrayLiteral("/v1/objects/"))) {
+            const QString sha = QString::fromLatin1(request.target.mid(QByteArrayLiteral("/v1/objects/").size()));
+            ScriptedHttpResponse response = json({{QStringLiteral("detail"), QStringLiteral("Object not found")}}, stored.contains(sha) ? 200 : 404);
+            response.body.clear();
+            return response;
+        }
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/objects")) {
+            const QString sha = QString::fromLatin1(QCryptographicHash::hash(request.body, QCryptographicHash::Sha256).toHex());
+            stored.insert(sha);
+            uploadedTypes.append(request.headers.value(QByteArrayLiteral("content-type")));
+            return json({{QStringLiteral("sha256"), sha}, {QStringLiteral("size_bytes"), request.body.size()}, {QStringLiteral("media_type"), QString::fromLatin1(uploadedTypes.last())}});
+        }
+        if (request.target == QByteArrayLiteral("/v1/operations")) {
+            QStringList ids;
+            QJsonArray results;
+            for (const auto &value : QJsonDocument::fromJson(request.body).object().value(QStringLiteral("operations")).toArray()) {
+                const auto operation = value.toObject();
+                ids.append(operation.value(QStringLiteral("entity_id")).toString());
+                // The server keeps no comment whose pictures it does not have.
+                for (const QString &sha : Thoughts::DocumentFeedback::pictureSha256s(operation.value(QStringLiteral("payload")).toObject())) {
+                    if (!stored.contains(sha)) return json({{QStringLiteral("detail"), QStringLiteral("The comment came before its pictures")}}, 400);
+                }
+                results.append(QJsonObject{{QStringLiteral("operation_id"), operation.value(QStringLiteral("operation_id"))},
+                    {QStringLiteral("entity_type"), operation.value(QStringLiteral("entity_type"))}, {QStringLiteral("outcome"), QStringLiteral("applied")},
+                    {QStringLiteral("entity_revision"), 1}, {QStringLiteral("server_sequence"), results.size() + 1}});
+            }
+            requests.append(QStringLiteral("operations"));
+            batches.append(ids);
+            return json({{QStringLiteral("results"), results}, {QStringLiteral("latest_server_sequence"), results.size()}});
+        }
+        return ScriptedHttpResponse{409, QByteArrayLiteral("application/json"), QByteArrayLiteral("{\"detail\":\"Test stops after the outbox\"}"), {}};
+    });
+    repository.m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("test-token"), &repository);
+    const auto drain = [&](const QString &trace) {
+        repository.forgetServerSupport(); // As at the start of every Sync.
+        repository.m_syncCoordinator.begin(QString(), false, trace);
+        repository.m_activeTraceId = trace;
+        repository.m_syncCoordinator.phase = FedoraRepository::ManualSyncPhase::DrainOutbox;
+        QVERIFY(QMetaObject::invokeMethod(&repository, "advanceManualSync", Qt::DirectConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.phase != FedoraRepository::ManualSyncPhase::DrainOutbox
+                                     || repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+    };
+
+    // A server without pictures: nothing is sent, not even the pictures.
+    drain(QStringLiteral("pictures-unsupported"));
+    QCOMPARE(repository.m_documentFeedbackPicturesSupport, 0);
+    QVERIFY(batches.isEmpty());
+    QVERIFY2(requests.isEmpty(), qPrintable(requests.join(QStringLiteral(", "))));
+    QCOMPARE(repository.m_outbox->operations().size(), 1);
+
+    // Once it takes them: each picture is asked for and uploaded with its type, then the comment goes.
+    picturesSupported = true;
+    drain(QStringLiteral("pictures-supported"));
+    QTRY_COMPARE_WITH_TIMEOUT(batches, QList<QStringList>({{dislikedId}}), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+    QCOMPARE(requests, QStringList({QStringLiteral("HEAD /v1/objects/") + photoSha, QStringLiteral("POST /v1/objects"), QStringLiteral("HEAD /v1/objects/") + screenshotSha,
+                                    QStringLiteral("POST /v1/objects"), QStringLiteral("operations")}));
+    QCOMPARE(uploadedTypes, QList<QByteArray>({QByteArrayLiteral("image/jpeg"), QByteArrayLiteral("image/png")}));
+    QVERIFY(repository.m_outbox->operations().isEmpty());
+}
+
+void PartTest::testFeedbackEditorPictures()
+{
+    // 20 November: pictures on feedback. Pasted, dropped or chosen; kept by their
+    // SHA-256 before the record names them; at most 2048 pixels on a side; removable.
+    QHash<QString, QByteArray> kept;
+    QStringList fetched;
+    const Thoughts::ReviewFeedbackEditor::PictureStore store{
+        [&kept](const QByteArray &bytes, QString *) {
+            const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+            kept.insert(sha, bytes);
+            return sha;
+        },
+        [&kept](const QString &sha) { return kept.value(sha); },
+        [&fetched](const QString &sha, QObject *, std::function<void(bool)> done) {
+            fetched.append(sha);
+            done(false);
+        }};
+    QJsonObject draft = testDocumentFeedback(QStringLiteral("positive"), QStringLiteral("the routes"), QString(), QStringLiteral("2026-11-20T15:00:00.000Z"));
+    draft.insert(QStringLiteral("feedback_id"), QString());
+
+    // Without a store there is nothing about pictures.
+    {
+        Thoughts::ReviewFeedbackEditor plain(draft, true, nullptr, true);
+        QVERIFY(!plain.findChild<QToolButton *>(QStringLiteral("reviewFeedbackAddPicture")));
+    }
+    auto *editor = new Thoughts::ReviewFeedbackEditor(draft, true, nullptr, true);
+    editor->enablePictures(store);
+    // Shown, as the reader shows it: what was written is kept when it goes away.
+    editor->popupAt(QRect(10, 10, 1, 1));
+    QSignalSpy saved(editor, &Thoughts::ReviewFeedbackEditor::saveRequested);
+    QVERIFY(editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackAddPicture")));
+    // A copied screenshot pasted into the comment becomes a PNG picture, not text.
+    QImage screenshot(4000, 1000, QImage::Format_RGB32);
+    screenshot.fill(Qt::green);
+    QApplication::clipboard()->setImage(screenshot);
+    auto *comment = editor->findChild<QPlainTextEdit *>(QStringLiteral("reviewFeedbackComment"));
+    QKeyEvent paste(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+    QVERIFY(paste.matches(QKeySequence::Paste));
+    QApplication::sendEvent(comment, &paste);
+    QCOMPARE(editor->pictures().size(), 1);
+    const QJsonObject picture = editor->pictures().first().toObject();
+    QCOMPARE(picture.value(QStringLiteral("media_type")).toString(), QStringLiteral("image/png"));
+    QCOMPARE(picture.value(QStringLiteral("width")).toInt(), 2048);
+    QCOMPARE(picture.value(QStringLiteral("height")).toInt(), 512);
+    QVERIFY(kept.contains(picture.value(QStringLiteral("object_sha256")).toString()));
+    QVERIFY(comment->toPlainText().isEmpty());
+    QCOMPARE(editor->findChildren<QToolButton *>(QStringLiteral("reviewFeedbackPicture")).size(), 1);
+    // The same picture again is one picture.
+    QApplication::sendEvent(comment, &paste);
+    QCOMPARE(editor->pictures().size(), 1);
+    // A new comment with only a picture is kept.
+    editor->close();
+    QCOMPARE(saved.size(), 1);
+    QCOMPARE(editor->pictures().size(), 1);
+    delete editor;
+
+    // A photo is JPEG, a picture with transparency PNG.
+    QString mediaType;
+    QImage photo;
+    QVERIFY(photo.loadFromData(Thoughts::ReviewFeedbackEditor::encodedPicture(screenshot, false, &mediaType)));
+    QCOMPARE(mediaType, QStringLiteral("image/jpeg"));
+    QCOMPARE(photo.size(), QSize(2048, 512));
+    QImage clear(10, 10, QImage::Format_ARGB32);
+    clear.fill(Qt::transparent);
+    QVERIFY(!Thoughts::ReviewFeedbackEditor::encodedPicture(clear, false, &mediaType).isEmpty());
+    QCOMPARE(mediaType, QStringLiteral("image/png"));
+
+    // An existing comment: one picture here, one made elsewhere and fetched; removing one is a change.
+    const QJsonObject elsewhere = Thoughts::DocumentFeedback::snapshotJson(QString(64, QLatin1Char('c')), QStringLiteral("image/jpeg"), 100, 100);
+    const QJsonObject record = Thoughts::DocumentFeedback::withPictures(testDocumentFeedback(QStringLiteral("negative"), QStringLiteral("the routes"), QStringLiteral("Like this"),
+                                                                                          QStringLiteral("2026-11-20T15:00:00.000Z")),
+                                                                     {picture, elsewhere});
+    editor = new Thoughts::ReviewFeedbackEditor(record, false, nullptr, true);
+    editor->enablePictures(store);
+    editor->popupAt(QRect(10, 10, 1, 1));
+    QSignalSpy edited(editor, &Thoughts::ReviewFeedbackEditor::saveRequested);
+    QCOMPARE(fetched, QStringList({QString(64, QLatin1Char('c'))}));
+    QVERIFY(!editor->changed());
+    const auto removes = editor->findChildren<QToolButton *>(QStringLiteral("reviewFeedbackRemovePicture"));
+    QCOMPARE(removes.size(), 2);
+    removes.first()->click();
+    QCOMPARE(editor->pictures(), QJsonArray({elsewhere}));
+    QVERIFY(editor->changed());
+    editor->close();
+    QCOMPARE(edited.size(), 1);
+    delete editor;
+
+    // A drawing takes no pictures.
+    QJsonObject drawing = Thoughts::DocumentFeedback::createDrawing(1, {{{QPointF(0.1, 0.1)}, QString()}}, kDocumentFeedbackDocument, QString(64, QLatin1Char('e')), QStringLiteral("mac"));
+    Thoughts::ReviewFeedbackEditor drawn(drawing, false, nullptr, true);
+    drawn.enablePictures(store);
+    QVERIFY(!drawn.findChild<QToolButton *>(QStringLiteral("reviewFeedbackAddPicture")) || !drawn.findChild<QWidget *>(QStringLiteral("reviewFeedbackPictures"))->isVisibleTo(&drawn));
 }
 
 void PartTest::testDocumentFeedbackWaitsForServerSupport()
@@ -3680,6 +4404,1259 @@ void PartTest::testDocumentSyncScopesDocumentFeedback()
     QCOMPARE(projections.value(key(deletedPaper)).toObject(), deletedPaper);
 }
 
+void PartTest::testReadingOverlayEditsWaitForServerSupport()
+{
+    // An agent's overlay arrives with /v1/changes and shows at once; the user's Delete Mark and
+    // Delete Overlay are revisions that stay queued until the server advertises
+    // reading_overlays_v1, show locally meanwhile, and keep their tombstones (reading-overlays.md §2, §4).
+    QTemporaryDir temporary;
+    Part part(nullptr, QVariantList());
+    auto &repository = *part.m_fedoraRepository;
+    const auto originalDocsRoot = repository.m_docsRoot;
+    const auto originalStateRoot = repository.m_stateRoot;
+    const auto originalOutboxPath = repository.m_outboxPath;
+    const auto originalTrace = repository.m_activeTraceId;
+    const bool originalReady = repository.m_outboxReady;
+    const bool originalProjectSyncReady = repository.m_projectSyncReady;
+    auto originalClient = std::move(repository.m_client);
+    auto originalOutbox = std::move(repository.m_outbox);
+    auto originalCoordinator = std::move(repository.m_syncCoordinator);
+    const auto cleanup = qScopeGuard([&] {
+        repository.m_client.reset();
+        repository.m_client = std::move(originalClient);
+        repository.m_outbox = std::move(originalOutbox);
+        repository.m_docsRoot = originalDocsRoot;
+        repository.m_stateRoot = originalStateRoot;
+        repository.m_outboxPath = originalOutboxPath;
+        repository.m_outboxReady = originalReady;
+        repository.m_activeTraceId = originalTrace;
+        repository.m_syncCoordinator = std::move(originalCoordinator);
+        repository.m_projectSyncReady = originalProjectSyncReady;
+        repository.forgetServerSupport();
+        repository.m_cachedRepositoryStateValid = false;
+    });
+    repository.m_docsRoot = temporary.path();
+    repository.m_stateRoot = temporary.path();
+    repository.m_outboxPath = temporary.filePath(QStringLiteral("outbox.json"));
+    repository.m_outbox = testSyncOutbox(temporary.path());
+    repository.m_outboxReady = false;
+    repository.m_projectSyncReady = true;
+    repository.m_cachedRepositoryStateValid = false;
+
+    // The agent's overlay, as /v1/changes delivers it.
+    const QString overlayId = QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10");
+    const QString otherId = QStringLiteral("0c1d2e3f-4a5b-4c6d-8e7f-8091a2b3c4d5");
+    const QRectF rect(QPointF(0.2, 0.16), QPointF(0.5, 0.17));
+    QJsonObject overlay = testReadingOverlay(overlayId, QStringLiteral("What to read"),
+                                             {{QStringLiteral("skip"), QStringLiteral("random text"), QStringLiteral("You know it."), 1, rect},
+                                              {QStringLiteral("read"), QStringLiteral("a bit silly"), QString(), 1, rect.translated(0, 0.02)}},
+                                             QStringLiteral("2026-11-19T17:30:00.000Z"));
+    // The read mark has a note (reading-overlays.md §4 "Mark notes") and a field this client does
+    // not know: the user's revisions keep both, all the way to the server.
+    QJsonObject keptMark = overlay.value(QStringLiteral("marks")).toArray().at(1).toObject();
+    keptMark.insert(QStringLiteral("note_id"), QStringLiteral("4b1f2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"));
+    keptMark.insert(QStringLiteral("later_field"), QJsonObject{{QStringLiteral("anything"), 1}});
+    {
+        QJsonArray marks = overlay.value(QStringLiteral("marks")).toArray();
+        marks.replace(1, keptMark);
+        overlay.insert(QStringLiteral("marks"), marks);
+    }
+    const QJsonObject other = testReadingOverlay(otherId, QStringLiteral("Another"), {{QStringLiteral("note"), QStringLiteral("random"), QStringLiteral("A remark."), 1, rect}},
+                                                 QStringLiteral("2026-11-19T17:40:00.000Z"));
+    const QString key = Thoughts::ReadingOverlays::projectionKey(overlayId);
+    const QString otherKey = Thoughts::ReadingOverlays::projectionKey(otherId);
+    const auto change = [](const QJsonObject &record) {
+        return QJsonObject{{QStringLiteral("outcome"), QStringLiteral("applied")}, {QStringLiteral("entity_type"), QStringLiteral("reading_overlay")},
+                           {QStringLiteral("collection"), QStringLiteral("reading-overlays")}, {QStringLiteral("entity_id"), record.value(QStringLiteral("overlay_id"))},
+                           {QStringLiteral("payload"), record}};
+    };
+    const auto applyChanges = [&](const QJsonArray &changes) {
+        const QJsonObject page{{QStringLiteral("next_cursor"), repository.m_outbox->cursor() + 1}, {QStringLiteral("changes"), changes}};
+        bool applied = false;
+        QVERIFY(QMetaObject::invokeMethod(&repository, "applyChangePage", Qt::DirectConnection, Q_RETURN_ARG(bool, applied), Q_ARG(QJsonObject, page),
+                                          Q_ARG(qint64, repository.m_outbox->cursor())));
+        QVERIFY(applied);
+    };
+    applyChanges({change(overlay), change(other)});
+    QCOMPARE(part.effectiveFedoraProjections().value(key).toObject(), overlay);
+    QTRY_COMPARE(Thoughts::ReadingOverlays::recordsOfDocument(part.m_fedoraProjections, kDocumentFeedbackDocument), (QList<QJsonObject>{other, overlay}));
+
+    // Delete Mark and Delete Overlay are queued, and show at once.
+    QString error;
+    const QJsonObject withoutSkip = Thoughts::ReadingOverlays::withoutMark(overlay, QStringLiteral("m1"), QStringLiteral("mac-okular"));
+    QCOMPARE(withoutSkip.value(QStringLiteral("marks")).toArray(), QJsonArray{keptMark});
+    QVERIFY2(repository.enqueueReadingOverlay(withoutSkip, &error), qPrintable(error));
+    QCOMPARE(part.effectiveFedoraProjections().value(key).toObject(), withoutSkip);
+    const QJsonObject otherTombstone = Thoughts::ReadingOverlays::remove(other, QStringLiteral("mac-okular"));
+    QVERIFY2(repository.enqueueReadingOverlay(otherTombstone, &error), qPrintable(error));
+    QCOMPARE(part.effectiveFedoraProjections().value(otherKey).toObject(), otherTombstone);
+    QCOMPARE(Thoughts::ReadingOverlays::recordsOfDocument(part.m_fedoraProjections, kDocumentFeedbackDocument), QList<QJsonObject>{withoutSkip});
+    // The agent's own first write is never the user's to queue.
+    QVERIFY(!repository.enqueueReadingOverlay(overlay, &error));
+    // Something else to upload meanwhile.
+    const QString eventId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QVERIFY(!repository.m_outbox->enqueue(QStringLiteral("review_event"), eventId, QStringLiteral("events"), 0,
+        {{QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+         {QStringLiteral("rating"), QStringLiteral("custom_interval")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-11-19T18:00:00Z")}},
+        QStringLiteral("2026-11-19T18:00:00Z")).isEmpty());
+
+    ScriptedHttpServer server;
+    QStringList requests;
+    QList<QStringList> batches;
+    QList<QJsonObject> uploadedOverlays;
+    bool supported = false;
+    server.setHandler([&](const ScriptedHttpRequest &request) {
+        requests.append(QString::fromLatin1(request.target));
+        const auto json = [](const QJsonObject &value) { return ScriptedHttpResponse{200, QByteArrayLiteral("application/json"), QJsonDocument(value).toJson(), {}}; };
+        if (request.target == QByteArrayLiteral("/v1/ready")) {
+            QJsonArray capabilities{QStringLiteral("client_review_sources_v1"), QStringLiteral("review_tag_groups_v1"), QStringLiteral("pdf_link_overrides_v1"),
+                                    QStringLiteral("review_card_feedback_v1"), QStringLiteral("document_feedback_v1"), QStringLiteral("agent_conversations_v1")};
+            if (supported) capabilities.append(QStringLiteral("reading_overlays_v1"));
+            return json({{QStringLiteral("capabilities"), capabilities}});
+        }
+        if (request.target == QByteArrayLiteral("/v1/operations")) {
+            QStringList types;
+            QJsonArray results;
+            for (const auto &value : QJsonDocument::fromJson(request.body).object().value(QStringLiteral("operations")).toArray()) {
+                const auto operation = value.toObject();
+                types.append(operation.value(QStringLiteral("entity_type")).toString());
+                // The wire format: collection reading-overlays, entity_id = overlay_id, base revision = revision - 1.
+                if (operation.value(QStringLiteral("entity_type")).toString() == QLatin1String("reading_overlay")) {
+                    const QJsonObject payload = operation.value(QStringLiteral("payload")).toObject();
+                    uploadedOverlays.append(payload);
+                    if (operation.value(QStringLiteral("collection")).toString() != QLatin1String("reading-overlays")
+                        || operation.value(QStringLiteral("entity_id")) != payload.value(QStringLiteral("overlay_id"))
+                        || operation.value(QStringLiteral("base_revision")).toInteger() != payload.value(QStringLiteral("revision")).toInteger() - 1)
+                        types.last() = QStringLiteral("malformed");
+                }
+                results.append(QJsonObject{{QStringLiteral("operation_id"), operation.value(QStringLiteral("operation_id"))},
+                    {QStringLiteral("entity_type"), operation.value(QStringLiteral("entity_type"))}, {QStringLiteral("outcome"), QStringLiteral("applied")},
+                    {QStringLiteral("entity_revision"), 2}, {QStringLiteral("server_sequence"), results.size() + 1}});
+            }
+            batches.append(types);
+            return json({{QStringLiteral("results"), results}, {QStringLiteral("latest_server_sequence"), results.size()}});
+        }
+        return ScriptedHttpResponse{409, QByteArrayLiteral("application/json"), QByteArrayLiteral("{\"detail\":\"Test stops after the outbox\"}"), {}};
+    });
+    repository.m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("test-token"), &repository);
+    const auto drain = [&](const QString &trace) {
+        repository.forgetServerSupport(); // As at the start of every Sync.
+        repository.m_syncCoordinator.begin(QString(), false, trace);
+        repository.m_activeTraceId = trace;
+        repository.m_syncCoordinator.phase = FedoraRepository::ManualSyncPhase::DrainOutbox;
+        QVERIFY(QMetaObject::invokeMethod(&repository, "advanceManualSync", Qt::DirectConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.phase != FedoraRepository::ManualSyncPhase::DrainOutbox
+                                     || repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!repository.m_uploading, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 5000);
+    };
+    const auto pendingTypes = [&repository] {
+        QStringList types;
+        for (const auto &operation : repository.m_outbox->operations()) types.append(operation.value(QStringLiteral("entity_type")).toString());
+        return types;
+    };
+
+    // A server without reading_overlays_v1 would refuse the whole batch: the rest goes, the edits wait.
+    drain(QStringLiteral("reading-overlays-unsupported"));
+    QCOMPARE(requests.value(0), QStringLiteral("/v1/ready"));
+    QCOMPARE(batches, QList<QStringList>({{QStringLiteral("review_event")}}));
+    QCOMPARE(pendingTypes(), QStringList({QStringLiteral("reading_overlay"), QStringLiteral("reading_overlay")}));
+    QCOMPARE(repository.m_readingOverlaysSupport, 0);
+    QCOMPARE(part.effectiveFedoraProjections().value(key).toObject(), withoutSkip);
+
+    // Once it does, they are uploaded; the accepted revisions stay until the server's come back.
+    supported = true;
+    requests.clear();
+    batches.clear();
+    drain(QStringLiteral("reading-overlays-supported"));
+    QCOMPARE(batches, QList<QStringList>({{QStringLiteral("reading_overlay"), QStringLiteral("reading_overlay")}}));
+    QVERIFY(pendingTypes().isEmpty());
+    // As written: the kept mark with its note_id and the field this client does not know.
+    QCOMPARE(uploadedOverlays.size(), 2);
+    QCOMPARE(uploadedOverlays.first(), withoutSkip);
+    QCOMPARE(uploadedOverlays.first().value(QStringLiteral("marks")).toArray(), QJsonArray{keptMark});
+    QCOMPARE(repository.m_readingOverlaysSupport, 1);
+    repository.m_cachedRepositoryStateValid = false;
+    const QJsonObject stored = repository.readRepositoryState().value(QStringLiteral("projections")).toObject();
+    QCOMPARE(stored.value(key).toObject(), withoutSkip);
+    QCOMPARE(stored.value(otherKey).toObject(), otherTombstone);
+    QCOMPARE(part.effectiveFedoraProjections().value(otherKey).toObject(), otherTombstone);
+
+    // The server's tombstone of the overlay (an agent's remove_reading_overlay) is kept too.
+    const QJsonObject serverTombstone = Thoughts::ReadingOverlays::remove(withoutSkip, QStringLiteral("example-connector"));
+    applyChanges({change(serverTombstone)});
+    QCOMPARE(part.effectiveFedoraProjections().value(key).toObject(), serverTombstone);
+    QVERIFY(Thoughts::ReadingOverlays::recordsOfDocument(part.m_fedoraProjections, kDocumentFeedbackDocument).isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(repository.m_syncCoordinator.state != FedoraRepository::ManualSyncState::Running, 10000);
+}
+
+void PartTest::testDocumentSyncScopesReadingOverlays()
+{
+    // A document Sync uploads and replaces only the reading overlays whose document.document_id is
+    // the target document's; tombstones and other documents' overlays are left alone.
+    const QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QDir root(temporary.path());
+    QVERIFY(root.mkpath(QStringLiteral("current_pdfs")));
+    const QString paperId = QStringLiteral("3f0c8a9e-6a43-4c1f-9d8a-2b1c3d4e5f60");
+    const QString otherId = QStringLiteral("0b9c8d7e-6f5a-4b3c-9d2e-1f0a9b8c7d6e");
+    {
+        QFile index(root.filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json")));
+        QVERIFY(index.open(QIODevice::WriteOnly));
+        index.write(QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1},
+                                              {QStringLiteral("pdfs"), QJsonArray{QJsonObject{{QStringLiteral("document_id"), paperId}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")}},
+                                                                                  QJsonObject{{QStringLiteral("document_id"), otherId}, {QStringLiteral("filename"), QStringLiteral("other.pdf")}}}}})
+                        .toJson());
+    }
+    Part part(nullptr, QVariantList());
+    auto &repository = *part.m_fedoraRepository;
+    const QString originalDocsRoot = repository.m_docsRoot;
+    const QString originalStateRoot = repository.m_stateRoot;
+    auto originalOutbox = std::move(repository.m_outbox);
+    const bool originalReady = repository.m_outboxReady;
+    const auto cleanup = qScopeGuard([&] {
+        repository.m_syncCoordinator.setTarget(QString());
+        repository.m_docsRoot = originalDocsRoot;
+        repository.m_stateRoot = originalStateRoot;
+        repository.m_outbox = std::move(originalOutbox);
+        repository.m_outboxReady = originalReady;
+        repository.m_cachedRepositoryStateValid = false;
+    });
+    repository.m_docsRoot = temporary.path();
+    repository.m_stateRoot = root.filePath(QStringLiteral("state"));
+    QVERIFY(root.mkpath(QStringLiteral("state")));
+    repository.m_outbox = testSyncOutbox(repository.m_stateRoot);
+    repository.m_outboxReady = false;
+    repository.m_cachedRepositoryStateValid = false;
+    repository.m_syncCoordinator.setTarget(QStringLiteral("paper.pdf"));
+
+    const QRectF rect(QPointF(0.2, 0.16), QPointF(0.5, 0.17));
+    const QString sha = QString(64, QLatin1Char('e'));
+    const QList<TestOverlayMark> marks{{QStringLiteral("read"), QStringLiteral("text"), QString(), 1, rect}};
+    const QJsonObject oldPaper = testReadingOverlay(QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10"), QStringLiteral("Old"), marks, QStringLiteral("2026-11-19T09:00:00.000Z"), sha, paperId);
+    const QJsonObject deletedPaper = Thoughts::ReadingOverlays::remove(
+        testReadingOverlay(QStringLiteral("0c1d2e3f-4a5b-4c6d-8e7f-8091a2b3c4d5"), QStringLiteral("Gone"), marks, QStringLiteral("2026-11-19T09:00:00.000Z"), sha, paperId),
+        QStringLiteral("phone"));
+    const QJsonObject otherOverlay = testReadingOverlay(QStringLiteral("9e8d7c6b-5a49-4382-a716-05f4e3d2c1b0"), QStringLiteral("Other"), marks,
+                                                        QStringLiteral("2026-11-19T09:00:00.000Z"), sha, otherId);
+    const QJsonObject newPaper = testReadingOverlay(QStringLiteral("1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"), QStringLiteral("New"), marks, QStringLiteral("2026-11-19T10:00:00.000Z"), sha, paperId);
+    const auto key = [](const QJsonObject &record) { return Thoughts::ReadingOverlays::projectionKey(record.value(QStringLiteral("overlay_id")).toString()); };
+    QFile stateFile(QDir(repository.m_stateRoot).filePath(QStringLiteral("repository.json")));
+    QVERIFY(stateFile.open(QIODevice::WriteOnly));
+    stateFile.write(QJsonDocument(QJsonObject{{QStringLiteral("projections"), QJsonObject{
+        {key(oldPaper), oldPaper}, {key(deletedPaper), deletedPaper}, {key(otherOverlay), otherOverlay}}}}).toJson(QJsonDocument::Compact));
+    stateFile.close();
+
+    const auto operation = [](const QJsonObject &record) {
+        return QJsonObject{{QStringLiteral("entity_type"), QStringLiteral("reading_overlay")}, {QStringLiteral("entity_id"), record.value(QStringLiteral("overlay_id"))},
+                           {QStringLiteral("collection"), QStringLiteral("reading-overlays")}, {QStringLiteral("payload"), record}};
+    };
+    QCOMPARE(repository.documentOperations(QStringLiteral("paper.pdf"), {operation(newPaper), operation(otherOverlay)}), QList<QJsonObject>{operation(newPaper)});
+
+    const QJsonArray incoming{
+        QJsonObject{{QStringLiteral("entity_type"), QStringLiteral("reading_overlay")}, {QStringLiteral("entity_id"), newPaper.value(QStringLiteral("overlay_id"))},
+                    {QStringLiteral("collection"), QStringLiteral("reading-overlays")}, {QStringLiteral("revision"), 1}, {QStringLiteral("deleted"), false},
+                    {QStringLiteral("payload"), newPaper}}};
+    const QJsonObject snapshot{{QStringLiteral("target"), QStringLiteral("paper.pdf")}, {QStringLiteral("snapshot_sequence"), 5}, {QStringLiteral("projections"), incoming}};
+    bool applied = false;
+    QVERIFY(QMetaObject::invokeMethod(&repository, "applyDocumentSnapshot", Qt::DirectConnection, Q_RETURN_ARG(bool, applied), Q_ARG(QJsonObject, snapshot)));
+    QVERIFY(applied);
+    repository.m_cachedRepositoryStateValid = false;
+    const QJsonObject projections = repository.readRepositoryState().value(QStringLiteral("projections")).toObject();
+    QVERIFY(!projections.contains(key(oldPaper)));
+    QCOMPARE(projections.value(key(newPaper)).toObject(), newPaper);
+    QCOMPARE(projections.value(key(otherOverlay)).toObject(), otherOverlay);
+    QCOMPARE(projections.value(key(deletedPaper)).toObject(), deletedPaper);
+}
+
+void PartTest::testReadingOverlaysOnThePage()
+{
+    // Reading overlays (reading-overlays.md §4) synced in show on the page: on the PDF they were
+    // placed on, washes over their regions in the kinds' colours and a blue line under a note; on
+    // another version their quotes are found as document feedback's are, and the rest is not in
+    // this version. The eye and Visible markup hide them; a comment marker in the margin opens the
+    // mark's popup, whose Delete Mark writes the next revision; a masked review answer hides them.
+    // What an earlier test hid with an eye is shown again.
+    KSharedConfig::openConfig()->deleteGroup(QStringLiteral("Reading Overlays"));
+    Okular::Settings::setHighlightReadingOverlays(true);
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    auto *layer = part.m_pageView->readingOverlays();
+    // A PDF outside the Library has no document ID: no overlays.
+    QVERIFY(!layer->hasDocument());
+    QVERIFY(!part.m_pageView->readingOverlaysVisible());
+    QList<QJsonObject> written;
+    layer->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    QVERIFY(!shownSha.isEmpty());
+    // "This is some random text put here because i thought an empty pdf file was / a bit silly"
+    const auto lineOf = [&part](const QString &text) {
+        std::unique_ptr<Okular::RegularAreaRect> area(part.m_document->page(0)->findText(0, text, Okular::FromTop, Qt::CaseSensitive));
+        return area && !area->isEmpty() ? QRectF(QPointF(area->first().left, area->first().top), QPointF(area->first().right, area->first().bottom)) : QRectF();
+    };
+    const QRectF random = lineOf(QStringLiteral("some random text"));
+    const QRectF because = lineOf(QStringLiteral("because i thought"));
+    const QRectF silly = lineOf(QStringLiteral("a bit silly"));
+    QVERIFY(!random.isEmpty() && !because.isEmpty() && !silly.isEmpty());
+    const QString otherSha = QString(64, QLatin1Char('d'));
+    // On this PDF: read, skim and a note. On an earlier version: a skip found again, one not found.
+    const QString onThis = QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10");
+    const QString onEarlier = QStringLiteral("0c1d2e3f-4a5b-4c6d-8e7f-8091a2b3c4d5");
+    QJsonObject current = testReadingOverlay(onThis, QStringLiteral("What to read"),
+                                             {{QStringLiteral("read"), QStringLiteral("some random text"), QStringLiteral("The point of the page."), 1, random},
+                                              {QStringLiteral("skim"), QStringLiteral("because i thought"), QString(), 1, because},
+                                              {QStringLiteral("note"), QStringLiteral("a bit silly"), QStringLiteral("A remark on silliness."), 1, silly}},
+                                             QStringLiteral("2026-11-19T17:30:00.000Z"), shownSha);
+    QJsonObject earlier = testReadingOverlay(onEarlier, QStringLiteral("From before"),
+                                             {{QStringLiteral("skip"), QStringLiteral("a passage that was edited away"), QStringLiteral("Gone since."), 1, random},
+                                              {QStringLiteral("skip"), QStringLiteral("a bit silly"), QStringLiteral("You know this."), 1, QRectF(0.1, 0.5, 0.3, 0.02)}},
+                                             QStringLiteral("2026-11-19T16:00:00.000Z"), otherSha);
+    // Marks with a note (§4 "Mark notes"): the note, a tall picture, and a field this client does
+    // not know; the found skip's note has a short picture.
+    const QString tallNote = QStringLiteral("4b1f2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d");
+    const QString shortNote = QStringLiteral("7a8b9c0d-1e2f-4a3b-9c4d-5e6f7a8b9c0d");
+    const auto withNote = [](QJsonObject record, int index, const QString &noteId, bool laterField) {
+        QJsonArray marks = record.value(QStringLiteral("marks")).toArray();
+        QJsonObject mark = marks.at(index).toObject();
+        mark.insert(QStringLiteral("note_id"), noteId);
+        if (laterField) mark.insert(QStringLiteral("later_field"), QJsonObject{{QStringLiteral("anything"), 1}});
+        marks.replace(index, mark);
+        record.insert(QStringLiteral("marks"), marks);
+        return record;
+    };
+    current = withNote(current, 2, tallNote, true);
+    earlier = withNote(earlier, 1, shortNote, false);
+    QJsonObject projections;
+    for (const QJsonObject &record : {current, earlier}) projections.insert(Thoughts::ReadingOverlays::projectionKey(record.value(QStringLiteral("overlay_id")).toString()), record);
+    // Another document's overlay is not this one's.
+    projections.insert(Thoughts::ReadingOverlays::projectionKey(QStringLiteral("9e8d7c6b-5a49-4382-a716-05f4e3d2c1b0")),
+                       testReadingOverlay(QStringLiteral("9e8d7c6b-5a49-4382-a716-05f4e3d2c1b0"), QStringLiteral("Elsewhere"),
+                                          {{QStringLiteral("read"), QStringLiteral("random"), QString(), 1, random}}, QStringLiteral("2026-11-19T18:00:00.000Z"), shownSha,
+                                          QUuid::createUuid().toString(QUuid::WithoutBraces)));
+
+    const auto blended = [](const QColor &wash) {
+        const double a = wash.alphaF();
+        return QColor(qRound(255 * (1 - a) + wash.red() * a), qRound(255 * (1 - a) + wash.green() * a), qRound(255 * (1 - a) + wash.blue() * a));
+    };
+    const auto map = [&part](int page, const QRectF &rect) { return part.m_pageView->reviewFeedbackRect(page, rect); };
+    const auto areaPosition = [&part] { return QPoint(part.m_pageView->horizontalScrollBar()->value(), part.m_pageView->verticalScrollBar()->value()); };
+    // The share of the pixels of @p rect (normalized, page 1) that are @p colour: a wash covers
+    // the background between the glyphs, which may still be drawn or not yet (and the edges of
+    // drawn glyphs have every grey).
+    const auto share = [&](const QRectF &rect, const QColor &colour) {
+        const QImage image = part.m_pageView->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        const QRect area = map(1, rect).translated(-QPointF(areaPosition())).toAlignedRect().intersected(image.rect());
+        if (area.isEmpty()) return 0.0;
+        int count = 0;
+        for (int y = area.top(); y <= area.bottom(); ++y)
+            for (int x = area.left(); x <= area.right(); ++x) {
+                const QColor pixel(image.pixel(x, y));
+                if (std::abs(pixel.red() - colour.red()) < 6 && std::abs(pixel.green() - colour.green()) < 6 && std::abs(pixel.blue() - colour.blue()) < 6) ++count;
+            }
+        return double(count) / (area.width() * area.height());
+    };
+    const QColor green = blended(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::read()));
+    const QColor yellow = blended(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::skim()));
+    const QColor grey = blended(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::skip()));
+    const QColor blue = Thoughts::ReadingOverlayLayer::noteColour();
+    // The spec's colours.
+    QCOMPARE(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::read()), QColor::fromRgbF(52 / 255.0, 168 / 255.0, 83 / 255.0, 0.20));
+    QCOMPARE(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::skim()), QColor::fromRgbF(251 / 255.0, 188 / 255.0, 5 / 255.0, 0.22));
+    QCOMPARE(Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::skip()), QColor::fromRgbF(110 / 255.0, 110 / 255.0, 110 / 255.0, 0.22));
+    QVERIFY(!Thoughts::ReadingOverlayLayer::washColour(Thoughts::ReadingOverlays::note()).isValid());
+    QCOMPARE(blue, QColor(66, 133, 244));
+    // The line under a note: a thin strip at the bottom of its line.
+    const auto underline = [](const QRectF &rect) { return QRectF(rect.left(), rect.bottom() - 0.002, rect.width(), 0.004); };
+    QCOMPARE(share(random, green), 0.0);
+
+    // Synced in: the projections bring them, and the part gives the page the document's.
+    auto *feedback = part.m_pageView->documentFeedback();
+    feedback->setDocument(kDocumentFeedbackDocument, shownSha);
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "projectionsChanged", Qt::DirectConnection, Q_ARG(QJsonObject, projections), Q_ARG(qint64, 1)));
+    // This computer's own repository says nothing more meanwhile.
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    QTRY_VERIFY(layer->hasDocument());
+    QCOMPARE(layer->overlays(), (QList<QJsonObject>{current, earlier}));
+    QVERIFY(part.m_pageView->readingOverlaysVisible());
+    QCOMPARE(layer->shownCount(), 2);
+    // Same PDF: the regions as they are, in page order.
+    const auto ids = [](const QList<Thoughts::ReadingOverlayLayer::Mark> &marks) {
+        QStringList result;
+        for (const auto &mark : marks) result.append(Thoughts::ReadingOverlays::markIdOf(mark.mark) + QLatin1Char(':') + mark.state);
+        return result;
+    };
+    QCOMPARE(ids(layer->marks(onThis)), QStringList({QStringLiteral("m1:exact"), QStringLiteral("m2:exact"), QStringLiteral("m3:exact")}));
+    QCOMPARE(layer->mark(onThis, QStringLiteral("m1")).rects,
+             Thoughts::ReviewCardFeedback::regionsOf(Thoughts::ReadingOverlays::passageOf(Thoughts::ReadingOverlays::markOf(current, QStringLiteral("m1")))));
+    // Another version: the skip's quote is found where it is now; the edited passage is not in
+    // this version, listed last.
+    QCOMPARE(ids(layer->marks(onEarlier)), QStringList({QStringLiteral("m2:relocated"), QStringLiteral("m1:orphaned")}));
+    const auto found = layer->mark(onEarlier, QStringLiteral("m2")).rects;
+    QCOMPARE(found.size(), 1);
+    QVERIFY(std::abs(found.first().second.left() - silly.left()) < 0.01);
+    QVERIFY(std::abs(found.first().second.top() - silly.top()) < 0.01);
+    QVERIFY(layer->mark(onEarlier, QStringLiteral("m1")).rects.isEmpty());
+
+    // Drawn: the washes over their lines, the note's blue line.
+    const auto drawn = [&] {
+        part.m_pageView->viewport()->update();
+        return share(random, green) > 0.4 && share(because, yellow) > 0.4 && share(silly, grey) > 0.4 && share(underline(silly), blue) > 0.2;
+    };
+    QTRY_VERIFY(drawn());
+    const QString screenshots = qEnvironmentVariable("THOUGHTS_TEST_SCREENSHOTS");
+    if (!screenshots.isEmpty()) QVERIFY(part.m_pageView->viewport()->grab().save(screenshots + QStringLiteral("/reading-overlays.png")));
+    // On the page image, under what the reader draws over it: the text selection shows over the
+    // read wash (a selection multiplies the page under it: blue over the wash, not the wash over blue).
+    {
+        auto selection = std::make_unique<Okular::RegularAreaRect>();
+        selection->appendShape(Okular::NormalizedRect(random.left(), random.top(), random.right(), random.bottom()));
+        part.m_document->setPageTextSelection(0, std::move(selection), QColor(0, 0, 255));
+        part.m_pageView->viewport()->update();
+        const QColor selectedOverWash(0, 0, qRound(255 * 0.8 + 83 * 0.2));
+        QTRY_VERIFY(share(random, selectedOverWash) > 0.4);
+        part.m_document->setPageTextSelection(0, nullptr, QColor());
+    }
+    QTRY_VERIFY(drawn());
+    // Nothing outside the regions: the rest of the line is not washed.
+    QCOMPARE(share(QRectF(QPointF(random.right() + 0.01, random.top()), QPointF(because.left() - 0.01, random.bottom())), green), 0.0);
+    // The wash is the mark under the pointer.
+    const QRectF randomShown = map(1, random);
+    bool marker = true;
+    QCOMPARE(part.m_pageView->readingOverlayMarkAt(randomShown.center(), &marker), (QStringList{onThis, QStringLiteral("m1")}));
+    QVERIFY(!marker);
+    // A mark with a comment has a marker in the right margin, level with its line; one without has none.
+    const QRectF readMarker = layer->markerRect(onThis, QStringLiteral("m1"), map);
+    QVERIFY(!readMarker.isEmpty());
+    QVERIFY(readMarker.left() > map(1, QRectF(0, 0, 1, 1)).center().x());
+    QVERIFY(std::abs(readMarker.center().y() - randomShown.center().y()) < 1.0);
+    QVERIFY(layer->markerRect(onThis, QStringLiteral("m2"), map).isEmpty());
+    QCOMPARE(part.m_pageView->readingOverlayMarkAt(readMarker.center(), &marker), (QStringList{onThis, QStringLiteral("m1")}));
+    QVERIFY(marker);
+    // The note and the found skip share a line: their markers go one under the other.
+    const QRectF noteMarker = layer->markerRect(onThis, QStringLiteral("m3"), map);
+    const QRectF skipMarker = layer->markerRect(onEarlier, QStringLiteral("m2"), map);
+    QVERIFY(!noteMarker.isEmpty() && !skipMarker.isEmpty() && !noteMarker.intersects(skipMarker));
+
+    // The eye: hidden on the page (and kept on this computer), shown again.
+    layer->setShown(onThis, false);
+    QVERIFY(!layer->isShown(onThis));
+    QCOMPARE(layer->shownCount(), 1);
+    QTRY_VERIFY(share(random, green) < 0.02 && share(because, yellow) < 0.02);
+    // The other overlay still shows.
+    QVERIFY(share(silly, grey) > 0.4);
+    QVERIFY(part.m_pageView->readingOverlayMarkAt(randomShown.center()).isEmpty());
+    QCOMPARE(KSharedConfig::openConfig()->group(QStringLiteral("Reading Overlays")).readEntry("Hidden", QStringList()), QStringList{onThis});
+    layer->setShown(onThis, true);
+    QTRY_VERIFY(drawn());
+    // Visible markup › Reading overlays off hides every overlay.
+    QAction *markup = part.actionCollection()->action(QStringLiteral("highlight_reading_overlays"));
+    QVERIFY(markup);
+    QVERIFY(markup->isChecked());
+    markup->setChecked(false);
+    QVERIFY(!Okular::Settings::highlightReadingOverlays());
+    QVERIFY(!part.m_pageView->readingOverlaysVisible());
+    part.m_pageView->viewport()->update();
+    QTRY_VERIFY(share(random, green) < 0.02 && share(silly, grey) < 0.1 && share(underline(silly), blue) < 0.02);
+    QVERIFY(part.m_pageView->readingOverlayMarkAt(readMarker.center()).isEmpty());
+    markup->setChecked(true);
+    QTRY_VERIFY(drawn());
+
+    // A masked review answer hides what lies under it.
+    const QString cardId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QJsonObject card{{QStringLiteral("card_id"), cardId}, {QStringLiteral("primary"), QJsonObject{{QStringLiteral("pdf_stem"), QStringLiteral("file1")}}}};
+    const QVariantList regions{QVariantMap{{QStringLiteral("page"), 1}, {QStringLiteral("rect"), QVariantList{random.left() - 0.01, random.top() - 0.005, random.right() + 0.01, random.bottom() + 0.005}}}};
+    part.setReviewFeedbackCard(card, regions);
+    QVERIFY(part.showReviewMasks(regions));
+    QVERIFY(part.m_pageView->answerMasked());
+    QVERIFY(part.m_pageView->readingOverlayMarkAt(randomShown.center()).isEmpty());
+    QVERIFY(!part.m_pageView->readingOverlayMarkAt(map(1, because).center()).isEmpty());
+    part.clearReviewMask();
+    QTRY_VERIFY(drawn());
+
+    // Only the comment marker opens a mark's popup (§4 "Asking about a mark"): a click on the wash
+    // does nothing.
+    const auto popupShown = [&part] {
+        auto *shown = part.m_pageView->findChild<QFrame *>(QStringLiteral("readingOverlayMarkPopup"));
+        return shown && shown->isVisible() ? shown : nullptr;
+    };
+    QVERIFY(part.m_pageView->findChildren<QFrame *>(QStringLiteral("readingOverlayMarkPopup")).isEmpty());
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, (randomShown.center() - QPointF(areaPosition())).toPoint());
+    QCoreApplication::processEvents();
+    QVERIFY(!popupShown());
+    // The marker: the kind, the comment, the start of the quote, the byline, a question and Ask
+    // About This; no Delete Mark (it is in the Overlay tab).
+    const QPoint markerPoint = (readMarker.center() - QPointF(areaPosition())).toPoint();
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, markerPoint);
+    QFrame *popup = nullptr;
+    QTRY_VERIFY((popup = popupShown()));
+    QVERIFY(popup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkKind"))->text().contains(QStringLiteral("Read carefully")));
+    QCOMPARE(popup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment"))->text(), QStringLiteral("The point of the page."));
+    QCOMPARE(popup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkQuote"))->text().remove(QChar(0x200B)), QStringLiteral("“some random text”"));
+    QCOMPARE(popup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkAuthor"))->text().remove(QChar(0x200B)), QStringLiteral("Agent Study · What to read"));
+    auto *question = popup->findChild<QLineEdit *>(QStringLiteral("readingOverlayMarkQuestion"));
+    QVERIFY(question && question->text().isEmpty());
+    auto *ask = popup->findChild<QPushButton *>(QStringLiteral("readingOverlayAskAboutThis"));
+    QVERIFY(ask);
+    QCOMPARE(ask->text(), QStringLiteral("Ask About This"));
+    QVERIFY(!popup->findChild<QPushButton *>(QStringLiteral("readingOverlayDeleteMark")));
+    if (!screenshots.isEmpty()) QVERIFY(popup->grab().save(screenshots + QStringLiteral("/reading-overlay-mark-popup.png")));
+    // Escape closes it.
+    QTest::keyClick(question, Qt::Key_Escape);
+    QTRY_VERIFY(!popupShown());
+    // Ask About This: the mark's page with its lines there, its kind's colour and the question, for
+    // the Shell to send as Send Page does.
+    QSignalSpy asked(&part, &Part::requestAskAboutReadingOverlayMark);
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, markerPoint);
+    QTRY_VERIFY((popup = popupShown()));
+    question = popup->findChild<QLineEdit *>(QStringLiteral("readingOverlayMarkQuestion"));
+    QTest::keyClicks(question, QStringLiteral("Why this one?"));
+    popup->findChild<QPushButton *>(QStringLiteral("readingOverlayAskAboutThis"))->click();
+    QTRY_VERIFY(!popupShown());
+    QCOMPARE(asked.size(), 1);
+    const QJsonObject request = asked.first().first().toJsonObject();
+    QCOMPARE(request.value(QStringLiteral("overlay")).toObject(), current);
+    QCOMPARE(request.value(QStringLiteral("mark")).toObject(), Thoughts::ReadingOverlays::markOf(current, QStringLiteral("m1")));
+    QCOMPARE(request.value(QStringLiteral("page")).toInt(), 1);
+    const QRectF placed = layer->mark(onThis, QStringLiteral("m1")).rects.constFirst().second;
+    QJsonArray markRegions;
+    markRegions.append(QJsonArray{placed.left(), placed.top(), placed.right(), placed.bottom()});
+    QCOMPARE(request.value(QStringLiteral("regions")).toArray(), markRegions);
+    QCOMPARE(request.value(QStringLiteral("colour")).toString(), QStringLiteral("#34a853"));
+    QCOMPARE(request.value(QStringLiteral("question")).toString(), QStringLiteral("Why this one?"));
+    // Return in the question field asks too; no question is none.
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, markerPoint);
+    QTRY_VERIFY((popup = popupShown()));
+    QTest::keyClick(popup->findChild<QLineEdit *>(QStringLiteral("readingOverlayMarkQuestion")), Qt::Key_Return);
+    QTRY_VERIFY(!popupShown());
+    QCOMPARE(asked.size(), 2);
+    QCOMPARE(asked.last().first().toJsonObject().value(QStringLiteral("question")).toString(), QString());
+    // The byline shows the mark in the Overlay tab; the page stays where it is.
+    Reviews *reviews = part.m_reviewsWidget;
+    QVERIFY(!reviews->readingOverlaysShown());
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, markerPoint);
+    QTRY_VERIFY((popup = popupShown()));
+    const QPoint scrolled = areaPosition();
+    QLabel *byline = popup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkAuthor"));
+    QTest::mouseClick(byline, Qt::LeftButton, Qt::NoModifier, byline->rect().center());
+    QTRY_VERIFY(!popupShown());
+    QVERIFY(reviews->readingOverlaysShown());
+    auto *overlayList = reviews->readingOverlayList();
+    QCOMPARE(overlayList->revealedOverlay(), onThis);
+    QCOMPARE(overlayList->revealedMark(), QStringLiteral("m1"));
+    QFrame *revealedRow = nullptr;
+    for (QFrame *row : overlayList->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlayMark"))) {
+        if (row->property("revealed").toBool()) {
+            QVERIFY(!revealedRow);
+            revealedRow = row;
+        }
+    }
+    QVERIFY(revealedRow);
+    QCOMPARE(revealedRow->property("overlayId").toString(), onThis);
+    QCOMPARE(revealedRow->property("markId").toString(), QStringLiteral("m1"));
+    QCOMPARE(areaPosition(), scrolled);
+
+    // A mark with a note: its popup asks for the note's picture and shows the comment meanwhile.
+    QSignalSpy noteAsked(&part, &Part::requestReadingOverlayMarkNote);
+    QSignalSpy noteOpened(&part, &Part::requestOpenAgentNote);
+    // Opened by its marker, where it is now (the sidebar beside the page may have moved it).
+    const auto openByMarker = [&](const QString &overlayId, const QString &markId) -> QWidget * {
+        const QRectF marker = layer->markerRect(overlayId, markId, map);
+        if (marker.isEmpty()) return nullptr;
+        // What closing the last popup left to do first (offscreen, the focus goes nowhere, which
+        // would close the next popup as soon as it is seen).
+        QCoreApplication::processEvents();
+        QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, (marker.center() - QPointF(areaPosition())).toPoint());
+        QFrame *shown = nullptr;
+        for (int tries = 0; tries < 100 && !(shown = popupShown()); ++tries) QTest::qWait(20);
+        return shown && shown->property("markId").toString() == markId ? shown : nullptr;
+    };
+    QWidget *notePopup = openByMarker(onThis, QStringLiteral("m3"));
+    QVERIFY(notePopup && notePopup->isVisible());
+    QCOMPARE(noteAsked.size(), 1);
+    QCOMPARE(noteAsked.first().first().toString(), tallNote);
+    QCOMPARE(notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment"))->text(), QStringLiteral("A remark on silliness."));
+    QVERIFY(!notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkNote")));
+    // Not had (no server, a failure): the comment stays, and the next popup asks again.
+    part.setReadingOverlayMarkNoteImage(tallNote, QImage());
+    QVERIFY(notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment")));
+    notePopup->close();
+    QTRY_VERIFY(!popupShown());
+    notePopup = openByMarker(onThis, QStringLiteral("m3"));
+    QVERIFY(notePopup);
+    QCOMPARE(noteAsked.size(), 2);
+    // Here: in place of the comment, as wide as the popup lets it be, scrolling when taller than
+    // 60 % of the screen; the kind, the quote, the byline, the question and Ask About This stay.
+    QImage tall(1200, 3600, QImage::Format_RGB32);
+    tall.fill(Qt::white);
+    {
+        QPainter painter(&tall);
+        painter.setPen(Qt::black);
+        QFont font = painter.font();
+        font.setPixelSize(64);
+        painter.setFont(font);
+        for (int line = 0; line < 20; ++line) painter.drawText(QPoint(80, 160 + line * 170), QStringLiteral("Line %1: L(θ) = E[log p(x)] − KL(q‖p)").arg(line + 1));
+    }
+    part.setReadingOverlayMarkNoteImage(tallNote, tall);
+    QLabel *picture = nullptr;
+    QTRY_VERIFY((picture = notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkNote"))));
+    QTRY_VERIFY(!notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment")));
+    const QRect screenArea = notePopup->screen()->availableGeometry();
+    const int popupWidth = std::min(PageView::readingOverlayNotePopupWidth, screenArea.width() - 32);
+    QCOMPARE(notePopup->width(), popupWidth);
+    auto *noteScroll = notePopup->findChild<QScrollArea *>(QStringLiteral("readingOverlayMarkNoteScroll"));
+    QVERIFY(noteScroll);
+    QCOMPARE(noteScroll->width(), popupWidth - 24);
+    QCOMPARE(noteScroll->height(), int(screenArea.height() * 0.6));
+    QVERIFY(picture->width() < noteScroll->width());
+    QVERIFY(std::abs(picture->height() - 3 * picture->width()) <= 1);
+    QVERIFY(noteScroll->verticalScrollBar()->maximum() > 0);
+    for (const QString &name : {QStringLiteral("readingOverlayMarkKind"), QStringLiteral("readingOverlayMarkQuote"), QStringLiteral("readingOverlayMarkAuthor")})
+        QVERIFY2(notePopup->findChild<QLabel *>(name), qPrintable(name));
+    QVERIFY(notePopup->findChild<QLineEdit *>(QStringLiteral("readingOverlayMarkQuestion")));
+    QVERIFY(notePopup->findChild<QPushButton *>(QStringLiteral("readingOverlayAskAboutThis")));
+    auto *noteLayout = notePopup->layout();
+    QCOMPARE(noteLayout->indexOf(noteScroll), noteLayout->indexOf(notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkKind"))) + 1);
+    if (!screenshots.isEmpty()) QVERIFY(notePopup->grab().save(screenshots + QStringLiteral("/reading-overlay-mark-note-popup.png")));
+    // Kept: the next popup shows it at once, without asking.
+    notePopup->close();
+    QTRY_VERIFY(!popupShown());
+    notePopup = openByMarker(onThis, QStringLiteral("m3"));
+    QVERIFY(notePopup);
+    QVERIFY((picture = notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkNote"))));
+    QVERIFY(!notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment")));
+    QCOMPARE(noteAsked.size(), 2);
+    // A click on it opens the note.
+    QTest::mouseClick(picture, Qt::LeftButton, Qt::NoModifier, QPoint(picture->width() / 2, 20));
+    QTRY_VERIFY(!popupShown());
+    QCOMPARE(noteOpened.size(), 1);
+    QCOMPARE(noteOpened.first().first().toString(), tallNote);
+    // A short picture fits without scrolling, the whole width.
+    notePopup = openByMarker(onEarlier, QStringLiteral("m2"));
+    QVERIFY(notePopup);
+    QCOMPARE(noteAsked.size(), 3);
+    QCOMPARE(noteAsked.last().first().toString(), shortNote);
+    QImage wide(1200, 400, QImage::Format_RGB32);
+    wide.fill(Qt::white);
+    part.setReadingOverlayMarkNoteImage(shortNote, wide);
+    QTRY_VERIFY((picture = notePopup->findChild<QLabel *>(QStringLiteral("readingOverlayMarkNote"))));
+    noteScroll = notePopup->findChild<QScrollArea *>(QStringLiteral("readingOverlayMarkNoteScroll"));
+    QCOMPARE(picture->width(), noteScroll->width());
+    QCOMPARE(noteScroll->height(), picture->height());
+    QVERIFY(std::abs(picture->height() * 3 - picture->width()) <= 2);
+    notePopup->close();
+    QTRY_VERIFY(!popupShown());
+
+    // Delete Mark: a right-click on the mark's row in the Overlay tab writes the next revision.
+    QContextMenuEvent rightClick(QContextMenuEvent::Mouse, revealedRow->rect().center(), revealedRow->mapToGlobal(revealedRow->rect().center()));
+    QApplication::sendEvent(revealedRow, &rightClick);
+    QMenu *markMenu = nullptr;
+    QTRY_VERIFY((markMenu = overlayList->findChild<QMenu *>(QStringLiteral("readingOverlayMarkMenu"))) && markMenu->isVisible());
+    auto *deleteMark = markMenu->findChild<QAction *>(QStringLiteral("readingOverlayDeleteMark"));
+    QVERIFY(deleteMark);
+    QCOMPARE(deleteMark->text(), QStringLiteral("Delete Mark"));
+    QCOMPARE(markMenu->actions(), (QList<QAction *>{deleteMark}));
+    deleteMark->trigger();
+    markMenu->close();
+    QCOMPARE(written.size(), 1);
+    QCOMPARE(written.first().value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(written.first().value(QStringLiteral("deleted")).toBool(), false);
+    QVERIFY(Thoughts::ReadingOverlays::markOf(written.first(), QStringLiteral("m1")).isEmpty());
+    QCOMPARE(Thoughts::ReadingOverlays::marksOf(written.first()).size(), 2);
+    // The note's mark as it was: its note_id and the field this client does not know kept.
+    QCOMPARE(Thoughts::ReadingOverlays::markOf(written.first(), QStringLiteral("m3")), Thoughts::ReadingOverlays::markOf(current, QStringLiteral("m3")));
+    QCOMPARE(Thoughts::ReadingOverlays::noteIdOf(Thoughts::ReadingOverlays::markOf(written.first(), QStringLiteral("m3"))), tallNote);
+    QTRY_VERIFY(!part.m_pageView->findChild<QFrame *>(QStringLiteral("readingOverlayMarkPopup")));
+    // Shown at once: the read wash and its marker are gone, the rest stays.
+    QCOMPARE(ids(layer->marks(onThis)), QStringList({QStringLiteral("m2:exact"), QStringLiteral("m3:exact")}));
+    part.m_pageView->viewport()->update();
+    QTRY_VERIFY(share(random, green) < 0.02);
+    QVERIFY(layer->markerRect(onThis, QStringLiteral("m1"), map).isEmpty());
+
+    // Flashing a mark the Overlay tab asks for; one not in this version says so.
+    QVERIFY(part.m_pageView->flashReadingOverlayMark(onThis, QStringLiteral("m3")));
+    QVERIFY(part.m_pageView->readingOverlayFlashShown());
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_pageView->readingOverlayFlashShown(), 3000);
+
+    // Delete Overlay: its tombstone; it no longer shows.
+    QString error;
+    QVERIFY2(layer->removeOverlay(onEarlier, &error), qPrintable(error));
+    QCOMPARE(written.size(), 2);
+    QVERIFY(Thoughts::ReadingOverlays::isDeleted(written.last()));
+    QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(layer->overlays().size(), 1);
+    part.m_pageView->viewport()->update();
+    QTRY_VERIFY(share(silly, grey) < 0.1);
+    QVERIFY(share(underline(silly), blue) > 0.2);
+    QVERIFY(!layer->removeOverlay(onEarlier, &error));
+    QVERIFY(!part.m_pageView->flashReadingOverlayMark(onThis, QStringLiteral("m1")));
+    QVERIFY(!part.m_pageView->readingOverlayFlashShown());
+}
+
+void PartTest::testReadingOverlayRequest()
+{
+    // Above the Overlay tab's list: a request for an agent to make a reading overlay of this PDF.
+    // Its kind is picked from four and remembered; Copy Request puts it on the clipboard, naming the
+    // document by its Library file and document ID.
+    KSharedConfig::openConfig()->deleteGroup(QStringLiteral("Reading Overlays"));
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(1100, 800);
+    part.widget()->show();
+    part.m_pageView->readingOverlays()->setDocument(kDocumentFeedbackDocument, QString(64, QLatin1Char('a')), 1);
+    Reviews *reviews = part.m_reviewsWidget;
+    Thoughts::ReadingOverlayRequestBar *bar = reviews->readingOverlayRequestBar();
+    QVERIFY(bar);
+    auto *kind = bar->findChild<QComboBox *>(QStringLiteral("readingOverlayRequestKind"));
+    auto *copy = bar->findChild<QPushButton *>(QStringLiteral("readingOverlayRequestCopy"));
+    QVERIFY(kind && copy);
+    QCOMPARE(kind->count(), 4);
+    QCOMPARE(kind->currentData().toString(), QStringLiteral("mental_model"));
+    QCOMPARE(kind->currentText(), QStringLiteral("From What I Know"));
+
+    // Shown with the tab, above the list.
+    reviews->findChild<QPushButton *>(QStringLiteral("reviewsOverlayTab"))->click();
+    QVERIFY(reviews->readingOverlaysShown());
+    QTRY_VERIFY(bar->isVisible());
+    QVERIFY(bar->mapTo(reviews, QPoint(0, 0)).y() < reviews->readingOverlayList()->mapTo(reviews, QPoint(0, 0)).y());
+    auto *empty = reviews->readingOverlayList()->findChild<QLabel *>(QStringLiteral("readingOverlayEmpty"));
+    QTRY_VERIFY(empty);
+    QVERIFY(empty->text().contains(QStringLiteral("Copy a request above")));
+
+    QApplication::clipboard()->clear();
+    copy->click();
+    const QString copied = QApplication::clipboard()->text();
+    QVERIFY(copied.startsWith(QStringLiteral("Make a reading overlay in Thoughts (add_reading_overlay) for \"")));
+    QVERIFY(copied.contains(QStringLiteral("(Library PDF file1.pdf, document ID %1).\n").arg(kDocumentFeedbackDocument)));
+    QVERIFY(copied.contains(QStringLiteral("mental_model")));
+    QVERIFY(copied.contains(QStringLiteral("knowledge_profile")));
+    QVERIFY(copied.endsWith(QStringLiteral("that links the overlay with its open_url.\n")));
+    QCOMPARE(copy->text(), QStringLiteral("Copied"));
+    QTRY_COMPARE_WITH_TIMEOUT(copy->text(), QStringLiteral("Copy Request"), 4000);
+
+    // Another kind: remembered, also by a new bar.
+    kind->setCurrentIndex(3);
+    copy->click();
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("It is to answer this question: [write your question here]\n")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("with the answer, linking the overlay")));
+    QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("Reading Overlays")).readEntry("RequestKind", QString()), QStringLiteral("question"));
+    // The box under the kind (9 Dec 2026, "an overlay with a specific requirement"): for To Answer a
+    // Question it holds the question, for the other kinds a requirement that comes before the rest.
+    auto *requirement = bar->findChild<QPlainTextEdit *>(QStringLiteral("readingOverlayRequestRequirement"));
+    QVERIFY(requirement);
+    QTRY_VERIFY(requirement->isVisible());
+    QVERIFY(requirement->mapTo(bar, QPoint(0, 0)).y() > kind->mapTo(bar, QPoint(0, 0)).y());
+    QCOMPARE(requirement->placeholderText(), QStringLiteral("Your question"));
+    requirement->setPlainText(QStringLiteral("  Which loss do they train with?\n"));
+    copy->click();
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("It is to answer this question: Which loss do they train with?\nMark the passages")));
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("[write your question here]")));
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("My specific requirement")));
+    kind->setCurrentIndex(1);
+    QVERIFY(requirement->placeholderText().startsWith(QStringLiteral("Anything specific?")));
+    requirement->setPlainText(QStringLiteral("Only the parts I need for the reward model, and flag every assumption"));
+    copy->click();
+    const QString specific = QApplication::clipboard()->text();
+    QVERIFY(specific.contains(QStringLiteral("not on what I know")));
+    QVERIFY(specific.contains(QStringLiteral(
+        "\nMy specific requirement, which comes before everything above: Only the parts I need for the reward model, and flag every assumption\n"
+        "Mark sections and paragraphs")));
+    requirement->clear();
+    copy->click();
+    QVERIFY(!QApplication::clipboard()->text().contains(QStringLiteral("My specific requirement")));
+    kind->setCurrentIndex(3);
+    Thoughts::ReadingOverlayRequestBar another;
+    QCOMPARE(another.findChild<QComboBox *>(QStringLiteral("readingOverlayRequestKind"))->currentData().toString(), QStringLiteral("question"));
+    // Side by side when they fit, else the button under the kind, both whole.
+    auto *anotherKind = another.findChild<QComboBox *>(QStringLiteral("readingOverlayRequestKind"));
+    auto *anotherCopy = another.findChild<QPushButton *>(QStringLiteral("readingOverlayRequestCopy"));
+    another.resize(600, 80);
+    another.show();
+    QTRY_VERIFY(anotherCopy->x() > anotherKind->geometry().right());
+    another.resize(170, 80);
+    QTRY_VERIFY(anotherCopy->y() > anotherKind->geometry().bottom());
+    QVERIFY(anotherCopy->width() >= anotherCopy->sizeHint().width());
+    // Without a document there is nothing to copy.
+    QVERIFY(another.request().isEmpty());
+    QVERIFY(!another.copyRequest());
+
+    // Each kind names the document and says what to base the marks on.
+    namespace Requests = Thoughts::ReadingOverlayRequests;
+    QCOMPARE(Requests::kinds().size(), 4);
+    for (const auto requestKind : Requests::kinds()) {
+        QCOMPARE(Requests::fromKey(Requests::key(requestKind)), requestKind);
+        const QString text = Requests::text(requestKind, QStringLiteral(" A Sample Paper "), QStringLiteral("paper.pdf"), QString());
+        QVERIFY(text.startsWith(QStringLiteral("Make a reading overlay in Thoughts (add_reading_overlay) for \"A Sample Paper\" (Library PDF paper.pdf).\n")));
+        QVERIFY(text.contains(QStringLiteral("quote the PDF's text exactly")));
+    }
+    QVERIFY(Requests::text(Requests::Kind::Document, QString(), QStringLiteral("paper.pdf"), QString()).contains(QStringLiteral("not on what I know")));
+    QVERIFY(Requests::text(Requests::Kind::FirstPass, QString(), QStringLiteral("paper.pdf"), QString()).contains(QStringLiteral("for \"paper.pdf\"")));
+    QCOMPARE(Requests::fromKey(QStringLiteral("unknown")), Requests::Kind::MentalModel);
+    // Word for word as the phone's (ReadingOverlayRequestsTest).
+    QCOMPARE(Requests::text(Requests::Kind::MentalModel, QStringLiteral(" A Sample Paper "), QStringLiteral("paper.pdf"),
+                            QStringLiteral("c1e62ecc-2dfb-4259-97cc-e319b1186848")),
+             QStringLiteral("Make a reading overlay in Thoughts (add_reading_overlay) for \"A Sample Paper\" (Library PDF paper.pdf, "
+                            "document ID c1e62ecc-2dfb-4259-97cc-e319b1186848).\n"
+                            "Base it on what I already know: read my Mental Model (mental_model) and call knowledge_profile for its topics. Mark what I should "
+                            "read carefully, what I can skim, and what I can skip because I know it already, each with a short comment on why (for a skip, "
+                            "what shows I know it). Add note marks where a term or step is new to me, explaining it in a line.\n"
+                            "Mark sections and paragraphs, not single sentences, and quote the PDF's text exactly. When it is done, send me a short note "
+                            "(send_note, attached to this document) that links the overlay with its open_url.\n"));
+    KSharedConfig::openConfig()->deleteGroup(QStringLiteral("Reading Overlays"));
+}
+
+void PartTest::testReadingOverlayTab()
+{
+    // The Overlay tab after Cards (reading-overlays.md §4): the document's overlays newest first,
+    // each with its title, agent, date, eye and menu, its summary and its marks in page order, those
+    // not in this version last under their heading; its title counts the overlays shown. Opening it
+    // turns Visible markup › Reading overlays on, a mark goes to its passage and flashes it, Delete
+    // Overlay writes the tombstone, and a switch before it goes back to the annotations as they were.
+    // What an earlier test hid with an eye is shown again.
+    KSharedConfig::openConfig()->deleteGroup(QStringLiteral("Reading Overlays"));
+    Okular::Settings::setHighlightReadingOverlays(true);
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(1100, 800);
+    part.widget()->show();
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    auto *layer = part.m_pageView->readingOverlays();
+    QList<QJsonObject> written;
+    layer->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    const auto lineOf = [&part](const QString &text) {
+        std::unique_ptr<Okular::RegularAreaRect> area(part.m_document->page(0)->findText(0, text, Okular::FromTop, Qt::CaseSensitive));
+        return area && !area->isEmpty() ? QRectF(QPointF(area->first().left, area->first().top), QPointF(area->first().right, area->first().bottom)) : QRectF();
+    };
+    const QRectF random = lineOf(QStringLiteral("some random text"));
+    const QRectF silly = lineOf(QStringLiteral("a bit silly"));
+    const QString newer = QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10");
+    const QString older = QStringLiteral("0c1d2e3f-4a5b-4c6d-8e7f-8091a2b3c4d5");
+    const QString longQuote = QStringLiteral("some random text ") + QString(120, QLatin1Char('x'));
+    // Marks in reading order on purpose out of page order: the list goes by page.
+    const QJsonObject newerOverlay = testReadingOverlay(newer, QStringLiteral("What to read, from your mental model"),
+                                                        {{QStringLiteral("note"), QStringLiteral("a bit silly"), QStringLiteral("A remark."), 1, silly},
+                                                         {QStringLiteral("read"), longQuote, QStringLiteral("The point."), 1, random}},
+                                                        QStringLiteral("2026-11-19T17:30:00.000Z"), shownSha);
+    QJsonObject olderOverlay = testReadingOverlay(older, QStringLiteral("Earlier guide"),
+                                                  {{QStringLiteral("skip"), QStringLiteral("a passage that was edited away"), QStringLiteral("Gone since."), 1, random},
+                                                   {QStringLiteral("skim"), QStringLiteral("a bit silly"), QString(), 1, silly}},
+                                                  QStringLiteral("2026-11-18T09:00:00.000Z"), QString(64, QLatin1Char('d')));
+    olderOverlay.insert(QStringLiteral("summary"), QString());
+    olderOverlay.insert(QStringLiteral("author"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("codex")}});
+    QJsonObject projections;
+    for (const QJsonObject &record : {olderOverlay, newerOverlay}) projections.insert(Thoughts::ReadingOverlays::projectionKey(record.value(QStringLiteral("overlay_id")).toString()), record);
+    part.m_pageView->documentFeedback()->setDocument(kDocumentFeedbackDocument, shownSha);
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "projectionsChanged", Qt::DirectConnection, Q_ARG(QJsonObject, projections), Q_ARG(qint64, 1)));
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    QTRY_COMPARE(layer->overlays().size(), 2);
+
+    Reviews *reviews = part.m_reviewsWidget;
+    auto *tab = reviews->findChild<QPushButton *>(QStringLiteral("reviewsOverlayTab"));
+    QVERIFY(tab);
+    auto *list = reviews->readingOverlayList();
+    // After Cards, among the switches; its title counts the overlays shown.
+    QTRY_COMPARE(tab->text(), QStringLiteral("Overlay 2"));
+    QVERIFY(!reviews->readingOverlaysShown());
+    auto *comments = reviews->findChild<QPushButton *>(QStringLiteral("reviewsCommentsFilter"));
+    auto *feedbackFilter = reviews->findChild<QPushButton *>(QStringLiteral("reviewsFeedbackFilter"));
+    auto *cards = reviews->findChild<QPushButton *>(QStringLiteral("reviewsCardsFilter"));
+    comments->setChecked(true);
+    feedbackFilter->setChecked(false);
+    cards->setChecked(true);
+
+    // Opening the tab turns the overlays' markup on and lists them instead of the annotations.
+    QAction *markup = part.actionCollection()->action(QStringLiteral("highlight_reading_overlays"));
+    markup->setChecked(false);
+    QVERIFY(!Okular::Settings::highlightReadingOverlays());
+    tab->click();
+    QVERIFY(reviews->readingOverlaysShown());
+    QVERIFY(tab->isChecked());
+    QVERIFY(Okular::Settings::highlightReadingOverlays());
+    QVERIFY(!comments->isChecked() && !cards->isChecked());
+    // The list: newest first; title, agent and date, summary.
+    QTRY_COMPARE(list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).size(), 2);
+    const QList<QFrame *> entries = list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay"));
+    const QString screenshots = qEnvironmentVariable("THOUGHTS_TEST_SCREENSHOTS");
+    if (!screenshots.isEmpty()) {
+        reviews->resize(320, 700);
+        QCoreApplication::processEvents();
+        QVERIFY(reviews->grab().save(screenshots + QStringLiteral("/reading-overlay-tab.png")));
+    }
+    QCOMPARE(entries.at(0)->property("overlayId").toString(), newer);
+    QCOMPARE(entries.at(1)->property("overlayId").toString(), older);
+    QCOMPARE(entries.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayTitle"))->text(), QStringLiteral("What to read, from your mental model"));
+    QVERIFY(entries.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayByline"))->text().startsWith(QStringLiteral("Agent Study · ")));
+    QCOMPARE(entries.at(1)->findChild<QLabel *>(QStringLiteral("readingOverlayByline"))->text().section(QStringLiteral(" · "), 0, 0), QStringLiteral("codex"));
+    QCOMPARE(entries.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlaySummary"))->text(), QStringLiteral("Read the second half closely."));
+    QVERIFY(!entries.at(1)->findChild<QLabel *>(QStringLiteral("readingOverlaySummary")));
+    // The marks in page order: the kind's colour, the first 100 characters of the quote, the comment.
+    const auto markRows = [](QWidget *entry) { return entry->findChildren<QFrame *>(QStringLiteral("readingOverlayMark")); };
+    QList<QFrame *> rows = markRows(entries.at(0));
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0)->property("markId").toString(), QStringLiteral("m2"));
+    QCOMPARE(rows.at(1)->property("markId").toString(), QStringLiteral("m1"));
+    QCOMPARE(rows.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayMarkColour"))->property("kind").toString(), QStringLiteral("read"));
+    QCOMPARE(rows.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayMarkQuote"))->text().remove(QChar(0x200B)), QStringLiteral("“%1…”").arg(longQuote.left(100)));
+    QCOMPARE(rows.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment"))->text(), QStringLiteral("The point."));
+    QCOMPARE(rows.at(1)->findChild<QLabel *>(QStringLiteral("readingOverlayMarkColour"))->property("kind").toString(), QStringLiteral("note"));
+    QVERIFY(!entries.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayNotInVersion")));
+    // The earlier version's: the skim found again first, then "Not in this version" and the skip.
+    rows = markRows(entries.at(1));
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0)->property("markId").toString(), QStringLiteral("m2"));
+    QCOMPARE(rows.at(0)->property("notInVersion").toBool(), false);
+    QVERIFY(!rows.at(0)->findChild<QLabel *>(QStringLiteral("readingOverlayMarkComment")));
+    QCOMPARE(rows.at(1)->property("markId").toString(), QStringLiteral("m1"));
+    QCOMPARE(rows.at(1)->property("notInVersion").toBool(), true);
+    auto *heading = entries.at(1)->findChild<QLabel *>(QStringLiteral("readingOverlayNotInVersion"));
+    QVERIFY(heading);
+    QCOMPARE(heading->text(), QStringLiteral("Not in this version"));
+    auto *entryLayout = entries.at(1)->layout();
+    QVERIFY(entryLayout->indexOf(rows.at(0)) < entryLayout->indexOf(heading) && entryLayout->indexOf(heading) < entryLayout->indexOf(rows.at(1)));
+    // The menu: Open Conversation only when the conversation is known; Delete Overlay always.
+    const auto menuAction = [](QWidget *entry, const QString &name) {
+        auto *button = entry->findChild<QToolButton *>(QStringLiteral("readingOverlayMenu"));
+        return button && button->menu() ? button->menu()->findChild<QAction *>(name) : nullptr;
+    };
+    QVERIFY(menuAction(entries.at(0), QStringLiteral("readingOverlayOpenConversation")));
+    QVERIFY(!menuAction(entries.at(1), QStringLiteral("readingOverlayOpenConversation")));
+    QVERIFY(menuAction(entries.at(1), QStringLiteral("readingOverlayDelete")));
+
+    // Clicking a mark goes to it and flashes it, and shows the overlays' markup.
+    markup->setChecked(false);
+    QTest::mouseClick(markRows(entries.at(0)).at(0), Qt::LeftButton);
+    QVERIFY(part.m_pageView->readingOverlayFlashShown());
+    QVERIFY(Okular::Settings::highlightReadingOverlays());
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_pageView->readingOverlayFlashShown(), 3000);
+    // One not in this version cannot be flashed.
+    QTest::mouseClick(markRows(entries.at(1)).at(1), Qt::LeftButton);
+    QVERIFY(!part.m_pageView->readingOverlayFlashShown());
+
+    // The eye hides an overlay on the page, here; the count follows.
+    auto *eye = entries.at(1)->findChild<QToolButton *>(QStringLiteral("readingOverlayEye"));
+    QVERIFY(eye->isChecked());
+    eye->click();
+    QVERIFY(!layer->isShown(older));
+    QTRY_COMPARE(tab->text(), QStringLiteral("Overlay 1"));
+    // Rebuilt: hidden, still listed.
+    QTRY_COMPARE(list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).size(), 2);
+    QTRY_VERIFY(!list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).at(1)->findChild<QToolButton *>(QStringLiteral("readingOverlayEye"))->isChecked());
+
+    // Delete Overlay: its tombstone is written and it leaves the list.
+    QAction *remove = menuAction(list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).at(0), QStringLiteral("readingOverlayDelete"));
+    QVERIFY(remove);
+    remove->trigger();
+    QCOMPARE(written.size(), 1);
+    QCOMPARE(Thoughts::ReadingOverlays::overlayIdOf(written.first()), newer);
+    QVERIFY(Thoughts::ReadingOverlays::isDeleted(written.first()));
+    QCOMPARE(written.first().value(QStringLiteral("revision")).toInt(), 2);
+    QTRY_COMPARE(list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).size(), 1);
+    QTRY_COMPARE(tab->text(), QStringLiteral("Overlay"));
+
+    // A switch before it: back to the annotations, the switches as they were and this one as asked.
+    feedbackFilter->click();
+    QVERIFY(!reviews->readingOverlaysShown());
+    QVERIFY(!tab->isChecked());
+    QVERIFY(comments->isChecked() && feedbackFilter->isChecked() && cards->isChecked());
+    // Open again, closed again with its own button: the switches as they were.
+    tab->click();
+    QVERIFY(reviews->readingOverlaysShown());
+    tab->click();
+    QVERIFY(!reviews->readingOverlaysShown());
+    QVERIFY(comments->isChecked() && feedbackFilter->isChecked() && cards->isChecked());
+    // Delete Mark from a row's menu, also for a mark not in this version (it has no marker on the
+    // page to ask about it): the next revision without it, and the list follows.
+    reviews->showReadingOverlays();
+    {
+        std::unique_ptr<QMenu> menu(list->markMenu(older, QStringLiteral("m1"), list));
+        auto *deleteMark = menu->findChild<QAction *>(QStringLiteral("readingOverlayDeleteMark"));
+        QVERIFY(deleteMark);
+        deleteMark->trigger();
+    }
+    QCOMPARE(written.size(), 2);
+    QCOMPARE(Thoughts::ReadingOverlays::overlayIdOf(written.last()), older);
+    QCOMPARE(written.last().value(QStringLiteral("revision")).toInt(), 2);
+    QVERIFY(!Thoughts::ReadingOverlays::isDeleted(written.last()));
+    QVERIFY(Thoughts::ReadingOverlays::markOf(written.last(), QStringLiteral("m1")).isEmpty());
+    QTRY_COMPARE(markRows(list->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).at(0)).size(), 1);
+    QVERIFY(!list->widget()->findChild<QLabel *>(QStringLiteral("readingOverlayNotInVersion")));
+    // Nothing left of this document: the list says so.
+    layer->removeOverlay(older);
+    QTRY_VERIFY(list->widget()->findChild<QLabel *>(QStringLiteral("readingOverlayEmpty")));
+}
+
+void PartTest::testReadingOverlayQuestion()
+{
+    // Ask About This (reading-overlays.md §4 "Asking about a mark"): the title and the message of
+    // the page sent about a mark, word for word, and what its origin adds: the overlay's
+    // conversation (agent-notes.md, "Pages sent to one session") and the mark.
+    const QString overlayId = QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10");
+    QJsonObject record = testReadingOverlay(overlayId, QStringLiteral("What to read, from your mental model"),
+                                            {{QStringLiteral("skip"), QStringLiteral("Reverse KL has natural synergy with RL"),
+                                              QStringLiteral("You know reverse KL from 6 cards (last reviewed 12 Nov)."), 3, QRectF(0.083, 0.201, 0.829, 0.014)}},
+                                            QStringLiteral("2026-11-19T17:30:00.000Z"));
+    QJsonObject author = record.value(QStringLiteral("author")).toObject();
+    author.insert(QStringLiteral("conversation_id"), QStringLiteral("0f9e8d7c-6b5a-4938-a271-605f4e3d2c1b"));
+    record.insert(QStringLiteral("author"), author);
+    const QJsonObject skip = Thoughts::ReadingOverlays::markOf(record, QStringLiteral("m1"));
+    auto question = Thoughts::ReadingOverlays::question(record, skip, QStringLiteral("A Sample Paper"), 3, QStringLiteral("  Why can I skip it?  "));
+    QCOMPARE(question.title, QStringLiteral("About “Reverse KL has natural synergy with RL” (p. 3)"));
+    QCOMPARE(question.message,
+             QStringLiteral("Question about a mark of your reading overlay \"What to read, from your mental model\" on \"A Sample Paper\", page 3.\n"
+                            "Mark (skip): \"Reverse KL has natural synergy with RL\"\n"
+                            "Your comment: You know reverse KL from 6 cards (last reviewed 12 Nov).\n"
+                            "My question: Why can I skip it?\n"
+                            "Answer with a note (send_note) attached to this document."));
+    QCOMPARE(question.origin,
+             (QJsonObject{{QStringLiteral("conversation_id"), QStringLiteral("0f9e8d7c-6b5a-4938-a271-605f4e3d2c1b")},
+                          {QStringLiteral("reading_overlay"),
+                           QJsonObject{{QStringLiteral("overlay_id"), overlayId}, {QStringLiteral("mark_id"), QStringLiteral("m1")}, {QStringLiteral("kind"), QStringLiteral("skip")}}}}));
+
+    // A long quote: its first 60 characters in the title (with an ellipsis) and at most 300 in the
+    // message (without, as the phone; lines joined with a space); no comment is "(none)"; no question is the default one;
+    // an overlay without a conversation names none (then any agent answers).
+    QStringList words;
+    for (int index = 0; index < 60; ++index) words.append(QStringLiteral("word%1").arg(index, 2, 10, QLatin1Char('0')));
+    // word00 … word07 and "word" are 60 characters; word00 … word42 are 300.
+    const QString longQuote = words.mid(0, 30).join(QLatin1Char(' ')) + QStringLiteral("\n") + words.mid(30).join(QLatin1Char(' '));
+    QJsonObject quiet = testReadingOverlay(overlayId, QStringLiteral("Guide"), {{QStringLiteral("read"), longQuote, QString(), 12, QRectF(0.1, 0.1, 0.8, 0.02)}},
+                                           QStringLiteral("2026-11-19T17:30:00.000Z"));
+    const QJsonObject read = Thoughts::ReadingOverlays::markOf(quiet, QStringLiteral("m1"));
+    question = Thoughts::ReadingOverlays::question(quiet, read, QStringLiteral("Paper"), 12, QStringLiteral("   "));
+    QCOMPARE(question.title, QStringLiteral("About “%1 word…” (p. 12)").arg(words.mid(0, 8).join(QLatin1Char(' '))));
+    QCOMPARE(question.message,
+             QStringLiteral("Question about a mark of your reading overlay \"Guide\" on \"Paper\", page 12.\n"
+                            "Mark (read): \"%1\"\n"
+                            "Your comment: (none)\n"
+                            "My question: Tell me more about this passage.\n"
+                            "Answer with a note (send_note) attached to this document.")
+                 .arg(words.mid(0, 43).join(QLatin1Char(' '))));
+    QCOMPARE(Thoughts::ReadingOverlays::defaultQuestion(), QStringLiteral("Tell me more about this passage."));
+    QCOMPARE(question.origin,
+             (QJsonObject{{QStringLiteral("reading_overlay"),
+                           QJsonObject{{QStringLiteral("overlay_id"), overlayId}, {QStringLiteral("mark_id"), QStringLiteral("m1")}, {QStringLiteral("kind"), QStringLiteral("read")}}}}));
+    // Exactly 60 characters: no ellipsis in the title. A % in the texts stays as it is; a kind this
+    // client does not know is a note.
+    const QString sixty = words.mid(0, 8).join(QLatin1Char(' ')) + QStringLiteral(" 50%1");
+    QCOMPARE(sixty.size(), 60);
+    QJsonObject other = testReadingOverlay(overlayId, QStringLiteral("100%2 sure"), {{QStringLiteral("highlight"), sixty, QStringLiteral("A %3 remark."), 1, QRectF(0.1, 0.1, 0.8, 0.02)}},
+                                           QStringLiteral("2026-11-19T17:30:00.000Z"));
+    question = Thoughts::ReadingOverlays::question(other, Thoughts::ReadingOverlays::markOf(other, QStringLiteral("m1")), QStringLiteral("Doc %4"), 1, QStringLiteral("And %5?"));
+    QCOMPARE(question.title, QStringLiteral("About “%1” (p. 1)").arg(sixty));
+    QCOMPARE(question.message,
+             QStringLiteral("Question about a mark of your reading overlay \"100%2 sure\" on \"Doc %4\", page 1.\n"
+                            "Mark (note): \"") + sixty + QStringLiteral("\"\n"
+                            "Your comment: A %3 remark.\n"
+                            "My question: And %5?\n"
+                            "Answer with a note (send_note) attached to this document."));
+    QCOMPARE(question.origin.value(QStringLiteral("reading_overlay")).toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("note"));
+}
+
+void PartTest::testReadingOverlayLink()
+{
+    // An overlay= link (reading-overlays.md §4): the Annotations sidebar on the Overlay tab at that
+    // overlay, shown (also when its eye had hidden it), with Visible markup › Reading overlays on
+    // and the page at its first mark. Asked before the PDF's identity is known, or before Sync
+    // brought the overlay, it opens once they are here.
+    KSharedConfig::openConfig()->deleteGroup(QStringLiteral("Reading Overlays"));
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(1100, 800);
+    part.widget()->show();
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    auto *layer = part.m_pageView->readingOverlays();
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    std::unique_ptr<Okular::RegularAreaRect> area(part.m_document->page(0)->findText(0, QStringLiteral("a bit silly"), Okular::FromTop, Qt::CaseSensitive));
+    QVERIFY(area && !area->isEmpty());
+    const QRectF silly(QPointF(area->first().left, area->first().top), QPointF(area->first().right, area->first().bottom));
+    const QString first = QStringLiteral("5b0c1f6e-2a47-4d1e-9c3b-7e8f2a6d4c10");
+    const QString later = QStringLiteral("0c1d2e3f-4a5b-4c6d-8e7f-8091a2b3c4d5");
+    const QJsonObject firstOverlay = testReadingOverlay(first, QStringLiteral("First"), {{QStringLiteral("skip"), QStringLiteral("a bit silly"), QStringLiteral("Known."), 1, silly}},
+                                                        QStringLiteral("2026-11-19T17:30:00.000Z"), shownSha);
+    const QJsonObject laterOverlay = testReadingOverlay(later, QStringLiteral("Later"), {{QStringLiteral("read"), QStringLiteral("a bit silly"), QString(), 1, silly}},
+                                                        QStringLiteral("2026-11-19T18:30:00.000Z"), shownSha);
+    const auto sync = [&part](const QList<QJsonObject> &records) {
+        QJsonObject projections;
+        for (const QJsonObject &record : records) projections.insert(Thoughts::ReadingOverlays::projectionKey(record.value(QStringLiteral("overlay_id")).toString()), record);
+        part.m_fedoraRepository->blockSignals(false);
+        QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "projectionsChanged", Qt::DirectConnection, Q_ARG(QJsonObject, projections), Q_ARG(qint64, 1)));
+        part.m_fedoraRepository->blockSignals(true);
+    };
+    part.m_fedoraRepository->blockSignals(true);
+    const auto unblock = qScopeGuard([&part] { part.m_fedoraRepository->blockSignals(false); });
+
+    // Asked while the PDF's identity is not known yet: once it is.
+    QVERIFY(!part.showReadingOverlay(first));
+    QVERIFY(!part.m_reviewsWidget->readingOverlaysShown());
+    layer->setShown(first, false);
+    part.actionCollection()->action(QStringLiteral("highlight_reading_overlays"))->setChecked(false);
+    QVERIFY(!Okular::Settings::highlightReadingOverlays());
+    part.m_pageView->documentFeedback()->setDocument(kDocumentFeedbackDocument, shownSha);
+    sync({firstOverlay});
+    QTRY_VERIFY(part.m_reviewsWidget->readingOverlaysShown());
+    QCOMPARE(part.m_reviewsWidget->readingOverlayList()->revealedOverlay(), first);
+    QCOMPARE(part.m_sidebar->currentItem(), part.m_reviewsWidget.data());
+    QVERIFY(layer->isShown(first));
+    QVERIFY(Okular::Settings::highlightReadingOverlays());
+    QVERIFY(part.m_pendingReadingOverlay.isEmpty());
+
+    // One not synced yet: the tab opens, and the overlay once Sync brings it.
+    part.m_reviewsWidget->findChild<QPushButton *>(QStringLiteral("reviewsCommentsFilter"))->click();
+    QVERIFY(!part.m_reviewsWidget->readingOverlaysShown());
+    QVERIFY(part.showReadingOverlay(later));
+    QVERIFY(part.m_reviewsWidget->readingOverlaysShown());
+    QCOMPARE(part.m_pendingReadingOverlay, later);
+    QVERIFY(part.m_reviewsWidget->readingOverlayList()->revealedOverlay() != later);
+    sync({firstOverlay, laterOverlay});
+    QTRY_COMPARE(part.m_reviewsWidget->readingOverlayList()->revealedOverlay(), later);
+    QVERIFY(part.m_pendingReadingOverlay.isEmpty());
+    // Its entry is the current one.
+    QTRY_VERIFY(std::any_of(part.m_reviewsWidget->readingOverlayList()->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).cbegin(),
+                            part.m_reviewsWidget->readingOverlayList()->widget()->findChildren<QFrame *>(QStringLiteral("readingOverlay")).cend(),
+                            [&](QFrame *entry) { return entry->property("overlayId").toString() == later && entry->property("revealed").toBool(); }));
+
+    // A deleted one: the tab, and a note.
+    sync({firstOverlay, Thoughts::ReadingOverlays::remove(laterOverlay, QStringLiteral("example-connector"))});
+    QTRY_COMPARE(layer->overlays().size(), 1);
+    QVERIFY(part.showReadingOverlay(later));
+    QVERIFY(part.m_pendingReadingOverlay.isEmpty());
+}
+
+// A dislike given on a Library PDF opened through current_pdfs (its pages read from the Library
+// generation file) is drawn on its passage: when given, from its synced record, after a reload of
+// the same bytes and after a new Library generation with the same bytes. With the Feedback markup
+// switched off (Visible markup), a passage given or opened from the list turns it on again: it
+// was listed but not drawn (19 Nov).
+void PartTest::testLibraryFeedbackIsDrawn()
+{
+    Okular::Settings::setHighlightComments(true);
+    Okular::Settings::setHighlightFeedback(true);
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root, {QStringLiteral(KDESRCDIR "data/file1.pdf"), QStringLiteral(KDESRCDIR "data/file1.pdf")}, &library));
+    QCOMPARE(library.sha256.at(0), library.sha256.at(1));
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    QVERIFY(openDocument(&part, library.pdf));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QCOMPARE(part.m_docsOpenedPdfPath, QDir(library.generations.at(0)).filePath(QStringLiteral("open.pdf")));
+    auto *feedback = part.m_pageView->documentFeedback();
+    QTRY_VERIFY(feedback->hasDocument());
+    QCOMPARE(feedback->pdfSha256(), library.sha256.at(0));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    QList<QJsonObject> written;
+    const auto writer = [&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    };
+    feedback->setWriter(writer);
+    feedback->setBatchWriter([&written](const QList<QJsonObject> &records, QString *) {
+        written += records;
+        return true;
+    });
+    const auto colouredPixels = [&part](const QColor &colour) {
+        const QImage image = part.m_pageView->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        int count = 0;
+        for (int y = 0; y < image.height(); ++y)
+            for (int x = 0; x < image.width(); ++x) {
+                const QColor pixel(image.pixel(x, y));
+                if (std::abs(pixel.red() - colour.red()) < 12 && std::abs(pixel.green() - colour.green()) < 12 && std::abs(pixel.blue() - colour.blue()) < 12) ++count;
+            }
+        return count;
+    };
+    const QColor red = Thoughts::ReviewFeedbackOverlay::colour(QStringLiteral("negative"), false);
+    const int redBefore = colouredPixels(red);
+    const auto drawn = [&] {
+        part.m_pageView->viewport()->update();
+        return colouredPixels(red) > redBefore + 20;
+    };
+    const auto select = [&part](const Okular::NormalizedRect &rect) {
+        auto area = std::make_unique<Okular::RegularAreaRect>();
+        area->appendShape(rect);
+        part.m_document->setPageTextSelection(0, std::move(area), QColor(Qt::blue));
+    };
+
+    // Dislike on the selection, as the reader gives it.
+    select(Okular::NormalizedRect(0.29, 0.162, 0.43, 0.171)); // "some random text"
+    QVERIFY(part.m_pageView->addDocumentFeedbackFromSelection(Thoughts::ReviewCardFeedback::negative()));
+    QCOMPARE(written.size(), 1);
+    const QJsonObject dislike = written.constFirst();
+    const QString id = dislike.value(QStringLiteral("feedback_id")).toString();
+    QCOMPARE(dislike.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("pdf")).toObject().value(QStringLiteral("pdf_sha256")).toString(), library.sha256.at(0));
+    QVERIFY(feedback->isCurrent(dislike));
+    QCOMPARE(feedback->states().value(id).toString(), QStringLiteral("exact"));
+    QTRY_VERIFY(drawn());
+    // Its record as Sync brings it back.
+    part.m_fedoraProjections.insert(Thoughts::DocumentFeedback::projectionKey(id), dislike);
+    part.refreshDocumentFeedback();
+    QCOMPARE(feedback->records().size(), 1);
+    QTRY_VERIFY(drawn());
+    // A reload of the same bytes.
+    QVERIFY(part.slotAttemptReload(true));
+    QTRY_VERIFY(feedback->hasDocument() && !feedback->record(id).isEmpty());
+    QCOMPARE(feedback->pdfSha256(), library.sha256.at(0));
+    QTRY_VERIFY(drawn());
+    // A new Library generation with the same bytes: the pages stay; so does the dislike.
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
+    QVERIFY(linkDirectory(library.generations.at(1), library.current));
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+    QVERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.m_docsOpenedPdfPath, QDir(library.generations.at(1)).filePath(QStringLiteral("open.pdf")));
+    part.refreshDocumentFeedback();
+    QCOMPARE(feedback->states().value(id).toString(), QStringLiteral("exact"));
+    QTRY_VERIFY(drawn());
+
+    // The Feedback markup switched off: listed, not drawn.
+    QAction *markup = part.actionCollection()->action(QStringLiteral("highlight_feedback"));
+    QVERIFY(markup);
+    markup->setChecked(false);
+    QVERIFY(!Okular::Settings::highlightFeedback());
+    part.m_pageView->viewport()->update();
+    QTRY_VERIFY(!drawn());
+    QVERIFY(feedback->shownRecords().size() == 1);
+    // Opened from the list: its passage shows.
+    part.showFeedback(id, false);
+    QVERIFY(Okular::Settings::highlightFeedback());
+    QTRY_VERIFY(drawn());
+    qDeleteAll(part.m_pageView->findChildren<Thoughts::ReviewFeedbackEditor *>());
+    // Given while the markup is off: it shows.
+    markup->setChecked(false);
+    QTRY_VERIFY(!drawn());
+    // The reload read the pages again: their text is needed for a selection.
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    select(Okular::NormalizedRect(0.44, 0.162, 0.7, 0.171));
+    QString error;
+    QVERIFY2(part.m_pageView->addDocumentFeedbackFromSelection(Thoughts::ReviewCardFeedback::negative(), &error), qPrintable(error));
+    QCOMPARE(written.size(), 2);
+    QVERIFY(Okular::Settings::highlightFeedback());
+    QTRY_VERIFY(drawn());
+}
+
 void PartTest::testDocumentFeedbackInNormalReading()
 {
     // Document feedback is drawn in normal reading on the document's pages, never while a review
@@ -3856,9 +5833,9 @@ void PartTest::testDocumentFeedbackFromTheSelection()
         for (const QAction *action : menu.actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
         return names;
     };
-    const QStringList documentActions{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")};
-    // Card feedback has no questions: a question about the passage stays the document's.
-    const QStringList cardActions{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
+    // No Question… since 8 Dec 2026: "Open an Agent Note with this page" in its place, in both menus.
+    const QStringList documentActions{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")};
+    const QStringList cardActions{QStringLiteral("ReviewFeedbackLike"), QStringLiteral("ReviewFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("ReviewFeedbackComment"), QStringLiteral("|")};
     const Okular::NormalizedRect inside(0.29, 0.162, 0.43, 0.171); // "some random text"
     const Okular::NormalizedRect partly(0.29, 0.162, 0.55, 0.9);   // down to the page number
 
@@ -3872,6 +5849,24 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     // A Library PDF: any selection gets them.
     QVERIFY(part.m_pageView->documentFeedbackSelectionQualifies());
     QCOMPARE(actionNames(), documentActions);
+    // It asks for New Note with the selection's page.
+    {
+        QSignalSpy asked(&part, &Okular::Part::requestAgentNoteFromPage);
+        QMenu menu;
+        part.m_pageView->addReviewFeedbackActions(&menu);
+        QAction *note = nullptr;
+        for (QAction *action : menu.actions())
+            if (action->objectName() == QLatin1String("AgentNoteFromPage")) note = action;
+        QVERIFY(note);
+        QCOMPARE(note->text(), QStringLiteral("Open an Agent Note with this page"));
+        note->trigger();
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(asked.constFirst().constFirst().toInt(), 1);
+        // ... with the selection's lines on that page, to highlight on the note's picture.
+        const QVariantList highlights = asked.constFirst().at(1).toList();
+        QVERIFY(!highlights.isEmpty());
+        for (const QVariant &line : highlights) QVERIFY(QRectF(0, 0, 1, 1).contains(line.toRectF()));
+    }
     select(partly);
     QCOMPARE(actionNames(), documentActions);
 
@@ -3887,7 +5882,7 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     QVERIFY(part.m_pageView->reviewFeedbackSelectionQualifies());
     QVERIFY(!part.m_pageView->documentFeedbackSelectionQualifies());
     QCOMPARE(actionNames(), cardActions);
-    // Question… there opens a document question; a document comment is the card's Comment….
+    // A document question still opens (questions already written keep working); a document comment is the card's Comment….
     QVERIFY(part.m_pageView->documentQuestionSelectionQualifies());
     {
         auto *question = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
@@ -3984,6 +5979,118 @@ void PartTest::testDocumentFeedbackFromTheSelection()
     QVERIFY(!written.last().contains(QStringLiteral("deleted_at")));
     QCOMPARE(feedback->states().size(), 2);
     for (const QJsonObject &record : std::as_const(written)) QCOMPARE(Thoughts::DocumentFeedback::validationError(record), QString());
+}
+
+void PartTest::testDocumentFeedbackInAProjectReadAsOnePdf()
+{
+    // A Project read as one PDF (two documents, each file1.pdf): Like, Dislike and Question… are
+    // offered, a passage of the second document is saved on that document's own page and PDF, and
+    // each document's feedback shows at its pages of the combined PDF.
+    QTemporaryDir directory;
+    QVERIFY(QDir(directory.path()).mkdir(QStringLiteral("objects")));
+    QFile input(QStringLiteral(KDESRCDIR "data/file1.pdf"));
+    QVERIFY(input.open(QIODevice::ReadOnly));
+    const QByteArray bytes = input.readAll();
+    const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    QFile object(directory.filePath(QStringLiteral("objects/") + hash));
+    QVERIFY(object.open(QIODevice::WriteOnly));
+    object.write(bytes);
+    object.close();
+    int count = 0;
+    {
+        Okular::Document standalone(nullptr);
+        QCOMPARE(standalone.openDocument(input.fileName(), QUrl::fromLocalFile(input.fileName()), QMimeDatabase().mimeTypeForFile(input.fileName())), Okular::Document::OpenSuccess);
+        count = int(standalone.pages());
+        standalone.closeDocument();
+    }
+    const QString firstId = QStringLiteral("0190a000-0000-4000-8000-0000000000d1");
+    const QString secondId = QStringLiteral("0190a000-0000-4000-8000-0000000000d2");
+    QJsonArray entries;
+    for (const QString &id : {firstId, secondId}) {
+        const QByteArray package = QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("kind"), QStringLiteral("thoughts-document-reading-package")},
+                                                             {QStringLiteral("document_id"), id}, {QStringLiteral("filename"), QStringLiteral("notes-%1.pdf").arg(id.right(2))},
+                                                             {QStringLiteral("pdf_sha256"), hash}, {QStringLiteral("page_count"), count}}).toJson();
+        const QString packageHash = QString::fromLatin1(QCryptographicHash::hash(package, QCryptographicHash::Sha256).toHex());
+        QFile packageFile(directory.filePath(QStringLiteral("objects/") + packageHash));
+        QVERIFY(packageFile.open(QIODevice::WriteOnly));
+        packageFile.write(package);
+        packageFile.close();
+        entries.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("title"), id}, {QStringLiteral("pdf_sha256"), hash},
+                                   {QStringLiteral("package_sha256"), packageHash}, {QStringLiteral("pdf_size_bytes"), bytes.size()}, {QStringLiteral("page_count"), count}});
+    }
+    const QByteArray manifest = QJsonDocument(QJsonObject{{QStringLiteral("kind"), QStringLiteral("thoughts-project-reading")}, {QStringLiteral("schema_version"), 1},
+                                                          {QStringLiteral("project_id"), QStringLiteral("algebra")}, {QStringLiteral("title"), QStringLiteral("Algebra")},
+                                                          {QStringLiteral("page_count"), count * 2}, {QStringLiteral("documents"), entries}}).toJson();
+    const QString manifestPath = directory.filePath(QStringLiteral("algebra.thoughts-project"));
+    QFile manifestFile(manifestPath);
+    QVERIFY(manifestFile.open(QIODevice::WriteOnly));
+    manifestFile.write(manifest);
+    manifestFile.close();
+    const auto context = Thoughts::ProjectReadingContext::load(manifestPath);
+    QVERIFY(context);
+
+    Okular::Part part(nullptr, {});
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    // One record already in each document: the first's on its page 1, the second's on its page 1.
+    const auto existing = [&](const QString &documentId, const QString &feedbackId) {
+        QJsonObject record = Thoughts::DocumentFeedback::create(QStringLiteral("positive"), QString(),
+                                                                Thoughts::ReviewCardFeedback::anchor(QStringLiteral("some random text"), QStringLiteral("This is "), QString(), documentId, hash,
+                                                                                                     Thoughts::ReviewCardFeedback::regionsJson({{1, QRectF(0.29, 0.162, 0.43, 0.171)}})),
+                                                                QStringLiteral("example-mac"));
+        record.insert(QStringLiteral("feedback_id"), feedbackId);
+        return record;
+    };
+    QJsonObject projections;
+    const QString prefix = Thoughts::DocumentFeedback::entityType() + QLatin1Char('\n') + Thoughts::DocumentFeedback::collection() + QLatin1Char('\n');
+    for (const QJsonObject &record : {existing(firstId, QStringLiteral("0190a000-0000-4000-8000-0000000000e1")), existing(secondId, QStringLiteral("0190a000-0000-4000-8000-0000000000e2"))})
+        projections.insert(prefix + record.value(QStringLiteral("feedback_id")).toString(), record);
+    part.m_fedoraProjections = projections;
+    QVERIFY(openDocument(&part, manifestPath));
+    QCOMPARE(int(part.m_document->pages()), count * 2);
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    part.refreshDocumentFeedback();
+    auto *feedback = part.m_pageView->documentFeedback();
+    QVERIFY(feedback->hasDocument());
+    QCOMPARE(feedback->documentId(), Thoughts::ProjectFeedback::virtualDocumentId(context->revision));
+    // Each document's record at its own pages of the combined PDF, placed exactly.
+    QCOMPARE(feedback->records().size(), 2);
+    part.m_document->requestTextPage(0);
+    part.m_document->requestTextPage(count);
+    QTRY_VERIFY(!part.m_document->page(count)->text().isEmpty());
+    QCOMPARE(feedback->rectsOf(QStringLiteral("0190a000-0000-4000-8000-0000000000e1")).value(0).first, 1);
+    QCOMPARE(feedback->rectsOf(QStringLiteral("0190a000-0000-4000-8000-0000000000e2")).value(0).first, count + 1);
+    QCOMPARE(feedback->states().value(QStringLiteral("0190a000-0000-4000-8000-0000000000e2")).toString(), QStringLiteral("exact"));
+
+    // A passage of the second document: the actions are there, and Dislike is saved on that document.
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    QList<QJsonObject> written;
+    feedback->setWriter([&](const QJsonObject &record, QString *error) {
+        const auto own = part.projectFeedbackToDocument(record, error);
+        if (own) written.append(*own);
+        return own.has_value();
+    });
+    auto area = std::make_unique<Okular::RegularAreaRect>();
+    area->appendShape(Okular::NormalizedRect(0.29, 0.162, 0.43, 0.171));
+    part.m_document->setPageTextSelection(count, std::move(area), QColor(Qt::blue));
+    QVERIFY(part.m_pageView->documentFeedbackSelectionQualifies());
+    QVERIFY(part.m_pageView->documentQuestionSelectionQualifies());
+    QVERIFY(part.m_pageView->addDocumentFeedbackFromSelection(QStringLiteral("negative")));
+    QCOMPARE(written.size(), 1);
+    const QJsonObject disliked = written.constFirst();
+    QCOMPARE(Thoughts::DocumentFeedback::validationError(disliked), QString());
+    const QJsonObject pdf = disliked.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("pdf")).toObject();
+    QCOMPARE(pdf.value(QStringLiteral("document_id")).toString(), secondId);
+    QCOMPARE(pdf.value(QStringLiteral("pdf_sha256")).toString(), hash);
+    QCOMPARE(pdf.value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("page")).toInt(), 1);
+    QCOMPARE(disliked.value(Thoughts::FeedbackVersion::field()).toObject().value(QStringLiteral("pdf_sha256")).toString(), hash);
+    QCOMPARE(disliked.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("quote")).toObject().value(QStringLiteral("exact")).toString(), QStringLiteral("some random text"));
+    // An edit of the first document's record stays with the first document.
+    QJsonObject edited = feedback->record(QStringLiteral("0190a000-0000-4000-8000-0000000000e1"));
+    edited.insert(QStringLiteral("comment"), QStringLiteral("Clear."));
+    QVERIFY(feedback->write(edited));
+    QCOMPARE(written.last().value(QStringLiteral("anchor")).toObject().value(QStringLiteral("pdf")).toObject().value(QStringLiteral("document_id")).toString(), firstId);
+    QCOMPARE(written.last().value(QStringLiteral("anchor")).toObject().value(QStringLiteral("pdf")).toObject().value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("page")).toInt(), 1);
 }
 
 void PartTest::testDocumentFeedbackFollowsTheLibraryIdentity()
@@ -4341,6 +6448,155 @@ void PartTest::testTargetedActivationFailureKeepsExplicitTarget()
 
     repository->m_stateRoot = originalStateRoot;
     repository->m_cachedRepositoryStateValid = false;
+}
+
+// Accepted proposals' files go alone (publishAcceptedSources, user 28 Nov 2026):
+// only sources the manifest manages, never beside a Sync or another publication,
+// one --path per file; when the publisher cannot run, the request is cleared and
+// the caller is told, so a Sync sends the decision instead.
+void PartTest::testRefusedImportForGood()
+{
+    using Okular::FedoraRepository;
+    const auto body = [](const QString &detail, const QString &code = {}) {
+        QJsonObject refusal {{QStringLiteral("detail"), detail}};
+        if (!code.isEmpty()) refusal.insert(QStringLiteral("error_code"), code);
+        return QJsonDocument(refusal).toJson(QJsonDocument::Compact);
+    };
+    // The server reads the PDF and cannot (since 29 Nov 2026 a 422 at either step).
+    QVERIFY(FedoraRepository::importRefusedForGood(422, body(QStringLiteral("Imported PDF is invalid: EOF marker not found"), QStringLiteral("imported_pdf_invalid")), true));
+    QVERIFY(FedoraRepository::importRefusedForGood(422, body(QStringLiteral("Imported PDF has no pages"), QStringLiteral("imported_pdf_invalid")), false));
+    QVERIFY(FedoraRepository::importRefusedForGood(413, body(QStringLiteral("Project change is too large")), false));
+    // Earlier servers: a 409 naming the unreadable PDF.
+    QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("Imported PDF is invalid: EOF marker not found")), false));
+    // The standalone import step has no revisions: its 409s (name or identity taken) never pass.
+    QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("A different Library PDF already uses this filename")), true));
+    // A Project that changed on another device, a lost connection, a server error: kept queued.
+    QVERIFY(!FedoraRepository::importRefusedForGood(409, body(QStringLiteral("This project changed on another device. Sync and try again")), false));
+    QVERIFY(!FedoraRepository::importRefusedForGood(0, QByteArray(), true));
+    QVERIFY(!FedoraRepository::importRefusedForGood(500, body(QStringLiteral("Internal Server Error")), false));
+    QVERIFY(!FedoraRepository::importRefusedForGood(503, body(QStringLiteral("Library projects are not configured")), true));
+}
+
+void PartTest::testAcceptedSourcesPublication()
+{
+    const QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalManifest = repository->m_sourceManifestPath;
+    const auto restore = qScopeGuard([&] {
+        repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Idle;
+        repository->m_acceptedSourcesPublication = false;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_sourceManifestPath = originalManifest;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+    const QString source = QStringLiteral("docs-paper/tex/source/paper.tex");
+    const QString manifestPath = QDir(stateRoot.path()).filePath(QStringLiteral("source-manifest.json"));
+    {
+        const QJsonArray files {QJsonObject {{QStringLiteral("path"), source}, {QStringLiteral("role"), QStringLiteral("source")}},
+                                QJsonObject {{QStringLiteral("path"), QStringLiteral("docs-paper/tex/assets/plot.pdf")}, {QStringLiteral("role"), QStringLiteral("asset")}}};
+        const QJsonObject manifest {{QStringLiteral("schema_version"), 1},
+                                    {QStringLiteral("projects"), QJsonArray {QJsonObject {{QStringLiteral("project"), QStringLiteral("docs-paper")},
+                                                                                          {QStringLiteral("targets"), QJsonArray {QStringLiteral("paper.pdf")}},
+                                                                                          {QStringLiteral("files"), files}}}}};
+        QFile file(manifestPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+    }
+    repository->m_sourceManifestPath = manifestPath;
+
+    // One --path per file; a targeted build publishes as before.
+    const QStringList scoped = repository->sourcePublicationArguments(QString(), QString(), {QStringLiteral("a.tex"), QStringLiteral("b.tex")});
+    QCOMPARE(scoped.count(QStringLiteral("--path")), 2);
+    QVERIFY(scoped.join(QLatin1Char('\n')).endsWith(QStringLiteral("--path\na.tex\n--path\nb.tex")));
+    QVERIFY(!repository->sourcePublicationArguments(QStringLiteral("paper.pdf"), QString(), {QStringLiteral("a.tex")}).contains(QStringLiteral("--path")));
+    // With the PDFs the files affect, only their build inputs are inspected (2 Dec 2026: every PDF of
+    // the Library was, 35 to 100 s per accepted file); without files, no scope.
+    const QStringList narrowed = repository->sourcePublicationArguments(QString(), QString(), {QStringLiteral("a.tex")},
+                                                                        {QStringLiteral("a.pdf"), QStringLiteral("b.pdf"), QStringLiteral("c.pdf")});
+    QVERIFY(narrowed.join(QLatin1Char('\n')).endsWith(
+        QStringLiteral("--path\na.tex\n--scope-target\na.pdf\n--also-scope-target\nb.pdf\n--also-scope-target\nc.pdf")));
+    QVERIFY(!repository->sourcePublicationArguments(QString(), QString(), {}, {QStringLiteral("a.pdf")}).contains(QStringLiteral("--scope-target")));
+    QVERIFY(!repository->sourcePublicationArguments(QStringLiteral("paper.pdf"), QString(), {QStringLiteral("a.tex")}, {QStringLiteral("a.pdf")})
+                 .contains(QStringLiteral("--scope-target")));
+
+    // Which PDFs: every PDF the files are recorded as affecting, of one Project; otherwise none
+    // (every PDF is inspected, as before).
+    const QHash<QString, QString> owners {{QStringLiteral("paper_a.pdf"), QStringLiteral("docs-paper")},
+                                          {QStringLiteral("Paper_b.pdf"), QStringLiteral("docs-paper")},
+                                          {QStringLiteral("notes_c.pdf"), QStringLiteral("docs-notes")}};
+    const QHash<QString, QStringList> affected {{QStringLiteral("docs-paper/tex/source/a.tex"), {QStringLiteral("paper_a.pdf")}},
+                                                {QStringLiteral("docs-paper/tex/source/b.tex"), {QStringLiteral("paper_a.pdf"), QStringLiteral("Paper_b.pdf")}},
+                                                {QStringLiteral("docs-notes/tex/source/c.tex"), {QStringLiteral("notes_c.pdf")}},
+                                                {QStringLiteral("docs-paper/tex/source/d.tex"), {QStringLiteral("unknown.pdf")}}};
+    using Internal::acceptedSourcesScopeTargets;
+    QCOMPARE(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/a.tex")}, affected, owners), QStringList {QStringLiteral("paper_a.pdf")});
+    QCOMPARE(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/b.tex"), QStringLiteral("docs-paper/tex/source/a.tex")}, affected, owners),
+             QStringList({QStringLiteral("paper_a.pdf"), QStringLiteral("Paper_b.pdf")}));
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/a.tex"), QStringLiteral("docs-notes/tex/source/c.tex")}, affected, owners).isEmpty());
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/new.tex")}, affected, owners).isEmpty());
+    QVERIFY(acceptedSourcesScopeTargets({QStringLiteral("docs-paper/tex/source/d.tex")}, affected, owners).isEmpty());
+
+    // Refused, and nothing recorded: no file, a file the manifest does not manage as a source,
+    // a path outside the Library.
+    QSignalSpy published(repository, SIGNAL(acceptedSourcesPublished(bool, QString)));
+    QVERIFY(!repository->publishAcceptedSources({}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("docs-paper/tex/source/other.tex")}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("docs-paper/tex/assets/plot.pdf")}));
+    QVERIFY(!repository->publishAcceptedSources({QStringLiteral("../") + source}));
+    QVERIFY(!repository->publishAcceptedSources({QDir(stateRoot.path()).filePath(source)}));
+    // ... beside another publication, and during a Sync.
+    QJsonObject state = repository->readRepositoryState();
+    state.insert(QStringLiteral("source_publication_requested"), true);
+    QVERIFY(repository->writeRepositoryState(state));
+    QVERIFY(!repository->publishAcceptedSources({source}));
+    state.remove(QStringLiteral("source_publication_requested"));
+    QVERIFY(repository->writeRepositoryState(state));
+    repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Running;
+    QVERIFY(!repository->publishAcceptedSources({source}));
+    repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Idle;
+    QCOMPARE(published.size(), 0);
+    QVERIFY(!repository->readRepositoryState().contains(QStringLiteral("source_publication_paths")));
+
+    // A managed source while the publisher cannot run (tests have none, and no credential):
+    // the caller is told at once and the request is cleared.
+    QVERIFY(!repository->publishAcceptedSources({source, source}));
+    QCOMPARE(published.size(), 1);
+    QCOMPARE(published.first().at(0).toBool(), false);
+    QVERIFY(!published.first().at(1).toString().isEmpty());
+    QVERIFY(!repository->m_acceptedSourcesPublication);
+    QVERIFY(!repository->m_publishingSources);
+    const QJsonObject after = repository->readRepositoryState();
+    QVERIFY(!after.contains(QStringLiteral("source_publication_requested")));
+    QVERIFY(!after.contains(QStringLiteral("source_publication_paths")));
+    QCOMPARE(after.value(QStringLiteral("source_publication_run")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("failed"));
+    QCOMPARE(after.value(QStringLiteral("source_publication_run")).toObject().value(QStringLiteral("paths")).toArray(), QJsonArray {source});
+
+    // A Sync asked for while the files are on their way starts when they arrived, never beside them.
+    repository->m_acceptedSourcesPublication = true;
+    repository->beginManualSync(QString(), true, QString());
+    QVERIFY(!repository->m_syncCoordinator.running());
+    QVERIFY(repository->m_manualSyncAfterAcceptedSources.has_value());
+    QVERIFY(repository->m_manualSyncAfterAcceptedSources->conditionalRenderCheck);
+    // (Starting it is the Sync tests' business: no Sync runs in this one.)
+    repository->m_manualSyncAfterAcceptedSources.reset();
+    repository->finishAcceptedSourcesPublication(true, QString());
+    QVERIFY(!repository->m_acceptedSourcesPublication);
+    QVERIFY(!repository->m_manualSyncAfterAcceptedSources.has_value());
+    QCOMPARE(published.size(), 2);
+    QCOMPARE(published.last().at(0).toBool(), true);
+
+    // A Sync's own publication never inherits the files of an unfinished run (Thoughts quit meanwhile).
+    QJsonObject unfinished = repository->readRepositoryState();
+    unfinished.insert(QStringLiteral("source_publication_paths"), QJsonArray {source});
+    QVERIFY(repository->writeRepositoryState(unfinished));
+    repository->publishSources(QString());
+    QVERIFY(!repository->readRepositoryState().contains(QStringLiteral("source_publication_paths")));
 }
 
 void PartTest::testAgentProposalResolutionPersistence()
@@ -7816,6 +10072,116 @@ void PartTest::testInstalledNewSourceBaselineCanBePublished()
     QCOMPARE(alone, (QJsonObject {{QStringLiteral("kind"), QStringLiteral("file")}, {QStringLiteral("source_kind"), QStringLiteral("source")}}));
 }
 
+void PartTest::testRefusedImportLetsTheRestOfTheQueueSync()
+{
+    // 28 Nov 2026: the server refused a cut-off PDF, the import stayed first in the queue and
+    // every later Sync failed on it. Now the import is taken back, the change queued after it is
+    // sent one revision back, and the Sync ends by naming the PDF.
+    const QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *const repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalOutboxPath = repository->m_outboxPath;
+    const bool originalOutboxReady = repository->m_outboxReady;
+    FedoraRepository::SyncCoordinator originalCoordinator = std::move(repository->m_syncCoordinator);
+    const QString originalActiveTraceId = repository->m_activeTraceId;
+    auto originalClient = std::move(repository->m_client);
+    auto originalOutbox = std::move(repository->m_outbox);
+    const QString originalDesktopSyncStorePath = repository->m_desktopSyncStorePath;
+    const QString originalSourceChangeTrackerRoot = repository->m_sourceChangeTrackerRoot;
+    auto originalDesktopSyncStore = std::move(repository->m_desktopSyncStore);
+    auto originalSourceChangeTracker = std::move(repository->m_sourceChangeTracker);
+    const auto cleanup = qScopeGuard([&] {
+        repository->m_client.reset();
+        repository->m_sourceChangeTracker.reset();
+        repository->m_desktopSyncStore.reset();
+        repository->m_outbox.reset();
+        repository->m_desktopSyncStorePath = originalDesktopSyncStorePath;
+        repository->m_sourceChangeTrackerRoot = originalSourceChangeTrackerRoot;
+        repository->m_desktopSyncStore = std::move(originalDesktopSyncStore);
+        repository->m_docsRoot = originalDocsRoot;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_outboxPath = originalOutboxPath;
+        repository->m_outbox = std::move(originalOutbox);
+        repository->m_sourceChangeTracker = std::move(originalSourceChangeTracker);
+        repository->m_client = std::move(originalClient);
+        repository->m_outboxReady = originalOutboxReady;
+        repository->m_syncCoordinator = std::move(originalCoordinator);
+        repository->m_activeTraceId = originalActiveTraceId;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_docsRoot = temporary.path();
+    repository->m_stateRoot = temporary.path();
+    repository->m_outboxPath = QDir(temporary.path()).filePath(QStringLiteral("outbox.json"));
+    repository->m_outbox = testSyncOutbox(temporary.path());
+    repository->m_outboxReady = false;
+    repository->m_cachedRepositoryStateValid = false;
+    repository->m_syncCoordinator.reset();
+
+    QVERIFY(QDir(temporary.path()).mkpath(QStringLiteral(".thoughts")));
+    const QString staged = temporary.filePath(QStringLiteral("default/cut_0123456789ab_cdef0123.pdf"));
+    QVERIFY(QDir(temporary.path()).mkpath(QStringLiteral("default")));
+    const QByteArray cut = QByteArrayLiteral("%PDF-1.7\n1 0 obj << /Type /Catalog");
+    { QFile file(staged); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(cut); }
+    const QString digest = QString::fromLatin1(QCryptographicHash::hash(cut, QCryptographicHash::Sha256).toHex());
+    QFile catalogue(temporary.filePath(QStringLiteral(".thoughts/library-projects.json")));
+    QVERIFY(catalogue.open(QIODevice::WriteOnly));
+    catalogue.write(QJsonDocument(QJsonObject {{QStringLiteral("pending"), QJsonArray {
+        QJsonObject {{QStringLiteral("action"), QStringLiteral("import")},
+                     {QStringLiteral("operation_id"), QStringLiteral("0b6f3a52-6a7e-4d2b-9f7e-1c2d3e4f5a6b")},
+                     {QStringLiteral("project_id"), QStringLiteral("project")}, {QStringLiteral("base_revision"), 3},
+                     {QStringLiteral("document_id"), QStringLiteral("5d0c3a1e-2b4f-4e6a-8c9d-0e1f2a3b4c5d")},
+                     {QStringLiteral("filename"), QFileInfo(staged).fileName()}, {QStringLiteral("name"), QStringLiteral("Cut paper")},
+                     {QStringLiteral("sha256"), digest}, {QStringLiteral("local_path"), staged}, {QStringLiteral("size_bytes"), cut.size()}},
+        QJsonObject {{QStringLiteral("action"), QStringLiteral("rename")},
+                     {QStringLiteral("operation_id"), QStringLiteral("8f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b")},
+                     {QStringLiteral("project_id"), QStringLiteral("project")}, {QStringLiteral("base_revision"), 4},
+                     {QStringLiteral("name"), QStringLiteral("Renamed")}}}}}).toJson());
+    catalogue.close();
+
+    ScriptedHttpServer server;
+    QVERIFY2(server.error().isEmpty(), qPrintable(server.error()));
+    server.setHandler([](const ScriptedHttpRequest &request) {
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/objects"))
+            return jsonResponse(QJsonObject {{QStringLiteral("status"), QStringLiteral("stored")}});
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/imports"))
+            return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("Imported PDF is invalid: EOF marker not found")},
+                                             {QStringLiteral("error_code"), QStringLiteral("imported_pdf_invalid")}}, 422);
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects"))
+            return jsonResponse(QJsonObject {{QStringLiteral("projects"), QJsonArray()}});
+        if (request.target == QByteArrayLiteral("/v1/library/projects")) return jsonResponse(QJsonObject(), 404);
+        return jsonResponse(QJsonObject {{QStringLiteral("detail"), QStringLiteral("end of test")}}, 500);
+    });
+    repository->m_client = std::make_unique<Thoughts::SyncClient>(server.baseUrl(), QByteArrayLiteral("token"), repository);
+    const auto syncRequests = [&server] {
+        QList<ScriptedHttpRequest> requests = server.requests();
+        requests.removeIf([](const ScriptedHttpRequest &request) { return request.target == QByteArrayLiteral("/v1/ready"); });
+        return requests;
+    };
+    repository->syncNow(QStringLiteral("55555555-5555-4555-8555-555555555555"));
+    QTRY_VERIFY_WITH_TIMEOUT(repository->m_syncCoordinator.state == FedoraRepository::ManualSyncState::Failed, 10000);
+    QStringList targets;
+    QJsonObject rename;
+    for (const ScriptedHttpRequest &request : syncRequests()) {
+        targets.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.method == QByteArrayLiteral("POST") && request.target == QByteArrayLiteral("/v1/library/projects")) rename = QJsonDocument::fromJson(request.body).object();
+    }
+    QCOMPARE(targets.mid(0, 4), QStringList({QStringLiteral("POST /v1/objects"), QStringLiteral("POST /v1/library/imports"),
+                                             QStringLiteral("POST /v1/library/projects"), QStringLiteral("GET /v1/library/projects")}));
+    QCOMPARE(rename.value(QStringLiteral("action")).toString(), QStringLiteral("rename"));
+    QCOMPARE(rename.value(QStringLiteral("base_revision")).toInt(), 3);
+    QVERIFY(Thoughts::LibraryProjectStore(temporary.path()).pending().isEmpty());
+    QVERIFY(!QFileInfo::exists(staged));
+    QCOMPARE(repository->m_syncCoordinator.refusedImports.size(), 1);
+    QVERIFY(repository->m_syncCoordinator.refusedImports.first().contains(QStringLiteral("Cut paper")));
+    QVERIFY(repository->m_syncCoordinator.refusedImports.first().contains(QStringLiteral("EOF marker not found")));
+    // This Sync then failed for another reason (the test server's end): it still names the PDF.
+    QVERIFY(repository->m_syncCoordinator.details.contains(QStringLiteral("\u201cCut paper\u201d was not imported")));
+}
+
 void PartTest::testSyncChecksServerStateAfterLibraryProjectChanges()
 {
     // A stray wake-up while Fedora applied a queued Project change (an import)
@@ -10872,6 +13238,112 @@ void PartTest::testMetadataOnlyLibraryRevisionUsesFreshGeneration()
     repository->m_cachedRepositoryStateValid = false;
 }
 
+void PartTest::testSameBytesUnderANewNameAreStagedFromTheCurrentCopy()
+{
+#ifdef Q_OS_WIN
+    QSKIP("This test runs POSIX shell scripts as helpers.");
+#endif
+    // A paper imported into a second Project has the bytes of a PDF this Mac already holds. The
+    // reader plan leaves that object out, so waiting for its download failed every Sync (9 Dec 2026).
+    const QTemporaryDir docsRoot;
+    const QTemporaryDir stateRoot;
+    QVERIFY(docsRoot.isValid());
+    QVERIFY(stateRoot.isValid());
+
+    Part part(nullptr, QVariantList());
+    QVERIFY(part.m_fedoraRepository);
+    FedoraRepository *repository = part.m_fedoraRepository;
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    repository->m_docsRoot = docsRoot.path();
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+
+    const QString oldRevision(64, QLatin1Char('a'));
+    const QString newRevision(64, QLatin1Char('b'));
+    const QString active = QDir(docsRoot.path()).filePath(QStringLiteral(".thoughts-library-stage-%1").arg(oldRevision));
+    QVERIFY(QDir().mkpath(active));
+    const QByteArray pdfContents("%PDF-1.7\nthe same paper in two Projects\n");
+    const QString pdfDigest = QString::fromLatin1(QCryptographicHash::hash(pdfContents, QCryptographicHash::Sha256).toHex());
+    QFile pdf(QDir(active).filePath(QStringLiteral("paper_first.pdf")));
+    QVERIFY(pdf.open(QIODevice::WriteOnly));
+    QCOMPARE(pdf.write(pdfContents), pdfContents.size());
+    pdf.close();
+
+    const QJsonObject sourceIndexRoot {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), QStringLiteral("paper_first.pdf")}, {QStringLiteral("pdf_sha256"), pdfDigest}}}},
+    };
+    const QByteArray sourceIndexContents = QJsonDocument(sourceIndexRoot).toJson(QJsonDocument::Compact);
+    const QString sourceIndexDigest = QString::fromLatin1(QCryptographicHash::hash(sourceIndexContents, QCryptographicHash::Sha256).toHex());
+    QFile sourceIndex(QDir(active).filePath(QStringLiteral(".thoughts-source-index.json")));
+    QVERIFY(sourceIndex.open(QIODevice::WriteOnly));
+    QCOMPARE(sourceIndex.write(sourceIndexContents), sourceIndexContents.size());
+    sourceIndex.close();
+
+    const auto publication = [&](const QString &filename, const QString &digest, qint64 size) {
+        return QJsonObject {
+            {QStringLiteral("filename"), filename},
+            {QStringLiteral("sha256"), digest},
+            {QStringLiteral("generation_id"), QString(64, QLatin1Char('c'))},
+            {QStringLiteral("size_bytes"), size},
+            {QStringLiteral("project"), QString()},
+            {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("kind"), QStringLiteral("unlinked")}}},
+        };
+    };
+    const QJsonObject oldLibrary {
+        {QStringLiteral("library_revision"), oldRevision},
+        {QStringLiteral("artifact_revision"), oldRevision},
+        {QStringLiteral("source_index_sha256"), sourceIndexDigest},
+        {QStringLiteral("publications"), QJsonArray {publication(QStringLiteral("paper_first.pdf"), pdfDigest, pdfContents.size())}},
+    };
+    bool wroteMetadata = false;
+    QVERIFY(QMetaObject::invokeMethod(repository, "writeLibraryGenerationMetadata", Qt::DirectConnection, Q_RETURN_ARG(bool, wroteMetadata), Q_ARG(QJsonObject, oldLibrary), Q_ARG(QString, active)));
+    QVERIFY(wroteMetadata);
+    const QString current = QDir(docsRoot.path()).filePath(QStringLiteral("current_pdfs"));
+    QVERIFY(linkDirectory(active, current));
+
+    const QJsonObject state {
+        {QStringLiteral("library"), oldLibrary},
+        {QStringLiteral("active_library_revision"), oldRevision},
+        {QStringLiteral("active_artifact_revision"), oldRevision},
+    };
+    const QByteArray stateContents = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    QFile stateFile(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));
+    QVERIFY(stateFile.open(QIODevice::WriteOnly));
+    QCOMPARE(stateFile.write(stateContents), stateContents.size());
+    stateFile.close();
+    repository->m_cachedRepositoryStateValid = false;
+
+    // The new name with the same bytes is staged from the current copy; a new name with other
+    // bytes still waits for its download.
+    const QString otherDigest(64, QLatin1Char('d'));
+    QJsonObject newLibrary = oldLibrary;
+    newLibrary.insert(QStringLiteral("library_revision"), newRevision);
+    newLibrary.insert(QStringLiteral("publications"),
+                      QJsonArray {publication(QStringLiteral("paper_first.pdf"), pdfDigest, pdfContents.size()), publication(QStringLiteral("paper_second.pdf"), pdfDigest, pdfContents.size()),
+                                  publication(QStringLiteral("other.pdf"), otherDigest, 10)});
+    QJsonObject prepared;
+    QVERIFY(QMetaObject::invokeMethod(repository, "prepareLibraryGenerationResult", Qt::DirectConnection, Q_RETURN_ARG(QJsonObject, prepared), Q_ARG(QJsonObject, newLibrary)));
+    QVERIFY2(prepared.value(QStringLiteral("success")).toBool(), qPrintable(prepared.value(QStringLiteral("error")).toString()));
+    const QJsonArray pending = prepared.value(QStringLiteral("pending_objects")).toArray();
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.first().toObject().value(QStringLiteral("filename")).toString(), QStringLiteral("other.pdf"));
+    const QJsonObject preparedGeneration = prepared.value(QStringLiteral("generation")).toObject();
+    QCOMPARE(preparedGeneration.value(QStringLiteral("changed_pdfs")).toArray(), (QJsonArray {QStringLiteral("paper_second.pdf"), QStringLiteral("other.pdf")}));
+    const QString staged = preparedGeneration.value(QStringLiteral("staging_path")).toString();
+    QFile second(QDir(staged).filePath(QStringLiteral("paper_second.pdf")));
+    QVERIFY(second.open(QIODevice::ReadOnly));
+    QCOMPARE(second.readAll(), pdfContents);
+    second.close();
+    QVERIFY(QFileInfo::exists(QDir(staged).filePath(QStringLiteral("paper_first.pdf"))));
+
+    QFile::remove(current);
+    repository->m_docsRoot = originalDocsRoot;
+    repository->m_stateRoot = originalStateRoot;
+    repository->m_cachedRepositoryStateValid = false;
+}
+
 void PartTest::testLibraryRemovalQueuesAgainstReadOnlyGeneration()
 {
     const QTemporaryDir docsRoot;
@@ -11110,6 +13582,10 @@ void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
     const auto pending = createGeneration(QLatin1Char('c'));
     const auto invalid = createGeneration(QLatin1Char('d'));
     const auto open = createGeneration(QLatin1Char('e'));
+    // A reader tab keeps an earlier version on screen from this one.
+    const auto held = createGeneration(QLatin1Char('1'));
+    QVERIFY(!held.first.isEmpty());
+    FedoraRepository::holdLibraryGeneration(held.second);
     QVERIFY(!active.first.isEmpty());
     QVERIFY(!stale.first.isEmpty());
     QVERIFY(!pending.first.isEmpty());
@@ -11154,6 +13630,13 @@ void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
 #else
     QVERIFY(!QFileInfo::exists(open.second));
 #endif
+    // Kept while held, removed once released.
+    QVERIFY(QFileInfo::exists(QDir(held.second).filePath(QStringLiteral("paper.pdf"))));
+    FedoraRepository::releaseLibraryGeneration(held.second);
+    QVERIFY(QMetaObject::invokeMethod(repository, "garbageCollectLibraryGenerations", Qt::DirectConnection, Q_RETURN_ARG(int, removed)));
+    QCOMPARE(removed, 1);
+    QVERIFY(!QFileInfo::exists(held.second));
+    QVERIFY(QFileInfo::exists(active.second));
 
     const auto next = createGeneration(QLatin1Char('f'));
     QVERIFY(!next.first.isEmpty());
@@ -11388,6 +13871,351 @@ void PartTest::testLibraryStageUrlNormalizesAndActivationRebinds()
     QCOMPARE(part.m_document->currentDocument(), QUrl::fromLocalFile(stablePdf));
     QVERIFY(part.pages() != oldPageCount);
     QCOMPARE(QFileInfo(part.m_watchedFilePath).absoluteFilePath(), QFileInfo(stablePdf).absoluteFilePath());
+}
+
+// Since 19 Nov a new version of the Library PDF on screen (a Sync, or the file
+// replaced) leaves the version on screen, so the feedback just given there stays; a bar offers the
+// newest version.
+void PartTest::testNewerLibraryVersionKeepsShownVersion()
+{
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    // The Library folder has no symbolic links in its path (unlike the temporary folder's).
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root,
+                                    {QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"),
+                                     QStringLiteral(KDESRCDIR "data/synctextest.pdf")},
+                                    &library));
+    const QString shownFile = QDir(library.generations.at(0)).filePath(QStringLiteral("open.pdf"));
+
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    QVERIFY(openDocument(&part, library.pdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QCOMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(0));
+    QCOMPARE(part.pages(), 2u);
+    part.m_document->setViewportPage(1);
+    auto *feedback = part.m_pageView->documentFeedback();
+    QTRY_COMPARE(feedback->pdfSha256(), library.sha256.at(0));
+    const QString documentId = feedback->documentId();
+    QVERIFY(Thoughts::DocumentIdentityStore::validId(documentId));
+    QPointer<KMessageWidget> bar = part.m_newerVersionMessage;
+    QVERIFY(bar && bar->isHidden());
+    QVERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.shownFilePath(), library.pdf);
+
+    // A Sync activates a Library generation with a newer version of the document.
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
+    QVERIFY(linkDirectory(library.generations.at(1), library.current));
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+
+    // The version on screen stays, read from its own generation, which the cleanup keeps.
+    QVERIFY(part.m_document->isOpened());
+    QCOMPARE(part.url(), QUrl::fromLocalFile(library.pdf));
+    QCOMPARE(part.pages(), 2u);
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    QVERIFY(part.keepsEarlierVersion());
+    QCOMPARE(part.shownFilePath(), shownFile);
+    QCOMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(0));
+    QCOMPARE(part.m_document->metaData(QStringLiteral("OpenedFilePath")).toString(), shownFile);
+    QVERIFY(FedoraRepository::heldLibraryGenerations().contains(library.generations.at(0)));
+    QCOMPARE(part.m_watchedFilePath, library.pdf);
+    // The bar says so.
+    QVERIFY(!bar->isHidden());
+    QCOMPARE(bar->messageType(), KMessageWidget::Information);
+    QCOMPARE(bar->text(), QStringLiteral("A newer version of this document is ready."));
+    QAction *showNewest = bar->findChild<QAction *>(QStringLiteral("showNewestVersion"));
+    QVERIFY(showNewest && bar->actions().contains(showNewest));
+    QCOMPARE(showNewest->text(), QStringLiteral("Show Newest Version"));
+
+    // Feedback given now is given on the version on screen, and shows there.
+    part.refreshDocumentFeedback();
+    QCOMPARE(feedback->documentId(), documentId);
+    QCOMPARE(feedback->pdfSha256(), library.sha256.at(0));
+    QCOMPARE(feedback->reviewVersion().value(QStringLiteral("pdf_sha256")).toString(), library.sha256.at(0));
+    feedback->setWriter([](const QJsonObject &, QString *) { return true; });
+    const QJsonObject drawing = Thoughts::DocumentFeedback::createDrawing(2, {{{QPointF(0.1, 0.5), QPointF(0.3, 0.6)}}}, feedback->documentId(),
+                                                                          feedback->pdfSha256(), QStringLiteral("test-origin"));
+    QVERIFY(feedback->write(drawing));
+    QVERIFY(feedback->isCurrent(drawing));
+    const auto shown = [&](const QString &feedbackId) {
+        const QList<QJsonObject> records = feedback->shownRecords();
+        return std::any_of(records.cbegin(), records.cend(), [&](const QJsonObject &record) { return record.value(QStringLiteral("feedback_id")).toString() == feedbackId; });
+    };
+    QVERIFY(shown(drawing.value(QStringLiteral("feedback_id")).toString()));
+    // So is a card made now.
+    const QVariantMap payload = part.reviewDocumentPayload();
+    QCOMPARE(payload.value(QStringLiteral("error")).toString(), QString());
+    QCOMPARE(payload.value(QStringLiteral("pdf_path")).toString(), shownFile);
+    QCOMPARE(payload.value(QStringLiteral("pdf_sha256")).toString(), library.sha256.at(0));
+    QCOMPARE(payload.value(QStringLiteral("document_id")).toString(), documentId);
+    QCOMPARE(payload.value(QStringLiteral("page_count")).toInt(), 2);
+    QCOMPARE(Thoughts::DocumentIdentityStore(root).forVersion(shownFile).value(QStringLiteral("pdf_sha256")).toString(), library.sha256.at(0));
+
+    // Yet another version, the file replaced without a Sync: still one bar, the same version on screen.
+    QVERIFY(linkDirectory(library.generations.at(2), library.current));
+    part.slotFileDirty(library.pdf);
+    QVERIFY(part.m_dirtyHandler->isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_dirtyHandler->isActive(), 5000);
+    QCOMPARE(part.shownFilePath(), shownFile);
+    QCOMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(0));
+    QVERIFY(!bar->isHidden());
+    const QList<KMessageWidget *> bars = part.widget()->findChildren<KMessageWidget *>();
+    QCOMPARE(int(std::count_if(bars.cbegin(), bars.cend(), [](const KMessageWidget *widget) { return widget->text() == QStringLiteral("A newer version of this document is ready."); })), 1);
+
+    // Show Newest Version: the reload that keeps the page, to the newest version.
+    showNewest->trigger();
+    QVERIFY(part.m_document->isOpened());
+    QVERIFY(!part.keepsEarlierVersion());
+    QVERIFY(bar->isHidden());
+    QCOMPARE(part.url(), QUrl::fromLocalFile(library.pdf));
+    QCOMPARE(part.pages(), 2u);
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    QCOMPARE(part.shownFilePath(), library.pdf);
+    QCOMPARE(part.m_document->metaData(QStringLiteral("OpenedFilePath")).toString(), QDir(library.generations.at(2)).filePath(QStringLiteral("open.pdf")));
+    QTRY_COMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(2));
+    QTRY_COMPARE(feedback->pdfSha256(), library.sha256.at(2));
+    QCOMPARE(feedback->documentId(), documentId);
+    QVERIFY(!FedoraRepository::heldLibraryGenerations().contains(library.generations.at(0)));
+    QVERIFY(!part.showNewestVersion());
+}
+
+// Opening the document, or the user's Reload, shows its newest version at once.
+void PartTest::testOpeningShowsNewestLibraryVersion()
+{
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root,
+                                    {QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"),
+                                     QStringLiteral(KDESRCDIR "data/synctextest.pdf")},
+                                    &library));
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    const auto activate = [&](int version) {
+        return QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection)
+            && linkDirectory(library.generations.at(version), library.current)
+            && QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                         Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true));
+    };
+    QVERIFY(openDocument(&part, library.pdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QVERIFY(activate(1));
+    QVERIFY(part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 2u);
+
+    // The user's Reload.
+    part.slotReload();
+    QVERIFY(!part.keepsEarlierVersion());
+    QVERIFY(part.m_newerVersionMessage->isHidden());
+    QCOMPARE(part.pages(), 40u);
+    QTRY_COMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(1));
+    QVERIFY(FedoraRepository::heldLibraryGenerations().isEmpty());
+
+    QVERIFY(activate(2));
+    QVERIFY(part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 40u);
+    QVERIFY(FedoraRepository::heldLibraryGenerations().contains(library.generations.at(1)));
+    // Opening the document again.
+    QVERIFY(openDocument(&part, library.pdf));
+    QVERIFY(!part.keepsEarlierVersion());
+    QVERIFY(part.m_newerVersionMessage->isHidden());
+    QCOMPARE(part.pages(), 2u);
+    QTRY_COMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(2));
+    QVERIFY(FedoraRepository::heldLibraryGenerations().isEmpty());
+}
+
+// A PDF from outside the Library reloads its new version as before, without the bar.
+void PartTest::testOutsidePdfReloadsNewVersionAtOnce()
+{
+    const QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const QString pdf = QDir(folder.path()).filePath(QStringLiteral("paper.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), pdf));
+    Part part(nullptr, QVariantList());
+    QVERIFY(openDocument(&part, pdf));
+    QCOMPARE(part.pages(), 2u);
+
+    // Replaced by a new version, as a program saving it does.
+    const QString replacement = pdf + QStringLiteral(".new");
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"), replacement));
+    QVERIFY(QFile::remove(pdf));
+    QVERIFY(QFile::rename(replacement, pdf));
+    part.slotFileDirty(pdf);
+    QTRY_COMPARE_WITH_TIMEOUT(part.pages(), 40u, 5000);
+    QVERIFY(!part.keepsEarlierVersion());
+    QVERIFY(part.m_newerVersionMessage->isHidden());
+    QCOMPARE(part.shownFilePath(), pdf);
+}
+
+// The bar stays while Syncs run (the Mac syncs by itself, often). Show Newest Version during a
+// Sync says it waits for the Sync, and the newest version comes when it ends, when another Sync
+// starts, or after the waiting time: it never stays waiting.
+void PartTest::testNewerVersionBarStaysDuringSync()
+{
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root,
+                                    {QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"),
+                                     QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")},
+                                    &library));
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    const auto syncState = [&part](FedoraRepository::ManualSyncState value) {
+        const QString empty;
+        return QMetaObject::invokeMethod(part.m_fedoraRepository, "manualSyncStateChanged", Qt::DirectConnection,
+                                         QGenericArgument("Okular::FedoraRepository::ManualSyncState", &value), QGenericArgument("QString", &empty),
+                                         QGenericArgument("QString", &empty));
+    };
+    const auto restoreSync = qScopeGuard([&] { syncState(FedoraRepository::ManualSyncState::Idle); });
+    const auto activate = [&](int version) {
+        return QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection)
+            && linkDirectory(library.generations.at(version), library.current)
+            && QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                         Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true));
+    };
+    // Kept while a Sync runs: the bar shows all along.
+    QVERIFY(openDocument(&part, library.pdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
+    QVERIFY(activate(1));
+    QVERIFY(part.keepsEarlierVersion());
+    KMessageWidget *bar = part.m_newerVersionMessage;
+    QAction *showNewest = bar->findChild<QAction *>(QStringLiteral("showNewestVersion"));
+    QVERIFY(showNewest);
+    QVERIFY(!bar->isHidden());
+    QCOMPARE(bar->text(), QStringLiteral("A newer version of this document is ready."));
+
+    // Show Newest Version during the Sync: the bar stays and says it waits; the Sync's end shows it.
+    showNewest->trigger();
+    QVERIFY(part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 2u);
+    QVERIFY(!bar->isHidden());
+    QCOMPARE(bar->text(), QStringLiteral("Showing the newest version when the Sync ends…"));
+    QVERIFY(!showNewest->isEnabled());
+    QVERIFY(part.m_newestVersionTimer->isActive());
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Succeeded));
+    QVERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 40u);
+    QVERIFY(bar->isHidden());
+    QVERIFY(!part.m_newestVersionRequested);
+    QVERIFY(!part.m_newestVersionTimer->isActive());
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+
+    // The Sync that is running never ends: the waiting time shows the newest version anyway.
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
+    QVERIFY(activate(2));
+    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(!bar->isHidden());
+    part.m_newestVersionTimer->setInterval(50);
+    QVERIFY(part.showNewestVersion());
+    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(!bar->isHidden());
+    QTRY_VERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 2u);
+    QVERIFY(!part.m_newestVersionRequested);
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+
+    // Another Sync starts before this one is seen ending: the newest version is shown then.
+    part.m_newestVersionTimer->setInterval(30000);
+    QVERIFY(activate(3));
+    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(part.showNewestVersion());
+    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
+    QVERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 40u);
+    QVERIFY(!part.m_newestVersionRequested);
+    QVERIFY(bar->isHidden());
+}
+
+// While an earlier version is kept, the Cards list also shows the cards placed on the newest
+// version, marked so, whatever the page; choosing one shows that version, then the card there.
+void PartTest::testKeptVersionListsCardsOfTheNewestVersion()
+{
+    Okular::Settings::setGroupByAuthor(false);
+    Okular::Settings::setGroupByPage(false);
+    Okular::Settings::setCurrentPageOnly(false);
+    KConfigGroup config(KSharedConfig::openConfig(), QStringLiteral("Annotation Sidebar"));
+    const bool saved = config.readEntry("ShowReviewCards", true);
+    const auto restore = qScopeGuard([&] { config.writeEntry("ShowReviewCards", saved); config.sync(); });
+    config.writeEntry("ShowReviewCards", true);
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root, {QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")}, &library));
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    QVERIFY(openDocument(&part, library.pdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    auto *reviews = part.m_reviewsWidget.data();
+    QTRY_VERIFY(!reviews->m_agentProposalWatcher->isRunning());
+    auto *view = reviews->findChild<QTreeView *>();
+    QVERIFY(view);
+    const auto card = [](const QString &id, const QString &sha256, int page) {
+        const QJsonObject primary{{QStringLiteral("pdf_stem"), QStringLiteral("open")}, {QStringLiteral("pdf_sha256"), sha256},
+                                  {QStringLiteral("question"), QStringLiteral("Question %1?").arg(id)},
+                                  {QStringLiteral("regions"), QJsonArray{QJsonObject{{QStringLiteral("page"), page}, {QStringLiteral("rect"), QJsonArray{0.1, 0.1, 0.9, 0.3}}}}}};
+        return QJsonObject{{QStringLiteral("card_id"), id}, {QStringLiteral("status"), QStringLiteral("approved")}, {QStringLiteral("schema_version"), 4},
+                           {QStringLiteral("primary"), primary},
+                           {QStringLiteral("sidebar_schedule"), QJsonObject{{QStringLiteral("state"), QStringLiteral("new")}}}};
+    };
+    const QJsonArray cards{card(QStringLiteral("on-this-version"), library.sha256.at(0), 1), card(QStringLiteral("on-the-newest"), library.sha256.at(1), 30)};
+    const auto row = [view](const QString &id) {
+        for (int index = 0; index < view->model()->rowCount(); ++index)
+            if (view->model()->index(index, 0).data(AnnotationModel::ItemIdRole).toString() == id) return view->model()->index(index, 0);
+        return QModelIndex();
+    };
+
+    // The newest version arrives; the earlier one stays on screen. The Shell gives the cards.
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
+    QVERIFY(linkDirectory(library.generations.at(1), library.current));
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+    QVERIFY(part.keepsEarlierVersion());
+    part.setSidebarReviewCards(cards);
+    QCOMPARE(view->model()->rowCount(), 2);
+    const QModelIndex here = row(QStringLiteral("on-this-version"));
+    const QModelIndex newest = row(QStringLiteral("on-the-newest"));
+    QVERIFY(here.isValid() && newest.isValid());
+    QCOMPARE(here.data(AnnotationModel::PageRole).toInt(), 0);
+    QVERIFY(!here.data(AnnotationModel::ReviewCardOnNewestVersionRole).toBool());
+    QVERIFY(newest.data(AnnotationModel::ReviewCardOnNewestVersionRole).toBool());
+    QCOMPARE(newest.data(AnnotationModel::ReviewCardStatusRole).toString(), QStringLiteral("On the newest version"));
+    QCOMPARE(newest.data(AnnotationModel::PageRole).toInt(), -1);
+    // Reviewed as usual: the queue has it on the Library's PDF.
+    QCOMPARE(newest.data(AnnotationModel::ReviewCardKindRole).toMap().value(QStringLiteral("state")).toString(), QStringLiteral("new"));
+    QCOMPARE(here.data(AnnotationModel::ReviewCardKindRole).toMap().value(QStringLiteral("state")).toString(), QStringLiteral("new"));
+    // Listed whatever the page.
+    reviews->slotCurrentPageOnly(true);
+    reviews->notifyCurrentPageChanged(0, 1);
+    QVERIFY(row(QStringLiteral("on-the-newest")).isValid());
+    QVERIFY(!row(QStringLiteral("on-this-version")).isValid());
+    reviews->slotCurrentPageOnly(false);
+
+    // A card made here now (on the version on screen) is there at once, placed on it.
+    QJsonArray more = cards;
+    more.append(card(QStringLiteral("made-now"), library.sha256.at(0), 2));
+    part.setSidebarReviewCards(more);
+    QVERIFY(row(QStringLiteral("made-now")).isValid());
+    QCOMPARE(row(QStringLiteral("made-now")).data(AnnotationModel::PageRole).toInt(), 1);
+
+    // Choosing the card of the newest version shows that version, then the card there.
+    QVERIFY(reviews->selectReviewCard(QStringLiteral("on-the-newest")));
+    QTRY_VERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 40u);
+    QCOMPARE(reviews->m_activeReviewCardId, QStringLiteral("on-the-newest"));
+    const QModelIndex shown = row(QStringLiteral("on-the-newest"));
+    QVERIFY(shown.isValid());
+    QVERIFY(!shown.data(AnnotationModel::ReviewCardOnNewestVersionRole).toBool());
+    QCOMPARE(shown.data(AnnotationModel::PageRole).toInt(), 29);
+    QCOMPARE(shown.data(AnnotationModel::ReviewCardStatusRole).toString(), QStringLiteral("Answer highlighted in PDF"));
 }
 
 // Test that Okular doesn't crash after a canceled reload
@@ -18229,6 +21057,61 @@ void PartTest::testTOCSourceMenu()
 }
 
 // r-click on selected text gives the complete copy and annotation menu
+// 18 Nov crash: a Sync that brought a new PDF reloaded the document while the text menu was open,
+// and Open source then read the page that was gone (Page::textSelection on a deleted page).
+void PartTest::testOpenSourceAfterTheDocumentReloadedUnderTheMenu()
+{
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    const double mouseY = height * 0.052;
+    simulateMouseSelection(width * 0.12, mouseY, width * 0.70, mouseY, part.m_pageView->viewport());
+
+    PageView *view = part.m_pageView;
+    QVERIFY(QObject::disconnect(view, SIGNAL(openTexSourceRequested(int, double, double, QString)), &part, nullptr));
+    QSignalSpy openTexSourceRequested(view, SIGNAL(openTexSourceRequested(int, double, double, QString)));
+    bool menuClosed = false;
+    QTimer menuWatcher;
+    menuWatcher.setInterval(50);
+    QObject::connect(&menuWatcher, &QTimer::timeout, view, [&part, view, &menuClosed, &menuWatcher]() {
+        QMenu *menu = qobject_cast<QMenu *>(view->findChild<QMenu *>(QStringLiteral("PopupMenu")));
+        if (!menu || !menu->isVisible()) {
+            return;
+        }
+        menuWatcher.stop();
+        const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+        QAction *openTexSource = menu->findChild<QAction *>(QStringLiteral("OpenTexSource"));
+        QVERIFY(openTexSource);
+        QVERIFY(openTexSource->isEnabled());
+        // The document reloads under the open menu, its pages and their selections replaced.
+        part.reload();
+        QTRY_VERIFY(part.m_document->isOpened() && part.m_document->pages() > 0);
+        menu->setActiveAction(openTexSource);
+        QTest::keyClick(menu, Qt::Key_Return);
+        menuClosed = true;
+    });
+    menuWatcher.start();
+    QTest::mouseMove(view->viewport(), QPoint(width * 0.40, mouseY));
+    QTest::mouseClick(view->viewport(), Qt::RightButton, Qt::NoModifier, QPoint(width * 0.40, mouseY), 100);
+    QTRY_VERIFY(menuClosed);
+    // Open source went where the selection was when the menu opened.
+    QTRY_COMPARE(openTexSourceRequested.count(), 1);
+    const QList<QVariant> request = openTexSourceRequested.constFirst();
+    QCOMPARE(request.at(0).toInt(), 1);
+    QVERIFY(request.at(1).toDouble() >= 0.0 && request.at(1).toDouble() <= 1.0);
+    QVERIFY(!request.at(3).toString().trimmed().isEmpty());
+}
+
 void PartTest::testTextSelectionMenu()
 {
     QVariantList dummyArgs;
@@ -18737,6 +21620,113 @@ void PartTest::testRectSelectionCreatesManualReviewRequest()
     QVERIFY(rect.at(3).toDouble() <= 1.0);
 }
 
+void PartTest::testQuestionsAreAskedNotKept()
+{
+    // User, 27 Nov 2026: a question is not saved; Ask Agent sends it to the agent at once.
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QCoreApplication::processEvents();
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    auto *feedback = part.m_pageView->documentFeedback();
+    QList<QJsonObject> written;
+    feedback->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    feedback->setDocument(kDocumentFeedbackDocument, shownSha);
+    feedback->setReviewVersion({{QStringLiteral("pdf_sha256"), shownSha}, {QStringLiteral("source_built"), false}});
+    const auto select = [&part] {
+        auto area = std::make_unique<Okular::RegularAreaRect>();
+        area->appendShape(Okular::NormalizedRect(0.29, 0.162, 0.43, 0.171));
+        part.m_document->setPageTextSelection(0, std::move(area), QColor(Qt::blue));
+    };
+    QSignalSpy asked(part.m_pageView.data(), SIGNAL(documentQuestionAsked(QJsonObject)));
+
+    // Question…: Ask Agent, which needs words; no pictures (they would not go with it).
+    select();
+    auto *editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
+    QVERIFY(editor);
+    auto *ask = editor->findChild<QPushButton *>(QStringLiteral("reviewFeedbackAsk"));
+    QVERIFY(ask && ask->isVisibleTo(editor));
+    QVERIFY(!ask->isEnabled());
+    QVERIFY(!editor->findChild<QWidget *>(QStringLiteral("reviewFeedbackPictures"))->isVisibleTo(editor));
+    // Comment instead: no Ask Agent, and kept as before.
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackOther"))->click();
+    QVERIFY(!ask->isVisibleTo(editor));
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackQuestion"))->click();
+    QVERIFY(ask->isVisibleTo(editor));
+    editor->findChild<QPlainTextEdit *>(QStringLiteral("reviewFeedbackComment"))->setPlainText(QStringLiteral("Is credit assignment the same problem?"));
+    QVERIFY(ask->isEnabled());
+    ask->click();
+    QVERIFY(!editor->isVisible());
+    QVERIFY(written.isEmpty());
+    QCOMPARE(asked.size(), 1);
+    const QJsonObject request = asked.constFirst().constFirst().toJsonObject();
+    QCOMPARE(request.value(QStringLiteral("question")).toString(), QStringLiteral("Is credit assignment the same problem?"));
+    QVERIFY(!request.value(QStringLiteral("quote")).toString().isEmpty());
+    QCOMPARE(request.value(QStringLiteral("page")).toInt(), 1);
+    QCOMPARE(request.value(QStringLiteral("html")).toBool(), false);
+    const QJsonArray region = request.value(QStringLiteral("regions")).toArray().first().toArray();
+    QCOMPARE(region.size(), 4);
+    QVERIFY(region.at(0).toDouble() < region.at(2).toDouble() && region.at(1).toDouble() < region.at(3).toDouble());
+    // Without the Thoughts app nobody sends it: it is offered again.
+    QCOMPARE(part.m_pageView->unsentQuestion(), QStringLiteral("Is credit assignment the same problem?"));
+    select();
+    editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
+    QCOMPARE(editor->comment(), QStringLiteral("Is credit assignment the same problem?"));
+    editor->close();
+    QVERIFY(written.isEmpty());
+
+    // A comment kept in the document cannot become a question.
+    select();
+    editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::other());
+    editor->findChild<QPlainTextEdit *>(QStringLiteral("reviewFeedbackComment"))->setPlainText(QStringLiteral("Fix the bound."));
+    editor->close();
+    QCOMPARE(written.size(), 1);
+    editor = part.m_pageView->openDocumentFeedbackEditor(written.constLast().value(QStringLiteral("feedback_id")).toString());
+    QVERIFY(!editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackQuestion"))->isVisibleTo(editor));
+    QVERIFY(!editor->findChild<QPushButton *>(QStringLiteral("reviewFeedbackAsk"))->isVisibleTo(editor));
+    editor->close();
+
+    // A question kept before: Ask Agent sends it, then it goes (Undo brings it back).
+    select();
+    const QJsonObject old = keptQuestion(part.m_pageView, QStringLiteral("Why random?"));
+    QVERIFY(feedback->write(old));
+    const int before = written.size();
+    editor = part.m_pageView->openDocumentFeedbackEditor(old.value(QStringLiteral("feedback_id")).toString());
+    ask = editor->findChild<QPushButton *>(QStringLiteral("reviewFeedbackAsk"));
+    QVERIFY(ask->isVisibleTo(editor) && ask->isEnabled());
+    ask->click();
+    QCOMPARE(asked.size(), 2);
+    QCOMPARE(asked.constLast().constFirst().toJsonObject().value(QStringLiteral("question")).toString(), QStringLiteral("Why random?"));
+    QCOMPARE(written.size(), before + 1);
+    QVERIFY(written.constLast().value(QStringLiteral("deleted")).toBool());
+
+    // A comment of the other person of a shared Project (the server's shared_author) says whose it is.
+    select();
+    QJsonObject theirs = Thoughts::DocumentFeedback::withKind(part.m_pageView->documentFeedbackForSelection(Thoughts::ReviewCardFeedback::positive(), QString()),
+                                                             Thoughts::DocumentFeedback::other());
+    theirs.insert(QStringLiteral("polarity"), Thoughts::ReviewCardFeedback::neutral());
+    theirs.insert(QStringLiteral("comment"), QStringLiteral("Rewrite the first figure"));
+    const QString now = Thoughts::ReviewCardFeedback::timestamp(QDateTime::currentDateTimeUtc());
+    theirs.insert(QStringLiteral("created_at"), now);
+    theirs.insert(QStringLiteral("updated_at"), now);
+    theirs.insert(QStringLiteral("shared_author"), QJsonObject{{QStringLiteral("username"), QStringLiteral("alex")}});
+    QCOMPARE(Thoughts::DocumentFeedback::validationError(theirs), QString());
+    QVERIFY(feedback->write(theirs));
+    editor = part.m_pageView->openDocumentFeedbackEditor(theirs.value(QStringLiteral("feedback_id")).toString());
+    QVERIFY(editor->findChild<QLabel *>(QStringLiteral("reviewFeedbackDates"))->text().startsWith(QStringLiteral("By alex · Created ")));
+    editor->close();
+    QTRY_VERIFY(part.m_reviewsWidget->m_model->indexForFeedback(theirs.value(QStringLiteral("feedback_id")).toString()).isValid());
+    QVERIFY(part.m_reviewsWidget->m_model->indexForFeedback(theirs.value(QStringLiteral("feedback_id")).toString())
+                .data(AnnotationModel::ReviewCardStatusRole).toString().startsWith(QStringLiteral("by alex")));
+}
+
 void PartTest::testCommentKindsAndVersions()
 {
     // A comment on a passage is a like, a dislike, a question or something else (document-feedback.md
@@ -18784,6 +21774,10 @@ void PartTest::testCommentKindsAndVersions()
     editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
     editor->findChild<QPlainTextEdit *>(QStringLiteral("reviewFeedbackComment"))->setPlainText(QStringLiteral("Why this bound?"));
     editor->close();
+    // Asked, never kept (27 Nov 2026); one kept before still lists as a question.
+    QVERIFY(written.isEmpty());
+    select();
+    QVERIFY(feedback->write(keptQuestion(part.m_pageView, QStringLiteral("Why this bound?"))));
     QCOMPARE(written.size(), 1);
     const QJsonObject question = written.constLast();
     QCOMPARE(Thoughts::DocumentFeedback::validationError(question), QString());
@@ -19880,14 +22874,16 @@ void PartTest::testFeedbackEditorKeepsWhatWasWritten()
     QCOMPARE(written.size(), 3);
     QCOMPARE(comment(), QStringLiteral("Escaped"));
 
-    // So does the choice of a kind, with the text it needs.
+    // So does the choice of a kind, with the text it needs. A dislike cannot become a question
+    // (questions are asked, never kept).
     editor = part.m_pageView->openDocumentFeedbackEditor(id);
-    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackQuestion"))->click();
+    QVERIFY(!editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackQuestion"))->isVisibleTo(editor));
+    editor->findChild<QToolButton *>(QStringLiteral("reviewFeedbackOther"))->click();
     clickAway(editor);
     QCOMPARE(written.size(), 4);
-    QCOMPARE(Thoughts::DocumentFeedback::kindOf(written.constLast()), Thoughts::DocumentFeedback::question());
+    QCOMPARE(Thoughts::DocumentFeedback::kindOf(written.constLast()), Thoughts::DocumentFeedback::other());
 
-    // A question is its text: emptied, it stays what it was.
+    // A comment is its text: emptied, it stays what it was.
     editor = part.m_pageView->openDocumentFeedbackEditor(id);
     write(editor, QString());
     clickAway(editor);
@@ -19916,8 +22912,15 @@ void PartTest::testFeedbackEditorKeepsWhatWasWritten()
     editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::question());
     write(editor, QStringLiteral("Why?"));
     clickAway(editor);
+    // A question is asked, never kept: what was typed comes back with the next Question….
+    QCOMPARE(written.size(), 6);
+    QCOMPARE(part.m_pageView->unsentQuestion(), QStringLiteral("Why?"));
+    select();
+    editor = part.m_pageView->openNewDocumentFeedbackEditor(Thoughts::DocumentFeedback::other());
+    write(editor, QStringLiteral("Why?"));
+    clickAway(editor);
     QCOMPARE(written.size(), 7);
-    QCOMPARE(Thoughts::DocumentFeedback::kindOf(written.constLast()), Thoughts::DocumentFeedback::question());
+    QCOMPARE(Thoughts::DocumentFeedback::kindOf(written.constLast()), Thoughts::DocumentFeedback::other());
     QCOMPARE(comment(), QStringLiteral("Why?"));
 
     // Delete writes the delete and not what was typed before it.
@@ -20087,6 +23090,80 @@ void PartTest::testFeedbackInAnnotations()
     qDeleteAll(part.m_pageView->findChildren<AnnotWindow *>());
 }
 
+// A figure drawn without text (25 Nov 2026: a plot whose labels are outlines): the text tool's drag
+// over it catches no text, so it selects the rectangle it covers and offers the area's feedback.
+void PartTest::testTextDragOverNoTextGivesAreaFeedback()
+{
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    PageView *view = part.m_pageView;
+    auto *feedback = view->documentFeedback();
+    QList<QJsonObject> written;
+    feedback->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString shownSha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    feedback->setDocument(kDocumentFeedbackDocument, shownSha);
+    feedback->setReviewVersion(QJsonObject{{QStringLiteral("pdf_sha256"), shownSha}, {QStringLiteral("source_built"), false}});
+
+    QStringList names;
+    bool done = false;
+    QTimer menuWatcher;
+    menuWatcher.setInterval(50);
+    QObject::connect(&menuWatcher, &QTimer::timeout, view, [&] {
+        auto *menu = view->findChild<QMenu *>(QStringLiteral("AreaFeedbackMenu"));
+        if (!menu || !menu->isVisible()) return;
+        menuWatcher.stop();
+        for (const QAction *action : menu->actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
+        if (QAction *like = menu->findChild<QAction *>(QStringLiteral("DocumentFeedbackLike"))) {
+            menu->setActiveAction(like);
+            QTest::keyClick(menu, Qt::Key_Return);
+        }
+        if (menu->isVisible()) menu->close();
+        done = true;
+    });
+    menuWatcher.start();
+    const int width = view->viewport()->width();
+    const int height = view->viewport()->height();
+    // Blank paper at the top left of the page, larger than a drag that starts beside a line.
+    simulateMouseSelection(width * 0.02, height * 0.02, width * 0.12, height * 0.10, view->viewport());
+    QVERIFY(QTest::qWaitFor([&done] { return done; }, 5000));
+    QVERIFY2(names.contains(QStringLiteral("DocumentFeedbackLike")) && names.contains(QStringLiteral("DocumentFeedbackComment")), qPrintable(names.join(QLatin1Char(','))));
+    QTRY_COMPARE(written.size(), 1);
+    const QJsonObject liked = written.last();
+    QCOMPARE(Thoughts::DocumentFeedback::validationError(liked), QString());
+    const QJsonObject anchor = liked.value(QStringLiteral("anchor")).toObject();
+    QCOMPARE(anchor.value(QStringLiteral("quote")).toObject().value(QStringLiteral("exact")).toString(), QStringLiteral("Area on page 1"));
+    const QJsonArray rect = anchor.value(QStringLiteral("pdf")).toObject().value(QStringLiteral("regions")).toArray().first().toObject().value(QStringLiteral("rect")).toArray();
+    QVERIFY(rect.at(2).toDouble() - rect.at(0).toDouble() > 0.05 && rect.at(3).toDouble() - rect.at(1).toDouble() > 0.03);
+    // The rectangle is gone once the menu closed.
+    QTRY_VERIFY(!view->findChild<QMenu *>(QStringLiteral("AreaFeedbackMenu")) || !view->findChild<QMenu *>(QStringLiteral("AreaFeedbackMenu"))->isVisible());
+
+    // A drag over text still selects the text, with no area menu.
+    names.clear();
+    done = false;
+    menuWatcher.start();
+    simulateMouseSelection(width * 0.1, height * 0.1, width * 0.8, height * 0.5, view->viewport());
+    QTest::qWait(400);
+    menuWatcher.stop();
+    QVERIFY(!done);
+    QVERIFY(part.m_document->page(0)->textSelection() && !part.m_document->page(0)->textSelection()->isEmpty());
+}
+
 void PartTest::testRectangleGivesFeedback()
 {
     // A rectangle offers what a text selection does: Like, Dislike and Comment… come first, then
@@ -20145,7 +23222,7 @@ void PartTest::testRectangleGivesFeedback()
 
     // Over text: feedback first, then copying, with the rest under More.
     const QStringList overText = rectangleMenu(QRectF(0.1, 0.1, 0.8, 0.5), QStringLiteral("DocumentFeedbackLike"));
-    QCOMPARE(overText.mid(0, 5), (QStringList{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("DocumentFeedbackQuestion"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")}));
+    QCOMPARE(overText.mid(0, 5), (QStringList{QStringLiteral("DocumentFeedbackLike"), QStringLiteral("DocumentFeedbackDislike"), QStringLiteral("AgentNoteFromPage"), QStringLiteral("DocumentFeedbackComment"), QStringLiteral("|")}));
     QVERIFY(overText.indexOf(QStringLiteral("CopyTextToClipboard")) > 3);
     QCOMPARE(overText.constLast(), QStringLiteral("More"));
     QTRY_COMPARE(written.size(), 1);
@@ -20257,6 +23334,224 @@ void PartTest::testTextSelectionCreatesManualReviewRequest()
     QVERIFY(rect.at(0).toDouble() < rect.at(2).toDouble());
     QVERIFY(rect.at(1).toDouble() < rect.at(3).toDouble());
     QVERIFY((rect.at(2).toDouble() - rect.at(0).toDouble()) * (rect.at(3).toDouble() - rect.at(1).toDouble()) > 0.5);
+}
+
+// 19 Nov 2026: an agent note's "p. 1" link to an imported web article (two pages, each many
+// screens tall) opened the page at its top. A link may name the place (protocol/agent-notes.md,
+// "Links to a place in a PDF": x, y and rect in PDF points from the bottom left of the crop box):
+// the reader puts the point near the top of the view and marks the passage until the next click
+// or for a few seconds, on a crop box away from the media box's origin, a page with /Rotate 90
+// and a page the reader turned. A malformed place leaves the page; a link of the PDF itself to a
+// place goes to the Shell.
+void PartTest::testPdfPlaceLinkScrollsToAndMarksThePassage()
+{
+    const QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdfPath = directory.filePath(QStringLiteral("web_article.pdf"));
+    // Page 1: 520 x 2300 pt shown (the crop box), its origin at (40, 60) of the media box; the
+    // passage's baseline 600 pt above the crop box's bottom. Page 2: turned by /Rotate 90.
+    QVERIFY(HandMadePdf::write(pdfPath, {{QRectF(QPointF(0, 0), QPointF(600, 2400)), QRectF(QPointF(40, 60), QPointF(560, 2360)), 0,
+                                          {{QPointF(80, 2300), QStringLiteral("Opening words of the article")}, {QPointF(140, 660), QStringLiteral("Target passage here")}}},
+                                         {QRectF(QPointF(0, 0), QPointF(400, 600)), QRectF(), 90, {{QPointF(100, 450), QStringLiteral("Turned words")}}}}));
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, pdfPath));
+    QCOMPARE(part.m_document->pages(), 2u);
+    part.widget()->resize(800, 900);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    PageView *view = part.m_pageView;
+    // Where the reader finds a word of a page, as it shows the page (normalized).
+    // (The text page keeps glyphs: the word is the run of them that spells it.)
+    const auto wordCenter = [&part](int page, const QString &word) -> QPointF {
+        part.m_document->requestTextPage(page);
+        const Okular::TextEntity::List glyphs = part.m_document->page(page)->words(nullptr, Okular::TextPage::AnyPixelTextAreaInclusionBehaviour);
+        for (qsizetype start = 0; start < glyphs.size(); ++start) {
+            QString spelled;
+            Okular::NormalizedRect area = glyphs.at(start).area();
+            for (qsizetype at = start; at < glyphs.size() && spelled.size() < word.size(); ++at) {
+                spelled += glyphs.at(at).text();
+                area |= glyphs.at(at).area();
+            }
+            if (spelled == word) return QPointF((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+        }
+        return QPointF(-1, -1);
+    };
+    const auto highlighted = [&part](int page) -> QRectF {
+        const Okular::RegularAreaRect *selection = part.m_document->page(page)->textSelection();
+        if (!selection || selection->isEmpty()) return {};
+        const Okular::NormalizedRect first = selection->first();
+        return QRectF(QPointF(first.left, first.top), QPointF(first.right, first.bottom));
+    };
+    part.m_document->requestTextPage(0);
+    part.m_document->requestTextPage(1);
+    QTRY_VERIFY(part.m_document->page(0)->hasTextPage() && part.m_document->page(1)->hasTextPage());
+    const QPointF target = wordCenter(0, QStringLiteral("Target"));
+    QVERIFY2(target.y() > 0.7 && target.y() < 0.76, qPrintable(QStringLiteral("%1 %2 [%3]").arg(target.x()).arg(target.y()).arg(part.m_document->page(0)->text())));
+
+    // The passage: "Target passage here" at (100, 600) of the crop box, 14 pt.
+    const QString href = QStringLiteral("thoughts-pdf-link:web_article.pdf?page=0&x=100&y=615&rect=98,596,240,612");
+    QVERIFY(part.showPdfPlace(href));
+    const Okular::DocumentViewport place = part.m_document->viewport();
+    QCOMPARE(place.pageNumber, 0);
+    QVERIFY(place.rePos.enabled);
+    QCOMPARE(place.rePos.pos, Okular::DocumentViewport::TopLeft);
+    // y = 615 pt is 1 - 615 / 2300 of the page from its top; the view starts a few pixels above.
+    const double pointY = 1.0 - 615.0 / 2300.0;
+    QVERIFY2(place.rePos.normalizedY < pointY && place.rePos.normalizedY > pointY - 0.05, qPrintable(QString::number(place.rePos.normalizedY)));
+    QVERIFY(view->placeHighlightShown());
+    QRectF marked = highlighted(0);
+    QVERIFY2(marked.contains(target), qPrintable(QStringLiteral("%1,%2 %3x%4").arg(marked.x()).arg(marked.y()).arg(marked.width()).arg(marked.height())));
+    QVERIFY(!marked.contains(wordCenter(0, QStringLiteral("Opening"))));
+    QCOMPARE(part.m_document->page(0)->textSelectionColor(), QColor(255, 210, 0, 150));
+    // On screen: the passage in the top part of the view, not at the page's top.
+    QTRY_VERIFY(view->verticalScrollBar()->value() > 0);
+    QTRY_VERIFY2([&] {
+        const QRectF onScreen = view->reviewFeedbackRect(1, marked).translated(-view->horizontalScrollBar()->value(), -view->verticalScrollBar()->value());
+        return onScreen.top() > 0 && onScreen.top() < view->viewport()->height() / 3.0;
+    }(), "the passage is not near the top of the view");
+
+    // The next click takes the mark away.
+    QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(view->viewport()->width() / 2, view->viewport()->height() - 20));
+    QTRY_VERIFY(!part.m_document->page(0)->textSelection());
+    QVERIFY(!view->placeHighlightShown());
+    // ... and so do a few seconds.
+    view->setPlaceHighlightDuration(150);
+    QVERIFY(part.showPdfPlace(href));
+    QVERIFY(part.m_document->page(0)->textSelection());
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_document->page(0)->textSelection(), 3000);
+    QVERIFY(!view->placeHighlightShown());
+    view->setPlaceHighlightDuration(60000);
+
+    // /Rotate 90: the link is in the PDF's user space, the page shown turned.
+    const QPointF turned = wordCenter(1, QStringLiteral("Turned"));
+    QVERIFY(turned.x() >= 0);
+    QVERIFY(part.showPdfPlace(QStringLiteral("thoughts-pdf-link:web_article.pdf?page=1&x=100&y=465&rect=98,446,190,462")));
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    marked = highlighted(1);
+    QVERIFY2(marked.contains(turned), qPrintable(QStringLiteral("%1,%2 %3x%4 word %5,%6").arg(marked.x()).arg(marked.y()).arg(marked.width()).arg(marked.height()).arg(turned.x()).arg(turned.y())));
+    // Taller than wide: the line runs down the shown page.
+    QVERIFY(marked.height() > marked.width());
+
+    // The reader's own rotation on top.
+    part.m_document->setRotation(Okular::Rotation90);
+    const QPointF rotated = wordCenter(0, QStringLiteral("Target"));
+    QVERIFY(rotated.x() >= 0);
+    QVERIFY(part.showPdfPlace(href));
+    marked = highlighted(0);
+    QVERIFY2(marked.contains(rotated), qPrintable(QStringLiteral("%1,%2 %3x%4 word %5,%6").arg(marked.x()).arg(marked.y()).arg(marked.width()).arg(marked.height()).arg(rotated.x()).arg(rotated.y())));
+    part.m_document->setRotation(Okular::Rotation0);
+
+    // A malformed place: the page only. Past the last page: the last one. No such link: nothing.
+    part.m_document->setViewportPage(0);
+    QVERIFY(part.showPdfPlace(QStringLiteral("thoughts-pdf-link:web_article.pdf?page=1&y=abc&rect=1,2,3")));
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    QVERIFY(!part.m_document->viewport().rePos.enabled);
+    QVERIFY(!part.m_document->page(1)->textSelection());
+    QVERIFY(!view->placeHighlightShown());
+    part.m_document->setViewportPage(0);
+    QVERIFY(part.showPdfPlace(QStringLiteral("thoughts-pdf-link:web_article.pdf?page=9&y=100")));
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    QVERIFY(!part.showPdfPlace(QStringLiteral("https://example.org/web_article.pdf?page=1")));
+    QVERIFY(!part.showPdfPlace(QStringLiteral("thoughts-pdf-link:../web_article.pdf?page=1&y=100")));
+
+    // A link of the PDF to a place in a Library PDF: to the Shell, not the browser.
+    QSignalSpy placeLinks(&part, &Okular::Part::requestOpenPdfPlaceLink);
+    const Okular::BrowseAction link(QUrl(QStringLiteral("thoughts-pdf-link:other_paper.pdf?page=2&x=72&y=400&rect=60,380,300,410")));
+    part.m_document->processAction(&link);
+    QCOMPARE(placeLinks.count(), 1);
+    QCOMPARE(placeLinks.first().first().toString(), QStringLiteral("thoughts-pdf-link:other_paper.pdf?page=2&x=72&y=400&rect=60,380,300,410"));
+}
+
+void PartTest::testSectionHeadingRightClickOffersSectionReviewCard()
+{
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    QDir root(docsRoot.path());
+    QVERIFY(root.mkpath(QStringLiteral("current_pdfs")));
+    const QString pdfPath = root.filePath(QStringLiteral("current_pdfs/section-heading.pdf"));
+    {
+        QPdfWriter writer(pdfPath);
+        writer.setResolution(72);
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+        QPainter painter(&writer);
+        QFont heading = painter.font();
+        heading.setPointSizeF(20);
+        heading.setBold(true);
+        QFont body = painter.font();
+        body.setPointSizeF(10);
+        painter.setFont(heading);
+        painter.drawText(QPointF(60, 120), QStringLiteral("Global batch"));
+        painter.setFont(body);
+        for (int line = 0; line < 20; ++line)
+            painter.drawText(QPointF(60, 160 + 16 * line), QStringLiteral("The global batch is split among the copies of the model, line %1.").arg(line));
+    }
+
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, pdfPath));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "setDocsRoot", Q_ARG(QString, docsRoot.path())));
+    part.widget()->resize(800, 900);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+    part.m_document->requestTextPage(0);
+    QTRY_VERIFY(!part.m_document->page(0)->text().isEmpty());
+
+    PageView *view = part.m_pageView;
+    QSignalSpy requestSpy(&part, &Okular::Part::requestSectionReviewCard);
+    // The page's context menu at a place on the page (normalized): its actions, choosing the section card when offered.
+    const auto menuAt = [&](const QPointF &onPage, bool choose) {
+        QStringList names;
+        bool done = false;
+        QTimer menuWatcher;
+        menuWatcher.setInterval(50);
+        QObject::connect(&menuWatcher, &QTimer::timeout, view, [&] {
+            QMenu *menu = view->findChild<QMenu *>(QStringLiteral("PopupMenu"));
+            if (!menu || !menu->isVisible()) return;
+            menuWatcher.stop();
+            for (QAction *action : menu->actions()) names.append(action->isSeparator() ? QStringLiteral("|") : action->objectName());
+            QAction *section = menu->findChild<QAction *>(QStringLiteral("AddSectionReviewCard"));
+            if (choose && section) {
+                menu->setActiveAction(section);
+                QTest::keyClick(menu, Qt::Key_Return);
+            } else {
+                menu->close();
+            }
+            done = true;
+        });
+        menuWatcher.start();
+        const QRectF place = view->reviewFeedbackRect(1, QRectF(onPage, QSizeF(0.001, 0.001)));
+        const QPointF point = place.topLeft() - QPointF(view->horizontalScrollBar()->value(), view->verticalScrollBar()->value());
+        QTest::mouseClick(view->viewport(), Qt::RightButton, Qt::NoModifier, point.toPoint(), 100);
+        QTest::qWaitFor([&done] { return done; }, 5000);
+        return names;
+    };
+
+    // On the heading: Add Review Card for This Section…, which asks for the heading's line.
+    const QStringList onHeading = menuAt(QPointF(80.0 / 595, 114.0 / 842), true);
+    QVERIFY2(onHeading.contains(QStringLiteral("AddSectionReviewCard")), qPrintable(onHeading.join(QLatin1Char(','))));
+    QTRY_COMPARE(requestSpy.count(), 1);
+    const QList<QVariant> request = requestSpy.takeFirst();
+    QCOMPARE(QFileInfo(request.at(0).toString()).absoluteFilePath(), QFileInfo(pdfPath).absoluteFilePath());
+    QCOMPARE(request.at(1).toInt(), 1);
+    const QVariantList rect = request.at(2).toList();
+    QCOMPARE(rect.size(), 4);
+    QVERIFY(rect.at(1).toDouble() < 114.0 / 842 && rect.at(3).toDouble() > 114.0 / 842);
+    QVERIFY(rect.at(3).toDouble() < 150.0 / 842); // the heading's line only
+
+    // On a line of text: no such entry.
+    const QStringList onText = menuAt(QPointF(100.0 / 595, 157.0 / 842), true);
+    QVERIFY(!onText.isEmpty());
+    QVERIFY(!onText.contains(QStringLiteral("AddSectionReviewCard")));
+    QCOMPARE(requestSpy.count(), 0);
 }
 
 void PartTest::testTextSelectionOverAPageBreakCreatesOneMultiAreaRequest()
@@ -22038,7 +25333,9 @@ void PartTest::testAnnotationSidebarUnifiedTypes()
     // belongs to its own, with a switch of its own.
     auto *feedbackSwitch = reviews->findChild<QPushButton *>(QStringLiteral("reviewsFeedbackFilter"));
     QVERIFY(comments && feedbackSwitch && proposals && cards);
-    QCOMPARE(reviews->findChild<QWidget *>(QStringLiteral("annotationTypeFilters"))->findChildren<QPushButton *>().size(), 4);
+    // ... and after them the Overlay tab (reading-overlays.md §4).
+    QCOMPARE(reviews->findChild<QWidget *>(QStringLiteral("annotationTypeFilters"))->findChildren<QPushButton *>().size(), 5);
+    QVERIFY(reviews->findChild<QPushButton *>(QStringLiteral("reviewsOverlayTab")));
     QVERIFY(comments->isChecked() && proposals->isChecked());
     QVERIFY(!reviews->findChild<QWidget *>(QStringLiteral("unplacedComments")));
 
@@ -22206,6 +25503,18 @@ void PartTest::testReviewCardScheduleText()
     retired.remove(QStringLiteral("due_from"));
     retired.insert(QStringLiteral("retired_at"), utc(now.addDays(-2)));
     QCOMPARE(text(retired).line, QStringLiteral("Retired · 3 reviews"));
+    // A project card says so after when it is due, and first that its passage changed.
+    auto project = reviewCard(now.addDays(3));
+    project.insert(QStringLiteral("review_kind"), QStringLiteral("project"));
+    QVERIFY2(text(project).line.startsWith(future.parts.first() + QStringLiteral(" · Project · ")), qPrintable(text(project).line));
+    QVERIFY(text(project).details.startsWith(QStringLiteral("Project card: ")));
+    project.insert(QStringLiteral("passage_changed"), true);
+    QVERIFY2(text(project).line.startsWith(QStringLiteral("Changed since you last saw it · ")), qPrintable(text(project).line));
+    QVERIFY(text(project).details.startsWith(QStringLiteral("Changed since you last saw it\nProject card: ")));
+    auto knowledgeCard = reviewCard(now.addDays(3));
+    knowledgeCard.insert(QStringLiteral("review_kind"), QStringLiteral("knowledge"));
+    knowledgeCard.insert(QStringLiteral("passage_changed"), true);
+    QCOMPARE(text(knowledgeCard).line, future.line); // knowledge cards are never marked
     QVERIFY(!text(retired).due);
     QVERIFY(text(retired).details.startsWith(QStringLiteral("Retired %1: not reviewed; its history and schedule are kept.\n").arg(local(now.addDays(-2)))));
     auto never = retired;
@@ -22391,6 +25700,23 @@ void PartTest::testAnnotationSidebarReviewCardSchedule()
     QCOMPARE(row(0).data(AnnotationModel::ReviewCardScheduleRole).toString(), QStringLiteral("Overdue 8 days · waiting for its place in the PDF · 3 reviews"));
     QVERIFY(!row(0).data(AnnotationModel::ReviewCardDueRole).toBool());
     QVERIFY(row(0).data(AnnotationModel::ReviewCardStatusRole).toString().contains(QStringLiteral("needs updating")));
+
+    // A project card shows a briefcase and a knowledge card the card list (18 Nov: every card's
+    // icon was the same, whatever its kind).
+    QJsonObject projectCard = card(QStringLiteral("project"), 1, QStringLiteral("What is left to build?"), now.addDays(3).addSecs(60));
+    QJsonObject projectSchedule = projectCard.value(QStringLiteral("sidebar_schedule")).toObject();
+    projectSchedule.insert(QStringLiteral("review_kind"), QStringLiteral("project"));
+    projectCard.insert(QStringLiteral("sidebar_schedule"), projectSchedule);
+    QJsonObject knowledgeCard = card(QStringLiteral("knowledge"), 2, QStringLiteral("What does the second page say?"), now.addDays(4));
+    QJsonObject knowledgeSchedule = knowledgeCard.value(QStringLiteral("sidebar_schedule")).toObject();
+    knowledgeSchedule.insert(QStringLiteral("review_kind"), QStringLiteral("knowledge"));
+    knowledgeCard.insert(QStringLiteral("sidebar_schedule"), knowledgeSchedule);
+    part.setSidebarReviewCards({projectCard, knowledgeCard});
+    QTRY_COMPARE(view->model()->rowCount(), 2);
+    QHash<QString, QString> icons;
+    for (int index = 0; index < 2; ++index) icons.insert(row(index).data().toString(), row(index).data(Qt::DecorationRole).value<QIcon>().name());
+    QCOMPARE(icons.value(QStringLiteral("What is left to build?")), QStringLiteral("tools"));
+    QCOMPARE(icons.value(QStringLiteral("What does the second page say?")), QStringLiteral("view-list-details"));
 }
 
 // A retired card stays on the PDF version it was on when it was retired (thoughts-server
@@ -22708,11 +26034,13 @@ void PartTest::testAnnotationSidebarReviewCards()
     reviews->activateReviewCard(view->model()->index(0, 0));
     QWidget *sidebarParent = reviews->parentWidget();
     reviews->setParent(nullptr);
-    reviews->resize(354, 600);
+    QWidget *typeFilters = reviews->findChild<QWidget *>(QStringLiteral("annotationTypeFilters"));
+    // The type filters and the Overlay tab share one row when the sidebar is wide enough ...
+    int oneRow = 4;
+    for (const auto *button : typeFilters->findChildren<QPushButton *>()) oneRow += button->sizeHint().width();
+    reviews->resize(std::max(354, oneRow + 60), 600);
     reviews->show();
     QCoreApplication::processEvents();
-    // The three type filters share one row when the sidebar is wide enough ...
-    QWidget *typeFilters = reviews->findChild<QWidget *>(QStringLiteral("annotationTypeFilters"));
     const auto filterRows = [&] {
         QSet<int> rows;
         for (const auto *button : typeFilters->findChildren<QPushButton *>()) rows.insert(button->geometry().top());
@@ -22722,9 +26050,11 @@ void PartTest::testAnnotationSidebarReviewCards()
     // One button high, within the control's 2 px frame.
     QCOMPARE(typeFilters->height(), filter->height() + 4);
     if (!qEnvironmentVariableIsEmpty("THOUGHTS_SIDEBAR_PREVIEW")) reviews->grab().save(qEnvironmentVariable("THOUGHTS_SIDEBAR_PREVIEW"));
-    // ... and wrap into two rows instead of forcing a narrow sidebar wider.
-    reviews->resize(typeFilters->minimumWidth() + 20, 600);
+    // ... and wrap into two rows (three at the narrowest) instead of forcing a narrow sidebar wider.
+    reviews->resize(oneRow - 10, 600);
     QTRY_COMPARE(filterRows(), 2);
+    reviews->resize(typeFilters->minimumWidth() + 20, 600);
+    QTRY_VERIFY(filterRows() >= 2);
     QTRY_VERIFY(typeFilters->height() > filter->height());
     QVERIFY(typeFilters->minimumWidth() < 354 - 40);
     reviews->hide();
@@ -22857,6 +26187,19 @@ void PartTest::testAnnotationSidebarReviewCardPdfHighlight()
         QCOMPARE(status(), QStringLiteral("Answer highlighted in PDF"));
         QTRY_VERIFY(highlightedTextPixels() > 20);
     }
+    // A click on the highlighted card takes its highlight off and deselects it; the next click brings it back.
+    {
+        QSignalSpy cleared(reviews, &Reviews::clearReviewCardPresentationRequested);
+        clickCard(0, false);
+        QCOMPARE(cleared.size(), 1);
+        QVERIFY(reviews->m_activeReviewCardId.isEmpty());
+        QVERIFY(!view->selectionModel()->hasSelection());
+        QVERIFY(status() != QStringLiteral("Answer highlighted in PDF"));
+        clickCard(0, false);
+        QCOMPARE(status(), QStringLiteral("Answer highlighted in PDF"));
+        QVERIFY(!reviews->m_activeReviewCardId.isEmpty());
+        QCOMPARE(cleared.size(), 1);
+    }
     QSignalSpy editRequested(&part, &Okular::Part::requestEditReviewCard);
     const auto chooseEdit = [&](const QString &name) {
         QTimer::singleShot(0, &part, [name] {
@@ -22915,6 +26258,48 @@ void PartTest::testAnnotationSidebarReviewCardPdfHighlight()
     QCOMPARE(mergeRequested.takeFirst().at(0).toStringList(), (QStringList{QStringLiteral("toggle-card"), QStringLiteral("second-card")}));
     QCOMPARE(view->selectionModel()->selectedRows().size(), 2);
     QVERIFY(editRequested.isEmpty() && openRequested.isEmpty());
+    // The card's kind is chosen in Edit… (23 Nov 2026): the menu has no kind entries.
+    QStringList menuEntries;
+    QTimer::singleShot(0, &part, [&menuEntries] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        for (QAction *action : menu->actions())
+            if (!action->isSeparator()) menuEntries.append(action->text());
+        menu->close();
+    });
+    QVERIFY(QMetaObject::invokeMethod(reviews, "contextMenuRequested", Q_ARG(QPoint, secondCard)));
+    QVERIFY(menuEntries.contains(QStringLiteral("Edit…")));
+    for (const QString &gone : {QStringLiteral("Make project card"), QStringLiteral("Make knowledge card"), QStringLiteral("Follow the Project")})
+        QVERIFY2(!menuEntries.join(QLatin1Char('|')).contains(gone), qPrintable(menuEntries.join(QLatin1Char('|'))));
+    // Retire and Delete: on every selected card when the right-clicked card is one of them, else on that card.
+    QSignalSpy retireRequested(&part, &Okular::Part::requestRetireReviewCards);
+    QSignalSpy deleteRequested(&part, &Okular::Part::requestDeleteReviewCards);
+    const auto chooseLabelled = [&part](const QString &name, QString *label) {
+        QTimer::singleShot(0, &part, [name, label] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            QVERIFY(menu);
+            auto *action = menu->findChild<QAction *>(name);
+            if (!action) { menu->close(); QFAIL("Retire or Delete is missing"); }
+            *label = action->text();
+            menu->setActiveAction(action);
+            QTest::keyClick(menu, Qt::Key_Return);
+        });
+    };
+    QString retireLabel;
+    view->selectionModel()->select(view->model()->index(0, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    view->selectionModel()->select(view->model()->index(1, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    chooseLabelled(QStringLiteral("retireSidebarReviewCards"), &retireLabel);
+    QVERIFY(QMetaObject::invokeMethod(reviews, "contextMenuRequested", Q_ARG(QPoint, secondCard)));
+    QCOMPARE(retireLabel, QStringLiteral("Retire 2 cards"));
+    QCOMPARE(retireRequested.size(), 1);
+    QCOMPARE(retireRequested.takeFirst().at(0).toStringList(), (QStringList{QStringLiteral("toggle-card"), QStringLiteral("second-card")}));
+    QString deleteLabel;
+    view->selectionModel()->clearSelection();
+    chooseLabelled(QStringLiteral("deleteSidebarReviewCards"), &deleteLabel);
+    QVERIFY(QMetaObject::invokeMethod(reviews, "contextMenuRequested", Q_ARG(QPoint, secondCard)));
+    QCOMPARE(deleteLabel, QStringLiteral("Delete card…"));
+    QCOMPARE(deleteRequested.size(), 1);
+    QCOMPARE(deleteRequested.takeFirst().at(0).toStringList(), QStringList{QStringLiteral("second-card")});
     QVERIFY(part.focusSidebarReviewCard(QStringLiteral("toggle-card")));
     QTest::qWait(150);
     const QImage rendered = part.m_pageView->viewport()->grab().toImage();
@@ -22943,6 +26328,7 @@ void PartTest::testAnnotationSidebarReviewCardPdfHighlight()
         clickCard(0, true);
         QCOMPARE(status(), QStringLiteral("Answer highlighted in PDF"));
         QCOMPARE(part.m_document->currentPage(), 0u); // Double-click jumps to the answer.
+        QCOMPARE(view->currentIndex().row(), 0); // and leaves the card selected.
         QTRY_VERIFY(highlightedTextPixels() > 20); // Repeated double-clicks never hide the text.
         QCOMPARE(view->visualRect(view->model()->index(0, 0)).height(), compactHeight);
     }
@@ -23189,6 +26575,167 @@ void PartTest::testAgentProposalReviewRecoversFromOverviewSource()
     QVERIFY(unavailable.value(QStringLiteral("error")).toString().contains(QStringLiteral("could not be checked")));
 }
 
+// The proposals list follows the text (24 Nov): main.tex's preamble, then a section main.tex
+// inputs, in line order, then main.tex after the \input; not the order the sources were read.
+void PartTest::testAgentProposalsAreListedInReadingOrder()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString project = temporary.filePath(QStringLiteral("docs-paper"));
+    QVERIFY(QDir().mkpath(project + QStringLiteral("/tex/source")) && QDir().mkpath(project + QStringLiteral("/tex/fragments")));
+    const auto proposal = [](const char *id) -> QByteArray {
+        return QByteArray("\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{") + id + "}{Why.}{Before.}{After.}\n";
+    };
+    const auto write = [](const QString &path, const QByteArray &contents) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+    };
+    const QString main = project + QStringLiteral("/tex/source/main.tex");
+    const QString section = project + QStringLiteral("/tex/fragments/section.tex");
+    QVERIFY(write(main, "\\documentclass{article}\n" + proposal("in-preamble") + "\\begin{document}\n% \\input{tex/fragments/other}\n"
+                            "\\input{tex/fragments/section}\n" + proposal("after-section") + "\\end{document}\n"));
+    QVERIFY(write(section, "Text.\n" + proposal("first-in-section") + "More text.\n" + proposal("second-in-section")));
+    Okular::Part part(nullptr, {});
+    part.m_docsRenderRoot = temporary.path();
+    part.m_reviewsWidget->m_docsRoot = temporary.path();
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")));
+    QTRY_VERIFY(!part.m_reviewsWidget->m_agentProposalRefreshPending && !part.m_reviewsWidget->m_agentProposalWatcher->isRunning());
+    // The section's source first, then main.tex's: read in that order.
+    part.openAgentProposalReview(QStringLiteral("second-in-section"), section, 4);
+    QTRY_VERIFY(!part.m_reviewsWidget->m_agentProposalRefreshPending && !part.m_reviewsWidget->m_agentProposalWatcher->isRunning());
+    part.openAgentProposalReview(QStringLiteral("after-section"), main, 6);
+    auto *model = static_cast<AnnotationModel *>(part.annotationsModel());
+    const auto ids = [model] {
+        QStringList result;
+        for (const auto &entry : model->agentProposals()) result.append(entry.id);
+        return result;
+    };
+    QTRY_COMPARE(ids().size(), 4);
+    QCOMPARE(ids(), (QStringList{QStringLiteral("in-preamble"), QStringLiteral("first-in-section"), QStringLiteral("second-in-section"), QStringLiteral("after-section")}));
+    // Shown again after being decided elsewhere: back in its place, not at the end.
+    part.m_reviewsWidget->suppressAgentProposal(QStringLiteral("first-in-section"));
+    QCOMPARE(ids(), (QStringList{QStringLiteral("in-preamble"), QStringLiteral("second-in-section"), QStringLiteral("after-section")}));
+    part.m_reviewsWidget->restoreAgentProposal(QStringLiteral("first-in-section"), false);
+    QCOMPARE(ids(), (QStringList{QStringLiteral("in-preamble"), QStringLiteral("first-in-section"), QStringLiteral("second-in-section"), QStringLiteral("after-section")}));
+}
+
+// Undo and Redo of proposal decisions (24 Nov): ⌘Z steps back through several decisions,
+// ⇧⌘Z and the Proposals tab's arrows make an undone one again; a new decision ends Redo.
+// 24 Nov 2026: a Dislike of a paragraph, its figure and caption did not open. The editor sat beside the
+// whole passage, whose centre was below the screen; no screen held it, so the editor was not kept on one.
+void PartTest::testFeedbackEditorOpensOnScreenForALongPassage()
+{
+    QWidget host;
+    host.resize(600, 400);
+    host.show();
+    const QJsonObject record {{QStringLiteral("feedback_id"), QStringLiteral("long-passage")}, {QStringLiteral("polarity"), QStringLiteral("negative")},
+                              {QStringLiteral("comment"), QString()},
+                              {QStringLiteral("anchor"), QJsonObject {{QStringLiteral("quote"), QJsonObject {{QStringLiteral("exact"), QStringLiteral("Results for A.")}}}}}};
+    const QRect screen = QGuiApplication::primaryScreen()->availableGeometry();
+    for (const QRect &passage : {QRect(screen.left() + 20, screen.top() + 100, 500, 40000), // from mid-screen far below it
+                                 QRect(screen.left() + 20, screen.bottom() + 5000, 500, 300), // entirely below
+                                 QRect(screen.left() - 9000, screen.top() - 9000, 50, 50)}) { // entirely elsewhere
+        auto *editor = new Thoughts::ReviewFeedbackEditor(record, false, &host, true);
+        editor->popupAt(passage);
+        QVERIFY2(screen.contains(editor->geometry().topLeft()) && screen.contains(editor->geometry().bottomRight() - QPoint(1, 1)),
+                 qPrintable(QStringLiteral("editor at %1,%2 %3x%4 for a passage at %5,%6 %7x%8").arg(editor->x()).arg(editor->y()).arg(editor->width())
+                                .arg(editor->height()).arg(passage.x()).arg(passage.y()).arg(passage.width()).arg(passage.height())));
+        editor->close();
+    }
+}
+
+void PartTest::testProposalDecisionsUndoAndRedo()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString directory = temporary.filePath(QStringLiteral("docs-test/tex/source"));
+    QVERIFY(QDir().mkpath(directory));
+    const QString path = directory + QStringLiteral("/main.tex");
+    const QByteArray meta("[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]");
+    const QByteArray original = "First \\agentProposedEdit" + meta + "{agent-one}{Why one.}{Old one}{New one} end.\n"
+                                "Second \\agentProposedEdit" + meta + "{agent-two}{Why two.}{Old two}{New two} end.\n";
+    const QByteArray oneAccepted = "First New one end.\nSecond \\agentProposedEdit" + meta + "{agent-two}{Why two.}{Old two}{New two} end.\n";
+    const QByteArray bothDecided = "First New one end.\nSecond Old two end.\n";
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(original), original.size());
+    }
+    const auto source = [&path] {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    Okular::Part part(nullptr, {});
+    part.m_docsRenderRoot = temporary.path();
+    Reviews *reviews = part.m_reviewsWidget;
+    reviews->m_docsRoot = temporary.path();
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")));
+    part.widget()->resize(1000, 760);
+    part.widget()->show();
+    QTRY_VERIFY(!reviews->m_agentProposalRefreshPending && !reviews->m_agentProposalWatcher->isRunning());
+    part.openAgentProposalReview(QStringLiteral("agent-one"), path, 1);
+    auto *model = static_cast<AnnotationModel *>(part.annotationsModel());
+    QTRY_VERIFY(!model->agentProposal(QStringLiteral("agent-one")).id.isEmpty() && !model->agentProposal(QStringLiteral("agent-two")).id.isEmpty());
+    QTRY_VERIFY(!reviews->m_agentProposalRefreshPending && !reviews->m_agentProposalWatcher->isRunning());
+    auto *undoArrow = reviews->findChild<QToolButton *>(QStringLiteral("reviewsProposalUndo"));
+    auto *redoArrow = reviews->findChild<QToolButton *>(QStringLiteral("reviewsProposalRedo"));
+    QVERIFY(undoArrow && redoArrow);
+    reviews->findChild<QPushButton *>(QStringLiteral("reviewsProposalsFilter"))->setChecked(true);
+    QVERIFY(undoArrow->isVisibleTo(reviews) && redoArrow->isVisibleTo(reviews));
+    QVERIFY(!undoArrow->isEnabled() && !redoArrow->isEnabled());
+    QAction *undo = part.actionCollection()->action(QStringLiteral("edit_undo"));
+    QAction *redo = part.actionCollection()->action(QStringLiteral("edit_redo"));
+    QVERIFY(undo && redo);
+    const auto decide = [&](const char *id, const char *action) {
+        part.resolveAgentProposalsFromSidebar({QLatin1String(id)}, QLatin1String(action));
+    };
+    const auto settled = [&part, reviews] {
+        return part.m_pendingLiveProposalDecisions.isEmpty() && !reviews->m_agentProposalRefreshPending && !reviews->m_agentProposalWatcher->isRunning();
+    };
+
+    decide("agent-one", "accept");
+    QTRY_COMPARE(source(), oneAccepted);
+    QTRY_VERIFY(settled());
+    decide("agent-two", "disregard");
+    QTRY_COMPARE(source(), bothDecided);
+    QTRY_VERIFY(settled() && undoArrow->isEnabled());
+    QVERIFY2(undoArrow->toolTip().startsWith(QStringLiteral("Undo rejecting “Why two.”")), qPrintable(undoArrow->toolTip()));
+    QVERIFY(!redoArrow->isEnabled());
+
+    // Back one decision with the arrow, then one more with ⌘Z.
+    undoArrow->click();
+    QTRY_COMPARE(source(), oneAccepted);
+    QTRY_VERIFY(settled() && !model->agentProposal(QStringLiteral("agent-two")).id.isEmpty());
+    QVERIFY2(undoArrow->isEnabled() && undoArrow->toolTip().startsWith(QStringLiteral("Undo accepting “Why one.”")), qPrintable(undoArrow->toolTip()));
+    QVERIFY2(redoArrow->isEnabled() && redoArrow->toolTip().startsWith(QStringLiteral("Redo rejecting “Why two.”")), qPrintable(redoArrow->toolTip()));
+    QVERIFY(undo->isEnabled());
+    undo->trigger();
+    QTRY_COMPARE(source(), original);
+    QTRY_VERIFY(settled() && !model->agentProposal(QStringLiteral("agent-one")).id.isEmpty());
+    QVERIFY(!undoArrow->isEnabled());
+    QVERIFY2(redoArrow->toolTip().startsWith(QStringLiteral("Redo accepting “Why one.”")), qPrintable(redoArrow->toolTip()));
+
+    // Forward again: ⇧⌘Z, then the arrow.
+    QVERIFY(redo->isEnabled());
+    redo->trigger();
+    QTRY_COMPARE(source(), oneAccepted);
+    QTRY_VERIFY(settled() && redoArrow->isEnabled());
+    redoArrow->click();
+    QTRY_COMPARE(source(), bothDecided);
+    QTRY_VERIFY(settled() && undoArrow->isEnabled());
+    QVERIFY(!redoArrow->isEnabled());
+
+    // A new decision after an Undo ends what Redo could make again.
+    undoArrow->click();
+    QTRY_COMPARE(source(), oneAccepted);
+    QTRY_VERIFY(settled() && redoArrow->isEnabled() && !model->agentProposal(QStringLiteral("agent-two")).id.isEmpty());
+    decide("agent-two", "accept");
+    QTRY_COMPARE(source(), QByteArray("First New one end.\nSecond New two end.\n"));
+    QTRY_VERIFY(settled());
+    QVERIFY(!redoArrow->isEnabled());
+    QVERIFY2(undoArrow->toolTip().startsWith(QStringLiteral("Undo accepting “Why two.”")), qPrintable(undoArrow->toolTip()));
+}
+
 void PartTest::testAgentProposalReviewWaitsForUiDelivery()
 {
     QTemporaryDir temporary;
@@ -23321,6 +26868,12 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QVERIFY(proposalWindow->isWindow());
     QCOMPARE(proposalWindow->windowType(), Qt::Window);
     QCOMPARE(proposalWindow->windowTitle(), QStringLiteral("Agent Edit Proposal"));
+    // The header names the proposal by its id (4 Dec), selectable to quote it to an agent.
+    auto *proposalId = proposalWindow->findChild<QLabel *>(QStringLiteral("agentProposalId"));
+    QVERIFY(proposalId);
+    QCOMPARE(proposalId->text(), QStringLiteral("agent-edit-1"));
+    QVERIFY(proposalId->textInteractionFlags() & Qt::TextSelectableByMouse);
+    QVERIFY(!proposalId->testAttribute(Qt::WA_TransparentForMouseEvents));
     const QSize enlargedProposalWindowSize(1100, 700);
     proposalWindow->resize(enlargedProposalWindowSize);
     QCOMPARE(proposalWindow->size(), enlargedProposalWindowSize);
@@ -23330,6 +26883,12 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QVERIFY(proposalDiff);
     QCOMPARE(proposalDiff->toPlainText(), QStringLiteral("- Old version\n+ New version"));
     QCOMPARE(proposalDiff->extraSelections().size(), 2);
+    // Shown first: the readable comparison, the LaTeX lines one click away.
+    auto *proposalWordDiff = proposalWindow->findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff"));
+    QVERIFY(proposalWordDiff);
+    QVERIFY(proposalWordDiff->isVisible());
+    QVERIFY(!proposalDiff->isVisible());
+    QCOMPARE(proposalWordDiff->toPlainText(), QStringLiteral("Old New version"));
     // Only the source change is shown: no rendered Before/After comparison (removed 2026-10-18).
     QVERIFY(!proposalWindow->findChild<QTabWidget *>(QStringLiteral("agentProposalTabs")));
     QVERIFY(!proposalWindow->findChild<QLabel *>(QStringLiteral("agentProposalBeforePreview")));
@@ -23342,6 +26901,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     QTRY_VERIFY(!overlayReloaded.isEmpty());
     QCOMPARE(proposalWindow->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalMotivation"))->toPlainText(), modifiedEntry.motivation);
     QCOMPARE(proposalDiff->toPlainText(), QStringLiteral("- Old version\n+ Replacement edited directly in TeX"));
+    QCOMPARE(proposalWordDiff->toPlainText(), QStringLiteral("Old version Replacement edited directly in TeX"));
     model->setAgentProposals({});
     QVERIFY(QMetaObject::invokeMethod(part.m_reviewsWidget, "agentProposalsChanged", Qt::DirectConnection));
     QVERIFY(!proposalWindow->isVisible());
@@ -23357,6 +26917,7 @@ void PartTest::testAnnotationSidebarAgentProposals()
     contextEntry.after = QStringLiteral("Unchanged first line\nNew changed line\nUnchanged final line");
     model->setAgentProposals({contextEntry});
     QVERIFY(part.openAgentProposalReview(contextEntry.id).value(QStringLiteral("opened")).toBool());
+    QCOMPARE(proposalId->text(), contextEntry.id);
     auto *openConversation = proposalWindow->findChild<QPushButton *>(QStringLiteral("agentProposalOpenConversation"));
     QVERIFY(openConversation);
     QVERIFY(openConversation->isEnabled());
@@ -23627,7 +27188,9 @@ void PartTest::testAgentProposalAcceptLatency()
         model->setAgentProposals({entry(QStringLiteral("agent-latency-a"), QStringLiteral("Old A"), QStringLiteral("New A"), original),
                                   entry(QStringLiteral("agent-latency-b"), QStringLiteral("Old B"), QStringLiteral("New B"), original)});
         part.restoreAgentProposalSurfaces({QStringLiteral("agent-latency-a")});
-        QTRY_VERIFY(!part.m_reviewsWidget->m_agentProposalWatcher->isRunning());
+        // The reading the restore started has delivered its rows (not just finished on its
+        // thread): they would replace the proposals set here while the window opens.
+        QTRY_VERIFY(!part.m_reviewsWidget->agentProposalRefreshPending());
         model->setAgentProposals({entry(QStringLiteral("agent-latency-a"), QStringLiteral("Old A"), QStringLiteral("New A"), original),
                                   entry(QStringLiteral("agent-latency-b"), QStringLiteral("Old B"), QStringLiteral("New B"), original)});
         QVERIFY(part.openAgentProposalReview(QStringLiteral("agent-latency-a")).value(QStringLiteral("opened")).toBool());
@@ -23659,10 +27222,18 @@ void PartTest::testAgentProposalAcceptLatency()
         QTRY_VERIFY(model->agentProposal(QStringLiteral("agent-latency-a")).id.isEmpty());
         // Developer log timing events: started at the click, finished once written.
         const QString prefix = testCase.action == QLatin1String("accept") ? QStringLiteral("proposal.accept") : QStringLiteral("proposal.reject");
-        QTRY_COMPARE(developerEvents.size(), 2);
-        QCOMPARE(developerEvents.at(0).at(0).toString(), prefix + QStringLiteral(".started"));
-        QCOMPARE(developerEvents.at(1).at(0).toString(), prefix + QStringLiteral(".finished"));
-        const QJsonObject finished = developerEvents.at(1).at(1).toJsonObject();
+        // The decision's own events (the proposal list and places read again meanwhile have theirs).
+        const auto decisionEvents = [&developerEvents, &prefix] {
+            QList<QList<QVariant>> events;
+            for (const QList<QVariant> &event : std::as_const(developerEvents)) {
+                if (event.at(0).toString().startsWith(prefix)) events.append(event);
+            }
+            return events;
+        };
+        QTRY_COMPARE(decisionEvents().size(), 2);
+        QCOMPARE(decisionEvents().at(0).at(0).toString(), prefix + QStringLiteral(".started"));
+        QCOMPARE(decisionEvents().at(1).at(0).toString(), prefix + QStringLiteral(".finished"));
+        const QJsonObject finished = decisionEvents().at(1).at(1).toJsonObject();
         QCOMPARE(finished.value(QStringLiteral("ok")).toBool(), true);
         QCOMPARE(finished.value(QStringLiteral("proposal_id")).toString(), QStringLiteral("agent-latency-a"));
         QVERIFY(finished.contains(QStringLiteral("duration_ms")) && finished.contains(QStringLiteral("hidden_ms")) && finished.contains(QStringLiteral("write_ms")));
@@ -23676,6 +27247,538 @@ void PartTest::testAgentProposalAcceptLatency()
 // the source write runs on the decision queue: two quick decisions in one
 // file both land, decided marks stay hidden across a reload until a rebuild,
 // and a refused write brings the proposal and its window back with the reason.
+namespace
+{
+// A Library PDF (file2.pdf) with pending agent proposals, one band each at @p tops of page 1 (as
+// a Sync leaves them: the live source, the source artifact and its bundle entry), in @p root;
+// remove() takes it all away again.
+struct ProposalPdf {
+    QString sourcePath;
+    QString pdfPath;
+    QString projectPath;
+    QString folder;
+    QString bundleRoot;
+    QStringList ids;
+    QList<double> tops;
+    void remove() const
+    {
+        QFile::remove(projectPath);
+        QDir(folder).removeRecursively();
+        QFile::remove(pdfPath);
+        QDir(bundleRoot).removeRecursively();
+    }
+};
+
+std::optional<ProposalPdf> writeProposalPdf(const QString &root, const QString &name, const QList<double> &tops)
+{
+    ProposalPdf made;
+    made.tops = tops;
+    const QString relativeSource = QStringLiteral("docs-%1/tex/source/main.tex").arg(name);
+    made.folder = QDir(root).filePath(QStringLiteral("docs-") + name);
+    made.sourcePath = QDir(root).filePath(relativeSource);
+    made.pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/%1.pdf").arg(name));
+    made.bundleRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle"));
+    made.projectPath = Thoughts::ProjectConfiguration::path(root, name);
+    if (!QDir().mkpath(QFileInfo(made.sourcePath).absolutePath()) || !QDir().mkpath(QFileInfo(made.pdfPath).absolutePath())) return std::nullopt;
+    QJsonObject project = Thoughts::ProjectConfiguration::empty(root, name, name);
+    QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
+    folders.append(QJsonObject{{QStringLiteral("folder_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                               {QStringLiteral("path"), QString(QStringLiteral("docs-") + name)},
+                               {QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+    project.insert(QStringLiteral("source_folders"), folders);
+    if (!Thoughts::ProjectConfiguration::save(made.projectPath, project).isEmpty()) return std::nullopt;
+    QFile::remove(made.pdfPath);
+    if (!QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), made.pdfPath)) return std::nullopt;
+    const auto readFile = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto writeFile = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+    };
+    const auto sha = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
+    QByteArray source;
+    for (int index = 0; index < tops.size(); ++index) {
+        made.ids.append(QStringLiteral("agent-%1-%2").arg(name).arg(index));
+        source += QStringLiteral("Line %1 \\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{%2}{Why %2.}{Old %1}{New %1}\n")
+                      .arg(index)
+                      .arg(made.ids.last())
+                      .toUtf8();
+    }
+    if (!writeFile(made.sourcePath, source)) return std::nullopt;
+    const QString pdfSha256 = sha(readFile(made.pdfPath));
+    QJsonArray proposals;
+    QJsonArray correspondences;
+    for (int index = 0; index < tops.size(); ++index) {
+        proposals.append(QJsonObject{{QStringLiteral("id"), made.ids.at(index)},
+                                     {QStringLiteral("source_file"), relativeSource},
+                                     {QStringLiteral("comment"), QStringLiteral("Why %1.").arg(made.ids.at(index))},
+                                     {QStringLiteral("before"), QJsonObject{{QStringLiteral("preview"), QStringLiteral("Old %1").arg(index)}}},
+                                     {QStringLiteral("after"), QJsonObject{{QStringLiteral("preview"), QStringLiteral("New %1").arg(index)}}},
+                                     {QStringLiteral("kind"), QStringLiteral("edit")},
+                                     {QStringLiteral("line"), index + 1},
+                                     {QStringLiteral("source_sha256"), sha(source)}});
+        correspondences.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("agent_edit")},
+            {QStringLiteral("item_id"), made.ids.at(index)},
+            {QStringLiteral("locations"),
+             QJsonArray{QJsonObject{{QStringLiteral("pdf_filename"), QFileInfo(made.pdfPath).fileName()},
+                                    {QStringLiteral("pdf_sha256"), pdfSha256},
+                                    {QStringLiteral("page_index"), 0},
+                                    {QStringLiteral("role"), QStringLiteral("after")},
+                                    {QStringLiteral("regions"), QJsonArray{QJsonValue(QJsonArray{0.10, tops.at(index), 0.60, tops.at(index) + 0.03})}}}}}});
+    }
+    const QJsonObject manifest{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
+        {QStringLiteral("pdf"), QJsonObject{{QStringLiteral("filename"), QFileInfo(made.pdfPath).fileName()}, {QStringLiteral("pdf_sha256"), pdfSha256}}},
+        {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("path"), relativeSource}, {QStringLiteral("sha256"), sha(source)}}}},
+        {QStringLiteral("agent_proposals"), proposals},
+        {QStringLiteral("review_correspondence_schema_version"), 2},
+        {QStringLiteral("review_correspondences"), correspondences},
+    };
+    const QByteArray manifestContents = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+    const QString artifactSha256 = sha(manifestContents);
+    const QDir bundle(made.bundleRoot);
+    if (!QDir().mkpath(bundle.filePath(QStringLiteral("documents"))) || !QDir().mkpath(bundle.filePath(QStringLiteral("objects")))) return std::nullopt;
+    if (!writeFile(bundle.filePath(QStringLiteral("objects/%1").arg(artifactSha256)), manifestContents)
+        || !writeFile(bundle.filePath(QStringLiteral("documents/%1.json").arg(QFileInfo(made.pdfPath).fileName())),
+                      QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("artifact_sha256"), artifactSha256}}).toJson(QJsonDocument::Compact)))
+        return std::nullopt;
+    return made;
+}
+}
+
+// 19 Nov: the Agent Edit Proposal window opened in the middle of the reader, over the passage,
+// and was large enough to hide what was around it. Once
+// the proposal is located it goes beside its passage, never over it and inside the screen, and
+// again for the next proposal, unless the user moved it meanwhile. It is about 440 x 360, and a
+// size the user gives it is kept for the next window.
+void PartTest::testAgentProposalWindowGoesBesideItsPassage()
+{
+    KConfigGroup windowConfig(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow"));
+    windowConfig.deleteEntry("Size");
+    const auto forgetSize = qScopeGuard([] { KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("Size"); });
+    // Where the window goes, for each kind of room (screen 1600 x 1000).
+    const QRect screen(0, 0, 1600, 1000);
+    const QSize frame(440, 390);
+    const auto clear = [&](const QPoint &at, const QRect &passage) {
+        const QRect window(at, frame);
+        return !window.intersects(passage) && screen.contains(window);
+    };
+    // Room right of the page: there, level with the passage.
+    QRect page(100, 0, 800, 1000), passage(180, 400, 500, 40);
+    QPoint at = AgentProposalWindow::besidePosition(passage, page, frame, screen);
+    QVERIFY(at.x() > page.right() && clear(at, passage));
+    // Only left of it.
+    page = QRect(700, 0, 800, 1000);
+    passage = QRect(780, 400, 500, 40);
+    at = AgentProposalWindow::besidePosition(passage, page, frame, screen);
+    QVERIFY(at.x() + frame.width() <= page.left() && clear(at, passage));
+    // A page as wide as the screen: beside the passage, on the page.
+    page = QRect(0, 0, 1600, 1000);
+    passage = QRect(80, 400, 600, 40);
+    at = AgentProposalWindow::besidePosition(passage, page, frame, screen);
+    QVERIFY(at.x() > passage.right() && clear(at, passage));
+    // A passage across the page: below it, or above it near the bottom.
+    passage = QRect(80, 200, 1440, 60);
+    at = AgentProposalWindow::besidePosition(passage, page, frame, screen);
+    QVERIFY(at.y() > passage.bottom() && clear(at, passage));
+    passage = QRect(80, 800, 1440, 60);
+    at = AgentProposalWindow::besidePosition(passage, page, frame, screen);
+    QVERIFY(at.y() + frame.height() <= passage.top() && clear(at, passage));
+
+    Okular::Part part(nullptr, {});
+    const QString root = part.m_docsRenderRoot;
+    QVERIFY(!root.isEmpty());
+    const auto made = writeProposalPdf(root, QStringLiteral("proposal-placement"), {0.12, 0.62});
+    QVERIFY(made);
+    const auto cleanup = qScopeGuard([&made] { made->remove(); });
+    QVERIFY(openDocument(&part, made->pdfPath));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping GUI interaction checks");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    auto *model = static_cast<AnnotationModel *>(part.annotationsModel());
+    model->setAgentProposalsVisible(true);
+    for (const QString &id : made->ids) QTRY_COMPARE(model->agentProposal(id).id, id);
+    QSignalSpy overlaysReloaded(part.m_pageView, SIGNAL(agentProposalOverlaysReloaded()));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "refreshAgentProposalOverlays", Qt::DirectConnection));
+    QTRY_VERIFY(!overlaysReloaded.isEmpty());
+
+    const QRect available = part.m_pageView->screen()->availableGeometry();
+    // The window's frame off the passage (the proposal's band) as it is on screen, and on the screen.
+    const auto besidePassage = [&](int index, const AgentProposalWindow *window) {
+        const double top = made->tops.at(index);
+        const QRect band = part.m_pageView->globalPageRect(0, QRectF(QPointF(0.10, top), QPointF(0.60, top + 0.03)));
+        return band.isValid() && !window->frameGeometry().intersects(band) && available.contains(window->frameGeometry());
+    };
+    const auto open = [&](int index) -> AgentProposalWindow * {
+        if (!part.openAgentProposalReview(made->ids.at(index)).value(QStringLiteral("opened")).toBool()) return nullptr;
+        return part.m_pageView->findChild<AgentProposalWindow *>(QStringLiteral("AgentProposalWindow"));
+    };
+    AgentProposalWindow *window = open(0);
+    QVERIFY(window && window->isVisible());
+    QCOMPARE(window->size(), AgentProposalWindow::defaultSize());
+    // Located by its band: beside it once the view is there.
+    QTRY_VERIFY2(besidePassage(0, window), qPrintable(QStringLiteral("window %1,%2 %3x%4").arg(window->x()).arg(window->y()).arg(window->width()).arg(window->height())));
+    QVERIFY(!window->movedByUser());
+    const QPoint besideFirst = window->pos();
+    // The next proposal into the same window: beside its own band, elsewhere.
+    QCOMPARE(open(1), window);
+    QTRY_VERIFY(besidePassage(1, window) && window->pos() != besideFirst);
+    // Moved by the user: it stays where they put it, also for the next proposal.
+    const QPoint chosen = available.topLeft() + QPoint(30, 20);
+    window->move(chosen);
+    QTRY_COMPARE(window->pos(), chosen);
+    QVERIFY(window->movedByUser());
+    QCOMPARE(open(0), window);
+    QTest::qWait(200);
+    QCOMPARE(window->pos(), chosen);
+    // A size the user gives it while it is on screen is kept for the next window.
+    window->resize(520, 420);
+    QCOMPARE(KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).readEntry("Size", QSize()), QSize(520, 420));
+    window->close();
+    AgentProposalWindow next(nullptr);
+    QCOMPARE(next.size(), QSize(520, 420));
+}
+
+// 3 Dec: the Agent Edit Proposal window showed only the LaTeX lines that differ, red and green,
+// which is hard to read when a proposal rewords long sentences. It pairs each run of changed
+// lines (agents write a sentence per line, so n sentences → m) and marks only the words that
+// change; unchanged lines stay as they are.
+void PartTest::testAgentProposalWordDiffPairs()
+{
+    using Thoughts::proposalPiecesText;
+    using Thoughts::proposalSentencePairs;
+    // One word in a long sentence: one pair, that word marked, nothing else.
+    const QString sentence = QStringLiteral(
+        "The benchmark contains 1{,}204 tasks drawn from %1 domains, and each task has a held-out reference solution written by a domain expert.");
+    QList<Thoughts::ProposalSentencePair> pairs = proposalSentencePairs(sentence.arg(QStringLiteral("nine")), sentence.arg(QStringLiteral("ten")));
+    QCOMPARE(pairs.size(), 1);
+    QVERIFY(pairs.at(0).changed);
+    QVERIFY(!pairs.at(0).markupOnly);
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from [-nine-] {+ten+} domains, and each task has a held-out reference solution written by a "
+                            "domain expert."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).beforePieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from [-nine-] domains, and each task has a held-out reference solution written by a domain expert."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).afterPieces),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from {+ten+} domains, and each task has a held-out reference solution written by a domain expert."));
+
+    // Two sentences merged into one: one pair, 2 → 1, between unchanged lines.
+    pairs = proposalSentencePairs(QStringLiteral("Unchanged opening sentence.\n"
+                                                 "All agents are evaluated under the same submission modes, file layout, and scoring procedure.\n"
+                                                 "Detailed information about the agent profiles and package versions is provided in \\Cref{app:agents}.\n"
+                                                 "Unchanged closing sentence.\n"),
+                                  QStringLiteral("Unchanged opening sentence.\n"
+                                                 "All agents are evaluated under the same submission modes, file layout, and scoring procedure (\\Cref{app:agents}).\n"
+                                                 "Unchanged closing sentence.\n"));
+    QCOMPARE(pairs.size(), 3);
+    QVERIFY(!pairs.at(0).changed);
+    QCOMPARE(pairs.at(0).afterLines, QStringList {QStringLiteral("Unchanged opening sentence.")});
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces), QStringLiteral("Unchanged opening sentence."));
+    QVERIFY(pairs.at(1).changed);
+    QCOMPARE(pairs.at(1).beforeLines.size(), 2);
+    QCOMPARE(pairs.at(1).afterLines.size(), 1);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces),
+             QStringLiteral("All agents are evaluated under the same submission modes, file layout, and scoring procedure[-. Detailed information about the agent "
+                            "profiles and package versions is provided in-] {+(+}⟨app:agents⟩{+)+}."));
+    QVERIFY(!pairs.at(2).changed);
+
+    // Sentences removed, a sentence added: one side of the pair is empty.
+    pairs = proposalSentencePairs(QStringLiteral("Kept sentence.\nRemoved sentence one.\nRemoved sentence two."), QStringLiteral("Kept sentence."));
+    QCOMPARE(pairs.size(), 2);
+    QCOMPARE(pairs.at(1).afterLines, QStringList());
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("[-Removed sentence one. Removed sentence two.-]"));
+    QVERIFY(pairs.at(1).afterPieces.isEmpty());
+    pairs = proposalSentencePairs(QStringLiteral("Kept sentence."), QStringLiteral("Kept sentence.\nA new sentence about \\texttt{model-a}."));
+    QCOMPARE(pairs.size(), 2);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("{+A new sentence about `model-a`.+}"));
+
+    // A rewritten sentence reads as removed, then added: a lone common "the" is not kept apart.
+    pairs = proposalSentencePairs(QStringLiteral("Results are reported for the training split of the data."),
+                                  QStringLiteral("We also report numbers on the held-out split of the benchmark."));
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces),
+             QStringLiteral("[-Results are reported for the training-] {+We also report numbers on the held-out+} split of the [-data-] {+benchmark+}."));
+
+    // A paragraph break taken out is a change too; a changed label alone changes nothing a reader sees.
+    pairs = proposalSentencePairs(QStringLiteral("First paragraph.\n\nSecond paragraph."), QStringLiteral("First paragraph.\nSecond paragraph."));
+    QCOMPARE(pairs.size(), 3);
+    QCOMPARE(proposalPiecesText(pairs.at(1).inlinePieces), QStringLiteral("[-¶-]"));
+    QVERIFY(!pairs.at(1).markupOnly);
+    pairs = proposalSentencePairs(QStringLiteral("A sentence.\\label{sec:a}"), QStringLiteral("A sentence.\\label{sec:b}"));
+    QCOMPARE(pairs.size(), 1);
+    QVERIFY(pairs.at(0).changed);
+    QVERIFY(pairs.at(0).markupOnly);
+    QCOMPARE(proposalPiecesText(pairs.at(0).inlinePieces), QStringLiteral("A sentence."));
+
+    // No change at all; the LaTeX view keeps its line diff.
+    pairs = proposalSentencePairs(QStringLiteral("Same.\nText."), QStringLiteral("Same.\nText."));
+    QCOMPARE(pairs.size(), 2);
+    QVERIFY(!pairs.at(0).changed && !pairs.at(1).changed);
+    QCOMPARE(Thoughts::proposalLineDiff(QStringLiteral("Unchanged first line\nOld changed line\nUnchanged final line"),
+                                        QStringLiteral("Unchanged first line\nNew changed line\nUnchanged final line")),
+             QStringLiteral("- Old changed line\n+ New changed line"));
+    QCOMPARE(Thoughts::proposalLineDiff(QStringLiteral("Same"), QStringLiteral("Same\n")), QStringLiteral("No line changes."));
+}
+
+// 3 Dec: the comparison shows a proposal's text as a reader sees it, not as LaTeX: formatting
+// applied, ~ a space, \allowbreak and \label gone; references and unknown macros as chips with
+// their keys (not resolved to the numbers the PDF prints), math kept as source.
+void PartTest::testAgentProposalWordDiffReadableLatex()
+{
+    using Thoughts::ProposalTextToken;
+    const auto readable = [](const QString &latex) {
+        QList<Thoughts::ProposalTextPiece> pieces;
+        for (const ProposalTextToken &token : Thoughts::readableProposalTokens(latex)) {
+            pieces.append({Thoughts::ProposalTextPiece::Same, token});
+        }
+        return Thoughts::proposalPiecesText(pieces);
+    };
+    const auto find = [](const QList<ProposalTextToken> &tokens, const QString &text) {
+        const auto found = std::find_if(tokens.cbegin(), tokens.cend(), [&](const ProposalTextToken &token) { return token.text == text; });
+        return found == tokens.cend() ? ProposalTextToken {ProposalTextToken::Punctuation, QStringLiteral("(missing)")} : *found;
+    };
+
+    // Code stays whole (gpt-5.5), a citation is one chip with its keys.
+    const QString pairing = QStringLiteral("Specifically, we pair \\texttt{gpt-5.5} and \\texttt{model-b-4.6} with two scaffolds~\\cite{alpha2026,beta2025}.");
+    QCOMPARE(readable(pairing), QStringLiteral("Specifically, we pair `gpt-5.5` and `model-b-4.6` with two scaffolds ⟨[alpha2026, beta2025]⟩."));
+    const QList<ProposalTextToken> tokens = Thoughts::readableProposalTokens(pairing);
+    QCOMPARE(find(tokens, QStringLiteral("gpt-5.5")).kind, ProposalTextToken::Code);
+    QCOMPARE(find(tokens, QStringLiteral("[alpha2026, beta2025]")).kind, ProposalTextToken::Reference);
+    QCOMPARE(find(tokens, QStringLiteral("Specifically")).kind, ProposalTextToken::Word);
+    QCOMPARE(find(tokens, QStringLiteral(",")).kind, ProposalTextToken::Punctuation);
+
+    // \emph and \textit italic, \textbf bold.
+    const QList<ProposalTextToken> styled = Thoughts::readableProposalTokens(QStringLiteral("\\emph{Only} \\textbf{bold} and \\textit{slanted} words, \\texttt{high} effort."));
+    QVERIFY(find(styled, QStringLiteral("Only")).italic);
+    QVERIFY(find(styled, QStringLiteral("bold")).bold);
+    QVERIFY(find(styled, QStringLiteral("slanted")).italic);
+    QVERIFY(!find(styled, QStringLiteral("words")).italic && !find(styled, QStringLiteral("words")).bold);
+    QCOMPARE(find(styled, QStringLiteral("high")).kind, ProposalTextToken::Code);
+
+    // References and unknown macros with arguments: chips, not expanded.
+    QCOMPARE(readable(QStringLiteral("See \\Cref{app:runtime}, \\ref{fig:a} and \\ExtApp{app:x}{C}; also \\cite[Sec.~2]{gamma2024}.")),
+             QStringLiteral("See ⟨app:runtime⟩, ⟨fig:a⟩ and ⟨ExtApp app:x · C⟩; also ⟨[gamma2024, Sec. 2]⟩."));
+
+    // Spacing and invisible markup; dashes, percent signs, math as source, comments.
+    QCOMPARE(readable(QStringLiteral("All\\allowbreak{} of 50\\% runs --- not 3--4 --- use $x^2 + y$ and \\(z\\).\\label{sec:x}\\vspace{2pt} % a note")),
+             QStringLiteral("All of 50% runs — not 3–4 — use $x^2 + y$ and \\(z\\). % a note"));
+    const QList<ProposalTextToken> math = Thoughts::readableProposalTokens(QStringLiteral("use $x^2 + y$ here % a note"));
+    QCOMPARE(find(math, QStringLiteral("$x^2 + y$")).kind, ProposalTextToken::Math);
+    QCOMPARE(find(math, QStringLiteral("% a note")).kind, ProposalTextToken::Comment);
+
+    // Accents, quotes; a hyphenated word is one word, a full stop is apart.
+    QCOMPARE(readable(QStringLiteral("G\\\"odel's \\'{e}cole, ``quoted'' and infrastructure-related procedure.")),
+             QStringLiteral("Gödel's école, “quoted” and infrastructure-related procedure."));
+    const QList<ProposalTextToken> words = Thoughts::readableProposalTokens(QStringLiteral("infrastructure-related procedure."));
+    QCOMPARE(words.size(), 3);
+    QCOMPARE(words.at(0).text, QStringLiteral("infrastructure-related"));
+    QCOMPARE(words.at(2).kind, ProposalTextToken::Punctuation);
+
+    // Unbalanced braces (a passage cut out of a longer group) still read.
+    QCOMPARE(readable(QStringLiteral("end of a footnote} and \\textbf{start of")), QStringLiteral("end of a footnote and start of"));
+}
+
+// 3 Dec: the window shows the readable comparison first (Inline: the window is narrow), Side by
+// side on request, and LaTeX for today's line diff; the choice is kept for the next window. The
+// marks follow a light or dark palette.
+void PartTest::testAgentProposalWindowWordView()
+{
+    KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View");
+    const auto forgetView = qScopeGuard([] { KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View"); });
+    const QString sentence = QStringLiteral(
+        "The benchmark contains 1{,}204 tasks drawn from %1 domains, and each task has a held-out reference solution written by a domain expert.");
+    AgentProposalSidebarEntry entry;
+    entry.id = QStringLiteral("word-view");
+    entry.motivation = QStringLiteral("Correct the number of domains.");
+    entry.before = sentence.arg(QStringLiteral("nine"));
+    entry.after = sentence.arg(QStringLiteral("ten"));
+    AgentProposalWindow window(nullptr);
+    window.setProposal(entry);
+    window.show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping GUI interaction checks");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto *words = window.findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff"));
+    auto *latex = window.findChild<QPlainTextEdit *>(QStringLiteral("agentProposalDiff"));
+    auto *inlineView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewInline"));
+    auto *sideBySideView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewSideBySide"));
+    auto *latexView = window.findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"));
+    QVERIFY(words && latex && inlineView && sideBySideView && latexView);
+    QVERIFY(window.findChild<QStackedWidget *>(QStringLiteral("agentProposalDiffViews")));
+    QCOMPARE(window.findChild<QLabel *>(QStringLiteral("agentProposalId"))->text(), entry.id);
+    QCOMPARE(window.windowTitle(), QStringLiteral("Agent Edit Proposal"));
+
+    // The struck-through and the added text of the document, and the backgrounds they have.
+    struct Marks {
+        QString removed;
+        QString added;
+        QColor removedBackground;
+        QColor addedBackground;
+    };
+    const auto marks = [](const QTextDocument *document, const Thoughts::ProposalDiffColors &colors) {
+        Marks found;
+        for (QTextBlock block = document->begin(); block.isValid(); block = block.next()) {
+            for (auto fragment = block.begin(); !fragment.atEnd(); ++fragment) {
+                const QTextCharFormat format = fragment.fragment().charFormat();
+                if (format.fontStrikeOut()) {
+                    found.removed += fragment.fragment().text();
+                    found.removedBackground = format.background().color();
+                } else if (format.background().style() != Qt::NoBrush && format.background().color() == colors.addedBackground) {
+                    found.added += fragment.fragment().text();
+                    found.addedBackground = format.background().color();
+                }
+            }
+        }
+        return found;
+    };
+
+    // Inline first: only "nine" struck through on red, only "ten" on green.
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::Inline);
+    QVERIFY(inlineView->isChecked());
+    QVERIFY(words->isVisible());
+    QVERIFY(!latex->isVisible());
+    QVERIFY(words->isReadOnly());
+    QCOMPARE(words->toPlainText(),
+             QStringLiteral("The benchmark contains 1,204 tasks drawn from nine ten domains, and each task has a held-out reference solution written by a domain expert."));
+    const Thoughts::ProposalDiffColors light = Thoughts::ProposalDiffColors::forPalette(words->palette());
+    Marks found = marks(words->document(), light);
+    QCOMPARE(found.removed, QStringLiteral("nine"));
+    QCOMPARE(found.added, QStringLiteral("ten"));
+    QCOMPARE(found.removedBackground, light.removedBackground);
+
+    // Side by side: the current text beside the proposed one.
+    sideBySideView->click();
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::SideBySide);
+    QVERIFY(sideBySideView->isChecked() && !inlineView->isChecked());
+    QVERIFY(words->isVisible());
+    QTextTable *table = nullptr;
+    for (QTextFrame *frame : words->document()->rootFrame()->childFrames()) {
+        table = table ? table : qobject_cast<QTextTable *>(frame);
+    }
+    QVERIFY(table);
+    QCOMPARE(table->columns(), 2);
+    QCOMPARE(table->rows(), 2);
+    const auto cellText = [table](int row, int column) {
+        const QTextTableCell cell = table->cellAt(row, column);
+        QTextCursor cursor = cell.firstCursorPosition();
+        cursor.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+        return cursor.selectedText();
+    };
+    QCOMPARE(cellText(0, 0), QStringLiteral("Current"));
+    QCOMPARE(cellText(0, 1), QStringLiteral("Proposed"));
+    QVERIFY(cellText(1, 0).contains(QStringLiteral("drawn from nine domains")));
+    QVERIFY(cellText(1, 1).contains(QStringLiteral("drawn from ten domains")));
+    found = marks(words->document(), light);
+    QCOMPARE(found.removed, QStringLiteral("nine"));
+    QCOMPARE(found.added, QStringLiteral("ten"));
+
+    // LaTeX: today's line diff, and the choice is kept for the next window.
+    latexView->click();
+    QCOMPARE(window.diffView(), AgentProposalWindow::DiffView::Latex);
+    QVERIFY(latex->isVisible());
+    QVERIFY(!words->isVisible());
+    QCOMPARE(latex->toPlainText(), QStringLiteral("- ") + entry.before + QStringLiteral("\n+ ") + entry.after);
+    QCOMPARE(latex->extraSelections().size(), 2);
+    {
+        AgentProposalWindow next(nullptr);
+        QCOMPARE(next.diffView(), AgentProposalWindow::DiffView::Latex);
+        QVERIFY(next.findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"))->isChecked());
+    }
+
+    // Dark: the marks take the dark colours.
+    inlineView->click();
+    QVERIFY(words->isVisible());
+    QPalette dark = window.palette();
+    dark.setColor(QPalette::Base, QColor(30, 30, 30));
+    dark.setColor(QPalette::Window, QColor(40, 40, 40));
+    dark.setColor(QPalette::Text, QColor(230, 230, 230));
+    dark.setColor(QPalette::WindowText, QColor(230, 230, 230));
+    window.setPalette(dark);
+    const Thoughts::ProposalDiffColors darkColors = Thoughts::ProposalDiffColors::forPalette(dark);
+    QVERIFY(darkColors.removedBackground != light.removedBackground);
+    QTRY_COMPARE(marks(words->document(), darkColors).removedBackground, darkColors.removedBackground);
+    QCOMPARE(marks(words->document(), darkColors).added, QStringLiteral("ten"));
+    QCOMPARE(latex->extraSelections().constFirst().format.background().color(), darkColors.removedBackground);
+}
+
+// 19 Nov: an opened proposal no longer highlighted what changed. The
+// reader had the Agent proposals markup off (Visible markup, HighlightAgentEdits false), so a
+// proposal located by its band was drawn nowhere. Opening one (the Proposals list, the bar over a
+// marker, a link) turns that markup on through the same switch, as opening feedback does: the
+// setting, the menu's check mark and the page agree.
+void PartTest::testOpenedProposalShowsWithItsMarkupOff()
+{
+    const bool saved = Okular::Settings::highlightAgentEdits();
+    const auto restore = qScopeGuard([saved] {
+        Okular::Settings::setHighlightAgentEdits(saved);
+        Okular::Settings::self()->save();
+    });
+    Okular::Part part(nullptr, {});
+    const QString root = part.m_docsRenderRoot;
+    QVERIFY(!root.isEmpty());
+    const auto made = writeProposalPdf(root, QStringLiteral("proposal-markup"), {0.12, 0.42, 0.72});
+    QVERIFY(made);
+    const auto cleanup = qScopeGuard([&made] { made->remove(); });
+    QVERIFY(openDocument(&part, made->pdfPath));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping GUI interaction checks");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    auto *model = static_cast<AnnotationModel *>(part.annotationsModel());
+    model->setAgentProposalsVisible(true);
+    for (const QString &id : made->ids) QTRY_COMPARE(model->agentProposal(id).id, id);
+    QSignalSpy overlaysReloaded(part.m_pageView, SIGNAL(agentProposalOverlaysReloaded()));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "refreshAgentProposalOverlays", Qt::DirectConnection));
+    QTRY_VERIFY(!overlaysReloaded.isEmpty());
+    // Its marker on the page: drawn only with the markup on.
+    const auto drawn = [&part](const QString &id) {
+        QRect rect;
+        QMetaObject::invokeMethod(part.m_pageView, "agentProposalMarkerRect", Qt::DirectConnection, Q_RETURN_ARG(QRect, rect), Q_ARG(QString, id));
+        return !rect.isEmpty();
+    };
+    QAction *markup = part.actionCollection()->action(QStringLiteral("highlight_agent_edits"));
+    QVERIFY(markup);
+    markup->setChecked(true);
+    QTRY_VERIFY(drawn(made->ids.at(0)));
+    const auto switchOff = [&] {
+        markup->setChecked(false);
+        return !Okular::Settings::highlightAgentEdits() && !drawn(made->ids.at(0));
+    };
+    const auto window = [&part] { return part.m_pageView->findChild<AgentProposalWindow *>(QStringLiteral("AgentProposalWindow")); };
+
+    // From the Proposals list.
+    QVERIFY(switchOff());
+    Q_EMIT part.m_reviewsWidget->agentProposalReviewRequested(made->ids.at(0));
+    QTRY_VERIFY(window() && window()->isVisible() && window()->proposalId() == made->ids.at(0));
+    QVERIFY(markup->isChecked());
+    QVERIFY(Okular::Settings::highlightAgentEdits());
+    QTRY_VERIFY(drawn(made->ids.at(0)));
+    // From the bar over a marker on the page.
+    QVERIFY(switchOff());
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "agentProposalReviewRequested", Qt::DirectConnection, Q_ARG(QString, made->ids.at(1))));
+    QTRY_VERIFY(window()->proposalId() == made->ids.at(1));
+    QVERIFY(markup->isChecked() && Okular::Settings::highlightAgentEdits());
+    QTRY_VERIFY(drawn(made->ids.at(1)));
+    // From a link (the Shell asks the reader for it by id).
+    QVERIFY(switchOff());
+    QVERIFY(part.openAgentProposalReview(made->ids.at(2)).value(QStringLiteral("opened")).toBool());
+    QVERIFY(markup->isChecked() && Okular::Settings::highlightAgentEdits());
+    QTRY_VERIFY(drawn(made->ids.at(2)));
+}
+
 void PartTest::testAgentProposalQuickDecisions()
 {
     Okular::Part part(nullptr, {});
@@ -23877,6 +27980,272 @@ void PartTest::testAgentProposalQuickDecisions()
     QCOMPARE(model->agentProposal(ids.at(2)).id, ids.at(2));
     QTRY_COMPARE(greenBands(), 1);
     QCOMPARE(readFile(sourcePath), edited);
+    QTest::mouseClick(window->findChild<QToolButton *>(QStringLiteral("agentProposalClose")), Qt::LeftButton);
+}
+
+// Opening a proposal as the Library's double-click does (Shell::tryOpenTrackedAgentProposal
+// asks every 50 ms while the PDF's proposals load): a Library-shaped PDF of 40 pages, its
+// source and its source artifact with the built proposals' places. Reports each step's
+// time from the developer log events (QINFO) and checks how each proposal was found.
+void PartTest::testAgentProposalActivationTiming()
+{
+    Okular::Part part(nullptr, {});
+    const QString root = part.m_docsRenderRoot;
+    QVERIFY(!root.isEmpty());
+    const QString relativeSource = QStringLiteral("docs-activation/tex/source/main.tex");
+    const QString sourcePath = QDir(root).filePath(relativeSource);
+    const QString pdfPath = QDir(root).filePath(QStringLiteral("current_pdfs/activation-timing.pdf"));
+    QVERIFY(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
+    QVERIFY(QDir().mkpath(QFileInfo(pdfPath).absolutePath()));
+    const QDir bundleRoot(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-bundle")));
+    const QString projectPath = Thoughts::ProjectConfiguration::path(root, QStringLiteral("activation-timing"));
+    QJsonObject project = Thoughts::ProjectConfiguration::empty(root, QStringLiteral("activation-timing"), QStringLiteral("Activation timing"));
+    QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
+    folders.append(QJsonObject {{QStringLiteral("folder_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                {QStringLiteral("path"), QStringLiteral("docs-activation")},
+                                {QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+    project.insert(QStringLiteral("source_folders"), folders);
+    QVERIFY(Thoughts::ProjectConfiguration::save(projectPath, project).isEmpty());
+    const auto cleanup = qScopeGuard([root, bundleRoot, projectPath] {
+        QFile::remove(projectPath);
+        QDir(QDir(root).filePath(QStringLiteral("docs-activation"))).removeRecursively();
+        QFile::remove(QDir(root).filePath(QStringLiteral("current_pdfs/activation-timing.pdf")));
+        QDir(bundleRoot.path()).removeRecursively();
+    });
+    {
+        // A paper-sized PDF: 60 pages of running text, each headed "Page N".
+        QPdfWriter writer(pdfPath);
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        writer.setResolution(300);
+        QPainter painter(&writer);
+        QFont font(QStringLiteral("Helvetica"));
+        font.setPointSize(10);
+        painter.setFont(font);
+        for (int page = 1; page <= 60; ++page) {
+            if (page > 1) QVERIFY(writer.newPage());
+            painter.drawText(QPoint(200, 300), QStringLiteral("Page %1").arg(page));
+            for (int line = 0; line < 55; ++line) {
+                painter.drawText(QPoint(200, 450 + line * 55), QStringLiteral("Running text of the paper that a reader scrolls through, sentence %1 of its section.").arg(line));
+            }
+        }
+    }
+    const auto readFile = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto writeFile = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+    };
+    const auto sha = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
+    const auto wrapper = [](const QString &id, const QString &before, const QString &after) {
+        return QStringLiteral("\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{%1}{Why %1.}{%2}{%3}")
+            .arg(id, before, after).toUtf8();
+    };
+    // Two proposals the PDF was built with (places on pages 1 and 24), and one an agent wrote
+    // after the build: the PDF still shows the text it would replace, on page 33.
+    const QString nearId = QStringLiteral("activation-near");
+    const QString farId = QStringLiteral("activation-far");
+    const QString unbuiltId = QStringLiteral("activation-unbuilt");
+    const QByteArray source = "A " + wrapper(nearId, QStringLiteral("Old near"), QStringLiteral("New near")) + "\nB "
+        + wrapper(farId, QStringLiteral("Old far"), QStringLiteral("New far")) + "\nC "
+        + wrapper(unbuiltId, QStringLiteral("Page 33"), QStringLiteral("Wording that no build has typeset yet")) + "\n";
+    QVERIFY(writeFile(sourcePath, source));
+    const QString pdfSha256 = sha(readFile(pdfPath));
+    QJsonArray proposals;
+    QJsonArray correspondences;
+    const QList<std::pair<QString, int>> built {{nearId, 0}, {farId, 23}};
+    for (int index = 0; index < built.size(); ++index) {
+        const auto &[id, page] = built.at(index);
+        proposals.append(QJsonObject {{QStringLiteral("id"), id},
+                                      {QStringLiteral("source_file"), relativeSource},
+                                      {QStringLiteral("comment"), QStringLiteral("Why %1.").arg(id)},
+                                      {QStringLiteral("before"), QJsonObject {{QStringLiteral("preview"), QStringLiteral("Old")}}},
+                                      {QStringLiteral("after"), QJsonObject {{QStringLiteral("preview"), QStringLiteral("New")}}},
+                                      {QStringLiteral("kind"), QStringLiteral("edit")},
+                                      {QStringLiteral("line"), index + 1},
+                                      {QStringLiteral("source_sha256"), sha(source)}});
+        correspondences.append(QJsonObject {
+            {QStringLiteral("kind"), QStringLiteral("agent_edit")},
+            {QStringLiteral("item_id"), id},
+            {QStringLiteral("locations"),
+             QJsonArray {QJsonObject {{QStringLiteral("pdf_filename"), QFileInfo(pdfPath).fileName()},
+                                      {QStringLiteral("pdf_sha256"), pdfSha256},
+                                      {QStringLiteral("page_index"), page},
+                                      {QStringLiteral("role"), QStringLiteral("after")},
+                                      {QStringLiteral("regions"), QJsonArray {QJsonValue(QJsonArray {0.10, 0.40, 0.60, 0.42})}}}}}});
+    }
+    const QJsonObject manifest {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
+        {QStringLiteral("pdf"), QJsonObject {{QStringLiteral("filename"), QFileInfo(pdfPath).fileName()}, {QStringLiteral("pdf_sha256"), pdfSha256}}},
+        {QStringLiteral("sources"), QJsonArray {QJsonObject {{QStringLiteral("path"), relativeSource}, {QStringLiteral("sha256"), sha(source)}}}},
+        {QStringLiteral("agent_proposals"), proposals},
+        {QStringLiteral("review_correspondence_schema_version"), 2},
+        {QStringLiteral("review_correspondences"), correspondences},
+    };
+    const QByteArray manifestContents = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+    const QString artifactSha256 = sha(manifestContents);
+    QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents"))));
+    QVERIFY(QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))));
+    QVERIFY(writeFile(bundleRoot.filePath(QStringLiteral("objects/%1").arg(artifactSha256)), manifestContents));
+    QVERIFY(writeFile(bundleRoot.filePath(QStringLiteral("documents/%1.json").arg(QFileInfo(pdfPath).fileName())),
+                      QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("artifact_sha256"), artifactSha256}}).toJson(QJsonDocument::Compact)));
+
+    QSignalSpy events(&part, &Okular::Part::developerEvent);
+    const auto event = [&events](const QString &name) {
+        for (const QList<QVariant> &entry : std::as_const(events)) {
+            if (entry.at(0).toString() == name) return entry.at(1).toJsonObject();
+        }
+        return QJsonObject();
+    };
+    const auto compact = [](const QJsonObject &object) { return QJsonDocument(object).toJson(QJsonDocument::Compact); };
+    const auto timeline = [&events, &compact] {
+        QStringList lines;
+        for (const QList<QVariant> &entry : std::as_const(events)) {
+            lines.append(entry.at(0).toString() + QLatin1Char(' ') + QString::fromUtf8(compact(entry.at(1).toJsonObject())));
+        }
+        return lines.join(QStringLiteral("\n    "));
+    };
+    // As the Shell asks: again every 20 ms while the answer is "pending".
+    const QString overviewSource = QFileInfo(sourcePath).canonicalFilePath();
+    const auto openLikeLibrary = [&part, &overviewSource](const QString &id, int line, QElapsedTimer &clock) {
+        QVariantMap result;
+        while (clock.elapsed() < 10000) {
+            result = part.openAgentProposalReview(id, overviewSource, line);
+            if (result.value(QStringLiteral("opened")).toBool() || !result.value(QStringLiteral("pending")).toBool()) break;
+            QTest::qWait(20);
+        }
+        return result;
+    };
+    const auto count = [&events](const QString &name) {
+        return int(std::count_if(events.cbegin(), events.cend(), [&name](const QList<QVariant> &entry) { return entry.at(0).toString() == name; }));
+    };
+    // The id of the highlighted row of the Annotations list, if any.
+    auto *list = part.m_reviewsWidget->findChild<QTreeView *>();
+    QVERIFY(list);
+    const auto highlighted = [&part, list] {
+        const QModelIndex current = list->currentIndex();
+        if (!current.isValid() || !list->selectionModel()->isSelected(current)) return QString();
+        const QModelIndex source = part.m_reviewsWidget->annotationModelIndex(current);
+        return source.data(AnnotationModel::ItemTypeRole).toInt() == AnnotationModel::AgentProposal ? source.data(AnnotationModel::ItemIdRole).toString()
+                                                                                                    : QStringLiteral("not a proposal");
+    };
+    // The Proposals filter off: opening a proposal with the sidebar shown turns it on.
+    auto *proposalsFilter = part.m_reviewsWidget->findChild<QPushButton *>(QStringLiteral("reviewsProposalsFilter"));
+    QVERIFY(proposalsFilter);
+    proposalsFilter->setChecked(false);
+    QVERIFY(part.m_showLeftPanel->isChecked());
+
+    // 1. A double-click on a proposal of a PDF that is not open yet.
+    QElapsedTimer clock;
+    clock.start();
+    part.widget()->resize(1000, 760);
+    part.widget()->show();
+    QVERIFY(openDocument(&part, pdfPath));
+    const qint64 documentOpenMs = clock.elapsed();
+    QVERIFY(openLikeLibrary(farId, 2, clock).value(QStringLiteral("opened")).toBool());
+    const qint64 windowMs = clock.elapsed();
+    auto *window = part.m_pageView->findChild<QFrame *>(QStringLiteral("AgentProposalWindow"));
+    QVERIFY(window && window->isVisible());
+    // Its row is the highlighted one as soon as the window shows.
+    QCOMPARE(highlighted(), farId);
+    QVERIFY(proposalsFilter->isChecked());
+    QTRY_VERIFY_WITH_TIMEOUT(!event(QStringLiteral("proposal.open.located")).isEmpty(), 10000);
+    const qint64 locatedMs = clock.elapsed();
+    QCOMPARE(event(QStringLiteral("proposal.open.located")).value(QStringLiteral("method")).toString(), QStringLiteral("overlay"));
+    // Out of sight: the view jumps there, no scrolling through the pages in between.
+    QCOMPARE(part.m_document->viewport().pageNumber, 23);
+    qInfo("cold open: document open %lld ms, window shown at %lld ms, located at %lld ms", documentOpenMs, windowMs, locatedMs);
+    const auto overlaysReady = [&part] {
+        bool ready = false;
+        QMetaObject::invokeMethod(part.m_pageView, "agentProposalOverlaysReady", Qt::DirectConnection, Q_RETURN_ARG(bool, ready));
+        return ready;
+    };
+    QTRY_VERIFY(!part.m_reviewsWidget->agentProposalRefreshPending() && overlaysReady());
+    QTest::qWait(200);
+    qInfo("cold open events:\n    %s", qPrintable(timeline()));
+    // The proposals were read once: the overview's source is the PDF's own, read by that reading.
+    QCOMPARE(count(QStringLiteral("proposal.list.loaded")), 1);
+    QCOMPARE(event(QStringLiteral("proposal.list.loaded")).value(QStringLiteral("superseded")).toInt(), 0);
+    // Asked on every attempt while that reading was under way, the source was not read on this
+    // thread at all.
+    QVERIFY(event(QStringLiteral("proposal.open.window_shown")).value(QStringLiteral("source_checks")).toInt() >= 1);
+    QCOMPARE(event(QStringLiteral("proposal.open.window_shown")).value(QStringLiteral("source_reads")).toInt(), 0);
+    for (const QList<QVariant> &entry : std::as_const(events)) {
+        if (entry.at(0).toString() == QLatin1String("proposal.overlays.loaded")) QCOMPARE(entry.at(1).toJsonObject().value(QStringLiteral("superseded")).toInt(), 0);
+    }
+    // Read again (the proposals' list was): the row stays highlighted and the places usable.
+    QVERIFY(QMetaObject::invokeMethod(part.m_reviewsWidget->m_agentProposalRefreshTimer, "timeout", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "refreshAgentProposalOverlays", Qt::DirectConnection));
+    QVERIFY(overlaysReady());
+    QTRY_VERIFY(!part.m_reviewsWidget->agentProposalRefreshPending());
+    QCOMPARE(highlighted(), farId);
+
+    // 2. The same PDF already open: another built proposal, found and shown within the call.
+    events.clear();
+    clock.restart();
+    QVERIFY(openLikeLibrary(nearId, 1, clock).value(QStringLiteral("opened")).toBool());
+    const qint64 warmCallMs = clock.elapsed();
+    QCOMPARE(count(QStringLiteral("proposal.open.located")), 1);
+    qInfo("warm open: call returned at %lld ms, located within it", warmCallMs);
+    qInfo("warm open events:\n    %s", qPrintable(timeline()));
+    const QJsonObject warm = event(QStringLiteral("proposal.open.located"));
+    QCOMPARE(warm.value(QStringLiteral("method")).toString(), QStringLiteral("overlay"));
+    QCOMPARE(warm.value(QStringLiteral("attempts")).toInt(), 1);
+    QCOMPARE(warm.value(QStringLiteral("text_searches")).toInt(), 0);
+    QVERIFY(!part.m_agentProposalTextSearchRunning);
+    QCOMPARE(part.m_document->viewport().pageNumber, 0);
+    QCOMPARE(highlighted(), nearId);
+
+    // 3. A proposal written after the build: found by its current text, searched once.
+    events.clear();
+    clock.restart();
+    QVERIFY(openLikeLibrary(unbuiltId, 3, clock).value(QStringLiteral("opened")).toBool());
+    const qint64 unbuiltCallMs = clock.elapsed();
+    QCOMPARE(highlighted(), unbuiltId);
+    QTRY_VERIFY_WITH_TIMEOUT(!event(QStringLiteral("proposal.open.located")).isEmpty(), 10000);
+    qInfo("unbuilt open: call returned at %lld ms, located at %lld ms", unbuiltCallMs, clock.elapsed());
+    qInfo("unbuilt open events:\n    %s", qPrintable(timeline()));
+    const QJsonObject unbuilt = event(QStringLiteral("proposal.open.located"));
+    QCOMPARE(unbuilt.value(QStringLiteral("method")).toString(), QStringLiteral("fallback_text_search"));
+    QCOMPARE(unbuilt.value(QStringLiteral("text_searches")).toInt(), 1);
+    QCOMPARE(unbuilt.value(QStringLiteral("pages_searched")).toInt(), 33);
+    QCOMPARE(part.m_document->viewport().pageNumber, 32);
+    QTRY_VERIFY(!part.m_agentProposalTextSearchRunning);
+    auto *locationStatus = window->findChild<QLabel *>(QStringLiteral("agentProposalLocationStatus"));
+    QVERIFY(locationStatus);
+    QCOMPARE(locationStatus->text(), QStringLiteral("Proposed text is not in the current PDF. Build is required."));
+
+    // Closed: its row is no longer highlighted, as its place on the page is not.
+    QTest::mouseClick(window->findChild<QToolButton *>(QStringLiteral("agentProposalClose")), Qt::LeftButton);
+    QVERIFY(!window->isVisible());
+    QCOMPARE(highlighted(), QString());
+
+    // 4. Opened from its place on the page (a click on its marker): the same row highlight.
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "agentProposalReviewRequested", Qt::DirectConnection, Q_ARG(QString, farId)));
+    QVERIFY(window->isVisible());
+    QCOMPARE(highlighted(), farId);
+    QCOMPARE(part.m_document->viewport().pageNumber, 23);
+    // Another row chosen meanwhile stays chosen when the window closes.
+    const QModelIndex nearRow = part.m_reviewsWidget->m_authorProxy->mapFromSource(part.m_reviewsWidget->m_groupProxy->mapFromSource(
+        part.m_reviewsWidget->m_filterProxy->mapFromSource(part.m_reviewsWidget->sourceIndexForItem(AnnotationModel::AgentProposal, nearId))));
+    QVERIFY(nearRow.isValid());
+    list->selectionModel()->setCurrentIndex(nearRow, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    QTest::mouseClick(window->findChild<QToolButton *>(QStringLiteral("agentProposalClose")), Qt::LeftButton);
+    QCOMPARE(highlighted(), nearId);
+
+    // 5. With the sidebar hidden nothing is switched there; the row is still the highlighted one.
+    part.m_showLeftPanel->trigger();
+    QVERIFY(!part.m_showLeftPanel->isChecked());
+    proposalsFilter->setChecked(false);
+    list->selectionModel()->clear();
+    QVERIFY(part.openAgentProposalReview(farId).value(QStringLiteral("opened")).toBool());
+    QVERIFY(!proposalsFilter->isChecked());
+    proposalsFilter->setChecked(true);
+    QVERIFY(part.openAgentProposalReview(farId).value(QStringLiteral("opened")).toBool());
+    QCOMPARE(highlighted(), farId);
+    part.m_showLeftPanel->trigger();
     QTest::mouseClick(window->findChild<QToolButton *>(QStringLiteral("agentProposalClose")), Qt::LeftButton);
 }
 
@@ -24098,11 +28467,19 @@ void PartTest::testAgentProposalCheckMarker()
 
     // A click accepts at once, only the proposal clicked; Undo brings it back.
     settle();
+    // The app sends the saved decision shortly after (18 Nov: it waited 21
+    // minutes for someone's Sync while agents changed the file); an accepted one
+    // goes alone with the file written (28 Nov).
+    QSignalSpy decidedLocally(&part, SIGNAL(agentProposalsDecidedLocally(QString, QStringList)));
     QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, marker(idB).center());
     QTRY_VERIFY(marker(idB).isEmpty());
     const QByteArray acceptedB = wrapperA + " New B " + wrapperC + "\nNext " + wrapperD + "\n";
     QTRY_COMPARE(readFile(sourcePath), acceptedB);
     QTRY_VERIFY(part.m_pendingLiveProposalDecisions.isEmpty());
+    QCOMPARE(decidedLocally.size(), 1);
+    QCOMPARE(decidedLocally.first().at(0).toString(), QStringLiteral("accept"));
+    QCOMPARE(decidedLocally.first().at(1).toStringList().size(), 1);
+    QCOMPARE(QFileInfo(decidedLocally.first().at(1).toStringList().first()).canonicalFilePath(), QFileInfo(sourcePath).canonicalFilePath());
     QVERIFY(pending(idA) && pending(idC) && pending(idD));
     QVERIFY(part.m_agentProposalUndoState.available);
     QCOMPARE(part.m_agentProposalUndoState.proposalIds, QStringList {idB});
@@ -24491,8 +28868,10 @@ void PartTest::testAgentProposalCopyUsesFocusedField()
     auto *window = part.m_pageView->findChild<QFrame *>(QStringLiteral("AgentProposalWindow"));
     QVERIFY(window);
     simulateMouseSelection(width * 0.12, height * 0.052, width * 0.70, height * 0.052, part.m_pageView->viewport());
-    for (const QString &name : {QStringLiteral("agentProposalMotivation"), QStringLiteral("agentProposalDiff")}) {
-        auto *field = window->findChild<QPlainTextEdit *>(name);
+    KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View");
+    const auto forgetView = qScopeGuard([] { KConfigGroup(Okular::Settings::self()->sharedConfig(), QStringLiteral("AgentProposalWindow")).deleteEntry("View"); });
+    // The motivation, the readable comparison, then the LaTeX lines once chosen.
+    const auto checkField = [&](auto *field) {
         QVERIFY(field);
         window->activateWindow();
         field->setFocus();
@@ -24517,7 +28896,36 @@ void PartTest::testAgentProposalCopyUsesFocusedField()
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("sentinel"));
         QTest::keyClicks(field, QStringLiteral("must not edit"));
         QCOMPARE(field->toPlainText(), original);
-    }
+    };
+    checkField(window->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalMotivation")));
+    QVERIFY(!QTest::currentTestFailed());
+    checkField(window->findChild<QTextBrowser *>(QStringLiteral("agentProposalWordDiff")));
+    QVERIFY(!QTest::currentTestFailed());
+    auto *latexView = window->findChild<QToolButton *>(QStringLiteral("agentProposalViewLatex"));
+    QVERIFY(latexView);
+    latexView->click();
+    checkField(window->findChild<QPlainTextEdit *>(QStringLiteral("agentProposalDiff")));
+    QVERIFY(!QTest::currentTestFailed());
+    // The id in the header: a double-click selects all of it (not one part between hyphens), and
+    // Copy, from the keyboard or the native Edit menu, takes it rather than the PDF's selection.
+    auto *idLabel = window->findChild<QLabel *>(QStringLiteral("agentProposalId"));
+    QVERIFY(idLabel);
+    QCOMPARE(idLabel->text(), entry.id);
+    window->activateWindow();
+    idLabel->setFocus();
+    QTRY_COMPARE(QApplication::focusWidget(), idLabel);
+    QTest::mouseDClick(idLabel, Qt::LeftButton, Qt::NoModifier, QPoint(4, idLabel->height() / 2));
+    QCOMPARE(idLabel->selectedText(), entry.id);
+    QKeyEvent idOverride(QEvent::ShortcutOverride, Qt::Key_C, Qt::ControlModifier);
+    idOverride.ignore();
+    QApplication::sendEvent(idLabel, &idOverride);
+    QVERIFY(idOverride.isAccepted());
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    QTest::keyClick(idLabel, Qt::Key_C, Qt::ControlModifier);
+    QCOMPARE(QApplication::clipboard()->text(), entry.id);
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    copy->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), entry.id);
     window->hide();
     part.widget()->activateWindow();
     part.m_pageView->setFocus();
@@ -25609,6 +30017,15 @@ void PartTest::testOpenUnplacedCommentStaysInPdf()
     QVERIFY(part.openReviewAnnotation(QStringLiteral("unplaced-test"), int(part.m_document->pages()) + 100));
     QCOMPARE(part.m_document->currentPage(), currentPage);
     QCOMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
+    // Opened without its place on the page, as from the Library: its row is the highlighted one.
+    {
+        auto *list = part.m_reviewsWidget->findChild<QTreeView *>();
+        QVERIFY(list);
+        const QModelIndex current = part.m_reviewsWidget->annotationModelIndex(list->currentIndex());
+        QVERIFY(list->selectionModel()->isSelected(list->currentIndex()));
+        QCOMPARE(current.data(AnnotationModel::ItemTypeRole).toInt(), int(AnnotationModel::Comment));
+        QCOMPARE(current.data(AnnotationModel::ItemIdRole).toString(), QStringLiteral("unplaced-test"));
+    }
     QVERIFY(!part.openReviewAnnotation(QStringLiteral("missing-comment"), 1));
     const auto pageOnly = part.openLogicalCommentLocation(QStringLiteral("unplaced-test"), 1,
         {{QStringLiteral("status"), QStringLiteral("page_only")}});

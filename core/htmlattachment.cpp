@@ -40,6 +40,19 @@ QString Thoughts::htmlAttachmentPath(const QUrl &link)
     return isHtmlSourcePath(path) ? path : QString();
 }
 
+Thoughts::HtmlPageLink Thoughts::htmlPageLink(const QUrl &link, const QString &fromPath)
+{
+    const QString path = htmlAttachmentPath(link.adjusted(QUrl::RemoveFragment));
+    const QString folder = htmlSourceFolder(path);
+    // Pages of one folder link each other; a page of another folder is not this page's to open.
+    if (path.isEmpty() || !isHtmlSourcePath(fromPath) || folder != htmlSourceFolder(fromPath)) return {};
+    // The fragment as the page reads it in location.hash (still percent-encoded).
+    const QString fragment = link.hasFragment() ? link.fragment(QUrl::FullyEncoded) : QString();
+    static const QRegularExpression control(QStringLiteral("[\\x00-\\x1f\\x7f]"));
+    if (fragment.size() > 511 || fragment.contains(control)) return {};
+    return {path, fragment.isEmpty() ? QString() : QLatin1Char('#') + fragment};
+}
+
 QString Thoughts::htmlAttachmentFile(const QString &bundleRoot, const QString &pdfPath, const QString &path)
 {
     if (htmlAttachmentPath(QUrl(QStringLiteral("thoughts-html:") + path)).isEmpty()) return {};
@@ -219,4 +232,38 @@ bool Thoughts::handleHtmlAttachmentLink(const QObject *document, const QUrl &lin
     const auto handler = found->handler;
     handler(link);
     return true;
+}
+
+namespace
+{
+struct WebLinkHandler {
+    QPointer<QObject> receiver;
+    std::function<bool(const QUrl &)> handler;
+};
+QHash<const QObject *, WebLinkHandler> &webLinkHandlers()
+{
+    static QHash<const QObject *, WebLinkHandler> handlers;
+    return handlers;
+}
+}
+
+void Thoughts::setWebLinkHandler(const QObject *document, QObject *receiver, std::function<bool(const QUrl &)> handler)
+{
+    if (!document) return;
+    if (!receiver || !handler) {
+        webLinkHandlers().remove(document);
+        return;
+    }
+    webLinkHandlers().insert(document, {receiver, std::move(handler)});
+    // Forget the entry with either side (a later document may reuse the address).
+    QObject::connect(document, &QObject::destroyed, receiver, [document] { webLinkHandlers().remove(document); });
+    QObject::connect(receiver, &QObject::destroyed, [document] { webLinkHandlers().remove(document); });
+}
+
+bool Thoughts::handleWebLink(const QObject *document, const QUrl &link)
+{
+    const auto found = webLinkHandlers().constFind(document);
+    if (found == webLinkHandlers().constEnd() || !found->receiver || !found->handler) return false;
+    const auto handler = found->handler;
+    return handler(link);
 }

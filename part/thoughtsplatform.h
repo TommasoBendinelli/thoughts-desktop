@@ -45,6 +45,9 @@ bool deleteSecret(const QString &service, const QString &account, QString *error
 QString storeSecretCommand(const QString &service, const QString &account);
 // Account that holds this computer's Fedora device token.
 QString desktopDeviceAccount();
+// This computer's own name as its owner knows it (the macOS computer name, e.g. "Alex's MacBook
+// Pro"; elsewhere the host name), or an empty string.
+QString computerName();
 // origin_id recorded on comments and on review cards and events created
 // here. Informational; "thoughts-mac" and "mac-okular" on macOS as always.
 QString desktopOriginId();
@@ -79,6 +82,9 @@ bool cloneOrLinkFile(const QString &source, const QString &destination);
 bool isDirectoryLink(const QFileInfo &info);
 // The absolute directory a link points to, or an empty string.
 QString directoryLinkTarget(const QFileInfo &info);
+// The canonical path of an existing file or directory with every link on the way resolved, junctions too: on
+// Windows QFileInfo::canonicalFilePath() leaves a junction such as current_pdfs in place. Empty when it does not exist.
+QString resolvedFilePath(const QString &path);
 // Points link at target in one step, creating it if needed. Existing PDFs
 // opened through the old target stay open.
 bool replaceDirectoryLink(const QString &link, const QString &target, QString *error = nullptr);
@@ -99,10 +105,15 @@ QString nativeServerTool(const QString &name);
 void keepStandardStreamsPrivate();
 
 // Starts a console program in its own new console window (on Windows; a GUI
-// process would otherwise start it hidden), with the given environment.
-bool startInNewConsole(const QString &program, const QStringList &arguments, const QProcessEnvironment &environment);
+// process would otherwise start it hidden), with the given environment, in
+// workingDirectory when one is given.
+bool startInNewConsole(const QString &program, const QStringList &arguments, const QProcessEnvironment &environment, const QString &workingDirectory = {});
 // Whether the process with this ID still runs.
 bool processIsRunning(const QString &pid);
+// Ties a child process (and what it starts later) to this one: when this process ends, also by a
+// crash, Windows ends it too (a job object that kills its processes when its last handle closes).
+// Windows only; false elsewhere, and when Windows refused.
+bool endWithThisProcess(qint64 pid);
 // Brings the top-level window with exactly this title to the front.
 bool focusWindowTitled(const QString &title);
 

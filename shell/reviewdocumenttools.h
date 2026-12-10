@@ -11,6 +11,8 @@
 #include <QStringList>
 #include <QVariantMap>
 #include <functional>
+
+namespace Poppler { class Document; }
 namespace Thoughts {
 inline constexpr auto reviewFingerprintMethod = "poppler-rgb-96-v1";
 QJsonArray limitBasicCardExtent(const QJsonArray &candidates, const QString &pdfSha256);
@@ -52,6 +54,26 @@ struct ReviewArea {
     QRectF rect;
     bool textSelection = false;
 };
+// "Cover the whole document": one answer area per page around its text, from below the title on
+// the first page (its first lines set larger than the text below them) to the end, leaving out each
+// page's running header, footer and page number. Empty when the PDF cannot be read.
+QList<ReviewArea> wholeDocumentReviewAreas(Poppler::Document *pdf);
+QList<ReviewArea> wholeDocumentReviewAreas(const QString &pdfPath);
+// An agent's answer areas on one page of a PDF (thoughtsctl create-pdf-review-card). With @p text,
+// the boxes of the page's words that spell it, ignoring case, spacing, ligatures, quote and dash
+// styles and line-end hyphens: one area per column the text runs through, each a text selection.
+// Without text, the page's area of wholeDocumentReviewAreas (its text without running header,
+// footer and page number), else the whole page. pageCount is 0 when the PDF cannot be read or is
+// not @p pdfSha256; errorCode and error say why no area was found: read_failed, invalid_page,
+// text_not_found or ambiguous_text (the text is on the page more than once).
+struct ReviewPageAreas {
+    int pageCount = 0;
+    QList<ReviewArea> areas;
+    QString errorCode;
+    QString error;
+};
+// With @p pageOnly, only the page count and the page's check: no areas.
+ReviewPageAreas locateReviewTextOnPage(const QString &pdfPath, const QString &pdfSha256, int page, const QString &text, bool pageOnly = false);
 ReviewAnchorPlan planReviewSourceAnchor(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
                                       const QString &pdfSha256, int page, const QRectF &region, const QString &cardId);
 // Links every area to complete lines of one editable source file and marks one segment per
@@ -63,10 +85,89 @@ ReviewAnchorPlan planReviewSourceAnchor(const QString &docsRoot, const QString &
 // An area whose words the build's lines cannot place (its source changed since the build, or
 // SyncTeX lines that do not name the words) is placed by its whole text in the current source
 // (locateReviewTextInSource), or keeps the line mapping's error: never a PDF-only card.
+// When the source changed since the build (proposals accepted, the new PDF not here yet) and
+// the text cannot place an area, the build's lines place it in the build's text (the bundle's
+// snapshot), checked there as for a current build; a line diff of that text and the current one
+// maps the passage to the current lines, which get the markers. Every line of the passage must be
+// unchanged, with none added between them; otherwise the area is refused ("This passage changed
+// since the PDF was built. Wait for the new PDF ..."). Without the build's text, as before.
 // A PDF without editable source gives withoutSource, as for one area.
 ReviewAnchorPlan planReviewSourceAnchors(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
                                          const QString &pdfSha256, const QList<ReviewArea> &areas, const QString &cardId,
                                          bool replaceCardMarkers = false);
+// Removing parts of a card marked in a note (the bin in Edit Review Card): the lines of its
+// passages that only the @p removed areas show leave the card, and its markers move to the
+// lines that stay, without linking the @p kept areas again (they need not hold whole words).
+// A word's line is the build's line of its center. A line a kept area shows too stays (a
+// paragraph that runs on past a page break); lines no word shows (blank, \begin, drawings) go
+// with the removed lines around them; a float goes or stays whole; a cut the marker writer
+// refuses (inside an equation or list) keeps more lines until it is accepted. @p sourceId is
+// the card's source file (Library path), which must still be the PDF's build of it.
+// The result is ready for ReviewStore::replaceCardAreas: regions are @p kept in reading order.
+// withoutSource for a PDF without editable source (save the kept areas as they are). With
+// nothing left, an error and *removesAll (ask whether to delete the card instead).
+ReviewAnchorPlan planReviewPartRemoval(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath, const QString &pdfSha256,
+                                       const QString &cardId, const QString &sourceId, const QList<ReviewArea> &kept,
+                                       const QList<ReviewArea> &removed, bool *removesAll = nullptr);
+// A review card for a whole section: the user names a section or subsection by its heading (a
+// selection of it, or a click on it) and the card hides its body, from just below the heading to
+// just before the next heading of the same or a higher level, across pages; the heading stays
+// visible as the cue.
+//
+// The section of a TeX or Markdown source whose heading is on one of @p headingLines (the lines
+// its PDF text maps to; a title may run over several lines). TeX headings are \part, \chapter,
+// \section, \subsection and \subsubsection, starred or not; the body starts after the labels and
+// anchors on the lines below the heading and ends before the next heading of the same or a higher
+// level, the appendix, the bibliography or the end of the document. Markdown headings are # to
+// ###### outside code blocks. Blank and comment lines at either end, and another card's markers
+// whose passage lies outside, stay out of the body.
+struct ReviewSourceSection {
+    QString error;
+    bool isHeading = false; // the lines hold a section heading (even when the section is refused)
+    QString title;          // the heading's text without markup
+    QString kind;           // "section", "subsection", "subsubsection", "chapter", "part"
+    int level = 0;          // smaller is higher: \part -1, \chapter 0, \section 1, ...; Markdown: # 1, ## 2, ...
+    int headingLine = 0;    // the heading's first line
+    int firstLine = 0, lastLine = 0; // the body, inclusive
+    int nextHeadingLine = 0;         // where the next section (or the bibliography, ...) starts; 0 at the end
+};
+ReviewSourceSection reviewSourceSection(const QString &path, const QByteArray &source, const QList<int> &headingLines);
+// The section of a PDF without source (an imported paper) whose heading @p heading shows: its
+// outline (bookmarks) entry on that page, then the next entry of the same or a higher level; or,
+// without one, the heading's number (2.1 ends at 2.2, 3, References, ...) or, unnumbered, its
+// type size (the next line set at least as large). Areas are the column blocks the body covers,
+// page by page, in reading order (two-column pages too). With @p identifyOnly only the heading.
+struct ReviewPdfSection {
+    QString error;
+    bool isHeading = false;
+    bool fromOutline = false;
+    QString title, number;
+    int level = 0;
+    QList<ReviewArea> areas;
+};
+ReviewPdfSection reviewPdfSection(const QString &pdfPath, const ReviewArea &heading, bool identifyOnly = false);
+// Everything a section card needs. For a PDF built from source its passage is the source section
+// (reviewSourceSection), marked as one segment that may hold other cards' passages whole, and its
+// areas are where the body's lines are rendered; for a PDF without source, the areas of
+// reviewPdfSection, saved as a PDF card (planReviewSourceAnchors). isHeading is false when the
+// area names no section heading: then make an ordinary card of it.
+struct ReviewSectionPlan {
+    QString error;
+    bool isHeading = false;
+    bool fromSource = false;
+    QString title, number, kind;
+    int level = 0;
+    QString sourceId;                // Library path of the source, when from source
+    int firstLine = 0, lastLine = 0; // the body's source lines (before marking)
+    int wrappedCards = 0;            // other cards whose passages the body holds
+    int firstPage = 0, lastPage = 0;
+    ReviewAnchorPlan plan;           // ready for ReviewStore::createManualCard (regions in reading order)
+    // "subsection 2.1 “Method”" or "subsection “Method”".
+    QString name() const;
+};
+ReviewSectionPlan planReviewSectionCard(const QString &docsRoot, const QString &bundleRoot, const QString &pdfPath,
+                                        const QString &pdfSha256, const ReviewArea &heading, const QString &cardId,
+                                        bool identifyOnly = false);
 // Where the words of an answer area (its PDF text in reading order) occur in a TeX or Markdown
 // source, for when the PDF's build lines cannot place it: a build older than the source (a
 // proposal accepted since), or SyncTeX lines that do not name the selected words (all the text
@@ -134,8 +235,11 @@ QString reviewCardMarkerProblem(const QString &path, const QByteArray &source, c
 // \DeclareRobustCommand), other card's marker or pending proposal. @p existingPassages: the
 // ranges already are a card's passages (a merge moves their markers), so definitions in them and
 // pending agent proposals they hold whole are no obstacle; a proposal held only in part still is.
+// Existing passages, and new ones with @p wrapOtherCards (a section card), may hold other cards'
+// passages whole (both markers inside), never part of one.
 ReviewAnchorPlan markReviewSourceRanges(const QString &path, const QByteArray &source, const QList<QPair<int, int>> &ranges,
-                                        const QString &cardId, int *failedRange = nullptr, bool existingPassages = false);
+                                        const QString &cardId, int *failedRange = nullptr, bool existingPassages = false,
+                                        bool wrapOtherCards = false);
 QJsonObject reviewPdfComponentOrigin(const QString &bundleRoot, const QString &pdfPath,
                                      const QString &pdfSha256, int page);
 ReviewAnchorPlan markReviewSourceLines(const QString &path, const QByteArray &source, const QList<int> &lines, const QString &cardId);

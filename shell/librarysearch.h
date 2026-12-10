@@ -21,6 +21,7 @@ struct LibrarySearchPdf {
     QString project;
     QString identity;
     QString libraryTitle = {}; // the Library's own name (project, document or display name), if any
+    bool sourced = false; // built from a source (LaTeX, Markdown): ranked before imported PDFs
 };
 
 // A comment, note or review card, re-indexed in full on every update.
@@ -46,11 +47,15 @@ struct LibrarySearchHit {
     int line = 0;            // source-line: the 1-based line of the match
     int matchingPages = 0;   // document: the pages with the best match; page is the best of them
     int matches = 0;         // document: how many times the words occur on those pages
+    bool sourced = false;    // document: built from a source (LaTeX, Markdown), not an imported PDF
 };
 
-// What the search field looks through. Documents is the Library's PDFs with
-// their comments, notes and review cards; Sources the projects' source files.
-enum class LibrarySearchScope { Documents, Sources, All };
+// What the search field looks through, in the order of its menu (user, 6 Dec 2026):
+// SourceDocuments, the PDFs built from a source (LaTeX, Markdown), searched in the PDF's text, with
+// their comments, notes and review cards (the default); NotLinkedDocuments, the PDFs without a
+// source (imported papers and articles), likewise; ReviewCards, the review cards alone; Sources,
+// the projects' source files; All, everything. Documents is both kinds of documents together.
+enum class LibrarySearchScope { SourceDocuments, NotLinkedDocuments, ReviewCards, Sources, All, Documents };
 
 // A source folder of a Library project: a docs-* folder or a project's
 // default folder (see SourceOwner).
@@ -108,6 +113,10 @@ public:
     bool updateSources(const QList<LibrarySearchSource> &sources, LibrarySearchSourceUpdate *summary, QString *error) const;
     QList<LibrarySearchHit> search(const QString &query, QString *error = nullptr) const;
     QList<LibrarySearchHit> search(const QString &query, LibrarySearchScope scope, QString *error = nullptr) const;
+    // At most @p documentLimit documents (every one when negative); @p documentsFound is how many matched.
+    QList<LibrarySearchHit> search(const QString &query, LibrarySearchScope scope, int documentLimit, int *documentsFound, QString *error = nullptr) const;
+    // The documents a search shows before "Show all".
+    static constexpr int DocumentLimit = 20;
     bool isEmpty() const;
     bool hasSources() const; // whether sources were indexed at least once
 
@@ -152,7 +161,9 @@ public:
     }
     void setScope(LibrarySearchScope scope);
     static QString scopeName(LibrarySearchScope scope);
-    static QString scopeKey(LibrarySearchScope scope); // "documents", "sources" or "all"
+    static QString scopeKey(LibrarySearchScope scope); // "source-documents", "not-linked-documents", "review-cards", "sources", "all"
+    // The scopes of the menu, in its order (⌘1 to ⌘5).
+    static QList<LibrarySearchScope> menuScopes();
     static LibrarySearchScope scopeFromKey(const QString &key);
 
 Q_SIGNALS:
@@ -177,7 +188,7 @@ private:
     QString currentStatus() const;
 
     LibrarySearchIndex m_index;
-    LibrarySearchScope m_scope = LibrarySearchScope::Documents;
+    LibrarySearchScope m_scope = LibrarySearchScope::SourceDocuments;
     QToolButton *m_scopeButton = nullptr;
     QList<QAction *> m_scopeActions;
     QString m_sourceIndexingStatus;
@@ -185,6 +196,8 @@ private:
     QTimer *m_delay = nullptr;
     QList<LibrarySearchHit> m_hits;
     QString m_indexingStatus;
+    // "Show all" was chosen for this query and scope: every matching document is listed.
+    bool m_showAllDocuments = false;
 };
 }
 

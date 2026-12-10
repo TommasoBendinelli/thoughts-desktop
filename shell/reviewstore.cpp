@@ -13,6 +13,7 @@
 #include "reviewstore.h"
 #include "reviewdocumenttools.h"
 #include <QLockFile>
+#include <QMutex>
 #include "../part/reviewcardregions.h"
 #include "../part/reviewcardfeedback.h"
 #include "../part/documentfeedback.h"
@@ -527,6 +528,285 @@ QHash<QString, State> fold(const QList<QJsonObject> &events)
 }
 }
 
+namespace ReviewKinds
+{
+QString capability() { return QStringLiteral("review_card_kinds_v1"); }
+QString action() { return QStringLiteral("set_review_kind"); }
+QString field() { return QStringLiteral("review_kind"); }
+QString knowledge() { return QStringLiteral("knowledge"); }
+QString project() { return QStringLiteral("project"); }
+QString followProject() { return QStringLiteral("follow_project"); }
+QString sourceCard() { return QStringLiteral("card"); }
+QString sourceProject() { return QStringLiteral("project"); }
+QString sourceDefault() { return QStringLiteral("default"); }
+QString passageField() { return QStringLiteral("passage"); }
+int projectIntervalDays() { return 7; }
+
+namespace
+{
+bool validKind(const QJsonValue &value) { return value.isString() && (value.toString() == knowledge() || value.toString() == project()); }
+bool validEventKind(const QJsonValue &value) { return validKind(value) || (value.isString() && value.toString() == followProject()); }
+
+// The first copy of each event ID, in the given order; events without one are left out.
+QList<QJsonObject> uniqueEvents(const QList<QJsonObject> &events)
+{
+    QSet<QString> seen;
+    QList<QJsonObject> unique;
+    for (const QJsonObject &event : events) {
+        const QJsonValue id = event.value(QStringLiteral("event_id"));
+        if (!id.isString() || id.toString().isEmpty() || seen.contains(id.toString())) continue;
+        seen.insert(id.toString());
+        unique.append(event);
+    }
+    return unique;
+}
+
+// Ordered by reviewed_at as an instant, then by event_id.
+bool later(const QJsonObject &a, const QJsonObject &b)
+{
+    const QDateTime at = parseTime(a.value(QStringLiteral("reviewed_at")).toString());
+    const QDateTime bt = parseTime(b.value(QStringLiteral("reviewed_at")).toString());
+    return at == bt ? a.value(QStringLiteral("event_id")).toString() > b.value(QStringLiteral("event_id")).toString() : at > bt;
+}
+
+QJsonObject primaryOf(const QJsonObject &card)
+{
+    const QJsonValue primary = card.value(QStringLiteral("primary"));
+    return primary.isObject() ? primary.toObject() : QJsonObject();
+}
+
+QString text(const QJsonValue &value) { return value.isString() ? value.toString() : QString(); }
+
+// segment_id -> content_sha256 of a stamp; nullopt when it has no complete segments.
+std::optional<QHash<QString, QString>> segmentMap(const QJsonValue &stamp)
+{
+    const QJsonValue segments = stamp.isObject() ? stamp.toObject().value(QStringLiteral("segments")) : QJsonValue();
+    if (!segments.isArray() || segments.toArray().isEmpty()) return std::nullopt;
+    QHash<QString, QString> result;
+    for (const QJsonValue &value : segments.toArray()) {
+        const QJsonObject segment = value.toObject();
+        if (!value.isObject() || !segment.value(QStringLiteral("segment_id")).isString() || !segment.value(QStringLiteral("content_sha256")).isString())
+            return std::nullopt;
+        result.insert(segment.value(QStringLiteral("segment_id")).toString(), segment.value(QStringLiteral("content_sha256")).toString());
+    }
+    return result;
+}
+}
+
+QDateTime parseTime(const QString &value)
+{
+    static const QRegularExpression zone(QStringLiteral("(Z|z|[+-]\\d\\d(:?\\d\\d)?)$"));
+    if (value.isEmpty() || !value.contains(QLatin1Char('T')) || !zone.match(value).hasMatch()) return {};
+    QDateTime parsed = QDateTime::fromString(value, Qt::ISODateWithMs);
+    if (!parsed.isValid()) parsed = QDateTime::fromString(value, Qt::ISODate);
+    return parsed.isValid() ? parsed.toUTC() : QDateTime();
+}
+
+bool isEvent(const QJsonObject &event)
+{
+    return event.value(QStringLiteral("queue_action")).toString() == action();
+}
+
+QString projectKind(const QJsonObject &project)
+{
+    return validKind(project.value(field())) ? project.value(field()).toString() : knowledge();
+}
+
+QList<QJsonObject> cardProjects(const QJsonObject &cardRecord, const QJsonArray &projects)
+{
+    const QJsonObject primary = primaryOf(cardRecord);
+    QString documentId = text(primary.value(QStringLiteral("pdf_document_id")));
+    if (documentId.isEmpty()) documentId = text(primary.value(QStringLiteral("document_id")));
+    QString stem = text(primary.value(QStringLiteral("pdf_stem")));
+    if (stem.isEmpty()) stem = text(cardRecord.value(QStringLiteral("pdf_stem")));
+    const QString filename = stem.isEmpty() ? QString() : stem + QStringLiteral(".pdf");
+    QList<QJsonObject> held;
+    for (const QJsonValue &value : projects) {
+        if (!value.isObject()) continue;
+        const QJsonObject project = value.toObject();
+        bool holds = !filename.isEmpty() && text(project.value(QStringLiteral("target"))) == filename;
+        for (const QString &list : {QStringLiteral("documents"), QStringLiteral("unpublished_documents")}) {
+            for (const QJsonValue &entry : project.value(list).toArray()) {
+                if (holds) break;
+                const QJsonObject document = entry.toObject();
+                holds = (!documentId.isEmpty() && text(document.value(QStringLiteral("document_id"))) == documentId)
+                    || (!filename.isEmpty() && text(document.value(QStringLiteral("filename"))) == filename);
+            }
+        }
+        if (holds) held.append(project);
+    }
+    return held;
+}
+
+QJsonObject latestEvent(const QString &cardId, const QList<QJsonObject> &events)
+{
+    QJsonObject latest;
+    if (cardId.isEmpty()) return latest;
+    for (const QJsonObject &event : uniqueEvents(events)) {
+        if (!isEvent(event) || text(event.value(QStringLiteral("card_id"))) != cardId
+            || !parseTime(text(event.value(QStringLiteral("reviewed_at")))).isValid() || !validEventKind(event.value(field())))
+            continue;
+        if (latest.isEmpty() || later(event, latest)) latest = event;
+    }
+    return latest;
+}
+
+Kind fold(const QJsonObject &cardRecord, const QList<QJsonObject> &events, const QJsonArray &projects)
+{
+    Kind result;
+    const QList<QJsonObject> held = cardProjects(cardRecord, projects);
+    for (const QJsonObject &project : held) result.projectIds.append(text(project.value(QStringLiteral("id"))));
+    result.projectsKind = std::any_of(held.cbegin(), held.cend(), [](const QJsonObject &project) { return projectKind(project) == ReviewKinds::project(); })
+        ? project() : knowledge();
+    const QJsonObject event = latestEvent(text(cardRecord.value(QStringLiteral("card_id"))), events);
+    if (!event.isEmpty() && validKind(event.value(field()))) {
+        result.kind = event.value(field()).toString();
+        result.source = sourceCard();
+    } else if (event.isEmpty() && validKind(cardRecord.value(field()))) {
+        result.kind = cardRecord.value(field()).toString();
+        result.source = sourceCard();
+    } else {
+        result.kind = result.projectsKind;
+        result.source = held.isEmpty() ? sourceDefault() : sourceProject();
+    }
+    return result;
+}
+
+QJsonObject latestAnswer(const QString &cardId, const QList<QJsonObject> &events)
+{
+    QList<QJsonObject> own;
+    for (const QJsonObject &event : uniqueEvents(events))
+        if (!cardId.isEmpty() && text(event.value(QStringLiteral("card_id"))) == cardId) own.append(event);
+    QSet<QString> retracted;
+    for (const QJsonObject &event : std::as_const(own))
+        if (event.value(QStringLiteral("retracted_event_id")).isString()) retracted.insert(event.value(QStringLiteral("retracted_event_id")).toString());
+    QJsonObject latest;
+    for (const QJsonObject &event : std::as_const(own)) {
+        const QString rating = text(event.value(QStringLiteral("rating")));
+        if (rating.isEmpty() || rating == QLatin1String("delete") || event.contains(QStringLiteral("queue_action"))
+            || retracted.contains(text(event.value(QStringLiteral("event_id")))) || !parseTime(text(event.value(QStringLiteral("reviewed_at")))).isValid())
+            continue;
+        if (latest.isEmpty() || later(event, latest)) latest = event;
+    }
+    return latest;
+}
+
+QJsonObject passageStamp(const QJsonObject &cardRecord)
+{
+    const QJsonValue anchorValue = primaryOf(cardRecord).value(QStringLiteral("source_anchor"));
+    const QJsonObject anchor = anchorValue.toObject();
+    if (!anchorValue.isObject() || !anchor.value(QStringLiteral("version")).isDouble() || anchor.value(QStringLiteral("version")).toDouble() != 2) return {};
+    const QJsonValue segments = anchor.value(QStringLiteral("segments"));
+    if (!segments.isArray() || segments.toArray().isEmpty()) return {};
+    QJsonArray stamp;
+    for (const QJsonValue &value : segments.toArray()) {
+        const QJsonObject segment = value.toObject();
+        if (!value.isObject() || !segment.value(QStringLiteral("segment_id")).isString() || !segment.value(QStringLiteral("content_sha256")).isString())
+            return {};
+        stamp.append(QJsonObject{{QStringLiteral("segment_id"), segment.value(QStringLiteral("segment_id"))},
+                                 {QStringLiteral("content_sha256"), segment.value(QStringLiteral("content_sha256"))}});
+    }
+    return {{QStringLiteral("segments"), stamp}};
+}
+
+bool passageChanged(const QJsonObject &cardRecord, const QList<QJsonObject> &events)
+{
+    const QJsonObject answer = latestAnswer(text(cardRecord.value(QStringLiteral("card_id"))), events);
+    if (answer.isEmpty()) return false;
+    const auto seen = segmentMap(answer.value(passageField()));
+    const auto current = segmentMap(passageStamp(cardRecord));
+    return seen && current && *seen != *current;
+}
+
+QDateTime projectDueAt(const QJsonObject &cardRecord, const QList<QJsonObject> &events, const QDateTime &scheduledDueAt)
+{
+    const QJsonObject answer = latestAnswer(text(cardRecord.value(QStringLiteral("card_id"))), events);
+    if (answer.isEmpty()) return scheduledDueAt;
+    const QDateTime answeredAt = parseTime(text(answer.value(QStringLiteral("reviewed_at"))));
+    QDateTime due = answeredAt.addDays(projectIntervalDays());
+    if (scheduledDueAt.isValid() && scheduledDueAt.toUTC() < due) due = scheduledDueAt.toUTC();
+    if (passageChanged(cardRecord, events)) {
+        const QDateTime updatedAt = parseTime(text(cardRecord.value(QStringLiteral("updated_at"))));
+        const QDateTime changedAt = updatedAt.isValid() && updatedAt > answeredAt ? updatedAt : answeredAt;
+        if (changedAt < due) due = changedAt;
+    }
+    return due;
+}
+
+QJsonArray catalogue(const QString &docsRoot)
+{
+    if (docsRoot.isEmpty()) return {};
+    const QString path = QDir(docsRoot).filePath(QStringLiteral(".thoughts/library-projects.json"));
+    const QFileInfo info(path);
+    if (!info.isFile()) return {};
+    struct Cached {
+        qint64 size = -1;
+        QDateTime modified;
+        QJsonArray projects;
+    };
+    static QMutex mutex;
+    static QHash<QString, Cached> cache;
+    {
+        const QMutexLocker locker(&mutex);
+        const auto found = cache.constFind(path);
+        if (found != cache.cend() && found->size == info.size() && found->modified == info.lastModified()) return found->projects;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QJsonObject state = QJsonDocument::fromJson(file.readAll()).object();
+    // Only what the fold and the Projects' names need is kept.
+    QJsonArray projects;
+    for (const QJsonValue &value : state.value(QStringLiteral("projects")).toArray()) {
+        if (!value.isObject()) continue;
+        const QJsonObject project = value.toObject();
+        QJsonObject kept;
+        for (const QString &key : {QStringLiteral("id"), QStringLiteral("name"), QStringLiteral("revision"), QStringLiteral("target"), field()})
+            if (project.contains(key)) kept.insert(key, project.value(key));
+        for (const QString &list : {QStringLiteral("documents"), QStringLiteral("unpublished_documents")}) {
+            if (!project.contains(list)) continue;
+            QJsonArray documents;
+            for (const QJsonValue &entry : project.value(list).toArray()) {
+                const QJsonObject document = entry.toObject();
+                QJsonObject reduced;
+                for (const QString &key : {QStringLiteral("id"), QStringLiteral("document_id"), QStringLiteral("filename"), QStringLiteral("name")})
+                    if (document.contains(key)) reduced.insert(key, document.value(key));
+                documents.append(reduced);
+            }
+            kept.insert(list, documents);
+        }
+        projects.append(kept);
+    }
+    // This computer's queued changes count at once, as the Library shows them.
+    for (const QJsonValue &value : state.value(QStringLiteral("pending")).toArray()) {
+        const QJsonObject operation = value.toObject();
+        const QString actionName = operation.value(QStringLiteral("action")).toString();
+        for (int index = 0; index < projects.size(); ++index) {
+            QJsonObject project = projects.at(index).toObject();
+            if (project.value(QStringLiteral("id")) != operation.value(QStringLiteral("project_id"))) continue;
+            if (actionName == QLatin1String("remove")) {
+                projects.removeAt(index);
+                break;
+            }
+            if (actionName == action() && validKind(operation.value(field()))) {
+                project.insert(field(), operation.value(field()));
+                projects.replace(index, project);
+            }
+        }
+    }
+    const QMutexLocker locker(&mutex);
+    cache.insert(path, {info.size(), info.lastModified(), projects});
+    return projects;
+}
+
+QJsonObject catalogueProject(const QJsonArray &projects, const QString &projectId)
+{
+    if (projectId.isEmpty()) return {};
+    for (const QJsonValue &value : projects)
+        if (value.toObject().value(QStringLiteral("id")).toString() == projectId) return value.toObject();
+    return {};
+}
+}
+
 namespace ReviewTags
 {
 QString correct() { return QStringLiteral("correct"); }
@@ -747,6 +1027,13 @@ QString groupsError(const QList<TagGroup> &groups)
             return QStringLiteral("Section names can be at most %1 characters long.").arg(maximumSectionLength);
         if (!group.phase.isEmpty() && group.phase != beforePhase() && group.phase != beforeAndAfterPhase())
             return QStringLiteral("“%1” is asked at an unknown time.").arg(name);
+        if (!group.cardKind.isEmpty() && group.cardKind != ReviewKinds::knowledge() && group.cardKind != ReviewKinds::project())
+            return QStringLiteral("“%1” is asked on an unknown kind of card.").arg(name);
+        if (!group.range.isEmpty()) {
+            if (!group.scale.isEmpty()) return QStringLiteral("“%1” is a slider or a number row, not both.").arg(name);
+            const int low = group.range.value(QStringLiteral("min")).toInt(), high = group.range.value(QStringLiteral("max")).toInt();
+            if (high <= low || high - low > 10000) return QStringLiteral("The number row “%1” needs a minimum below its maximum.").arg(name);
+        }
         total += group.tags.size();
     }
     if (total > maximumGroupedTags) return QStringLiteral("Groups can hold at most %1 tags in total.").arg(maximumGroupedTags);
@@ -805,6 +1092,23 @@ bool parseGroups(const QJsonObject &record, QList<TagGroup> *groups, QString *er
             group.phase = phase;
             group.extra.remove(QStringLiteral("phase"));
         }
+        // A number row's range, when it is one this client can show: whole min below max, a short unit.
+        if (const QJsonValue value = object.value(QStringLiteral("range")); value.isObject() && group.scale.isEmpty()) {
+            const QJsonObject range = value.toObject();
+            const QJsonValue low = range.value(QStringLiteral("min")), high = range.value(QStringLiteral("max")), unit = range.value(QStringLiteral("unit"));
+            const auto whole = [](const QJsonValue &number) { return number.isDouble() && number.toDouble() == std::floor(number.toDouble()); };
+            if (whole(low) && whole(high) && high.toInt() > low.toInt() && high.toInt() - low.toInt() <= 10000
+                && (unit.isUndefined() || unit.isNull() || (unit.isString() && unit.toString().size() <= 8))) {
+                group.range = {{QStringLiteral("min"), low.toInt()}, {QStringLiteral("max"), high.toInt()}};
+                if (unit.isString() && !unit.toString().isEmpty()) group.range.insert(QStringLiteral("unit"), unit.toString());
+                group.extra.remove(QStringLiteral("range"));
+            }
+        }
+        // The same for the kind of card it is asked on; another value is asked on every card.
+        if (const QString kind = object.value(QStringLiteral("card_kind")).toString(); kind == ReviewKinds::knowledge() || kind == ReviewKinds::project()) {
+            group.cardKind = kind;
+            group.extra.remove(QStringLiteral("card_kind"));
+        }
         parsed.append(group);
     }
     const QString problem = groupsError(parsed);
@@ -819,9 +1123,13 @@ QStringList onlySteps(const QStringList &tags, const QList<TagGroup> &groups, co
     for (const TagGroup &group : effectiveGroups(groups, mapping)) {
         for (const QString &step : group.scale) steps.insert(step);
     }
+    const QList<TagGroup> effective = effectiveGroups(groups, mapping);
     QStringList kept;
     for (const QString &tag : tags) {
-        if (steps.contains(resolve(tag, mapping))) kept.append(tag);
+        // A number row's value counts as its step.
+        if (steps.contains(resolve(tag, mapping))
+            || std::any_of(effective.cbegin(), effective.cend(), [&tag](const TagGroup &group) { return rangeValue(group, tag).has_value(); }))
+            kept.append(tag);
     }
     return kept;
 }
@@ -850,7 +1158,8 @@ QList<TagGroup> effectiveGroups(const QList<TagGroup> &groups, const QHash<QStri
     }
     QList<TagGroup> result;
     for (qsizetype index = 0; index < groups.size(); ++index) {
-        TagGroup shown{groups.at(index).id, groups.at(index).name.trimmed(), {}, {}, groups.at(index).section, groups.at(index).extra, groups.at(index).phase};
+        TagGroup shown{groups.at(index).id,      groups.at(index).name.trimmed(), {}, {}, groups.at(index).section, groups.at(index).extra,
+                       groups.at(index).phase, groups.at(index).cardKind, groups.at(index).range};
         for (const QString &stored : groups.at(index).tags) {
             bool renamed = false;
             const QString tag = shownName(stored, &renamed);
@@ -879,6 +1188,8 @@ QJsonObject groupsRecord(const QList<TagGroup> &groups, const QString &updatedAt
         if (!group.scale.isEmpty()) value.insert(QStringLiteral("scale"), QJsonArray::fromStringList(group.scale));
         if (!group.section.trimmed().isEmpty()) value.insert(QStringLiteral("section"), group.section.trimmed());
         if (!group.phase.isEmpty()) value.insert(QStringLiteral("phase"), group.phase);
+        if (!group.cardKind.isEmpty()) value.insert(QStringLiteral("card_kind"), group.cardKind);
+        if (!group.range.isEmpty()) value.insert(QStringLiteral("range"), group.range);
         values.append(value);
     }
     QJsonObject record = extra;
@@ -944,6 +1255,57 @@ bool askedAfter(const TagGroup &group)
     return group.phase != beforePhase();
 }
 
+bool isTextGroup(const TagGroup &group)
+{
+    return group.scale.isEmpty() && group.tags.isEmpty() && group.range.isEmpty() && !group.id.isEmpty();
+}
+
+bool isRangeGroup(const TagGroup &group)
+{
+    return !group.range.isEmpty() && group.scale.isEmpty();
+}
+
+QString rangeTag(const TagGroup &group, int value)
+{
+    return QString::number(value) + group.range.value(QStringLiteral("unit")).toString();
+}
+
+std::optional<int> rangeValue(const TagGroup &group, const QString &tag)
+{
+    if (!isRangeGroup(group)) return std::nullopt;
+    const QString unit = group.range.value(QStringLiteral("unit")).toString();
+    if (!tag.endsWith(unit)) return std::nullopt;
+    bool ok = false;
+    const int value = tag.left(tag.size() - unit.size()).toInt(&ok);
+    if (!ok || rangeTag(group, value) != tag || value < group.range.value(QStringLiteral("min")).toInt() || value > group.range.value(QStringLiteral("max")).toInt())
+        return std::nullopt;
+    return value;
+}
+
+QString rangeCapability() { return QStringLiteral("review_tag_ranges_v1"); }
+
+QString cardKindCapability() { return QStringLiteral("review_tag_card_kinds_v1"); }
+
+bool recordHasCardKind(const QJsonObject &record)
+{
+    const QJsonArray groups = record.value(QStringLiteral("groups")).toArray();
+    return std::any_of(groups.begin(), groups.end(), [](const QJsonValue &group) { return group.toObject().contains(QStringLiteral("card_kind")); });
+}
+
+bool askedOn(const TagGroup &group, const QString &cardKind)
+{
+    return group.cardKind.isEmpty() || group.cardKind == cardKind;
+}
+
+QList<TagGroup> groupsFor(const QList<TagGroup> &groups, const QString &cardKind)
+{
+    QList<TagGroup> asked;
+    for (const TagGroup &group : groups) {
+        if (askedOn(group, cardKind)) asked.append(group);
+    }
+    return asked;
+}
+
 const TagGroup *recallGroup(const QList<TagGroup> &groups)
 {
     for (const TagGroup &group : groups) {
@@ -966,6 +1328,10 @@ QString groupOf(const QList<TagGroup> &groups, const QString &tag)
 {
     for (const TagGroup &group : groups) {
         if (group.tags.contains(tag)) return group.id;
+    }
+    // A number row holds every value of its range ("37%"), listed nowhere.
+    for (const TagGroup &group : groups) {
+        if (rangeValue(group, tag)) return group.id;
     }
     return {};
 }
@@ -1096,6 +1462,20 @@ bool setPhase(QList<TagGroup> &groups, const QString &groupId, const QString &ph
     return acceptGroups(groups, edited, error);
 }
 
+bool setCardKind(QList<TagGroup> &groups, const QString &groupId, const QString &cardKind, QString *error)
+{
+    const qsizetype index = groupIndex(groups, groupId);
+    if (index < 0) {
+        if (error) *error = QStringLiteral("The group no longer exists.");
+        return false;
+    }
+    QList<TagGroup> edited = groups;
+    edited[index].cardKind = cardKind;
+    // A newer client's value gives way to the one chosen here.
+    edited[index].extra.remove(QStringLiteral("card_kind"));
+    return acceptGroups(groups, edited, error);
+}
+
 bool moveTag(QList<TagGroup> &groups, const QString &tag, const QString &groupId, QString *error)
 {
     if (tag.trimmed().isEmpty() || tag == skip()) {
@@ -1125,7 +1505,8 @@ QString answerNoteKey() { return QStringLiteral("note"); }
 QString beforeNoteKey() { return QStringLiteral("before_note"); }
 QString answerNoteName() { return QStringLiteral("Note"); }
 QString beforeNoteName() { return QStringLiteral("Before note"); }
-int groupNoteMaxLength() { return 500; }
+// As long as the user likes (20 Nov 2026: 500 cut notes off); the phone keeps the same ceiling.
+int groupNoteMaxLength() { return 20000; }
 
 QString cutGroupNote(const QString &text)
 {
@@ -1497,6 +1878,56 @@ std::optional<QJsonObject> lastAnswer(const ReviewCard &card)
 }
 }
 
+namespace ReviewProgress
+{
+Entry entryOf(const QStringList &tags, const QHash<QString, QString> &notes, const QList<ReviewTags::TagGroup> &groups)
+{
+    Entry entry;
+    for (const ReviewTags::TagGroup &group : groups) {
+        if (ReviewTags::isRangeGroup(group)) {
+            for (const QString &tag : tags) {
+                if (const auto value = ReviewTags::rangeValue(group, tag)) {
+                    entry.numbers.append({group.id, group.name, *value, group.range.value(QStringLiteral("unit")).toString()});
+                    break;
+                }
+            }
+        } else if (ReviewTags::isTextGroup(group)) {
+            const QString note = notes.value(group.id).trimmed();
+            if (!note.isEmpty()) entry.texts.append({group.id, group.name, note, ReviewTags::askedBefore(group)});
+        }
+    }
+    entry.beforeNote = notes.value(ReviewTags::beforeNoteKey()).trimmed();
+    entry.note = notes.value(ReviewTags::answerNoteKey()).trimmed();
+    return entry;
+}
+
+QList<Entry> diary(const ReviewCard &card, const QList<ReviewTags::TagGroup> &groups)
+{
+    QList<Entry> entries;
+    for (const QJsonObject &event : card.answers()) {
+        Entry entry = entryOf(card.tagsOfEvent(event), ReviewTags::groupNotesOfEvent(event), groups);
+        entry.at = ReviewKinds::parseTime(event.value(QStringLiteral("reviewed_at")).toString());
+        entries.prepend(entry);
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.at > b.at; });
+    return entries;
+}
+
+std::optional<Number> numberOf(const Entry &entry, const QString &groupId)
+{
+    for (const Number &number : entry.numbers)
+        if (number.groupId == groupId) return number;
+    return std::nullopt;
+}
+
+QString textOf(const Entry &entry, const QString &groupId)
+{
+    for (const Text &text : entry.texts)
+        if (text.groupId == groupId) return text.note;
+    return {};
+}
+}
+
 QList<QJsonObject> ReviewCard::answers() const
 {
     QList<QJsonObject> result;
@@ -1720,6 +2151,20 @@ void ReviewStore::recoverSourceTransactions()
 void ReviewStore::migrateLegacyStore()
 {
     const QString root = rootPath();
+    // Every store this app writes is current, so a root needs checking once per process. The check
+    // reads every card file; it ran on the main thread each time the sidebar's cards were
+    // refreshed (after every Sync, after each feedback), and with a few hundred cards and a
+    // scanner checking each file opened, that froze the window for seconds (19 Nov).
+    static QMutex checkedMutex;
+    static QSet<QString> checked;
+    {
+        QMutexLocker lock(&checkedMutex);
+        if (checked.contains(root)) return;
+    }
+    const auto markChecked = [&root] {
+        QMutexLocker lock(&checkedMutex);
+        checked.insert(root);
+    };
     const QDir cardsDirectory(QDir(root).filePath(QStringLiteral("cards")));
     const QStringList cardFiles = cardsDirectory.entryList({QStringLiteral("*.json")}, QDir::Files);
     bool hasLegacyCards = false;
@@ -1732,6 +2177,7 @@ void ReviewStore::migrateLegacyStore()
         }
     }
     if (!hasLegacyCards) {
+        markChecked();
         return;
     }
 
@@ -1747,6 +2193,7 @@ void ReviewStore::migrateLegacyStore()
     QDir().mkpath(QDir(root).filePath(QStringLiteral("cards")));
     QDir().mkpath(QDir(root).filePath(QStringLiteral("events")));
     QDir().mkpath(QDir(root).filePath(QStringLiteral("exclusions")));
+    markChecked();
 }
 
 QString ReviewStore::rootPath() const
@@ -1879,6 +2326,19 @@ bool ReviewStore::refreshQueryDatabase(const QString &databasePath, QString *err
     auto documentFeedbackRecords = records(DocumentFeedback::entityType(), DocumentFeedback::collection(), QStringLiteral("feedback_id"));
     std::sort(documentFeedbackRecords.begin(), documentFeedbackRecords.end(), [&](const auto &a, const auto &b) { return byId(a, b, QStringLiteral("feedback_id")); });
     for (const auto &feedback : std::as_const(documentFeedbackRecords)) source.append(feedback);
+    // The Projects' kinds change project cards' due times (review-card-kinds.md §6.2) without a
+    // record or event changing.
+    {
+        QJsonArray kinds;
+        for (const QJsonValue &value : ReviewKinds::catalogue(m_docsRoot)) {
+            const QJsonObject project = value.toObject();
+            if (ReviewKinds::projectKind(project) != ReviewKinds::project()) continue;
+            kinds.append(QJsonObject{{QStringLiteral("id"), project.value(QStringLiteral("id"))}, {QStringLiteral("target"), project.value(QStringLiteral("target"))},
+                                     {QStringLiteral("documents"), project.value(QStringLiteral("documents"))},
+                                     {QStringLiteral("unpublished_documents"), project.value(QStringLiteral("unpublished_documents"))}});
+        }
+        if (!kinds.isEmpty()) source.append(QJsonObject{{QStringLiteral("project_review_kinds"), kinds}});
+    }
     // Include the schedule folding version so a corrected rule rebuilds old query indexes
     // (3: adds review_tag_records; 4: adds review_feedback; 5: adds review_card_retirements;
     // 6: adds document_feedback).
@@ -2565,6 +3025,8 @@ QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QString &pdf
         records(ReviewTags::mergeEntityType(), ReviewTags::mergeCollection(), QStringLiteral("merge_id"), nullptr, {}, shared));
     // One view of where the sources hold each card's passage, for every card.
     const QJsonObject locationIndex = sourceLocationIndex(m_docsRoot);
+    // The Library Projects that give cards their kind (ReviewKinds::fold).
+    const QJsonArray kindCatalogue = ReviewKinds::catalogue(m_docsRoot);
     QList<ReviewCard> output;
     for (const QJsonObject &savedRecord : cardRecords) {
         QJsonObject record = savedRecord;
@@ -2615,6 +3077,7 @@ QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QString &pdf
             // merely opening the card browser must never create an outgoing operation.
         }
         ReviewCard card{record, schedules.value(id), skippedUntil.value(id), histories.value(id)};
+        card.savedRecord = savedRecord;
         card.tagMerges = merges;
         if (!card.schedule.reviewed && !card.schedule.dueAt.isValid())
             card.schedule.dueAt = parseUtc(objectString(record, QStringLiteral("initial_due_at")));
@@ -2622,6 +3085,23 @@ QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QString &pdf
             card.schedule.retired = true;
             card.schedule.retiredAt = retirement->retiredAt;
             card.schedule.retireEventId = retirement->retireEventId;
+        }
+        // Its kind (review-card-kinds.md §3): a project card is due at most a week after its latest
+        // answer, and at once when its passage changed since (§6). Knowledge cards keep their schedule.
+        {
+            const QList<QJsonObject> history = histories.value(id);
+            const ReviewKinds::Kind kind = ReviewKinds::fold(card.record, history, kindCatalogue);
+            card.reviewKind = kind.kind;
+            card.reviewKindSource = kind.source;
+            card.kindProjectIds = kind.projectIds;
+            card.projectsKind = kind.projectsKind;
+            card.scheduledDueAt = card.schedule.retained ? QDateTime() : card.schedule.dueAt;
+            if (kind.isProject() && !card.schedule.deleted && !ReviewKinds::latestAnswer(id, history).isEmpty()) {
+                card.passageChanged = ReviewKinds::passageChanged(card.record, history);
+                card.schedule.dueAt = ReviewKinds::projectDueAt(card.record, history, card.scheduledDueAt);
+                // "Never" is the knowledge schedule's: a project card still comes back within a week.
+                card.schedule.retained = false;
+            }
         }
         for (const auto &event : histories.value(id)) {
             if (event.value(QStringLiteral("rating")).toString() == QLatin1String("delete"))
@@ -2745,7 +3225,7 @@ bool ReviewStore::checkManualSourceLink(const ReviewCard &expected, const QStrin
 {
     auto card = cardRecord(expected.id(), error);
     if (card.isEmpty()) return false;
-    if (card != expected.record || expected.linkingState() != QLatin1String("linking_failed")) {
+    if (card != expected.stored() || expected.linkingState() != QLatin1String("linking_failed")) {
         if (error) *error = QStringLiteral("The card changed. Reload it before checking the connection.");
         return false;
     }
@@ -2834,6 +3314,35 @@ QString agentFeedbackLabel(const QJsonObject &record)
     return record.value(QStringLiteral("polarity")).toString() == ReviewCardFeedback::negative() ? QStringLiteral("Disliked") : QStringLiteral("Liked");
 }
 
+// What each kind asks of the agent: a question wants an answer, not an edit; likes and dislikes
+// are what to keep and what to change. The last line is the request: proposals for the
+// feedback, agent notes for the questions, so the text asks the same whether it is pasted or
+// sent with Send to Agent. The phone writes the same
+// lines (ui/reader/AgentDocumentDescription.kt).
+void agentFeedbackGuidance(const QList<QJsonObject> &text, QStringList &lines)
+{
+    const bool openQuestion = std::any_of(text.cbegin(), text.cend(), [](const QJsonObject &record) {
+        return DocumentFeedback::kindOf(record) == DocumentFeedback::question() && !DocumentFeedback::isResolved(record);
+    });
+    const bool likes = std::any_of(text.cbegin(), text.cend(), [](const QJsonObject &record) { return DocumentFeedback::kindOf(record).isEmpty(); });
+    const bool marks = std::any_of(text.cbegin(), text.cend(), [](const QJsonObject &record) {
+        const QString kind = DocumentFeedback::kindOf(record);
+        return kind == DocumentFeedback::drawing() || kind == DocumentFeedback::textBox();
+    });
+    if (openQuestion) {
+        lines.append(QStringLiteral("A Question asks you something; it is not a request to change the text, so make no proposal for it unless I ask for one."));
+    }
+    if (likes) lines.append(QStringLiteral("Liked and Disliked passages say what to keep and what to change; a change goes in a proposal."));
+    const bool changes = likes || marks;
+    if (changes && openQuestion) {
+        lines.append(QStringLiteral("Make proposals for my feedback above, and answer my questions with agent notes (send_note, attached to this document)."));
+    } else if (changes) {
+        lines.append(QStringLiteral("Make proposals for my feedback above."));
+    } else if (openQuestion) {
+        lines.append(QStringLiteral("Answer my questions above with agent notes (send_note, attached to this document)."));
+    }
+}
+
 QString agentTagLabel(const QString &tag)
 {
     if (tag == ReviewTags::correct()) return QStringLiteral("Correct");
@@ -2917,10 +3426,42 @@ QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonOb
         if (!DocumentFeedback::isPageMark(record)) line += QStringLiteral(": \"%1\"").arg(agentQuote(record));
         const QString comment = record.value(QStringLiteral("comment")).toString().simplified();
         if (!comment.isEmpty()) line += QStringLiteral(" — ") + comment;
+        line += DocumentFeedback::agentPicturesNote(record);
         if (DocumentFeedback::canResolve(record) && DocumentFeedback::isResolved(record)) line += QStringLiteral(" (resolved)");
         lines.append(line);
     }
+    agentFeedbackGuidance(text, lines);
     return lines.isEmpty() ? QString() : lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+QString agentHtmlPageFeedback(const QList<QJsonObject> &textFeedback, const QString &path, const QString &pageSha256)
+{
+    if (path.isEmpty() || pageSha256.isEmpty()) return {};
+    // Feedback in a page belongs to the page's version (its HTML's SHA-256), as on the PDF it
+    // belongs to the PDF's; comments never go to agents.
+    QList<QJsonObject> text;
+    for (const QJsonObject &record : textFeedback) {
+        if (record.value(QStringLiteral("deleted")).toBool() || !DocumentFeedback::isAttachmentFeedback(record)) continue;
+        if (DocumentFeedback::kindOf(record) == DocumentFeedback::other()) continue;
+        const QJsonObject page = record.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("html_attachment")).toObject();
+        if (page.value(QStringLiteral("path")).toString() == path && page.value(QStringLiteral("sha256")).toString() == pageSha256) text.append(record);
+    }
+    if (text.isEmpty()) return {};
+    ReviewCardFeedback::sortByCreation(text);
+    QStringList lines{QStringLiteral("Feedback on this version of the page:")};
+    for (const QJsonObject &record : std::as_const(text)) {
+        // A drawing is made on a snapshot of the page: its points say nothing without the picture.
+        QString line = DocumentFeedback::isDrawing(record)
+            ? QStringLiteral("- Drawing on a snapshot of the page (the Thoughts document_feedback tool shows it as a picture)")
+            : QStringLiteral("- %1: \"%2\"").arg(agentFeedbackLabel(record), agentQuote(record));
+        const QString comment = record.value(QStringLiteral("comment")).toString().simplified();
+        if (!comment.isEmpty()) line += QStringLiteral(" — ") + comment;
+        line += DocumentFeedback::agentPicturesNote(record);
+        if (DocumentFeedback::canResolve(record) && DocumentFeedback::isResolved(record)) line += QStringLiteral(" (resolved)");
+        lines.append(line);
+    }
+    agentFeedbackGuidance(text, lines);
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
 
 QString cardDocumentId(const ReviewCard &card, const QString &docsRoot)
@@ -2933,6 +3474,109 @@ QString cardDocumentId(const ReviewCard &card, const QString &docsRoot)
         if (!id.isEmpty()) return id;
     }
     return DocumentIdentityStore(docsRoot).byFilename(card.pdfStem() + QStringLiteral(".pdf")).value(QStringLiteral("document_id")).toString();
+}
+
+namespace ReviewAutoRetire
+{
+QString originId() { return QStringLiteral("thoughts-passage-check"); }
+QString passageRemovedField() { return QStringLiteral("passage_removed"); }
+int noticeDays() { return 7; }
+
+bool isAutomatic(const QJsonObject &event)
+{
+    return objectString(event, QStringLiteral("origin_id")) == originId();
+}
+
+std::optional<Notice> retirementOf(const ReviewCard &card)
+{
+    if (!card.schedule.retired || card.schedule.deleted || card.schedule.retireEventId.isEmpty()) return std::nullopt;
+    for (const QJsonObject &event : card.history) {
+        if (objectString(event, QStringLiteral("event_id")) != card.schedule.retireEventId) continue;
+        if (!isAutomatic(event) || objectString(event, QStringLiteral("queue_action")) != ReviewRetire::retireAction()) return std::nullopt;
+        const QJsonObject removed = event.value(passageRemovedField()).toObject();
+        Notice notice{card.schedule.retireEventId, card.id(), card.question(), card.schedule.retiredAt, objectString(removed, QStringLiteral("pdf")), {}};
+        if (notice.pdf.isEmpty() && !card.pdfStem().isEmpty()) notice.pdf = card.pdfStem() + QStringLiteral(".pdf");
+        for (const QJsonValue &file : removed.value(QStringLiteral("source_files")).toArray())
+            if (!file.toString().trimmed().isEmpty()) notice.sourceFiles.append(file.toString().trimmed());
+        return notice;
+    }
+    return std::nullopt;
+}
+
+QList<Notice> pendingNotices(const QList<ReviewCard> &cards, const QHash<QString, QDateTime> &shown, const QDateTime &now)
+{
+    QList<Notice> notices;
+    const QDateTime oldest = now.toUTC().addDays(-noticeDays());
+    for (const ReviewCard &card : cards) {
+        const std::optional<Notice> notice = retirementOf(card);
+        if (!notice || shown.contains(notice->eventId) || !notice->retiredAt.isValid() || notice->retiredAt < oldest) continue;
+        notices.append(*notice);
+    }
+    std::sort(notices.begin(), notices.end(), [](const Notice &a, const Notice &b) {
+        return a.retiredAt == b.retiredAt ? a.eventId < b.eventId : a.retiredAt < b.retiredAt;
+    });
+    return notices;
+}
+
+QString noteName(const Notice &notice, const QJsonArray &projects)
+{
+    if (!notice.pdf.isEmpty()) {
+        for (const QJsonValue &project : projects) {
+            for (const QJsonValue &value : project.toObject().value(QStringLiteral("documents")).toArray()) {
+                const QJsonObject document = value.toObject();
+                const QString name = objectString(document, QStringLiteral("name")).trimmed();
+                if (!name.isEmpty() && objectString(document, QStringLiteral("filename")) == notice.pdf) return name;
+            }
+        }
+    }
+    if (!notice.sourceFiles.isEmpty()) return QFileInfo(notice.sourceFiles.constFirst()).fileName();
+    return notice.pdf;
+}
+
+QString shownNoticesPath()
+{
+    return QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("review-auto-retire-notices.json"));
+}
+
+QHash<QString, QDateTime> shownNotices(const QString &path)
+{
+    QHash<QString, QDateTime> shown;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return shown;
+    const QJsonObject events = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("shown")).toObject();
+    for (auto it = events.begin(); it != events.end(); ++it) shown.insert(it.key(), parseUtc(it.value().toString()));
+    return shown;
+}
+
+bool rememberShown(const QList<Notice> &notices, const QDateTime &now, const QString &path)
+{
+    if (notices.isEmpty()) return true;
+    QHash<QString, QDateTime> shown = shownNotices(path);
+    const QDateTime at = now.toUTC();
+    bool changed = false;
+    for (auto it = shown.begin(); it != shown.end();) {
+        if (it.value().isValid() && it.value() < at.addDays(-30)) {
+            it = shown.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    // A notice still on screen is remembered once, with when it was first shown.
+    for (const Notice &notice : notices) {
+        if (shown.contains(notice.eventId)) continue;
+        shown.insert(notice.eventId, at);
+        changed = true;
+    }
+    if (!changed) return true;
+    QJsonObject events;
+    for (auto it = shown.cbegin(); it != shown.cend(); ++it) events.insert(it.key(), it.value().toString(Qt::ISODateWithMs));
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) return false;
+    file.write(QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("shown"), events}}).toJson(QJsonDocument::Compact));
+    return file.commit();
+}
 }
 
 QList<ReviewCard> ReviewStore::activeCards(QStringList *errors, const QString &pdfStem) const
@@ -3626,6 +4270,7 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
             {QStringLiteral("terminal"), true}, {QStringLiteral("error_code"), code}, {QStringLiteral("message"), message}};
     };
     const QString command = request.value(QStringLiteral("command")).toString();
+    if (command == QLatin1String("create-pdf-review-card")) return pdfCardCommand(request, bundleRoot);
     if (command == QLatin1String("answer-review-card")) {
         // Records an answer the user gave outside the app (e.g. to an agent in chat) as the Review
         // page's Next button does: the user's own tags and when to review the card again.
@@ -3760,9 +4405,13 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
                     event.insert(QStringLiteral("interval_amount"), interval.amount);
                     event.insert(QStringLiteral("scheduled_due_at"), utcString(due));
                 }
-                result.insert(QStringLiteral("due_at"), utcString(due));
+                // A project card comes back within a week of its latest answer (review-card-kinds.md §6.2).
+                const QDateTime shownDue = card->isProjectCard() ? ReviewKinds::projectDueAt(card->record, card->history, due) : due;
+                result.insert(QStringLiteral("due_at"), utcString(shownDue));
                 result.insert(QStringLiteral("interval_unit"), unit);
+                result.insert(QStringLiteral("review_kind"), card->reviewKind);
                 if (const QJsonObject version = reviewVersion(card->record); !version.isEmpty()) event.insert(reviewVersionField(), version);
+                if (const QJsonObject passage = ReviewKinds::passageStamp(card->record); !passage.isEmpty()) event.insert(ReviewKinds::passageField(), passage);
             }
             // Persist exact event bytes before changing either the source or history.
             // An interrupted command replays this event rather than inventing another.
@@ -3995,10 +4644,17 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
         return failure(QStringLiteral("invalid_request"), QStringLiteral("Unknown review command."));
     const QSet<QString> allowed = create
         ? QSet<QString>{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("source"), QStringLiteral("expected_source_sha256"),
-            QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("question"), QStringLiteral("due_at"), QStringLiteral("request_id")}
-        : QSet<QString>{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("source"), QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("document")};
+            QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("question"), QStringLiteral("due_at"), QStringLiteral("request_id"),
+            QStringLiteral("kind")}
+        : QSet<QString>{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("source"), QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("document"),
+            QStringLiteral("kind")};
     for (auto it = request.begin(); it != request.end(); ++it)
         if (!allowed.contains(it.key())) return failure(QStringLiteral("invalid_request"), QStringLiteral("Unexpected field: %1").arg(it.key()));
+    // A card's kind (review-card-kinds.md §8): knowledge or project; left out, the card follows its Project.
+    const QString requestedKind = request.value(QStringLiteral("kind")).toString();
+    if (request.contains(QStringLiteral("kind"))
+        && (!request.value(QStringLiteral("kind")).isString() || (requestedKind != ReviewKinds::knowledge() && requestedKind != ReviewKinds::project())))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("kind is \"knowledge\" or \"project\"."));
     const auto integer = [](const QJsonValue &v) { return v.isDouble() && v.toDouble() >= 1 && v.toDouble() <= 2147483647 && std::floor(v.toDouble()) == v.toDouble(); };
     const bool hasRange = request.contains(QStringLiteral("start_line")) || request.contains(QStringLiteral("end_line"));
     if ((create || hasRange) && (!integer(request.value(QStringLiteral("start_line"))) || !integer(request.value(QStringLiteral("end_line")))
@@ -4026,6 +4682,7 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
         }
         for (const auto &card : allCards) {
             if (card.schedule.deleted || (!document.isEmpty() && card.pdfStem() + QStringLiteral(".pdf") != document)) continue;
+            if (!requestedKind.isEmpty() && card.reviewKind != requestedKind) continue;
             // Every passage of the card in the requested file; source_range is the first.
             QJsonArray segments;
             for (const auto &v : primaryObject(card.record).value(QStringLiteral("source_anchor")).toObject().value(QStringLiteral("segments")).toArray()) {
@@ -4055,13 +4712,17 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
                 {QStringLiteral("source_range"), segment}, {QStringLiteral("source_ranges"), segments},
                 {QStringLiteral("feedback"), reviewCardAgentFeedback(m_docsRoot, card.record, agentFeedbackAnswer(m_docsRoot, card), allFeedback, homeCards, false,
                                                                      [this, &card] { return agentFeedbackAnswerText(m_docsRoot, card); })}});
+            QJsonObject listed = result.last().toObject();
+            // Its kind; due_at above is a project card's capped due time (review-card-kinds.md §8).
+            listed.insert(QStringLiteral("review_kind"), card.reviewKind);
+            listed.insert(QStringLiteral("review_kind_source"), card.reviewKindSource);
+            if (card.isProjectCard()) listed.insert(QStringLiteral("passage_changed"), card.passageChanged);
             // Retired: never reviewed, its schedule kept for a Restore to review.
             if (card.schedule.retired) {
-                QJsonObject listed = result.last().toObject();
                 listed.insert(QStringLiteral("retired"), true);
                 listed.insert(QStringLiteral("retired_at"), card.schedule.retiredAt.toUTC().toString(Qt::ISODateWithMs));
-                result.replace(result.size() - 1, listed);
             }
+            result.replace(result.size() - 1, listed);
         }
         return {{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("terminal"), true},
             {QStringLiteral("state"), QStringLiteral("listed")}, {QStringLiteral("cards"), result},
@@ -4117,6 +4778,16 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
         {QStringLiteral("pdf_document_id"), owner.value(QStringLiteral("document_id"))},
         {QStringLiteral("pdf_stem"), QFileInfo(owner.value(QStringLiteral("filename")).toString()).completeBaseName()},
         {QStringLiteral("question"), question}, {QStringLiteral("regions"), QJsonArray{}}, {QStringLiteral("source_anchor"), plan.anchor}};
+    {
+        // The kind it is made with (§2.2), else the kind of its Projects; the answer says which.
+        QJsonObject probe{{QStringLiteral("card_id"), id}, {QStringLiteral("primary"), primary}};
+        if (!requestedKind.isEmpty()) probe.insert(ReviewKinds::field(), requestedKind);
+        const ReviewKinds::Kind kind = ReviewKinds::fold(probe, {}, ReviewKinds::catalogue(m_docsRoot));
+        result.insert(QStringLiteral("review_kind"), kind.kind);
+        result.insert(QStringLiteral("review_kind_source"), kind.source);
+        result.insert(QStringLiteral("message"), kind.isProject() ? QStringLiteral("Project card saved locally. Linked: PDF placement pending.")
+                                                                  : QStringLiteral("Card saved locally. Linked: PDF placement pending."));
+    }
     QJsonObject card{{QStringLiteral("schema_version"), 4}, {QStringLiteral("card_type"), QStringLiteral("visual_region")},
         {QStringLiteral("card_id"), id}, {QStringLiteral("status"), QStringLiteral("approved")}, {QStringLiteral("revision"), 1},
         {QStringLiteral("created_at"), timestamp}, {QStringLiteral("updated_at"), timestamp}, {QStringLiteral("approved_at"), timestamp},
@@ -4125,13 +4796,141 @@ QJsonObject ReviewStore::sourceCardCommand(const QJsonObject &request, const QSt
         {QStringLiteral("source_link"), QJsonObject{{QStringLiteral("state"), QStringLiteral("linked")}}},
         {QStringLiteral("reanchor"), QJsonObject{{QStringLiteral("state"), QStringLiteral("updating")}, {QStringLiteral("reason"), QStringLiteral("pdf_placement_pending")}}},
         {QStringLiteral("creation_request"), QJsonObject{{QStringLiteral("sha256"), requestHash}, {QStringLiteral("result"), result}}}};
+    if (!requestedKind.isEmpty()) card.insert(ReviewKinds::field(), requestedKind);
     QString error;
     if (!commitSourceChange(path, before, plan.replacement, QStringLiteral("cards/%1.json").arg(id), card, &error, base))
         return failure(QStringLiteral("creation_incomplete"), error);
     return result;
 }
 
-bool ReviewStore::createManualCard(const QVariantMap &document, int page, const QVariantList &rect, const QString &question, const QString &pageVisualSha256, ReviewCard *createdCard, QString *error, int firstDueDays, const QDateTime &customFirstDueAt, const ReviewAnchorPlan *preparedPlan, const QString &preparedCardId)
+QJsonObject ReviewStore::pdfCardCommand(const QJsonObject &request, const QString &bundleRoot)
+{
+    const auto failure = [](const QString &code, const QString &message) {
+        return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), false},
+            {QStringLiteral("terminal"), true}, {QStringLiteral("error_code"), code}, {QStringLiteral("message"), message}};
+    };
+    const QSet<QString> allowed{QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("document"), QStringLiteral("page"),
+        QStringLiteral("text"), QStringLiteral("rect"), QStringLiteral("question"), QStringLiteral("due_at"), QStringLiteral("request_id"), QStringLiteral("kind")};
+    for (auto it = request.begin(); it != request.end(); ++it)
+        if (!allowed.contains(it.key())) return failure(QStringLiteral("invalid_request"), QStringLiteral("Unexpected field: %1").arg(it.key()));
+    const QString requestedKind = request.value(QStringLiteral("kind")).toString();
+    if (request.contains(QStringLiteral("kind"))
+        && (!request.value(QStringLiteral("kind")).isString() || (requestedKind != ReviewKinds::knowledge() && requestedKind != ReviewKinds::project())))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("kind is \"knowledge\" or \"project\"."));
+    const QString requestId = request.value(QStringLiteral("request_id")).toString();
+    const QString question = request.value(QStringLiteral("question")).toString().trimmed();
+    const QString dueString = request.value(QStringLiteral("due_at")).toString();
+    const auto due = QDateTime::fromString(dueString, Qt::ISODateWithMs);
+    if (m_readOnly || !DocumentIdentityStore::validId(requestId) || !validQuestion(question)
+        || !due.isValid() || !QRegularExpression(QStringLiteral(R"((Z|[+-]\d\d:\d\d)$)")).match(dueString).hasMatch())
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("Provide a UUID request ID, a question (1–500 characters), and an ISO review time with timezone."));
+    const QJsonValue pageValue = request.value(QStringLiteral("page"));
+    if (!pageValue.isDouble() || pageValue.toDouble() < 1 || pageValue.toDouble() > 100000 || std::floor(pageValue.toDouble()) != pageValue.toDouble())
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("page is the one-based page number."));
+    const int page = pageValue.toInt();
+    const bool hasText = request.contains(QStringLiteral("text")), hasRect = request.contains(QStringLiteral("rect"));
+    const QString text = request.value(QStringLiteral("text")).toString();
+    if (hasText && hasRect) return failure(QStringLiteral("invalid_request"), QStringLiteral("Give text or rect, not both."));
+    if (hasText && (!request.value(QStringLiteral("text")).isString() || text.simplified().isEmpty() || text.size() > 4000))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("text is words of the page, at most 4000 characters."));
+    const QJsonArray rectValue = request.value(QStringLiteral("rect")).toArray();
+    if (hasRect && (!request.value(QStringLiteral("rect")).isArray() || !std::all_of(rectValue.begin(), rectValue.end(), [](const QJsonValue &v) { return v.isDouble(); })
+                    || !validRect(rectValue)))
+        return failure(QStringLiteral("invalid_request"), QStringLiteral("rect is [x0, y0, x1, y1] of the page, each from 0 to 1, with x0 < x1 and y0 < y1 (0, 0 is the top left)."));
+    // The Library PDF by its exact filename (with or without .pdf).
+    QString filename = request.value(QStringLiteral("document")).toString().trimmed();
+    if (!filename.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) filename += QStringLiteral(".pdf");
+    const QString pdfDirectory = QFileInfo(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs"))).canonicalFilePath();
+    const QString canonicalPdf = QFileInfo(QDir(pdfDirectory).filePath(filename)).canonicalFilePath();
+    if (filename.size() <= 4 || filename.contains(QLatin1Char('/')) || filename.contains(QLatin1Char('\\')) || filename.contains(QChar::Null)
+        || filename.startsWith(QLatin1Char('.')) || pdfDirectory.isEmpty() || canonicalPdf.isEmpty() || QFileInfo(canonicalPdf).absolutePath() != pdfDirectory)
+        return failure(QStringLiteral("document_not_found"), QStringLiteral("No Library PDF is named %1. Give its exact Library filename.").arg(filename));
+    // Under the Library root as given (DocumentIdentityStore compares paths with it).
+    const QString pdfPath = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + filename);
+    if (!QDir().mkpath(rootPath())) return failure(QStringLiteral("write_failed"), QStringLiteral("Cannot prepare local reviews."));
+    QLockFile commandLock(QDir(rootPath()).filePath(QStringLiteral("source-creation.lock")));
+    if (!commandLock.tryLock(2000)) return failure(QStringLiteral("busy"), QStringLiteral("Another card is being created."));
+    // The request UUID is the card's ID: a retry after an uncertain answer finds its card.
+    const QString id = requestId;
+    const QString requestHash = sha256(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    const auto prior = readObject(QDir(rootPath()).filePath(QStringLiteral("cards/%1.json").arg(id)), nullptr);
+    if (!prior.isEmpty()) {
+        const auto receipt = prior.value(QStringLiteral("creation_request")).toObject();
+        if (receipt.value(QStringLiteral("sha256")).toString() != requestHash)
+            return failure(QStringLiteral("request_conflict"), QStringLiteral("This request ID was already used with different arguments."));
+        if (QFileInfo::exists(QDir(rootPath()).filePath(QStringLiteral("source-transactions/%1.json").arg(id))))
+            return failure(QStringLiteral("recovery_pending"), QStringLiteral("Card creation is saved for recovery; retry with the identical request."));
+        auto result = receipt.value(QStringLiteral("result")).toObject(); result.insert(QStringLiteral("replayed"), true); return result;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (due.toUTC() < now.addSecs(-300)) return failure(QStringLiteral("invalid_request"), QStringLiteral("Choose now or a future review time."));
+    QFile file(pdfPath);
+    if (!file.open(QIODevice::ReadOnly)) return failure(QStringLiteral("read_failed"), QStringLiteral("The PDF is unavailable."));
+    const QString pdfSha = sha256(file.readAll());
+    file.close();
+    const QString documentId = DocumentIdentityStore(m_docsRoot).forVersion(pdfPath, pdfSha).value(QStringLiteral("document_id")).toString();
+    if (!DocumentIdentityStore::validId(documentId))
+        return failure(QStringLiteral("not_in_library"), QStringLiteral("%1 is not a Library document yet. Sync, then retry.").arg(filename));
+    // The answer areas: around the text, the rectangle, or the page's text.
+    QList<ReviewArea> areas;
+    const auto located = locateReviewTextOnPage(pdfPath, pdfSha, page, hasText ? text : QString(), hasRect);
+    if (!located.errorCode.isEmpty()) return failure(located.errorCode, located.error);
+    if (hasRect) areas = {ReviewArea{page, QRectF(QPointF(rectValue[0].toDouble(), rectValue[1].toDouble()), QPointF(rectValue[2].toDouble(), rectValue[3].toDouble())), false}};
+    else areas = located.areas;
+    const auto fingerprint = fingerprintReviewPage(pdfPath, page, pdfSha);
+    if (fingerprint.contains(QStringLiteral("error"))) return failure(QStringLiteral("read_failed"), fingerprint.value(QStringLiteral("error")).toString());
+    auto plan = planReviewSourceAnchors(m_docsRoot, bundleRoot, pdfPath, pdfSha, areas, id);
+    if (plan.invalidPdf) return failure(QStringLiteral("read_failed"), plan.error);
+    if (!plan.withoutSource && !plan.error.isEmpty()) {
+        if (!plan.sourceMapUnavailable)
+            return failure(QStringLiteral("not_linkable"), QStringLiteral("%1 This PDF is built from a source: call create_review_card with the passage's lines%2.")
+                .arg(plan.error, plan.fallbackSource.isEmpty() ? QString() : QStringLiteral(" in %1").arg(plan.fallbackSource)));
+        // Without this device's source map the server links the card at the next Sync, as Link at next Sync in the app.
+        plan.linkOnServer = true;
+        plan.regions = {};
+        for (const auto &area : std::as_const(areas)) {
+            const QRectF r = area.rect.normalized();
+            plan.regions.append(QJsonObject{{QStringLiteral("page"), area.page}, {QStringLiteral("rect"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()}}});
+        }
+        plan.pageVisualSha256 = fingerprint.value(QStringLiteral("page_visual_sha256")).toString();
+    }
+    QJsonArray regions;
+    for (const auto &area : std::as_const(areas)) {
+        const QRectF r = area.rect.normalized();
+        regions.append(QJsonObject{{QStringLiteral("page"), area.page}, {QStringLiteral("rect"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()}}});
+    }
+    const QString stem = QFileInfo(filename).completeBaseName();
+    QJsonObject probe{{QStringLiteral("card_id"), id}, {QStringLiteral("primary"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_stem"), stem}}}};
+    if (!requestedKind.isEmpty()) probe.insert(ReviewKinds::field(), requestedKind);
+    const ReviewKinds::Kind kind = ReviewKinds::fold(probe, {}, ReviewKinds::catalogue(m_docsRoot));
+    const bool dueNow = due.toUTC() <= now;
+    const QString linkState = plan.withoutSource ? QStringLiteral("pdf_without_source") : plan.linkOnServer ? QStringLiteral("pending_server_link") : QStringLiteral("linked");
+    const QString sourceFile = plan.path.isEmpty() ? QString() : QDir(QFileInfo(m_docsRoot).canonicalFilePath()).relativeFilePath(QFileInfo(plan.path).canonicalFilePath());
+    QString message = plan.withoutSource ? QStringLiteral("Card saved on the PDF (it has no editable source). The next Sync shares it.")
+        : plan.linkOnServer ? QStringLiteral("Card saved; the server marks its passage in the source at the next Sync.")
+                            : QStringLiteral("Card saved; its passage is marked in %1.").arg(sourceFile);
+    if (kind.isProject()) message.prepend(QStringLiteral("Project card. "));
+    QJsonObject result{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("terminal"), true},
+        {QStringLiteral("state"), QStringLiteral("card_created")}, {QStringLiteral("card_id"), id}, {QStringLiteral("request_id"), requestId},
+        {QStringLiteral("document"), filename}, {QStringLiteral("page"), page}, {QStringLiteral("regions"), regions},
+        {QStringLiteral("due_at"), utcString(dueNow ? now : due.toUTC())}, {QStringLiteral("source_link_state"), linkState},
+        {QStringLiteral("review_kind"), kind.kind}, {QStringLiteral("review_kind_source"), kind.source},
+        {QStringLiteral("replayed"), false}, {QStringLiteral("message"), message}};
+    if (!sourceFile.isEmpty()) result.insert(QStringLiteral("source"), sourceFile);
+    QJsonObject extra{{QStringLiteral("creation_request"), QJsonObject{{QStringLiteral("sha256"), requestHash}, {QStringLiteral("result"), result}}}};
+    if (!requestedKind.isEmpty()) extra.insert(ReviewKinds::field(), requestedKind);
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), stem}, {QStringLiteral("pdf_sha256"), pdfSha},
+        {QStringLiteral("page_count"), located.pageCount}, {QStringLiteral("document_id"), documentId}, {QStringLiteral("source_bundle_root"), bundleRoot}};
+    const QRectF first = areas.first().rect.normalized();
+    QString error;
+    if (!createManualCard(document, page, {first.left(), first.top(), first.right(), first.bottom()}, question,
+                          fingerprint.value(QStringLiteral("page_visual_sha256")).toString(), nullptr, &error, dueNow ? 0 : -1,
+                          dueNow ? QDateTime() : due.toUTC(), &plan, id, extra))
+        return failure(error.contains(QLatin1String("already covers")) ? QStringLiteral("duplicate_area") : QStringLiteral("creation_failed"), error);
+    return result;
+}
+
+bool ReviewStore::createManualCard(const QVariantMap &document, int page, const QVariantList &rect, const QString &question, const QString &pageVisualSha256, ReviewCard *createdCard, QString *error, int firstDueDays, const QDateTime &customFirstDueAt, const ReviewAnchorPlan *preparedPlan, const QString &preparedCardId, const QJsonObject &extraFields)
 {
     if (preparedPlan && QUuid(preparedCardId).isNull()) {
         if (error) *error = QStringLiteral("The prepared card identity is invalid.");
@@ -4255,6 +5054,8 @@ bool ReviewStore::createManualCard(const QVariantMap &document, int page, const 
         return false;
     }
     card.insert(QStringLiteral("source_authority"), QStringLiteral("client-v1"));
+    // The caller's own fields (pdfCardCommand: its request receipt and chosen kind).
+    for (auto it = extraFields.begin(); it != extraFields.end(); ++it) card.insert(it.key(), it.value());
     // The PDF the card is made on (thoughts-feedback-version-stamps-SPEC.md).
     card = FeedbackVersion::stamped(card, reviewVersion(card));
     if (!plan.path.isEmpty()) {
@@ -4637,8 +5438,12 @@ bool ReviewStore::recordRating(const QString &cardId, const QString &rating, con
     // Whether the answer came from the due cards or from Review now (ReviewEntry).
     if (!reviewEntry.isEmpty() && rating != QLatin1String("delete")) event.insert(ReviewEntry::field(), reviewEntry);
     if (rating != QLatin1String("delete")) {
-        if (const QJsonObject version = reviewVersion(cardRecord ? *cardRecord : this->cardRecord(cardId)); !version.isEmpty())
+        const QJsonObject record = cardRecord ? *cardRecord : this->cardRecord(cardId);
+        if (const QJsonObject version = reviewVersion(record); !version.isEmpty())
             event.insert(reviewVersionField(), version);
+        // The passage the answer is given on, on a card of either kind (review-card-kinds.md §6.3).
+        if (const QJsonObject passage = ReviewKinds::passageStamp(record); !passage.isEmpty())
+            event.insert(ReviewKinds::passageField(), passage);
     }
     if (rating == QLatin1String("custom_interval")) {
         event.insert(QStringLiteral("scheduled_due_at"), scheduledDueAt.toUTC().toString(Qt::ISODateWithMs));
@@ -4703,6 +5508,8 @@ bool ReviewStore::setInterval(const QString &cardId, const ReviewInterval &inter
         else event.insert(QStringLiteral("interval_amount"), interval.amount);
     }
     if (const QJsonObject version = reviewVersion(card->record); !version.isEmpty()) event.insert(reviewVersionField(), version);
+    // As an answer does, it records the passage it was chosen on (not an answer: the fold ignores it).
+    if (const QJsonObject passage = ReviewKinds::passageStamp(card->record); !passage.isEmpty()) event.insert(ReviewKinds::passageField(), passage);
     return writeServerJson(QStringLiteral("events/mac-okular/%1.json").arg(eventId), event, error);
 }
 
@@ -4765,7 +5572,7 @@ bool ReviewStore::updateCardContent(const ReviewCard &expected, const QVariantLi
         return false;
     }
     QJsonObject primary = primaryObject(card);
-    if (primary != primaryObject(expected.record) || objectString(card, QStringLiteral("status")) != expected.status()) {
+    if (primary != primaryObject(expected.stored()) || objectString(card, QStringLiteral("status")) != expected.status()) {
         if (error) {
             *error = QStringLiteral("This card changed during editing. Reopen the editor and try again.");
         }
@@ -4805,7 +5612,7 @@ bool ReviewStore::updateCardAnswer(const ReviewCard &expected, const QVariantLis
     auto card = cardRecord(expected.id(), error);
     if (card.isEmpty()) return false;
     auto primary = primaryObject(card);
-    if (primary != primaryObject(expected.record) || objectString(card, QStringLiteral("status")) != expected.status()) {
+    if (primary != primaryObject(expected.stored()) || objectString(card, QStringLiteral("status")) != expected.status()) {
         if (error) *error = QStringLiteral("This card changed during editing. Reopen the editor and try again.");
         return false;
     }
@@ -4842,7 +5649,9 @@ bool ReviewStore::replaceCardAreas(const ReviewCard &expected, const QString &pd
     }
     auto card = cardRecord(expected.id(), error);
     if (card.isEmpty()) return false;
-    if (card != expected.record) return fail(QStringLiteral("This card changed during editing. Reopen the editor and try again."));
+    // Compared with the card as stored: the view of a card whose source changed since it was placed
+    // differs from it on purpose, and is no change made during editing.
+    if (card != expected.stored()) return fail(QStringLiteral("This card changed during editing. Reopen the editor and try again."));
     if (expected.isWholeDocument() || isBasicReviewCard(card)) return fail(QStringLiteral("This card's answer is not placed by areas."));
     const QString root = QFileInfo(m_docsRoot).canonicalFilePath();
     const QString relative = QDir(root).relativeFilePath(QFileInfo(plan.path).canonicalFilePath());
@@ -5345,7 +6154,7 @@ bool ReviewStore::updateNote(const ReviewCard &expected, const QString &note, QS
 {
     QJsonObject card = cardRecord(expected.id(), error);
     if (card.isEmpty()) return false;
-    if (note.trimmed().size() > 5000 || card.value(QStringLiteral("note")) != expected.record.value(QStringLiteral("note"))) {
+    if (note.trimmed().size() > 5000 || card.value(QStringLiteral("note")) != expected.stored().value(QStringLiteral("note"))) {
         if (error) *error = QStringLiteral("The note changed during editing, or exceeds 5000 characters. Reopen the editor and try again.");
         return false;
     }
@@ -5526,6 +6335,87 @@ bool ReviewStore::undoRetire(const QString &eventId, QString *error, const QDate
         return false;
     }
     return recordRetireAction(cardId, ReviewRetire::undoAction(), eventId, now, error, nullptr);
+}
+
+bool ReviewStore::setCardKind(const QString &cardId, const QString &kind, QString *error, const QDateTime &now, QString *recordedEventId)
+{
+    if (m_readOnly || QUuid(cardId).isNull() || !now.isValid()
+        || (kind != ReviewKinds::knowledge() && kind != ReviewKinds::project() && kind != ReviewKinds::followProject())) {
+        if (error) *error = QStringLiteral("Invalid review card operation.");
+        return false;
+    }
+    const auto snapshot = cardsWithIds({cardId});
+    const auto card = std::find_if(snapshot.cbegin(), snapshot.cend(), [&cardId](const ReviewCard &item) { return item.id() == cardId; });
+    if (card == snapshot.cend() || card->schedule.deleted) {
+        if (error) *error = QStringLiteral("The review card is unavailable.");
+        return false;
+    }
+    // The latest kind event counts (ReviewKinds::latestEvent): come after the card's earlier ones,
+    // even when this clock is behind the device that recorded them.
+    QDateTime at = now.toUTC();
+    for (const auto &event : card->history) {
+        if (!ReviewKinds::isEvent(event)) continue;
+        const QDateTime earlier = ReviewKinds::parseTime(objectString(event, QStringLiteral("reviewed_at")));
+        if (earlier.isValid() && earlier >= at) at = earlier.addMSecs(1);
+    }
+    const QString eventId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QJsonObject event{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), cardId},
+                      {QStringLiteral("queue_action"), ReviewKinds::action()}, {ReviewKinds::field(), kind},
+                      {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)}, {QStringLiteral("updated_at"), at.toString(Qt::ISODateWithMs)},
+                      {QStringLiteral("origin_id"), Thoughts::Platform::reviewOriginId()}, {QStringLiteral("revision"), 1}};
+    if (const QJsonObject version = reviewVersion(card->record); !version.isEmpty()) event.insert(reviewVersionField(), version);
+    if (!saveQueueActions({event}, error)) return false;
+    if (recordedEventId) *recordedEventId = eventId;
+    return true;
+}
+
+QList<ReviewCard> ReviewStore::activeProjectCards(const QList<ReviewCard> &cards, const QString &projectId)
+{
+    QList<ReviewCard> result;
+    if (projectId.isEmpty()) return result;
+    for (const ReviewCard &card : cards) {
+        const QString status = card.status();
+        if (card.isProjectCard() && !card.schedule.deleted && !card.schedule.retired && !card.record.value(QStringLiteral("deleted")).toBool()
+            && status != QLatin1String("candidate") && status != QLatin1String("rejected") && card.kindProjectIds.contains(projectId))
+            result.append(card);
+    }
+    return result;
+}
+
+bool ReviewStore::retireProjectCards(const QString &projectId, QString *error, const QDateTime &now, QStringList *retiredIds)
+{
+    if (m_readOnly || projectId.isEmpty() || !now.isValid()) {
+        if (error) *error = QStringLiteral("Invalid review card operation.");
+        return false;
+    }
+    const QList<ReviewCard> targets = activeProjectCards(cards(), projectId);
+    if (targets.isEmpty()) {
+        if (error) *error = QStringLiteral("This Project has no project cards in review.");
+        return false;
+    }
+    // One time for all of them (review-card-kinds.md §6.4), after every card's earlier retire actions.
+    QDateTime at = now.toUTC();
+    for (const ReviewCard &card : targets) {
+        for (const auto &event : card.history) {
+            if (!ReviewRetire::isEvent(event)) continue;
+            const QDateTime earlier = parseUtc(objectString(event, QStringLiteral("reviewed_at")));
+            if (earlier.isValid() && earlier >= at) at = earlier.addMSecs(1);
+        }
+    }
+    QList<QJsonObject> actions;
+    QStringList ids;
+    for (const ReviewCard &card : targets) {
+        QJsonObject event{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                          {QStringLiteral("card_id"), card.id()}, {QStringLiteral("queue_action"), ReviewRetire::retireAction()},
+                          {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)}, {QStringLiteral("updated_at"), at.toString(Qt::ISODateWithMs)},
+                          {QStringLiteral("origin_id"), Thoughts::Platform::reviewOriginId()}, {QStringLiteral("revision"), 1}};
+        if (const QJsonObject version = reviewVersion(card.record); !version.isEmpty()) event.insert(reviewVersionField(), version);
+        actions.append(event);
+        ids.append(card.id());
+    }
+    if (!saveQueueActions(actions, error)) return false;
+    if (retiredIds) *retiredIds = ids;
+    return true;
 }
 
 bool ReviewStore::setCardsDeleted(const QStringList &cardIds, bool deleted, const QDateTime &now, QString *error)

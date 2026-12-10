@@ -355,6 +355,7 @@ struct Query {
     QStringList tags;      // Effective tag names, case-folded.
     QStringList tagGroups; // As given.
     QString project, document, state, sort;
+    QString kind; // knowledge or project: only cards of that kind (review-card-kinds.md §8).
     int limit = defaultLimit;
     bool includeAnswer = true;
     // The whole answer instead of an excerpt of excerptLength characters.
@@ -515,6 +516,7 @@ QList<Entry> findCards(const Library &library, const Query &query, const QDateTi
         if (!query.tagGroups.isEmpty() && std::none_of(entry.currentTags.begin(), entry.currentTags.end(), [&](const QString &tag) {
                 return groupTags.contains(tag.toCaseFolded());
             })) continue;
+        if (!query.kind.isEmpty() && card.reviewKind != query.kind) continue;
         if (!query.state.isEmpty()) {
             const Schedule schedule = scheduleOf(card, now);
             const bool answered = card.wasAnswered();
@@ -635,6 +637,7 @@ bool parseQuery(const QJsonObject &request, Query *query, const Library &library
         || !optionalString(request, QStringLiteral("document"), &query->document, problem)
         || !optionalString(request, QStringLiteral("state"), &query->state, problem)
         || !optionalString(request, QStringLiteral("sort"), &query->sort, problem)
+        || !optionalString(request, QStringLiteral("kind"), &query->kind, problem)
         || !optionalStrings(request, QStringLiteral("tag_groups"), &query->tagGroups, problem)
         || !optionalLimit(request, &query->limit, problem)
         || !optionalBool(request, QStringLiteral("include_answer"), &query->includeAnswer, problem)
@@ -655,6 +658,10 @@ bool parseQuery(const QJsonObject &request, Query *query, const Library &library
                              QStringLiteral("retired"), QStringLiteral("active")};
     if (!query->state.isEmpty() && !states.contains(query->state)) {
         *problem = QStringLiteral("state must be one of %1.").arg(states.join(QStringLiteral(", ")));
+        return false;
+    }
+    if (!query->kind.isEmpty() && query->kind != ReviewKinds::knowledge() && query->kind != ReviewKinds::project()) {
+        *problem = QStringLiteral("kind must be knowledge or project.");
         return false;
     }
     const QStringList sorts{QStringLiteral("relevance"), QStringLiteral("due"), QStringLiteral("last_reviewed")};
@@ -711,6 +718,11 @@ QJsonObject cardJson(const Library &library, const Entry &entry, const Query &qu
     result.insert(QStringLiteral("source"), source);
     result.insert(QStringLiteral("current_tags"), QJsonArray::fromStringList(tagLabels(entry.currentTags)));
     result.insert(QStringLiteral("answered"), card.wasAnswered());
+    // Its kind; a project card's due_at is the capped one, and it says whether its passage changed
+    // since its latest answer (review-card-kinds.md §8).
+    result.insert(QStringLiteral("review_kind"), card.reviewKind);
+    result.insert(QStringLiteral("review_kind_source"), card.reviewKindSource);
+    if (card.isProjectCard()) result.insert(QStringLiteral("passage_changed"), card.passageChanged);
     result.insert(QStringLiteral("status"), schedule.retired ? QStringLiteral("retired") : schedule.unpublished ? QStringLiteral("unpublished")
                                             : schedule.retained ? QStringLiteral("never")
                                             : schedule.overdueDays > 0 ? QStringLiteral("overdue")
@@ -1023,7 +1035,7 @@ QJsonObject search(const Library &library, const QJsonObject &request, const QDa
     if (!onlyKeys(request, {QStringLiteral("query"), QStringLiteral("tags"), QStringLiteral("tag_groups"), QStringLiteral("project"),
                             QStringLiteral("document"), QStringLiteral("state"), QStringLiteral("sort"), QStringLiteral("limit"),
                             QStringLiteral("include_answer"), QStringLiteral("full_answer"), QStringLiteral("include_history"),
-                            QStringLiteral("include_deleted")}, &problem)
+                            QStringLiteral("include_deleted"), QStringLiteral("kind")}, &problem)
         || !parseQuery(request, &query, library, &problem))
         return error(QStringLiteral("invalid_request"), problem);
     QJsonObject failure;
@@ -1452,6 +1464,12 @@ QJsonObject profile(const Library &library, const QJsonObject &request, const Le
         const double best = entries.first().score;
         entries.removeIf([best](const Entry &entry) { return entry.score < best * 0.2; });
     }
+    // Project cards describe work in progress, not what the user knows (review-card-kinds.md §8):
+    // they are listed apart, in rank order, and everything below reads the knowledge cards only.
+    QList<Entry> projectEntries;
+    for (const Entry &entry : std::as_const(entries))
+        if (entry.card->isProjectCard()) projectEntries.append(entry);
+    entries.removeIf([](const Entry &entry) { return entry.card->isProjectCard(); });
     const int matched = int(entries.size());
     if (entries.size() > limit) entries.resize(limit);
 
@@ -1515,7 +1533,9 @@ QJsonObject profile(const Library &library, const QJsonObject &request, const Le
     }
     QStringList summary;
     if (entries.isEmpty()) {
-        summary.append(QStringLiteral("No review cards match \"%1\": there is no record of what the user knows about it.").arg(topic));
+        summary.append((projectEntries.isEmpty() ? QStringLiteral("No review cards match \"%1\": there is no record of what the user knows about it.")
+                                                 : QStringLiteral("No knowledge cards match \"%1\": there is no record of what the user knows about it."))
+                           .arg(topic));
     } else {
         summary.append(QStringLiteral("\"%1\": %2 matching review card%3: %4 solid, %5 shaky, %6 not understood, %7 not yet reviewed.")
                            .arg(topic).arg(entries.size()).arg(entries.size() == 1 ? QString() : QStringLiteral("s"))
@@ -1543,6 +1563,23 @@ QJsonObject profile(const Library &library, const QJsonObject &request, const Le
                        {QStringLiteral("matched"), matched}, {QStringLiteral("counts"), counts}, {QStringLiteral("cards"), cards},
                        {QStringLiteral("index"), indexJson(library)}};
     if (topicCalibration.total() > 0) result.insert(QStringLiteral("calibration"), topicCalibration.json());
+    if (!projectEntries.isEmpty()) {
+        QJsonArray listed;
+        QStringList shown;
+        for (const Entry &entry : std::as_const(projectEntries)) {
+            if (listed.size() < 20) {
+                QJsonObject item{{QStringLiteral("card_id"), entry.card->id()}, {QStringLiteral("question"), entry.card->question()},
+                                 {QStringLiteral("document"), entry.documentName}};
+                if (!entry.project.isEmpty()) item.insert(QStringLiteral("project"), entry.project);
+                listed.append(item);
+            }
+            shown.append(shortQuestion(entry.card->question()));
+        }
+        result.insert(QStringLiteral("project_cards"), QJsonObject{{QStringLiteral("count"), int(projectEntries.size())}, {QStringLiteral("cards"), listed}});
+        QString line = QStringLiteral("Project cards on this topic (work in progress, not what the user knows): ") + shown.mid(0, summaryListLimit).join(QStringLiteral("; "));
+        if (shown.size() > summaryListLimit) line += QStringLiteral(" (+%1 more)").arg(shown.size() - summaryListLimit);
+        summary.append(line);
+    }
     // Cold start: when few cards cover the topic, what all the cards say about the user as a
     // learner, so an explanation of something new can still build on what they know and like.
     if (learner.value_or(matched < 3)) {
@@ -1550,7 +1587,9 @@ QJsonObject profile(const Library &library, const QJsonObject &request, const Le
         Query everything;
         QString unused;
         parseQuery(QJsonObject{}, &everything, library, &unused);
-        const QList<Entry> all = findCards(library, everything, now, &failureAll);
+        QList<Entry> all = findCards(library, everything, now, &failureAll);
+        // What the user knows: the learner overview leaves project cards out.
+        all.removeIf([](const Entry &entry) { return entry.card->isProjectCard(); });
         QStringList learnerLines;
         result.insert(QStringLiteral("learner"), learnerOverview(library, all, levelOf, groups, now, &learnerLines));
         if (!learnerLines.isEmpty()) {
@@ -1631,16 +1670,25 @@ struct FeedbackRequest {
     QDateTime since;
     bool includePages = true;
     QString imagesDir;
+    // Only starred feedback (true), only unstarred (false), or all (unset).
+    std::optional<bool> starred;
 };
 
 bool parseFeedbackRequest(const QJsonObject &request, FeedbackRequest *parsed, QString *problem)
 {
     QString since;
-    if (!onlyKeys(request, {QStringLiteral("since"), QStringLiteral("include_pages"), QStringLiteral("images_dir")}, problem)
+    if (!onlyKeys(request, {QStringLiteral("since"), QStringLiteral("include_pages"), QStringLiteral("images_dir"), QStringLiteral("starred")}, problem)
         || !optionalString(request, QStringLiteral("since"), &since, problem)
         || !optionalBool(request, QStringLiteral("include_pages"), &parsed->includePages, problem)
         || !optionalString(request, QStringLiteral("images_dir"), &parsed->imagesDir, problem))
         return false;
+    if (request.contains(QStringLiteral("starred"))) {
+        if (!request.value(QStringLiteral("starred")).isBool()) {
+            *problem = QStringLiteral("starred must be true (only starred feedback) or false (only feedback without a star).");
+            return false;
+        }
+        parsed->starred = request.value(QStringLiteral("starred")).toBool();
+    }
     if (!since.isEmpty()) {
         parsed->since = QDateTime::fromString(since, Qt::ISODateWithMs);
         if (!parsed->since.isValid()) {
@@ -1657,6 +1705,7 @@ QList<QJsonObject> listedFeedback(const Library &library, const FeedbackRequest 
     QList<QJsonObject> records;
     for (const QJsonObject &record : library.documentFeedback) {
         if (record.value(QStringLiteral("deleted")).toBool() || DocumentFeedback::kindOf(record) == DocumentFeedback::other()) continue;
+        if (request.starred && DocumentFeedback::isStarred(record) != *request.starred) continue;
         if (request.since.isValid()) {
             const QDateTime created = QDateTime::fromString(record.value(QStringLiteral("created_at")).toString(), Qt::ISODateWithMs);
             if (!created.isValid() || created < request.since) continue;
@@ -1729,6 +1778,21 @@ QJsonArray rounded(const QRectF &rect)
     return QJsonArray{round3(rect.x()), round3(rect.y()), round3(rect.width()), round3(rect.height())};
 }
 
+// The text of the page a drawing or a text box is on, across the page's width from a little above
+// it to a little below it: what it was drawn or written on.
+QString markAreaText(Poppler::Document *pdf, const QJsonObject &record)
+{
+    const QList<int> pages = feedbackPages(record);
+    const QRectF area = DocumentFeedback::pageMarkBounds(record);
+    if (!pdf || pages.isEmpty() || pages.first() > pdf->numPages() || area.isEmpty()) return {};
+    const std::unique_ptr<Poppler::Page> page = pdf->page(pages.first() - 1);
+    if (!page) return {};
+    const QSizeF size = page->pageSizeF();
+    constexpr double margin = 0.03;
+    const double top = std::max(0.0, area.top() - margin), bottom = std::min(1.0, area.bottom() + margin);
+    return page->text(QRectF(0.0, top * size.height(), size.width(), (bottom - top) * size.height())).simplified();
+}
+
 // A PNG of the page a drawing or a text box is on, with the strokes or the box drawn on it.
 QString writeMarkImage(Poppler::Document *pdf, const QJsonObject &record, const QString &folder)
 {
@@ -1794,6 +1858,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
                          {QStringLiteral("kind"), feedbackKind(record)},
                          {QStringLiteral("created_at"), record.value(QStringLiteral("created_at")).toString()},
                          {QStringLiteral("comment"), record.value(QStringLiteral("comment")).toString().trimmed()},
+                         {QStringLiteral("starred"), DocumentFeedback::isStarred(record)},
                          {QStringLiteral("document"), QJsonObject{{QStringLiteral("document_id"), documentId}, {QStringLiteral("name"), orNull(document.name)},
                                                                   {QStringLiteral("filename"), orNull(document.filename)},
                                                                   {QStringLiteral("project"), orNull(document.project)}}},
@@ -1807,6 +1872,13 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
         if (const QString updated = record.value(QStringLiteral("updated_at")).toString(); !updated.isEmpty()) item.insert(QStringLiteral("updated_at"), updated);
         if (DocumentFeedback::isAttachmentFeedback(record)) item.insert(QStringLiteral("view"), DocumentFeedback::attachmentView());
         if (DocumentFeedback::canResolve(record)) item.insert(QStringLiteral("resolved"), DocumentFeedback::isResolved(record));
+        if (DocumentFeedback::isAttachmentDrawing(record)) {
+            // Drawn on a snapshot of the page (document-feedback.md 10.1): its strokes and area are on that picture.
+            const QJsonObject snapshot = DocumentFeedback::snapshotOf(record);
+            item.insert(QStringLiteral("snapshot"), QJsonObject{{QStringLiteral("object_sha256"), snapshot.value(QStringLiteral("object_sha256"))},
+                                                                {QStringLiteral("width"), snapshot.value(QStringLiteral("width"))},
+                                                                {QStringLiteral("height"), snapshot.value(QStringLiteral("height"))}});
+        }
         if (DocumentFeedback::isDrawing(record)) {
             item.insert(QStringLiteral("strokes"), int(DocumentFeedback::strokesOf(record).size()));
             item.insert(QStringLiteral("area"), rounded(DocumentFeedback::strokeBounds(record)));
@@ -1828,7 +1900,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
     }
     // Each version is read once: the text of its pages with feedback, and the pictures of its marks.
     QJsonArray versions;
-    QHash<QString, QString> images;
+    QHash<QString, QString> images, areaTexts;
     const bool read = parsed.includePages || !parsed.imagesDir.isEmpty();
     for (const QString &version : versionsOf(records)) {
         QJsonObject entry{{QStringLiteral("pdf_sha256"), version}, {QStringLiteral("document_id"), documentOfVersion.value(version)}};
@@ -1853,6 +1925,11 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
                                                  {QStringLiteral("text"), pdfPage ? pdfPage->text(QRectF()).trimmed() : QString()}});
                     }
                     entry.insert(QStringLiteral("pages"), texts);
+                    // A drawing or a text box has no quote: the text around it on its page says what it is on.
+                    for (const QJsonObject &mark : marksOfVersion.value(version)) {
+                        const QString text = markAreaText(pdf.get(), mark);
+                        if (!text.isEmpty()) areaTexts.insert(mark.value(QStringLiteral("feedback_id")).toString(), text);
+                    }
                 }
                 if (!parsed.imagesDir.isEmpty()) {
                     for (const QJsonObject &mark : marksOfVersion.value(version)) {
@@ -1867,6 +1944,7 @@ QJsonObject documentFeedback(const Library &library, const QJsonObject &request,
     QJsonArray feedback;
     for (QJsonObject item : std::as_const(items)) {
         if (const QString image = images.value(item.value(QStringLiteral("feedback_id")).toString()); !image.isEmpty()) item.insert(QStringLiteral("image"), image);
+        if (const QString text = areaTexts.value(item.value(QStringLiteral("feedback_id")).toString()); !text.isEmpty()) item.insert(QStringLiteral("area_text"), text);
         feedback.append(item);
     }
     return QJsonObject{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("returned"), int(feedback.size())},

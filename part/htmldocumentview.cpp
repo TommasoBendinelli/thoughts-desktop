@@ -2,6 +2,7 @@
 #include "htmldocumentview.h"
 
 #include "htmleditionserver.h"
+#include "htmllivewebview.h"
 #include "htmlmacnative.h"
 
 #include <QApplication>
@@ -20,6 +21,13 @@
 #include <QWebView>
 #include <QWebViewLoadingInfo>
 #include <QWebViewSettings>
+#define THOUGHTS_PAGE_VIEW 1
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+// Windows, where Qt WebView has no backend: a WebView2 of Thoughts' own with QWebView's interface.
+#include "htmlpagewebview_win.h"
+#define THOUGHTS_PAGE_VIEW 1
+#else
+#define THOUGHTS_PAGE_VIEW 0
 #endif
 
 namespace Thoughts
@@ -40,9 +48,17 @@ QString jsString(const QString &text)
 }
 
 #if THOUGHTS_HAVE_QTWEBVIEW
-QWebView *asWebView(QWindow *window)
+using PageWebView = QWebView;
+using PageLoadingInfo = QWebViewLoadingInfo;
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+using PageWebView = HtmlPageWebView;
+using PageLoadingInfo = HtmlPageLoading;
+#endif
+
+#if THOUGHTS_PAGE_VIEW
+PageWebView *asWebView(QWindow *window)
 {
-    return static_cast<QWebView *>(window);
+    return static_cast<PageWebView *>(window);
 }
 #endif
 }
@@ -58,6 +74,14 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
     m_bar->setObjectName(QStringLiteral("thoughtsHtmlViewBar"));
     auto *bar = new QHBoxLayout(m_bar);
     bar->setContentsMargins(8, 2, 8, 2);
+    // A live page: "Live · <address>" (its Reload and Take Snapshot are with the buttons).
+    m_liveLabel = new QLabel(m_bar);
+    m_liveLabel->setObjectName(QStringLiteral("thoughtsHtmlLiveLabel"));
+    m_liveLabel->setTextFormat(Qt::PlainText);
+    m_liveLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_liveLabel->setMinimumWidth(80);
+    m_liveLabel->hide();
+    bar->addWidget(m_liveLabel, 2);
     m_notice = new QLabel(m_bar);
     m_notice->setObjectName(QStringLiteral("thoughtsHtmlViewNotice"));
     m_notice->setWordWrap(true);
@@ -84,6 +108,12 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
         bar->addWidget(button);
         return button;
     };
+    m_reload = addButton(tr("Reload"), tr("Load the live page again"), QStringLiteral("thoughtsHtmlLiveReload"));
+    m_reload->hide();
+    m_takeSnapshot = addButton(tr("Take Snapshot"), QString(), QStringLiteral("thoughtsHtmlLiveTakeSnapshot"));
+    m_takeSnapshot->hide();
+    connect(m_reload, &QToolButton::clicked, this, &HtmlDocumentView::reloadRequested);
+    connect(m_takeSnapshot, &QToolButton::clicked, this, &HtmlDocumentView::takeSnapshotRequested);
     QToolButton *smaller = addButton(QStringLiteral("A\u2212"), tr("Smaller text"), QStringLiteral("thoughtsHtmlTextSmaller"));
     m_textSize = new QLabel(m_bar);
     m_textSize->setObjectName(QStringLiteral("thoughtsHtmlTextSize"));
@@ -110,17 +140,49 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
     m_readAloudHost->setObjectName(QStringLiteral("thoughtsHtmlReadAloudHost"));
     m_readAloudHost->hide();
     outer->addWidget(m_readAloudHost);
+    m_stackHost = stackHost;
     m_stack = new QStackedLayout(stackHost);
     m_stack->setContentsMargins(0, 0, 0, 0);
-    m_messageLabel = new QLabel(stackHost);
+    // The message, with its buttons below it (Retry, Open / Cancel).
+    m_messagePage = new QWidget(stackHost);
+    m_messagePage->setObjectName(QStringLiteral("thoughtsHtmlViewMessagePage"));
+    auto *messageLayout = new QVBoxLayout(m_messagePage);
+    messageLayout->addStretch(1);
+    m_messageLabel = new QLabel(m_messagePage);
     m_messageLabel->setObjectName(QStringLiteral("thoughtsHtmlViewMessage"));
     m_messageLabel->setAlignment(Qt::AlignCenter);
     m_messageLabel->setWordWrap(true);
     m_messageLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_messageLabel->setMargin(24);
-    m_stack->addWidget(m_messageLabel);
+    messageLayout->addWidget(m_messageLabel);
+    auto *messageButtons = new QHBoxLayout;
+    messageButtons->addStretch(1);
+    m_messageAction = new QToolButton(m_messagePage);
+    m_messageAction->setObjectName(QStringLiteral("thoughtsHtmlViewMessageAction"));
+    m_messageAction->hide();
+    m_messageCancel = new QToolButton(m_messagePage);
+    m_messageCancel->setObjectName(QStringLiteral("thoughtsHtmlViewMessageCancel"));
+    m_messageCancel->hide();
+    messageButtons->addWidget(m_messageCancel);
+    messageButtons->addWidget(m_messageAction);
+    messageButtons->addStretch(1);
+    messageLayout->addLayout(messageButtons);
+    messageLayout->addStretch(2);
+    connect(m_messageAction, &QToolButton::clicked, this, &HtmlDocumentView::messageActionClicked);
+    connect(m_messageCancel, &QToolButton::clicked, this, &HtmlDocumentView::messageCancelClicked);
+    m_stack->addWidget(m_messagePage);
     m_holdTimer.setSingleShot(true);
     m_holdTimer.setInterval(120);
+    // A live page that never shows (an address that takes the connection and never answers):
+    // stopped and said, as a failure would be.
+    m_liveTimeout.setSingleShot(true);
+    m_liveTimeout.setInterval(liveLoadTimeoutMilliseconds);
+    connect(&m_liveTimeout, &QTimer::timeout, this, [this] {
+        if (!m_live || !m_liveWeb) return;
+        m_liveWeb->stop();
+        m_liveLoaded = false;
+        Q_EMIT liveLoadFailed(tr("The page did not answer within %1 seconds.").arg(liveLoadTimeoutMilliseconds / 1000));
+    });
     connect(&m_holdTimer, &QTimer::timeout, this, [this] { flushHeld(true); });
     // The polling transport of attachment pages (no native message handler).
     m_pollTimer.setInterval(100);
@@ -129,13 +191,26 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
         showMessage(tr("HTML not available: there is no web view here."));
     }
 #ifdef Q_OS_MACOS
+    // A click on the WKWebView goes to the web view, not to Qt: a popup open over it (the feedback
+    // editor) would never learn of a click outside it.
+    HtmlMacNative::closePopupsOnWebViewClicks();
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
-        // Programmatic focus elsewhere in our window: keys must leave the WKWebView (Spike 2).
-        if (!m_web || !now || now == m_container || now->window() != window()) {
+        // Programmatic focus elsewhere in our window, or in a popup opened over it (the feedback
+        // editor's comment): keys must leave the WKWebView (Spike 2). The popup gets its keys
+        // through our window, whose first responder the WKWebView otherwise stays: it then kept
+        // Space (scrolling the page) and the arrows, and only the other keys reached the comment.
+        if ((!m_web && !m_liveWeb) || !now || now == m_container || (m_liveContainer && now == m_liveContainer)) {
             return;
         }
-        if (HtmlMacNative::webViewHasNativeFocus(m_web)) {
-            HtmlMacNative::focusQt(now);
+        QWidget *top = now->window();
+        while (top && top->windowType() == Qt::Popup && top->parentWidget()) {
+            top = top->parentWidget()->window();
+        }
+        if (top != window()) {
+            return;
+        }
+        if ((m_web && HtmlMacNative::webViewHasNativeFocus(m_web)) || (m_liveWeb && m_liveWeb->hasNativeFocus())) {
+            HtmlMacNative::focusQt(now->window() == window() ? now : this);
         }
         m_pageFocused = false;
     });
@@ -147,6 +222,7 @@ HtmlDocumentView::~HtmlDocumentView()
     m_pendingCalls.clear();
     m_pollTimer.stop();
     removeNativeTransport();
+    destroyLive();
 }
 
 bool HtmlDocumentView::webViewAvailable()
@@ -155,20 +231,37 @@ bool HtmlDocumentView::webViewAvailable()
     // Native web views need a real window system (not the offscreen platform of tests).
     const QString platform = QGuiApplication::platformName();
     return platform != QLatin1String("offscreen") && platform != QLatin1String("minimal");
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    // The same, and the WebView2 runtime installed.
+    return HtmlPageWebView::available();
 #else
     return false;
 #endif
 }
 
-void HtmlDocumentView::showMessage(const QString &text)
+void HtmlDocumentView::showMessage(const QString &text, const QString &actionText, const QString &cancelText)
 {
     m_messageLabel->setText(text);
-    m_stack->setCurrentWidget(m_messageLabel);
+    m_messageAction->setText(actionText);
+    m_messageAction->setVisible(!actionText.isEmpty());
+    m_messageCancel->setText(cancelText);
+    m_messageCancel->setVisible(!cancelText.isEmpty());
+    m_stack->setCurrentWidget(m_messagePage);
 }
 
 QString HtmlDocumentView::message() const
 {
-    return m_stack->currentWidget() == m_messageLabel ? m_messageLabel->text() : QString();
+    return m_stack->currentWidget() == m_messagePage ? m_messageLabel->text() : QString();
+}
+
+QString HtmlDocumentView::messageActionText() const
+{
+    return m_stack->currentWidget() == m_messagePage && !m_messageAction->isHidden() ? m_messageAction->text() : QString();
+}
+
+QString HtmlDocumentView::messageCancelText() const
+{
+    return m_stack->currentWidget() == m_messagePage && !m_messageCancel->isHidden() ? m_messageCancel->text() : QString();
 }
 
 QWindow *HtmlDocumentView::webWindow() const
@@ -178,14 +271,28 @@ QWindow *HtmlDocumentView::webWindow() const
 
 QWidget *HtmlDocumentView::webContainer() const
 {
-    return m_container;
+    return m_live ? m_liveContainer : m_container;
 }
 
 void HtmlDocumentView::snapshotPage(std::function<void(const QImage &)> done)
 {
+    // A live page as its own web view draws it.
+    if (m_live) {
+        if (m_liveWeb) {
+            m_liveWeb->snapshot(std::move(done));
+        } else {
+            done(QImage());
+        }
+        return;
+    }
 #ifdef Q_OS_MACOS
     if (m_web) {
         HtmlMacNative::snapshot(m_web, std::move(done));
+        return;
+    }
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_web) {
+        asWebView(m_web)->snapshot(std::move(done));
         return;
     }
 #endif
@@ -199,23 +306,56 @@ QString HtmlDocumentView::loadedBundleDir() const
 
 void HtmlDocumentView::ensureWebView()
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (m_web) {
         return;
     }
-    auto *web = new QWebView();
+    auto *web = new PageWebView();
 #ifdef Q_OS_MACOS
     HtmlMacNative::watchUserInput();
 #endif
+#if THOUGHTS_HAVE_QTWEBVIEW
     web->settings()->setAttribute(QWebViewSettings::WebAttribute::LocalStorageEnabled, false);
     web->settings()->setAttribute(QWebViewSettings::WebAttribute::AllowFileAccess, false);
     web->settings()->setAttribute(QWebViewSettings::WebAttribute::LocalContentCanAccessFileUrls, false);
+#else
+    // The WebView2 has these fixed (InPrivate, no file access). Decided before the page goes
+    // anywhere, WebView2 saying whether the reader clicked: an attachment page keeps the view and
+    // its web links (target=_blank too) open outside, as the Started case below does for Qt
+    // WebView; an edition's go where they lead, as with Qt WebView.
+    web->setNavigationFilter([this](const QUrl &url, bool userGesture, bool newWindow) {
+        if (!m_attachment || !m_pageUrl.isValid() || (!newWindow && isLoadedPage(url))) {
+            return true;
+        }
+        // Another page of the Library: Thoughts opens it, never the web view.
+        if (url.scheme().compare(QLatin1String("thoughts-html"), Qt::CaseInsensitive) == 0) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, url, userGesture] {
+                    Q_EMIT pageLinkRequested(url, userGesture);
+                },
+                Qt::QueuedConnection);
+            return false;
+        }
+        const bool loopback = url.host() == QLatin1String("127.0.0.1") || url.host() == QLatin1String("localhost");
+        if ((url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https") || url.scheme() == QLatin1String("mailto")) && !loopback) {
+            // After WebView2's call returns: the receiver may ask the reader.
+            QMetaObject::invokeMethod(
+                this,
+                [this, url, userGesture] {
+                    Q_EMIT externalLinkRequested(url, userGesture);
+                },
+                Qt::QueuedConnection);
+        }
+        return false;
+    });
+#endif
     m_web = web;
-    m_container = QWidget::createWindowContainer(web, m_messageLabel->parentWidget());
+    m_container = QWidget::createWindowContainer(web, m_stackHost);
     m_container->setObjectName(QStringLiteral("thoughtsHtmlViewContainer"));
     m_container->setFocusPolicy(Qt::StrongFocus);
     m_stack->addWidget(m_container);
-    connect(web, &QWebView::loadingChanged, this, [this](const QWebViewLoadingInfo &info) {
+    connect(web, &PageWebView::loadingChanged, this, [this](const PageLoadingInfo &info) {
         // Nothing shown (unload()): about:blank gets no viewer.
         if (!m_pageUrl.isValid()) {
             return;
@@ -223,7 +363,7 @@ void HtmlDocumentView::ensureWebView()
         // An attachment page keeps the view: a navigation away is stopped (web links open
         // outside), and a foreign page that loaded anyway is replaced by the attachment again.
         if (m_attachment && !isLoadedPage(info.url())) {
-            if (info.status() == QWebViewLoadingInfo::LoadStatus::Started) {
+            if (info.status() == PageLoadingInfo::LoadStatus::Started) {
                 asWebView(m_web)->stop();
                 const QUrl url = info.url();
                 const bool loopback = url.host() == QLatin1String("127.0.0.1") || url.host() == QLatin1String("localhost");
@@ -236,17 +376,17 @@ void HtmlDocumentView::ensureWebView()
 #endif
                     Q_EMIT externalLinkRequested(url, userGesture);
                 }
-            } else if (info.status() == QWebViewLoadingInfo::LoadStatus::Succeeded) {
+            } else if (info.status() == PageLoadingInfo::LoadStatus::Succeeded) {
                 asWebView(m_web)->setUrl(m_pageUrl);
             }
             return;
         }
-        if (info.status() == QWebViewLoadingInfo::LoadStatus::Started && m_attachment) {
+        if (info.status() == PageLoadingInfo::LoadStatus::Started && m_attachment) {
             installNativeTransport();
         }
-        if (info.status() == QWebViewLoadingInfo::LoadStatus::Succeeded) {
+        if (info.status() == PageLoadingInfo::LoadStatus::Succeeded) {
             injectViewer();
-        } else if (info.status() == QWebViewLoadingInfo::LoadStatus::Failed) {
+        } else if (info.status() == PageLoadingInfo::LoadStatus::Failed) {
             m_ready = false;
             Q_EMIT loadFailed(info.errorString());
         }
@@ -258,7 +398,7 @@ void HtmlDocumentView::ensureWebView()
 
 void HtmlDocumentView::loadEdition(const QString &bundleDir, const QString &entry, const QJsonObject &options)
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (!webViewAvailable()) {
         Q_EMIT loadFailed(tr("there is no web view here"));
         return;
@@ -271,6 +411,7 @@ void HtmlDocumentView::loadEdition(const QString &bundleDir, const QString &entr
     m_loadOptions = options;
     m_bundleDir = bundleDir;
     m_attachment = false;
+    destroyLive();
     m_pollTimer.stop();
     m_transportKind = QStringLiteral("http");
     if (!m_server->serve(bundleDir)) {
@@ -300,8 +441,9 @@ void HtmlDocumentView::loadAttachment(const QUrl &url, const QJsonObject &option
     m_bundleDir.clear();
     m_attachment = true;
     m_pageUrl = url;
+    destroyLive();
     m_pollTimer.stop();
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (!webViewAvailable()) {
         Q_EMIT loadFailed(tr("there is no web view here"));
         return;
@@ -325,12 +467,141 @@ void HtmlDocumentView::unload()
     m_attachment = false;
     m_pageUrl = QUrl();
     m_transportKind.clear();
-#if THOUGHTS_HAVE_QTWEBVIEW
+    destroyLive();
+#if THOUGHTS_PAGE_VIEW
     if (m_web) {
         asWebView(m_web)->setUrl(QUrl(QStringLiteral("about:blank")));
     }
 #endif
     showMessage(QString());
+}
+
+void HtmlDocumentView::loadLive(const QUrl &url)
+{
+    // Nothing of an embedded page or edition keeps running behind it.
+    unload();
+    m_live = true;
+    m_liveLoaded = false;
+    m_liveUrl = url;
+    m_transportKind = QStringLiteral("live");
+    if (!HtmlLiveWebView::available()) {
+        Q_EMIT liveLoadFailed(tr("there is no web view for live pages here"));
+        return;
+    }
+    m_liveWeb = new HtmlLiveWebView(this);
+    connect(m_liveWeb, &HtmlLiveWebView::loadCommitted, this, [this] {
+        m_liveTimeout.stop();
+        if (m_liveContainer) m_stack->setCurrentWidget(m_liveContainer);
+    });
+    connect(m_liveWeb, &HtmlLiveWebView::loadFinished, this, [this](const QUrl &loaded) {
+        m_liveTimeout.stop();
+        m_liveLoaded = true;
+        if (m_liveContainer) m_stack->setCurrentWidget(m_liveContainer);
+        Q_EMIT liveLoaded(loaded);
+    });
+    connect(m_liveWeb, &HtmlLiveWebView::loadFailed, this, [this](const QString &error) {
+        m_liveTimeout.stop();
+        m_liveLoaded = false;
+        Q_EMIT liveLoadFailed(error);
+    });
+    connect(m_liveWeb, &HtmlLiveWebView::linkRequested, this, &HtmlDocumentView::externalLinkRequested);
+    connect(m_liveWeb, &HtmlLiveWebView::selectionMenuRequested, this, &HtmlDocumentView::liveSelectionMenuRequested);
+    connect(m_liveWeb, &HtmlLiveWebView::selectionChoice, this, &HtmlDocumentView::liveSelectionChoice);
+    if (m_liveSelectionFeedback) m_liveWeb->setSelectionFeedbackProvider(m_liveSelectionFeedback);
+    if (m_liveWeb->window()) {
+        m_liveContainer = QWidget::createWindowContainer(m_liveWeb->window(), m_stackHost);
+        m_liveContainer->setObjectName(QStringLiteral("thoughtsHtmlLiveContainer"));
+        m_liveContainer->setFocusPolicy(Qt::StrongFocus);
+        m_stack->addWidget(m_liveContainer);
+    }
+    showMessage(tr("Loading %1\u2026").arg(url.toDisplayString()));
+    startLiveLoad();
+    m_liveWeb->load(url);
+}
+
+void HtmlDocumentView::startLiveLoad()
+{
+    m_liveTimeout.start();
+}
+
+bool HtmlDocumentView::canGoBackInPage() const
+{
+    return m_live && m_liveWeb && m_liveWeb->canGoBack();
+}
+
+bool HtmlDocumentView::canGoForwardInPage() const
+{
+    return m_live && m_liveWeb && m_liveWeb->canGoForward();
+}
+
+bool HtmlDocumentView::goBackInPage()
+{
+    if (!canGoBackInPage()) return false;
+    m_liveWeb->goBack();
+    return true;
+}
+
+bool HtmlDocumentView::goForwardInPage()
+{
+    if (!canGoForwardInPage()) return false;
+    m_liveWeb->goForward();
+    return true;
+}
+
+void HtmlDocumentView::reloadLive()
+{
+    if (!m_live) {
+        return;
+    }
+    if (!m_liveWeb) {
+        loadLive(m_liveUrl);
+        return;
+    }
+    // From a message (a failure): "Loading…" until the page shows again.
+    if (m_stack->currentWidget() != m_liveContainer) {
+        showMessage(tr("Loading %1\u2026").arg(m_liveUrl.toDisplayString()));
+    }
+    m_liveLoaded = false;
+    startLiveLoad();
+    m_liveWeb->reload();
+}
+
+void HtmlDocumentView::callLive(const QString &body, const QJsonObject &args, std::function<void(bool, const QString &, const QString &)> done)
+{
+    if (!m_live || !m_liveWeb) {
+        done(false, QString(), tr("no live page is shown"));
+        return;
+    }
+    m_liveWeb->callAsync(body, args, std::move(done));
+}
+
+void HtmlDocumentView::setLiveSelectionFeedbackProvider(std::function<bool()> provider)
+{
+    m_liveSelectionFeedback = std::move(provider);
+    if (m_liveWeb) m_liveWeb->setSelectionFeedbackProvider(m_liveSelectionFeedback);
+}
+
+void HtmlDocumentView::copyLiveSelection()
+{
+    if (m_live && m_liveWeb) {
+        m_liveWeb->copySelection();
+    }
+}
+
+void HtmlDocumentView::destroyLive()
+{
+    m_liveTimeout.stop();
+    m_live = false;
+    m_liveLoaded = false;
+    m_liveUrl = QUrl();
+    // The container (and with it the foreign window) before the web view it shows.
+    if (m_liveContainer) {
+        if (m_stack) m_stack->removeWidget(m_liveContainer);
+        delete m_liveContainer;
+        m_liveContainer = nullptr;
+    }
+    delete m_liveWeb;
+    m_liveWeb = nullptr;
 }
 
 bool HtmlDocumentView::isLoadedPage(const QUrl &url) const
@@ -351,6 +622,19 @@ void HtmlDocumentView::installNativeTransport()
             self->onRawMessage(body);
         }
     });
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_nativeHandler || !m_web) {
+        return;
+    }
+    // window.chrome.webview.postMessage: no network, so it works under the attachment CSP.
+    QPointer<HtmlDocumentView> self(this);
+    asWebView(m_web)->setMessageHandler([self](const QByteArray &body, const QUrl &source) {
+        // From the attachment's own document only.
+        if (self && self->m_attachment && self->isLoadedPage(source)) {
+            self->onRawMessage(body);
+        }
+    });
+    m_nativeHandler = m_web;
 #endif
 }
 
@@ -361,12 +645,17 @@ void HtmlDocumentView::removeNativeTransport()
         HtmlMacNative::removeMessageHandler(m_nativeHandler, m_web, QStringLiteral("thoughts"));
         m_nativeHandler = nullptr;
     }
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_nativeHandler) {
+        if (m_web) asWebView(m_web)->setMessageHandler({});
+        m_nativeHandler = nullptr;
+    }
 #endif
 }
 
 void HtmlDocumentView::pollQueue()
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (!m_web || !m_attachment || m_polling) {
         return;
     }
@@ -393,7 +682,7 @@ void HtmlDocumentView::pollQueue()
 
 void HtmlDocumentView::injectViewer()
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (!m_attachment) {
         startViewer();
         return;
@@ -412,12 +701,30 @@ void HtmlDocumentView::injectViewer()
 
 void HtmlDocumentView::startViewer()
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     // A new document context: its messages count from 1 again.
     m_ready = false;
     m_nextSeq = 1;
     m_held.clear();
     QString script;
+#if !defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_attachment) {
+        // Thoughts opens a thoughts-html: link of the page itself (pageLinkRequested, from the
+        // viewer's link message, which still goes out): Qt WebView would hand it to the system,
+        // which may ask for an application to open it with. Before the viewer's listeners and
+        // the page's (capture on the window); nothing else of the click changes.
+        script += QStringLiteral(
+            "(function () {\n"
+            "  function library(ev) {\n"
+            "    var a = ev.target && ev.target.closest ? ev.target.closest('a') : null;\n"
+            "    var href = a ? (a.getAttribute('href') || a.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '') : '';\n"
+            "    if (/^\\s*thoughts-html:/i.test(href)) { ev.preventDefault(); }\n"
+            "  }\n"
+            "  window.addEventListener('click', library, true);\n"
+            "  window.addEventListener('auxclick', library, true);\n"
+            "})();\n;\n");
+    }
+#endif
     for (const QString &name : {QStringLiteral("geometry.js"), QStringLiteral("text.js"), QStringLiteral("viewer.js")}) {
         script += resourceText(name) + QStringLiteral("\n;\n");
     }
@@ -427,9 +734,14 @@ void HtmlDocumentView::startViewer()
     } else {
         // No network for attachments: the native message handler, else the queue polled by Qt.
         installNativeTransport();
+#if defined(THOUGHTS_HAVE_WEBVIEW2)
+        m_transportKind = m_nativeHandler ? QStringLiteral("webview2") : QStringLiteral("queue");
+        options.insert(QStringLiteral("transport"), QJsonObject{{QStringLiteral("kind"), m_transportKind}});
+#else
         m_transportKind = m_nativeHandler ? QStringLiteral("webkit") : QStringLiteral("queue");
         options.insert(QStringLiteral("transport"), m_nativeHandler ? QJsonObject{{QStringLiteral("kind"), QStringLiteral("webkit")}, {QStringLiteral("handler"), QStringLiteral("thoughts")}}
                                                                     : QJsonObject{{QStringLiteral("kind"), QStringLiteral("queue")}});
+#endif
         if (m_nativeHandler) {
             m_pollTimer.stop();
         } else {
@@ -457,7 +769,7 @@ void HtmlDocumentView::startViewer()
 
 void HtmlDocumentView::call(const QString &name, const QJsonArray &args, CallCallback callback)
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (!webViewAvailable()) {
         if (callback) {
             callback(false, QJsonValue(), QStringLiteral("no web view"));
@@ -494,7 +806,7 @@ void HtmlDocumentView::call(const QString &name, const QJsonArray &args, CallCal
 
 void HtmlDocumentView::runScript(const QString &script, std::function<void(const QVariant &)> callback)
 {
-#if THOUGHTS_HAVE_QTWEBVIEW
+#if THOUGHTS_PAGE_VIEW
     if (m_web) {
         asWebView(m_web)->runJavaScript(script, callback ? callback : std::function<void(const QVariant &)>());
         return;
@@ -574,7 +886,36 @@ void HtmlDocumentView::deliver(const QJsonObject &message)
     } else if (type == QLatin1String("blur")) {
         m_pageFocused = false;
     }
+#if !defined(THOUGHTS_HAVE_WEBVIEW2)
+    // Qt WebView hands a thoughts-html: link to the system and stays on the page (WebView2 asks
+    // the navigation filter instead): the viewer's message about the click is all Thoughts sees.
+    // The page's scripts can post that message too, so it counts as the reader's only after a
+    // real click or key press in this window.
+    if (m_attachment) {
+        const QUrl link = pageLinkOfMessage(message);
+        if (link.isValid()) {
+            bool userGesture = false;
+#ifdef Q_OS_MACOS
+            userGesture = isUserGesture(HtmlMacNative::millisecondsSinceUserInput(m_web));
+#endif
+            Q_EMIT pageLinkRequested(link, userGesture);
+        }
+    }
+#endif
     Q_EMIT viewerMessage(message);
+}
+
+QUrl HtmlDocumentView::pageLinkOfMessage(const QJsonObject &message)
+{
+    if (message.value(QStringLiteral("type")).toString() != QLatin1String("link")) {
+        return {};
+    }
+    const QString href = message.value(QStringLiteral("href")).toString().trimmed();
+    if (href.size() > 4096) {
+        return {};
+    }
+    const QUrl link(href);
+    return link.isValid() && link.scheme().compare(QLatin1String("thoughts-html"), Qt::CaseInsensitive) == 0 ? link : QUrl();
 }
 
 QString HtmlDocumentView::themeForPalette() const
@@ -595,6 +936,10 @@ void HtmlDocumentView::setTheme(const QString &theme)
     if (m_web && !m_attachment) {
         HtmlMacNative::setAppearance(m_web, currentTheme() == QLatin1String("dark") ? 2 : 1);
     }
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_web && !m_attachment) {
+        asWebView(m_web)->setAppearance(currentTheme() == QLatin1String("dark") ? 2 : 1);
+    }
 #endif
     if (m_ready) {
         call(QStringLiteral("setTheme"), QJsonArray{currentTheme()});
@@ -603,8 +948,8 @@ void HtmlDocumentView::setTheme(const QString &theme)
 
 void HtmlDocumentView::focusPage()
 {
-    if (m_container) {
-        m_container->setFocus(Qt::OtherFocusReason);
+    if (QWidget *container = webContainer()) {
+        container->setFocus(Qt::OtherFocusReason);
     }
 }
 
@@ -671,5 +1016,40 @@ QString HtmlDocumentView::selectionActionText() const
 bool HtmlDocumentView::selectionActionEnabled() const
 {
     return !m_selectionAction->isHidden() && m_selectionAction->isEnabled();
+}
+
+QString HtmlDocumentView::selectionActionToolTip() const
+{
+    return m_selectionAction->toolTip();
+}
+
+void HtmlDocumentView::setLiveBar(const QString &text, bool takeSnapshot)
+{
+    m_liveLabel->setText(text);
+    m_liveLabel->setToolTip(text);
+    m_liveLabel->setVisible(!text.isEmpty());
+    m_reload->setVisible(!text.isEmpty());
+    m_takeSnapshot->setVisible(!text.isEmpty() && takeSnapshot);
+}
+
+QString HtmlDocumentView::liveBarText() const
+{
+    return m_liveLabel->isHidden() ? QString() : m_liveLabel->text();
+}
+
+void HtmlDocumentView::setTakeSnapshotAction(bool enabled, const QString &toolTip)
+{
+    m_takeSnapshot->setEnabled(enabled);
+    m_takeSnapshot->setToolTip(toolTip);
+}
+
+bool HtmlDocumentView::takeSnapshotEnabled() const
+{
+    return !m_takeSnapshot->isHidden() && m_takeSnapshot->isEnabled();
+}
+
+QString HtmlDocumentView::takeSnapshotToolTip() const
+{
+    return m_takeSnapshot->toolTip();
 }
 }

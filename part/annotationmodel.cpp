@@ -605,7 +605,13 @@ QVariant AnnotationModel::data(const QModelIndex &index, int role) const
     }
     if (item->type == AnnItem::Type::ReviewCard) {
         if (role == Qt::DisplayRole) return item->card.question;
-        if (role == Qt::DecorationRole) return QIcon::fromTheme(QStringLiteral("view-card"), QIcon::fromTheme(QStringLiteral("view-list-details")));
+        if (role == Qt::DecorationRole) {
+            // A project card (work in progress, review-card-kinds.md §5) shows a briefcase; a knowledge card the card list.
+            if (item->card.schedule.value(QStringLiteral("review_kind")).toString() == QLatin1String("project"))
+                return QIcon::fromTheme(QStringLiteral("tools"), QIcon::fromTheme(QStringLiteral("view-task")));
+            return QIcon::fromTheme(QStringLiteral("view-card"), QIcon::fromTheme(QStringLiteral("view-list-details")));
+        }
+        if (role == ReviewCardKindRole) return item->card.schedule.toVariantMap();
         // Worded against the clock when asked, so "Due in 2 hours" turns into "Due now" by itself.
         if (role == ReviewCardScheduleRole || role == ReviewCardScheduleTagsRole || role == ReviewCardSchedulePartsRole || role == ReviewCardDueRole
             || role == ReviewCardDueOrderRole || role == Qt::ToolTipRole) {
@@ -619,15 +625,19 @@ QVariant AnnotationModel::data(const QModelIndex &index, int role) const
             if (item->card.retired && item->card.page < 0)
                 return i18n("Review card: %1\n%2It stays on the PDF version it was on when it was retired (%3): open that version from its History to see it there.",
                             item->card.question.toHtmlEscaped(), details, item->card.pdfSha256.left(12));
+            if (item->card.onNewestVersion)
+                return i18n("Review card: %1\n%2It is on the newest version of this PDF. Select it to show that version.", item->card.question.toHtmlEscaped(), details);
             return item->card.page < 0
                 ? i18n("Review card: %1\n%2The answer’s PDF location needs updating.", item->card.question.toHtmlEscaped(), details)
                 : i18n("Review card: %1\n%2Select to highlight the answer in the PDF. Double-click or press Enter to jump to its location.", item->card.question.toHtmlEscaped(), details);
         }
         if (role == PageRole) return item->card.page;
         if (role == PagesRole) { QVariantList pages; for (int page : item->card.pages) pages.append(page); return pages; }
+        if (role == ReviewCardOnNewestVersionRole) return item->card.onNewestVersion;
         if (role == ReviewCardStatusRole) {
             // A retired card is never placed again: it stays on its own version, which is not this one.
             if (item->card.retired && item->card.page < 0) return i18n("On the PDF version it was retired on");
+            if (item->card.onNewestVersion) return i18n("On the newest version");
             return item->card.page < 0 ? i18n("PDF location needs updating") : d->reviewCardStatuses.value(item->card.id);
         }
         if (role == CandidateRole) return item->card.candidate;
@@ -1101,6 +1111,17 @@ ReviewCardScheduleText AnnotationModel::reviewCardSchedule(const QJsonObject &sc
         details.append(i18n("Last tags: %1", tags.join(QStringLiteral(", "))));
     } else if (schedule.value(QStringLiteral("answered")).toBool()) {
         details.append(i18n("Last tags: none"));
+    }
+    // A project card (review-card-kinds.md §5) says so after when it is due, and first that its
+    // passage changed since it was last answered (it is due at once then).
+    if (schedule.value(QStringLiteral("review_kind")).toString() == QLatin1String("project")) {
+        const bool changed = schedule.value(QStringLiteral("passage_changed")).toBool();
+        line.insert(std::min<qsizetype>(1, line.size()), i18nc("a project card", "Project"));
+        details.prepend(i18n("Project card: it comes back at least once a week, and at once when its passage changes."));
+        if (changed) {
+            line.prepend(i18n("Changed since you last saw it"));
+            details.prepend(i18n("Changed since you last saw it"));
+        }
     }
     text.parts = line;
     text.line = line.join(QStringLiteral(" · "));

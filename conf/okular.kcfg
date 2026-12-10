@@ -190,6 +190,10 @@
   <entry key="SwitchToTabIfOpen" type="Bool">
     <default>true</default>
   </entry>
+  <!-- Thoughts: reopen the windows, tabs and pages that were open when it last quit or stopped. -->
+  <entry key="ReopenLastSession" type="Bool">
+    <default>true</default>
+  </entry>
   <entry key="ShowOSD" type="Bool" >
     <default>true</default>
   </entry>
@@ -402,6 +406,11 @@
    <emit signal="highlightVisibilityChanged" />
   </entry>
   <entry key="HighlightReviewCards" type="Bool">
+   <default>true</default>
+   <emit signal="highlightVisibilityChanged" />
+  </entry>
+  <!-- Agents' reading guides over the PDF (reading-overlays.md): what to read, skim or skip. -->
+  <entry key="HighlightReadingOverlays" type="Bool">
    <default>true</default>
    <emit signal="highlightVisibilityChanged" />
   </entry>

@@ -25,6 +25,7 @@
 #include "../part/agentconversations.h"
 #include "../part/thoughtsplatform.h"
 #include "reviewfeedbackpanel.h"
+#include "flowlayout.h"
 #include <poppler-qt6.h>
 
 #include <KConfigGroup>
@@ -96,6 +97,7 @@
 #include <QNetworkRequest>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QSlider>
 #include <QButtonGroup>
 #include <QStyleOptionButton>
 #include <QProcess>
@@ -171,6 +173,12 @@ public:
 // Review Card browser column widths are user-controlled. They live in their own
 // config group so they survive restarts independently of the parent
 // CommentsOverview window state.
+// What an empty Library's review pages say instead of "0 cards": how a card is made.
+QString noReviewCardsText()
+{
+    return i18n("No review cards yet. Select text in a PDF, right-click it and choose Add Review Card…");
+}
+
 QString reviewCardOverviewConfigGroup()
 {
     return QStringLiteral("ReviewCardOverview");
@@ -450,74 +458,8 @@ protected:
     }
 };
 
-// Lays its widgets out left to right at their natural width, wrapping onto the next line (Qt's
-// flow layout); a widget wider than the line is given the line's width.
-class ReviewFlowLayout : public QLayout
-{
-public:
-    explicit ReviewFlowLayout(QWidget *parent, int spacing = 6)
-        : QLayout(parent)
-        , m_spacing(spacing)
-    {
-        setContentsMargins(0, 0, 0, 0);
-    }
-    ~ReviewFlowLayout() override
-    {
-        while (QLayoutItem *item = takeAt(0)) delete item;
-    }
-    void addItem(QLayoutItem *item) override { m_items.append(item); }
-    int count() const override { return int(m_items.size()); }
-    QLayoutItem *itemAt(int index) const override { return m_items.value(index); }
-    QLayoutItem *takeAt(int index) override { return index >= 0 && index < m_items.size() ? m_items.takeAt(index) : nullptr; }
-    Qt::Orientations expandingDirections() const override { return {}; }
-    bool hasHeightForWidth() const override { return true; }
-    int heightForWidth(int width) const override { return arrange(QRect(0, 0, width, 0), true); }
-    void setGeometry(const QRect &rect) override
-    {
-        QLayout::setGeometry(rect);
-        const int height = arrange(rect, false);
-        // A window sizes itself from minimum sizes, which know nothing of wrapping (one line here),
-        // so a dialog could squeeze the wrapped lines under the widgets below them. Ask for them.
-        QWidget *owner = parentWidget();
-        if (owner && height > 0 && owner->minimumHeight() != height) owner->setMinimumHeight(height);
-    }
-    QSize sizeHint() const override
-    {
-        // As wide as the widest widget: a line fits whatever width the parent gives.
-        return minimumSize();
-    }
-    QSize minimumSize() const override
-    {
-        QSize size;
-        for (const QLayoutItem *item : m_items) size = size.expandedTo(item->minimumSize());
-        const QMargins margins = contentsMargins();
-        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
-    }
-
-private:
-    int arrange(const QRect &rect, bool measureOnly) const
-    {
-        const QMargins margins = contentsMargins();
-        const QRect area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom());
-        int x = area.x(), y = area.y(), lineHeight = 0;
-        for (QLayoutItem *item : m_items) {
-            if (item->isEmpty()) continue;
-            const QSize hint = item->sizeHint();
-            const int width = std::max(1, std::min(hint.width(), area.width()));
-            if (x > area.x() && x + width > area.right() + 1) {
-                x = area.x();
-                y += lineHeight + m_spacing;
-                lineHeight = 0;
-            }
-            if (!measureOnly) item->setGeometry(QRect(QPoint(x, y), QSize(width, hint.height())));
-            x += width + m_spacing;
-            lineHeight = std::max(lineHeight, hint.height());
-        }
-        return y + lineHeight - rect.y() + margins.bottom();
-    }
-    QList<QLayoutItem *> m_items;
-    int m_spacing = 6;
-};
+// Thoughts::FlowLayout (flowlayout.h): widgets left to right, wrapping onto the next line.
+using ReviewFlowLayout = Thoughts::FlowLayout;
 
 // A tag chip as wide as its text, "Label (count)". The label is cut with "…" only when the
 // whole chip is wider than its line; the count is never cut.
@@ -1107,6 +1049,29 @@ static QMenu *addPhaseMenu(QMenu *menu, const QString &current, std::function<vo
     return ask;
 }
 
+// A group menu's Cards: the kind of card the group is asked on, as radio items (All cards, Knowledge
+// cards, Project cards). @p choose gets the kind picked; empty is every card.
+static QMenu *addCardKindMenu(QMenu *menu, const QString &current, std::function<void(const QString &)> choose)
+{
+    QMenu *cards = menu->addMenu(i18n("Cards"));
+    cards->setObjectName(QStringLiteral("reviewTagGroupCardsMenu"));
+    auto *choices = new QActionGroup(cards);
+    choices->setExclusive(true);
+    const QList<std::pair<QString, QString>> kinds{{QString(), i18n("All cards")},
+                                                    {ReviewKinds::knowledge(), i18n("Knowledge cards")},
+                                                    {ReviewKinds::project(), i18n("Project cards")}};
+    for (const auto &[kind, text] : kinds) {
+        QAction *action = cards->addAction(text);
+        action->setObjectName(QStringLiteral("reviewTagGroupCardKind"));
+        action->setProperty("reviewTagCardKind", kind);
+        action->setCheckable(true);
+        action->setChecked(kind == current);
+        choices->addAction(action);
+        QObject::connect(action, &QAction::triggered, cards, [choose, kind] { choose(kind); });
+    }
+    return cards;
+}
+
 // The tag picker, as on the phone: only the list of groups (each group, then Other, then New
 // group). Every group, slider or not, folds under its header: a closed header shows the group's
 // name, the tags chosen in it ("Recall · Recalled") and whether it has a note; clicking it (or
@@ -1120,13 +1085,37 @@ static QMenu *addPhaseMenu(QMenu *menu, const QString &current, std::function<vo
 // Sliders still come first, so a section holding sliders and chip groups has a header in each part.
 // The picker is the after step of an answer (review-phases spec): groups asked before the answer
 // only are not listed; the before panel under the question asks them.
+// A read-only text as tall as its content, up to @p maxLines lines (more scroll), fitted again whenever
+// its width changes: a project card's diary.
+class FittingTextBrowser : public QTextBrowser
+{
+public:
+    using QTextBrowser::QTextBrowser;
+    int maxLines = 13;
+    void fit()
+    {
+        document()->setTextWidth(viewport()->width());
+        const int height = int(std::ceil(document()->size().height())) + 2 * frameWidth() + 4;
+        setFixedHeight(std::clamp(height, fontMetrics().lineSpacing() * 2, fontMetrics().lineSpacing() * maxLines));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QTextBrowser::resizeEvent(event);
+        if (event->size().width() != event->oldSize().width()) fit();
+    }
+};
+
 class ReviewTagPicker : public QWidget
 {
 public:
     ReviewTagPicker(const QStringList &available, const QStringList &selected, const QHash<QString, QString> &tagMerges,
                     const ReviewStore *store, QWidget *parent, const QHash<QString, QString> &groupNotes = {},
-                    const QHash<QString, int> &usage = {}, const QStringList &current = {}, ReviewContextNotes::Draft *context = nullptr)
+                    const QHash<QString, int> &usage = {}, const QStringList &current = {}, ReviewContextNotes::Draft *context = nullptr,
+                    const QString &cardKind = {})
         : QWidget(parent)
+        , m_cardKind(cardKind)
         , m_context(context && !context->isEmpty() ? context : nullptr)
         , m_known(available)
         , m_selected(selected)
@@ -1158,7 +1147,8 @@ public:
         // The answer's own note, after every group; rebuild() puts the list above it.
         m_layout->insertWidget(0, answerNoteSection());
         // The section, page and document notes, below the answer's note.
-        if (m_context) m_layout->insertWidget(1, contextSection());
+        // "About this…" (contextSection) is not offered since 20 Nov 2026: it went unused. Notes already
+        // written stay in the data.
         if (m_store) m_groups = m_store->tagGroups();
         // A starting tag answered elsewhere since the counts were taken is still offered.
         for (const QString &tag : selected) {
@@ -1315,7 +1305,12 @@ private:
         QList<ReviewTags::TagGroup> sections = this->sections();
         // Tags are gone: only slider groups are listed (no chip groups, no Other), as on the phone;
         // groups asked before the answer only were asked in the before panel.
-        sections.removeIf([](const ReviewTags::TagGroup &section) { return section.scale.isEmpty() || !ReviewTags::askedAfter(section); });
+        // So are groups asked only on the other kind of card (a project card has no Confidence).
+        // A group without steps or tags is a free-text row, listed with its note box.
+        sections.removeIf([this](const ReviewTags::TagGroup &section) {
+            return (section.scale.isEmpty() && !ReviewTags::isTextGroup(section)) || !ReviewTags::askedAfter(section)
+                || (!m_cardKind.isEmpty() && !ReviewTags::askedOn(section, m_cardKind));
+        });
         // Adjacent groups with the same section form a run, in layout order (the same name further
         // down is another run).
         QList<int> runOf;
@@ -1389,6 +1384,7 @@ private:
     void addListedGroup(QVBoxLayout *column, const ReviewTags::TagGroup &group, int run = -1)
     {
         if (!group.scale.isEmpty()) addScale(column, group);
+        else if (ReviewTags::isTextGroup(group)) addTextGroup(column, group);
         else addSection(column, group);
         m_sections.last().run = run;
         if (run >= 0) m_runs[run].keys.append(m_sections.constLast().key);
@@ -1744,6 +1740,59 @@ private:
         m_sections.append(section);
     }
 
+    // A free-text row (ReviewTags::isTextGroup): its header, then a box for the group's note, about 3
+    // lines high, at most groupNoteMaxLength() characters, recorded with the answer under its id.
+    void addTextGroup(QVBoxLayout *column, const ReviewTags::TagGroup &group)
+    {
+        Section section;
+        section.key = keyOf(group.id);
+        section.id = group.id;
+        section.name = group.name;
+        auto *block = new QWidget(m_content);
+        block->setObjectName(QStringLiteral("reviewAnswerTagTextGroup"));
+        block->setProperty("reviewTagGroup", group.id);
+        auto *layout = new QVBoxLayout(block);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        auto *header = new QHBoxLayout;
+        addHeader(header, section, block);
+        if (m_store) header->addWidget(groupMenu(group.id), 0, Qt::AlignVCenter);
+        layout->addLayout(header);
+        section.body = new QWidget(block);
+        section.body->setObjectName(QStringLiteral("reviewAnswerTagGroupBody"));
+        section.body->setProperty("reviewTagGroup", group.id);
+        auto *body = new QVBoxLayout(section.body);
+        body->setContentsMargins(section.arrow->sizeHint().width() + 12, 2, 0, 8);
+        body->setSpacing(4);
+        auto *note = new QPlainTextEdit(section.body);
+        note->setObjectName(QStringLiteral("reviewAnswerTagTextNote"));
+        note->setProperty("reviewTagGroup", group.id);
+        note->setPlaceholderText(i18n("Write it here…"));
+        note->setAccessibleName(group.name);
+        note->setTabChangesFocus(true);
+        const QString key = section.key;
+        note->setPlainText(m_notes.value(key));
+        note->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        note->setFixedHeight(note->fontMetrics().lineSpacing() * 3 + int(std::ceil(2 * note->document()->documentMargin())) + 2 * note->frameWidth() + 2);
+        QObject::connect(note, &QPlainTextEdit::textChanged, this, [this, note, key] {
+            QString text = note->toPlainText();
+            if (const QString cut = ReviewTags::cutGroupNote(text); cut.size() < text.size()) {
+                text = cut;
+                const QSignalBlocker blocker(note);
+                note->setPlainText(text);
+                note->moveCursor(QTextCursor::End);
+            }
+            if (text.isEmpty()) m_notes.remove(key);
+            else m_notes.insert(key, text);
+            updateRow(key);
+            if (onChanged) onChanged();
+        });
+        body->addWidget(note);
+        layout->addWidget(section.body);
+        column->addWidget(block);
+        m_sections.append(section);
+    }
+
     // The answer's free-form note: a caption and a box about 3 lines high, always shown below the
     // groups, at most groupNoteMaxLength() characters. Made once, so typing survives rebuild().
     QWidget *answerNoteSection()
@@ -1903,6 +1952,8 @@ private:
             add(i18n("Rename…"), "reviewTagGroupRename", [this, id] { renameGroup(id); });
             add(i18n("Section…"), "reviewTagGroupSection", [this, id] { editSection(id); });
             addPhaseMenu(menu, index < m_groups.size() ? m_groups.at(index).phase : QString(), [this, id](const QString &phase) { setPhase(id, phase); });
+            addCardKindMenu(menu, index < m_groups.size() ? m_groups.at(index).cardKind : QString(),
+                            [this, id](const QString &kind) { setCardKind(id, kind); });
             add(i18n("Move up"), "reviewTagGroupMoveUp", [this, id] { moveGroup(id, -1); })->setEnabled(index > 0);
             add(i18n("Move down"), "reviewTagGroupMoveDown", [this, id] { moveGroup(id, 1); })->setEnabled(index + 1 < m_groups.size());
             menu->addSeparator();
@@ -2220,6 +2271,17 @@ private:
         }
     }
 
+    void setCardKind(const QString &groupId, const QString &kind)
+    {
+        auto edited = m_groups;
+        QString error;
+        if (!ReviewTags::setCardKind(edited, groupId, kind, &error)) refuse(error);
+        else if (edited != m_groups) {
+            commit(edited);
+            fitWindow();
+        }
+    }
+
     void deleteGroup(const QString &groupId)
     {
         const auto group = std::find_if(m_groups.cbegin(), m_groups.cend(), [&groupId](const auto &candidate) { return candidate.id == groupId; });
@@ -2231,6 +2293,9 @@ private:
         if (ReviewTags::deleteGroup(edited, groupId)) commit(edited);
     }
 
+    // The kind of the card being answered: groups asked only on the other kind are not listed.
+    // Empty outside a review: every group.
+    QString m_cardKind;
     ReviewContextNotes::Draft *m_context = nullptr; // The section, page and document notes; none outside a review.
     QStringList m_known;
     QStringList m_selected;
@@ -2636,6 +2701,22 @@ QString deleteCardQuestion()
                 "Retire card instead stops reviewing it and keeps its history; it can be restored to review later.");
 }
 
+// "Changed since you last saw it": a project card whose passage changed since its latest answer.
+QString passageChangedText()
+{
+    return i18n("Changed since you last saw it");
+}
+
+// What a card's kind is and where it comes from (review-card-kinds.md §3, §5).
+QString cardKindText(const ReviewCard &card)
+{
+    if (card.reviewKindSource == ReviewKinds::sourceCard())
+        return card.isProjectCard() ? i18n("Project card, chosen for this card") : i18n("Knowledge card, chosen for this card");
+    if (card.reviewKindSource == ReviewKinds::sourceProject())
+        return card.isProjectCard() ? i18n("Project card, as its Project") : i18n("Knowledge card, as its Project");
+    return card.isProjectCard() ? i18n("Project card") : i18n("Knowledge card");
+}
+
 QString browserDueText(const ReviewBrowserCard &item)
 {
     if (item.card.schedule.retired) return i18n("Retired");
@@ -2715,8 +2796,17 @@ QList<HistoryEntry> reviewHistoryEntries(const ReviewCard &card, const QList<Rev
                  && event.value(QStringLiteral("retracted_event_id")).toString().isEmpty() && !rating.isEmpty() && rating != QLatin1String("delete"))
             mark = i18n("Not rated");
         else if (action == QLatin1String("undo_skip")) mark = i18n("Undo Skip");
-        else if (action == ReviewRetire::retireAction()) mark = i18n("Retired");
-        else if (action == ReviewRetire::restoreAction()) mark = i18n("Restored to review");
+        else if (action == ReviewKinds::action()) {
+            const QString kind = event.value(ReviewKinds::field()).toString();
+            mark = kind == ReviewKinds::project() ? i18n("Made a project card")
+                : kind == ReviewKinds::knowledge() ? i18n("Made a knowledge card")
+                : kind == ReviewKinds::followProject() ? i18n("Follows the Project's kind") : QString();
+        }
+        // Thoughts retires a card whose whole passage left its note, and restores it when the passage is back.
+        else if (action == ReviewRetire::retireAction())
+            mark = ReviewAutoRetire::isAutomatic(event) ? i18n("Retired by Thoughts: its passage was removed from the note") : i18n("Retired");
+        else if (action == ReviewRetire::restoreAction())
+            mark = ReviewAutoRetire::isAutomatic(event) ? i18n("Restored by Thoughts: its passage is back") : i18n("Restored to review");
         else if (action == ReviewRetire::undoAction()) mark = i18n("Undo retire");
         else if (!event.value(QStringLiteral("retracted_event_id")).toString().isEmpty()) mark = i18n("Undo review");
         else if (rating == QLatin1String("delete")) mark = i18n("Delete");
@@ -3107,7 +3197,6 @@ QString reviewCardPromptText(const QString &docsRoot, const ReviewCard &card, QS
     ReviewCardAgentInput input;
     input.cardId = card.id();
     input.question = card.question();
-    input.note = card.record.value(QStringLiteral("note")).toString();
     input.pdfPath = pdfPath;
     input.documentName = pdfPath.isEmpty() ? QString() : readerDisplayTitle(projects, publications, docsRoot, QUrl::fromLocalFile(pdfPath));
     input.regions = QJsonArray::fromVariantList(card.regions());
@@ -3181,38 +3270,6 @@ QString reviewSourceLocationsText(const QJsonArray &candidates)
     for (auto it = locations.cbegin(); it != locations.cend(); ++it)
         parts.append(i18n("%1 (lines %2)", it.key(), it.value().join(i18n(" and "))));
     return parts.join(QStringLiteral("; "));
-}
-
-bool editCardNote(ReviewStore &store, const ReviewCard &card, QWidget *parent, QString *savedNote = nullptr)
-{
-    QDialog dialog(parent);
-    dialog.setObjectName(QStringLiteral("reviewNoteDialog"));
-    dialog.setWindowTitle(card.record.value(QStringLiteral("note")).toString().isEmpty() ? i18n("Add note") : i18n("Edit note"));
-    dialog.resize(520, 300);
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *note = new QPlainTextEdit(card.record.value(QStringLiteral("note")).toString(), &dialog);
-    layout->addWidget(note);
-    auto *limit = new QLabel(&dialog);
-    layout->addWidget(limit);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    const auto validate = [&] {
-        const auto length = note->toPlainText().trimmed().size();
-        limit->setText(i18n("%1 / 5000 characters", length));
-        buttons->button(QDialogButtonBox::Save)->setEnabled(length <= 5000);
-    };
-    QObject::connect(note, &QPlainTextEdit::textChanged, &dialog, validate);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    validate();
-    if (dialog.exec() != QDialog::Accepted) return false;
-    QString error;
-    if (!store.updateNote(card, note->toPlainText(), &error)) {
-        KMessageBox::error(parent, error, i18n("Could Not Save Note"));
-        return false;
-    }
-    if (savedNote) *savedNote = note->toPlainText().trimmed();
-    return true;
 }
 
 QString cardDetailsHtml(const ReviewBrowserCard &item, const QString &docsRoot, const QStringList &names)
@@ -3292,8 +3349,9 @@ QString cardDetailsHtml(const ReviewBrowserCard &item, const QString &docsRoot, 
            ? field(i18n("State"), i18n("Unpublished") + QLatin1Char('\n')
                        + i18n("Its document is not published in its Project, so the card is not reviewed. Its history and schedule are kept; publish the document again to bring it back."))
            : QString())
-        + (card.record.value(QStringLiteral("note")).toString().isEmpty() ? QString()
-            : field(i18n("Note"), card.record.value(QStringLiteral("note")).toString()))
+        + field(i18n("Kind"), cardKindText(card)
+                                  + (card.isProjectCard() ? QString(QLatin1Char('\n') + i18n("Comes back at least once a week, and at once when its passage changes.")) : QString())
+                                  + (card.isProjectCard() && card.passageChanged ? QString(QLatin1Char('\n') + passageChangedText()) : QString()))
         + field(i18n("Card ID"), card.id())
         + field(i18n("Project"), names.value(0))
         + field(i18n("Document"), names.value(1))
@@ -3323,7 +3381,6 @@ QList<CardExportField> cardExportFields()
         {QStringLiteral("due"), i18n("Due"), true},
         {QStringLiteral("interval"), i18n("Interval"), true},
         {QStringLiteral("created"), i18n("Created"), false},
-        {QStringLiteral("note"), i18n("Note"), true},
         {QStringLiteral("reviews"), i18n("Number of Repetitions"), false},
         {QStringLiteral("lapses"), i18n("Lapses"), false},
         {QStringLiteral("history"), i18n("History"), false},
@@ -3352,7 +3409,6 @@ QJsonValue cardExportValue(const ReviewBrowserCard &item, const QString &key, co
         const QDateTime at = recordDate(card, QStringLiteral("created_at"));
         return at.isValid() ? at.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm")) : QString();
     }
-    if (key == QLatin1String("note")) return card.record.value(QStringLiteral("note")).toString();
     if (key == QLatin1String("reviews")) return structured ? QJsonValue(card.schedule.reviewCount) : QJsonValue(QString::number(card.schedule.reviewCount));
     if (key == QLatin1String("lapses")) return structured ? QJsonValue(card.schedule.lapseCount) : QJsonValue(QString::number(card.schedule.lapseCount));
     if (key == QLatin1String("history")) {
@@ -3503,13 +3559,17 @@ bool chooseReviewSourceLocation(QWidget *parent, const ReviewCard &card, const Q
 }
 
 // With @p editAreas the dialog offers Edit Areas…, which closes it and sets *areasRequested.
+// With @p kind it offers the card's kind (review-card-kinds.md §5): Knowledge card, Project card,
+// and As its Project when a Project holds the card; *kind is set to the kind chosen when it
+// differs from the card's (ReviewKinds::knowledge(), project() or followProject()), else cleared.
 bool editReviewCardRegion(QWidget *parent,
                               const ReviewCard &card,
                               const ReviewCardsWidget::CardPresenter &presenter,
                               QVariantList *rect,
                               QString *question,
                               const std::function<void()> &editMarkers = {},
-                              bool *areasRequested = nullptr)
+                              bool *areasRequested = nullptr,
+                              QString *kind = nullptr)
 {
     QDialog dialog(parent);
     dialog.setObjectName(QStringLiteral("reviewCardRegionDialog"));
@@ -3532,6 +3592,15 @@ bool editReviewCardRegion(QWidget *parent,
     questionEditor->setObjectName(QStringLiteral("reviewCardRegionQuestion"));
     questionEditor->setMaximumHeight(110);
     form->addRow(i18n("Question:"), questionEditor);
+    // The card's kind (it used to be in the review card's ⋮ menu; the user moved it here, 23 Nov 2026).
+    QComboBox *kindChoice = nullptr;
+    if (kind) {
+        kind->clear();
+        kindChoice = new QComboBox(&dialog);
+        kindChoice->setObjectName(QStringLiteral("reviewCardRegionKind"));
+        fillReviewCardKindChoice(kindChoice, card);
+        form->addRow(i18n("Kind:"), kindChoice);
+    }
 
     // Only a card with source markers is placed in the source. Any other card with
     // several areas (an imported PDF, a whole document) keeps its areas here and
@@ -3647,6 +3716,7 @@ bool editReviewCardRegion(QWidget *parent,
     }
     *rect = sourceRegions || areasOnly ? originalRect : QVariantList{left->value(), top->value(), right->value(), bottom->value()};
     *question = questionEditor->toPlainText().trimmed();
+    if (kind) *kind = chosenReviewCardKind(kindChoice);
     return true;
 }
 
@@ -3840,6 +3910,11 @@ QJsonObject sidebarReviewSchedule(const ReviewCard &card, bool active, bool unpu
     if (card.skippedUntil.isValid()) result.insert(QStringLiteral("skipped_until"), utc(card.skippedUntil));
     if (schedule.lastReviewedAt.isValid()) result.insert(QStringLiteral("last_reviewed_at"), utc(schedule.lastReviewedAt));
     if (schedule.retired && schedule.retiredAt.isValid()) result.insert(QStringLiteral("retired_at"), utc(schedule.retiredAt));
+    // Its kind (review-card-kinds.md §5): the Cards list marks project cards and offers the choice.
+    result.insert(QStringLiteral("review_kind"), card.reviewKind);
+    result.insert(QStringLiteral("review_kind_source"), card.reviewKindSource);
+    if (!card.kindProjectIds.isEmpty()) result.insert(QStringLiteral("projects_kind"), card.projectsKind);
+    if (card.isProjectCard() && card.passageChanged) result.insert(QStringLiteral("passage_changed"), true);
     // The interval as the Review tab's Interval column writes it; "every …" only for a length.
     const QString interval = browserIntervalLabel(card);
     if (interval != QStringLiteral("—")) result.insert(QStringLiteral("interval"), interval);
@@ -3903,6 +3978,26 @@ QJsonObject recallPredictionRequest(const ReviewCard &card, const QList<ReviewCa
             {QStringLiteral("now"), now.toUTC().toString(Qt::ISODateWithMs)}};
 }
 
+QString autoRetireNoticeText(const QList<ReviewAutoRetire::Notice> &notices, const QString &noteName)
+{
+    const auto quoted = [](const ReviewAutoRetire::Notice &notice) {
+        QString question = notice.question.simplified();
+        if (question.size() > 100) question = question.left(99).trimmed() + QStringLiteral("…");
+        return QStringLiteral("“%1”").arg(question);
+    };
+    if (notices.isEmpty()) return {};
+    if (notices.size() == 1) {
+        const QString note = noteName.isEmpty() ? ReviewAutoRetire::noteName(notices.constFirst(), {}) : noteName;
+        return i18n("Thoughts retired the card %1: its passage is no longer in %2.", quoted(notices.constFirst()), note);
+    }
+    const int count = int(notices.size());
+    QStringList named;
+    for (int index = 0; index < std::min(3, count); ++index) named.append(quoted(notices.at(index)));
+    const QString names = named.join(QStringLiteral(", "));
+    if (count > 3) return i18n("Thoughts retired %1 cards whose passages are no longer in their notes: %2 and %3 more.", count, names, count - 3);
+    return i18n("Thoughts retired %1 cards whose passages are no longer in their notes: %2.", count, names);
+}
+
 ReviewCardsWidget::ReviewCardsWidget(const QString &docsRoot,
                                      CardPresenter cardPresenter,
                                      CardReviewer cardReviewer,
@@ -3949,6 +4044,11 @@ void ReviewCardsWidget::buildUi()
     layout->addLayout(searchRow);
 
     auto *filters = new QHBoxLayout;
+    // A Project's cards: those of the documents it holds (as the Project column names them).
+    m_browseProjectFilter = new QComboBox(this);
+    m_browseProjectFilter->setObjectName(QStringLiteral("reviewBrowseProjectFilter"));
+    m_browseProjectFilter->setToolTip(i18n("The cards of a Project's documents"));
+    m_browseProjectFilter->addItem(i18n("All projects"), QString());
     m_browseDocumentFilter = new QComboBox(this);
     m_browseDocumentFilter->setObjectName(QStringLiteral("reviewBrowseDocumentFilter"));
     m_browseStateFilter = new QComboBox(this);
@@ -3967,6 +4067,8 @@ void ReviewCardsWidget::buildUi()
     m_browseStateFilter->setCurrentIndex(m_browseStateFilter->findData(QStringLiteral("all")));
     // Clicking a column header sorts; sorts without a column are in the header's right-click menu.
     m_browseSortKey = int(BrowserSort::Due);
+    filters->addWidget(new QLabel(i18n("Project:"), this));
+    filters->addWidget(m_browseProjectFilter, 1);
     filters->addWidget(new QLabel(i18n("Document:"), this));
     filters->addWidget(m_browseDocumentFilter, 1);
     filters->addWidget(new QLabel(i18n("State:"), this));
@@ -3993,6 +4095,7 @@ void ReviewCardsWidget::buildUi()
     compactTagsAction->setObjectName(QStringLiteral("reviewBrowseCompactTagsAction"));
     connect(compactTagsAction, &QAction::triggered, this, &ReviewCardsWidget::compactTags);
     actionsMenu->addSeparator();
+    // The card's kind (knowledge or project, review-card-kinds.md §5) is chosen in Edit card since 23 Nov 2026.
     // Retire keeps the card and its history out of review; on a retired card it restores it.
     m_browseRetireAction = actionsMenu->addAction(i18n("Retire card"));
     m_browseRetireAction->setObjectName(QStringLiteral("reviewBrowseRetireAction"));
@@ -4088,7 +4191,7 @@ void ReviewCardsWidget::buildUi()
     auto *actions = new QHBoxLayout;
     m_browseReviewButton = new QPushButton(i18n("Review Card"), detailsWidget);
     m_browseReviewButton->setObjectName(QStringLiteral("reviewBrowseReviewButton"));
-    m_browseEditButton = new QPushButton(i18n("Edit question"), detailsWidget);
+    m_browseEditButton = new QPushButton(i18n("Edit card"), detailsWidget);
     m_browseEditButton->setObjectName(QStringLiteral("reviewBrowseEditButton"));
     m_browseHistoryButton = new QPushButton(i18n("Show history"), detailsWidget);
     m_browseHistoryButton->setObjectName(QStringLiteral("reviewBrowseHistoryButton"));
@@ -4101,22 +4204,11 @@ void ReviewCardsWidget::buildUi()
     m_browsePlaceAgainButton->setToolTip(i18n("Draw the card's answer areas on the current PDF; Thoughts marks their source text anew."));
     m_browsePlaceAgainButton->hide();
     detailsLayout->addWidget(m_browsePlaceAgainButton);
-    m_browseNoteButton = new QPushButton(i18n("Add note"), detailsWidget);
-    m_browseNoteButton->setObjectName(QStringLiteral("reviewBrowseNoteButton"));
-    detailsLayout->addWidget(m_browseNoteButton);
-    connect(m_browseNoteButton, &QPushButton::clicked, this, [this] {
-        if (m_syncInProgress || !saveBrowseQuestion()) return;
-        const auto *item = selectedBrowseCard();
-        if (!item || m_syncInProgress) return;
-        const ReviewCard card = item->card;
-        ReviewStore store(m_docsRoot, m_projectionProvider);
-        if (editCardNote(store, card, this)) reload();
-    });
 
     m_browseEditorPanel = new QWidget(detailsWidget);
     m_browseEditorPanel->setObjectName(QStringLiteral("reviewBrowseEditorPanel"));
     auto *editorLayout = new QVBoxLayout(m_browseEditorPanel);
-    editorLayout->addWidget(new QLabel(i18n("Edit question"), m_browseEditorPanel));
+    editorLayout->addWidget(new QLabel(i18n("Question"), m_browseEditorPanel));
     m_browseQuestion = new QPlainTextEdit(m_browseEditorPanel);
     m_browseQuestion->setObjectName(QStringLiteral("reviewBrowseQuestion"));
     m_browseQuestion->setAccessibleName(i18n("Question"));
@@ -4131,6 +4223,14 @@ void ReviewCardsWidget::buildUi()
     m_browseQuestionStatus = new QLabel(m_browseEditorPanel);
     m_browseQuestionStatus->setObjectName(QStringLiteral("reviewBrowseQuestionStatus"));
     editorLayout->addWidget(m_browseQuestionStatus);
+    // The card's kind, as in the review's Edit (review-card-kinds.md §5); a choice is recorded at once.
+    auto *kindRow = new QHBoxLayout;
+    kindRow->addWidget(new QLabel(i18n("Kind"), m_browseEditorPanel));
+    m_browseKindChoice = new QComboBox(m_browseEditorPanel);
+    m_browseKindChoice->setObjectName(QStringLiteral("reviewBrowseKind"));
+    kindRow->addWidget(m_browseKindChoice);
+    kindRow->addStretch();
+    editorLayout->addLayout(kindRow);
     auto *placementRow = new QHBoxLayout;
     m_browseSourceButton = new QPushButton(i18n("Edit placement"), m_browseEditorPanel);
     m_browseSourceButton->setObjectName(QStringLiteral("reviewBrowseSourceButton"));
@@ -4184,6 +4284,9 @@ void ReviewCardsWidget::buildUi()
     m_browseMergeButton->hide();
     connect(m_browseSourceButton, &QPushButton::clicked, this, &ReviewCardsWidget::repairBrowseSourceLink);
     connect(m_browseAreasButton, &QPushButton::clicked, this, [this] { placeBrowseCard(false); });
+    connect(m_browseKindChoice, &QComboBox::activated, this, [this] {
+        if (const QString kind = chosenReviewCardKind(m_browseKindChoice); !kind.isEmpty()) setBrowseCardKind(kind);
+    });
     connect(m_browsePlaceAgainButton, &QPushButton::clicked, this, [this] { placeBrowseCard(true); });
     m_browseQuestionSaveTimer = new QTimer(this);
     m_browseQuestionSaveTimer->setSingleShot(true);
@@ -4195,6 +4298,7 @@ void ReviewCardsWidget::buildUi()
     layout->addWidget(splitter, 1);
 
     connect(m_browseSearch, &QLineEdit::textChanged, this, &ReviewCardsWidget::refreshBrowseTable);
+    connect(m_browseProjectFilter, &QComboBox::currentIndexChanged, this, &ReviewCardsWidget::browseProjectChosen);
     connect(m_browseDocumentFilter, &QComboBox::currentIndexChanged, this, &ReviewCardsWidget::refreshBrowseTable);
     connect(m_browseStateFilter, &QComboBox::currentIndexChanged, this, &ReviewCardsWidget::refreshBrowseTable);
     connect(m_browseTypeFilter, &QComboBox::currentIndexChanged, this, &ReviewCardsWidget::refreshBrowseTable);
@@ -4293,6 +4397,7 @@ int ReviewCardsWidget::dueCardCount() const
 void ReviewCardsWidget::setStateFilter(const QString &stateFilter)
 {
     m_browseSearch->clear();
+    m_browseProjectFilter->setCurrentIndex(0);
     m_browseDocumentFilter->setCurrentIndex(0);
     m_browseTypeFilter->setCurrentIndex(0);
     // Free-form tags replaced the fixed good/Skip/wrong marks and their filters, so those open All cards.
@@ -4325,9 +4430,12 @@ void ReviewCardsWidget::selectCard(const QString &cardId)
     saveBrowseQuestion();
     {
         const QSignalBlocker searchBlocker(m_browseSearch);
+        const QSignalBlocker projectBlocker(m_browseProjectFilter);
         const QSignalBlocker documentBlocker(m_browseDocumentFilter);
         const QSignalBlocker stateBlocker(m_browseStateFilter);
         m_browseSearch->clear();
+        m_browseProjectFilter->setCurrentIndex(0);
+        refreshBrowseDocumentChoices();
         m_browseDocumentFilter->setCurrentIndex(0);
         m_browseStateFilter->setCurrentIndex(m_browseStateFilter->findData(QStringLiteral("all")));
     }
@@ -4374,10 +4482,18 @@ void ReviewCardsWidget::ensureLoaded()
     }
 }
 
+QString ReviewCardsWidget::browseEmptyText() const
+{
+    // Cards not read yet are not "no cards": a list first opened during a Sync waits for its end.
+    if (m_loadedAt.isValid()) return noReviewCardsText();
+    return m_syncInProgress ? i18n("Cards appear when the Sync finishes…") : i18n("Loading cards…");
+}
+
 void ReviewCardsWidget::setSyncInProgress(bool running)
 {
     if (m_syncInProgress == running) return;
     m_syncInProgress = running;
+    if (m_browseCards.isEmpty()) m_browseCount->setText(browseEmptyText());
     if (m_browseUpdateHistoryButton) {
         const auto *item = selectedBrowseCard();
         m_browseUpdateHistoryButton->setEnabled(!running && item && item->card.isApproved() && !item->card.schedule.deleted);
@@ -4436,7 +4552,6 @@ void ReviewCardsWidget::startReload()
 
 void ReviewCardsWidget::applyCards(QList<ReviewBrowserCard> cards, const QStringList &errors)
 {
-    const QString selectedDocument = m_browseDocumentFilter->currentData().toString();
     m_browseCards = std::move(cards);
     m_loadedAt = QDateTime::currentDateTimeUtc();
     m_libraryCountsAvailable = errors.isEmpty();
@@ -4463,28 +4578,17 @@ void ReviewCardsWidget::applyCards(QList<ReviewBrowserCard> cards, const QString
     for (const auto &item : std::as_const(m_browseCards))
         if (!item.card.id().isEmpty() && due(item)) m_libraryDueCardIds.insert(item.card.id());
 
-    QSet<QString> documents;
-    for (const ReviewBrowserCard &item : std::as_const(m_browseCards)) {
-        if (!item.card.pdfStem().isEmpty()) {
-            documents.insert(item.card.pdfStem());
-        }
-    }
-    QStringList orderedDocuments = documents.values();
-    orderedDocuments.sort(Qt::CaseInsensitive);
-    m_browseDocumentFilter->blockSignals(true);
-    m_browseDocumentFilter->clear();
-    m_browseDocumentFilter->addItem(i18n("All documents"), QString());
-    for (const QString &document : std::as_const(orderedDocuments)) {
-        m_browseDocumentFilter->addItem(document, document);
-    }
-    const int selectedDocumentIndex = m_browseDocumentFilter->findData(selectedDocument);
-    if (selectedDocumentIndex >= 0) {
-        m_browseDocumentFilter->setCurrentIndex(selectedDocumentIndex);
-    }
-    m_browseDocumentFilter->blockSignals(false);
+    refreshBrowseProjectChoices();
+    refreshBrowseDocumentChoices();
     m_browseCount->setToolTip(errors.join(QLatin1Char('\n')));
     refreshBrowseTable();
     Q_EMIT countsChanged(m_activeCardCount, m_dueCardCount);
+    // Cards Thoughts retired because their passage left the note, not yet told: the Library says so once.
+    QList<ReviewCard> retired;
+    for (const auto &item : std::as_const(m_browseCards))
+        if (item.card.schedule.retired) retired.append(item.card);
+    const QList<ReviewAutoRetire::Notice> notices = ReviewAutoRetire::pendingNotices(retired, ReviewAutoRetire::shownNotices(m_autoRetireNoticesPath), m_loadedAt);
+    if (!notices.isEmpty()) Q_EMIT retiredByThoughts(notices);
 }
 
 void ReviewCardsWidget::populateBrowseContextMenu(QMenu *menu)
@@ -4513,18 +4617,98 @@ void ReviewCardsWidget::populateBrowseContextMenu(QMenu *menu)
     connect(merge, &QAction::triggered, this, &ReviewCardsWidget::mergeBrowseCards);
 }
 
+namespace
+{
+// The Library filenames of a Project's documents: its target and each document's.
+QSet<QString> projectFilenames(const QJsonObject &project)
+{
+    QSet<QString> filenames;
+    if (const QString target = project.value(QStringLiteral("target")).toString(); !target.isEmpty()) filenames.insert(target);
+    for (const auto &value : project.value(QStringLiteral("documents")).toArray()) {
+        const QString filename = value.toObject().value(QStringLiteral("filename")).toString();
+        if (!filename.isEmpty()) filenames.insert(filename);
+    }
+    return filenames;
+}
+
+QString projectDisplayName(const QJsonObject &project)
+{
+    return project.value(QStringLiteral("name")).toString(project.value(QStringLiteral("id")).toString());
+}
+}
+
+void ReviewCardsWidget::refreshBrowseProjectChoices()
+{
+    const QString selected = m_browseProjectFilter->currentData().toString();
+    QList<QPair<QString, QString>> projects;
+    for (const auto &value : std::as_const(m_browseProjects)) {
+        const QJsonObject project = value.toObject();
+        const QString id = project.value(QStringLiteral("id")).toString();
+        const QString name = projectDisplayName(project);
+        if (!id.isEmpty() && !name.isEmpty()) projects.append({name, id});
+    }
+    std::sort(projects.begin(), projects.end(), [](const auto &left, const auto &right) {
+        const int byName = QString::compare(left.first, right.first, Qt::CaseInsensitive);
+        return byName != 0 ? byName < 0 : left.second < right.second;
+    });
+    const QSignalBlocker blocker(m_browseProjectFilter);
+    m_browseProjectFilter->clear();
+    m_browseProjectFilter->addItem(i18n("All projects"), QString());
+    for (const auto &[name, id] : std::as_const(projects)) m_browseProjectFilter->addItem(name, id);
+    // A Project that is gone: all projects.
+    m_browseProjectFilter->setCurrentIndex(std::max(0, m_browseProjectFilter->findData(selected)));
+}
+
+std::optional<QSet<QString>> ReviewCardsWidget::browseProjectStems() const
+{
+    const QString selected = m_browseProjectFilter->currentData().toString();
+    if (selected.isEmpty()) return std::nullopt;
+    QSet<QString> stems;
+    for (const auto &value : std::as_const(m_browseProjects)) {
+        const QJsonObject project = value.toObject();
+        if (project.value(QStringLiteral("id")).toString() != selected) continue;
+        for (const QString &filename : projectFilenames(project)) {
+            if (filename.endsWith(QLatin1String(".pdf"))) stems.insert(filename.chopped(4));
+        }
+    }
+    return stems;
+}
+
+void ReviewCardsWidget::refreshBrowseDocumentChoices()
+{
+    const QString selectedDocument = m_browseDocumentFilter->currentData().toString();
+    const auto projectStems = browseProjectStems();
+    QSet<QString> documents;
+    for (const ReviewBrowserCard &item : std::as_const(m_browseCards)) {
+        const QString stem = item.card.pdfStem();
+        if (!stem.isEmpty() && (!projectStems || projectStems->contains(stem))) documents.insert(stem);
+    }
+    QStringList orderedDocuments = documents.values();
+    orderedDocuments.sort(Qt::CaseInsensitive);
+    const QSignalBlocker blocker(m_browseDocumentFilter);
+    m_browseDocumentFilter->clear();
+    // With a Project chosen, "All documents" means all of that Project's.
+    m_browseDocumentFilter->addItem(i18n("All documents"), QString());
+    for (const QString &document : std::as_const(orderedDocuments)) {
+        m_browseDocumentFilter->addItem(document, document);
+    }
+    // A document of another Project: all documents (of this one).
+    m_browseDocumentFilter->setCurrentIndex(std::max(0, m_browseDocumentFilter->findData(selectedDocument)));
+}
+
+void ReviewCardsWidget::browseProjectChosen()
+{
+    refreshBrowseDocumentChoices();
+    refreshBrowseTable();
+}
+
 QStringList ReviewCardsWidget::browseNames(const ReviewCard &card) const
 {
     const QString filename = card.pdfStem() + QStringLiteral(".pdf");
     QStringList projects;
     for (const auto &value : m_browseProjects) {
         const auto project = value.toObject();
-        bool member = project.value(QStringLiteral("target")).toString() == filename;
-        for (const auto &docValue : project.value(QStringLiteral("documents")).toArray()) {
-            const auto doc = docValue.toObject();
-            if (doc.value(QStringLiteral("filename")).toString() != filename) continue;
-            member = true;
-        }
+        const bool member = projectFilenames(project).contains(filename);
         if (member) {
             const auto name = project.value(QStringLiteral("name")).toString(project.value(QStringLiteral("id")).toString());
             if (!name.isEmpty()) projects.append(name);
@@ -4625,8 +4809,10 @@ void ReviewCardsWidget::sortBrowseTable()
 void ReviewCardsWidget::refreshBrowseTypeCounts(const QString &selectedDocument)
 {
     QHash<QString, int> types;
+    const auto projectStems = browseProjectStems();
     for (const ReviewBrowserCard &item : std::as_const(m_browseCards)) {
         if (!selectedDocument.isEmpty() && item.card.pdfStem() != selectedDocument) continue;
+        if (projectStems && !projectStems->contains(item.card.pdfStem())) continue;
         ++types[browserCardType(item)];
     }
     const QHash<QString, QString> typeLabels{{QStringLiteral("all"), i18n("All types")}, {QStringLiteral("linked"), i18n("Linked to source")},
@@ -4664,9 +4850,13 @@ void ReviewCardsWidget::refreshBrowseTable()
     const QString topId = topItem ? topItem->data(0, Qt::UserRole).toString() : QString();
     const int scrollValue = m_browseTable->verticalScrollBar()->value();
     m_visibleBrowseCards.clear();
+    const auto projectStems = browseProjectStems();
     int cardsInDocumentScope = 0;
     for (const ReviewBrowserCard &item : std::as_const(m_browseCards)) {
         if (!selectedDocument.isEmpty() && item.card.pdfStem() != selectedDocument) {
+            continue;
+        }
+        if (projectStems && !projectStems->contains(item.card.pdfStem())) {
             continue;
         }
         ++cardsInDocumentScope;
@@ -4692,6 +4882,8 @@ void ReviewCardsWidget::refreshBrowseTable()
             browserCardStateLabel(item),
             browserCardStatusLabel(item),
             sourceFiles(item.card).join(QLatin1Char(' ')),
+            item.card.isProjectCard() ? i18n("Project card") : QString(),
+            item.card.isProjectCard() && item.card.passageChanged ? passageChangedText() : QString(),
         }.join(QLatin1Char('\n'));
         if (!query.isEmpty() && !searchable.contains(query, Qt::CaseInsensitive)) {
             continue;
@@ -4721,8 +4913,12 @@ void ReviewCardsWidget::refreshBrowseTable()
         const ReviewBrowserCard &item = m_visibleBrowseCards.at(row);
         const auto names = browseNames(item.card);
         const QDateTime createdAt = recordDate(item.card, QStringLiteral("created_at"));
+        // A project card says so after its due time, with the mark of a changed passage.
+        QString due = browserDueText(item);
+        if (item.card.isProjectCard()) due += QStringLiteral(" · ") + i18n("Project");
+        if (item.card.isProjectCard() && item.card.passageChanged) due += QStringLiteral(" · ") + passageChangedText();
         const QStringList values = {
-            item.card.question(), browserDueText(item), names.at(0), names.at(1),
+            item.card.question(), due, names.at(0), names.at(1),
             item.card.pagesLabel(), sourceFiles(item.card).join(QStringLiteral(", ")),
             browserCardStateLabel(item), browserCardStatusLabel(item),
             createdAt.isValid() ? createdAt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm")) : i18n("Unavailable"),
@@ -4754,7 +4950,7 @@ void ReviewCardsWidget::refreshBrowseTable()
         m_browseTable->setCurrentItem(currentItem, 0, QItemSelectionModel::NoUpdate);
         if (!hasSelection) currentItem->setSelected(true);
     }
-    m_browseCount->setText(i18n("Showing %1 of %2 cards", m_visibleBrowseCards.size(), cardsInDocumentScope));
+    m_browseCount->setText(m_browseCards.isEmpty() ? browseEmptyText() : i18n("Showing %1 of %2 cards", m_visibleBrowseCards.size(), cardsInDocumentScope));
     updateBrowseExportAction();
     showBrowseCard(selectedBrowseCard());
     if (auto *top = rows.value(topId); top && !top->isHidden()) {
@@ -4978,12 +5174,14 @@ void ReviewCardsWidget::showBrowseCard(const ReviewBrowserCard *item)
     m_browseState->setVisible(multiple);
     m_browseDetails->setVisible(!multiple);
     m_browseReviewButton->setVisible(!multiple);
-    m_browseNoteButton->setVisible(!multiple);
     m_browseEditButton->setVisible(!multiple);
     m_browseHistoryButton->setVisible(!multiple);
     m_browseDeleteAction->setEnabled(available && !multiple);
     m_browseRetireAction->setEnabled(available && !multiple && !item->card.schedule.deleted);
     m_browseRetireAction->setText(available && item->card.schedule.retired ? i18n("Restore to review") : i18n("Retire card"));
+    // Edit card's Kind row follows the card shown.
+    if (available && !multiple) fillReviewCardKindChoice(m_browseKindChoice, item->card);
+    m_browseKindChoice->setEnabled(available && !multiple && !item->card.schedule.deleted && !m_mutating);
     m_browseDeleteRestoreButton->setVisible(multiple);
     bool mergeable = multiple && !m_syncInProgress;
     for (auto *selectedItem : selected) {
@@ -5007,7 +5205,6 @@ void ReviewCardsWidget::showBrowseCard(const ReviewBrowserCard *item)
     m_browsePlaceAgainButton->setVisible(placeable && reviewCardNeedsPlacingAgain(item->card));
     m_browsePlaceAgainButton->setEnabled(m_browseAreasButton->isEnabled());
     m_browseReviewButton->setEnabled(available && bool(m_cardReviewer) && item->canReview());
-    m_browseNoteButton->setEnabled(available && !m_syncInProgress);
     m_browseEditButton->setEnabled(available);
     m_browseHistoryButton->setEnabled(available);
     m_browseUpdateHistoryButton->setEnabled(available && item->card.isApproved() && !item->card.schedule.deleted && !m_syncInProgress);
@@ -5050,7 +5247,6 @@ void ReviewCardsWidget::showBrowseCard(const ReviewBrowserCard *item)
     m_browseQuestionStatus->setText(i18n("Edit directly — changes save automatically"));
     m_browseDeleteRestoreButton->setText(i18n("Delete"));
 
-    m_browseNoteButton->setText(card.record.value(QStringLiteral("note")).toString().isEmpty() ? i18n("Add note") : i18n("Edit note"));
     m_browseDetails->setHtml(cardDetailsHtml(*item, m_docsRoot, browseNames(card)));
     refreshBrowseHistory(item);
 }
@@ -5617,8 +5813,24 @@ void ReviewCardsWidget::retireOrRestoreBrowseCard()
 {
     const auto *item = selectedBrowseCard();
     if (!item || item->card.schedule.deleted || m_mutating || !saveBrowseQuestion()) return;
-    const QString cardId = item->card.id();
-    const bool restore = item->card.schedule.retired;
+    recordRetireOrRestore(item->card.id(), item->card.schedule.retired);
+}
+
+bool ReviewCardsWidget::restoreRetiredCard(const QString &cardId)
+{
+    const auto card = std::find_if(m_browseCards.cbegin(), m_browseCards.cend(), [&cardId](const ReviewBrowserCard &item) { return item.card.id() == cardId; });
+    if (card == m_browseCards.cend() || !card->card.schedule.retired || card->card.schedule.deleted || m_mutating || !saveBrowseQuestion()) return false;
+    recordRetireOrRestore(cardId, true);
+    return true;
+}
+
+QString ReviewCardsWidget::autoRetireNoteName(const ReviewAutoRetire::Notice &notice) const
+{
+    return ReviewAutoRetire::noteName(notice, m_browseProjects);
+}
+
+void ReviewCardsWidget::recordRetireOrRestore(const QString &cardId, bool restore)
+{
     ++m_revision;
     m_mutating = true;
     setEnabled(false);
@@ -5642,12 +5854,77 @@ void ReviewCardsWidget::retireOrRestoreBrowseCard()
                     if (card.card.id() != cardId) continue;
                     card.card.schedule.retired = !restore;
                     card.card.schedule.retiredAt = restore ? QDateTime() : QDateTime::currentDateTimeUtc();
+                    card.card.schedule.retireEventId.clear(); // The new event's, once the cards are read again.
                     if (!restore) {
                         card.state = ReviewBrowserState::Retired;
                         card.hasIssues = false;
                     }
                 }
                 if (!restore) guard->applyCards(guard->m_browseCards, guard->m_browseCount->toolTip().split(QLatin1Char('\n'), Qt::SkipEmptyParts));
+            }
+            guard->reload();
+        }, Qt::QueuedConnection);
+    });
+}
+
+int ReviewCardsWidget::activeProjectCardCount(const QString &projectId) const
+{
+    if (!m_libraryCountsAvailable) return -1;
+    QList<ReviewCard> cards;
+    for (const ReviewBrowserCard &item : m_browseCards) cards.append(item.card);
+    return int(ReviewStore::activeProjectCards(cards, projectId).size());
+}
+
+QList<ReviewCard> ReviewCardsWidget::activeProjectCards(const QString &projectId)
+{
+    return ReviewStore::activeProjectCards(m_store.cards(), projectId);
+}
+
+bool ReviewCardsWidget::retireProjectCards(const QString &projectId, QString *error)
+{
+    if (m_mutating) {
+        if (error) *error = i18n("Another change to the cards is being saved. Try again.");
+        return false;
+    }
+    if (!saveBrowseQuestion()) return false;
+    ++m_revision;
+    const bool saved = m_store.retireProjectCards(projectId, error);
+    reload();
+    return saved;
+}
+
+void ReviewCardsWidget::setBrowseCardKind(const QString &kind)
+{
+    const auto *item = selectedBrowseCard();
+    if (!item || item->card.schedule.deleted || m_mutating || !saveBrowseQuestion()) return;
+    const QString cardId = item->card.id();
+    ++m_revision;
+    m_mutating = true;
+    setEnabled(false);
+    const auto provider = snapshotProvider();
+    const auto root = m_docsRoot;
+    QPointer<ReviewCardsWidget> guard(this);
+    QThreadPool::globalInstance()->start([guard, root, provider, cardId, kind] {
+        ReviewStore store(root, provider);
+        QString error;
+        const bool saved = store.setCardKind(cardId, kind, &error);
+        // The card as its kind now makes it: its mark, its due time.
+        const QList<ReviewCard> changed = saved ? store.cardsWithIds({cardId}) : QList<ReviewCard>{};
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard.data(), [guard, saved, error, cardId, changed] {
+            if (!guard) return;
+            guard->m_mutating = false;
+            guard->setEnabled(true);
+            if (!saved) {
+                KMessageBox::error(guard, error, i18n("Cannot Change the Card's Kind"));
+            } else {
+                for (auto &card : guard->m_browseCards) {
+                    if (card.card.id() != cardId) continue;
+                    for (const ReviewCard &read : changed) {
+                        if (read.id() == cardId) card.card = read;
+                    }
+                }
+                guard->applyCards(guard->m_browseCards, guard->m_browseCount->toolTip().split(QLatin1Char('\n'), Qt::SkipEmptyParts));
             }
             guard->reload();
         }, Qt::QueuedConnection);
@@ -5773,6 +6050,20 @@ ReviewOverview::ReviewOverview(const QString &docsRoot,
     m_beforeNoteSaveTimer->setSingleShot(true);
     m_beforeNoteSaveTimer->setInterval(300);
     connect(m_beforeNoteSaveTimer, &QTimer::timeout, this, &ReviewOverview::keepBeforeStep);
+    // The before step on the other devices (protocol/review-drafts.md): asked of the server only
+    // once a card with a before step is shown.
+    m_draftSync = new ReviewDraftSync(this);
+    connect(m_draftSync, &ReviewDraftSync::fetched, this, &ReviewOverview::beforeDraftFetched);
+    connect(m_draftSync, &ReviewDraftSync::changed, this, &ReviewOverview::beforeDraftChanged);
+    connect(m_draftSync, &ReviewDraftSync::written, this, &ReviewOverview::beforeDraftWritten);
+    m_beforeDraftTimer = new QTimer(this);
+    m_beforeDraftTimer->setSingleShot(true);
+    m_beforeDraftTimer->setInterval(600);
+    connect(m_beforeDraftTimer, &QTimer::timeout, this, &ReviewOverview::writeBeforeDraft);
+    m_answeredElsewhereTimer = new QTimer(this);
+    m_answeredElsewhereTimer->setSingleShot(true);
+    m_answeredElsewhereTimer->setInterval(10 * 1000);
+    connect(m_answeredElsewhereTimer, &QTimer::timeout, this, &ReviewOverview::syncRequested);
     buildUi();
     m_queueRefreshTimer = new QTimer(this);
     m_queueRefreshTimer->setSingleShot(true);
@@ -5799,6 +6090,8 @@ ReviewOverview::~ReviewOverview()
 
 void ReviewOverview::closeEvent(QCloseEvent *event)
 {
+    // The note typed a moment ago reaches the other devices too.
+    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     m_pendingSkip = {};
     m_maskClearer();
     m_currentReview = -1;
@@ -5824,6 +6117,8 @@ bool ReviewOverview::eventFilter(QObject *watched, QEvent *event)
     if (watched == m_ratingPanel && event->type() == QEvent::Hide) closeTagsDialog();
     if (watched == m_conversationLine && event->type() == QEvent::Resize) elideConversationTitle();
     if (watched == m_beforeSummaryRow && event->type() == QEvent::Resize) elideBeforeSummary();
+    // Leaving the before note writes what was typed at once (review-drafts.md §4.1).
+    if (watched == m_beforeNote && event->type() == QEvent::FocusOut && m_beforeDraftTimer->isActive()) writeBeforeDraft();
     if (watched == m_sessionHost
         && (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::LayoutRequest)) {
         positionSessionPanel();
@@ -5861,11 +6156,23 @@ void ReviewOverview::buildUi()
     m_browseCardsButton->setObjectName(QStringLiteral("reviewBrowseCardsButton"));
     m_browseCardsButton->setAutoDefault(false);
     toolbar->addWidget(m_browseCardsButton);
+    // Library-wide review has two entries (review-card-kinds.md §7): Study (knowledge cards) and
+    // Projects (project cards, of all Projects or one); a document's review keeps every card.
     m_startButton = new QPushButton(i18n("Start Review"), this);
     m_startButton->setObjectName(QStringLiteral("reviewStartButton"));
     m_startButton->setDefault(true);
     m_startButton->setEnabled(false);
     toolbar->addWidget(m_startButton);
+    m_startProjectsButton = new QPushButton(i18n("Projects · %1 due", 0), this);
+    m_startProjectsButton->setObjectName(QStringLiteral("reviewStartProjectsButton"));
+    m_startProjectsButton->setAutoDefault(false);
+    m_startProjectsButton->setToolTip(i18n("Review the project cards: the cards about work you are writing or building"));
+    m_projectsMenu = new QMenu(m_startProjectsButton);
+    m_projectsMenu->setObjectName(QStringLiteral("reviewProjectsMenu"));
+    connect(m_projectsMenu, &QMenu::aboutToShow, this, &ReviewOverview::fillProjectsMenu);
+    m_startProjectsButton->setMenu(m_projectsMenu);
+    m_startProjectsButton->hide();
+    toolbar->addWidget(m_startProjectsButton);
     layout->addLayout(toolbar);
 
     auto *separator = new QFrame(this);
@@ -5884,6 +6191,7 @@ void ReviewOverview::buildUi()
     overviewLayout->addWidget(today);
     m_dueSummary = new QLabel(i18n("Checking cards…"), m_overviewPage);
     m_dueSummary->setObjectName(QStringLiteral("reviewDueSummary"));
+    m_dueSummary->setWordWrap(true);
     overviewLayout->addWidget(m_dueSummary);
 
     auto *metrics = new QHBoxLayout;
@@ -5989,7 +6297,6 @@ void ReviewOverview::buildUi()
     cardMenu->addAction(i18n("More info"), this, &ReviewOverview::showCardInfo)->setObjectName(QStringLiteral("reviewMoreInfoAction"));
     cardMenu->addAction(i18n("Copy for agent"), this, &ReviewOverview::copyCardForAgent)->setObjectName(QStringLiteral("reviewCopyForAgentAction"));
     cardMenu->addAction(i18n("Edit"), this, &ReviewOverview::editCurrentCard)->setObjectName(QStringLiteral("reviewEditAction"));
-    cardMenu->addAction(i18n("Add note"), this, &ReviewOverview::editNote)->setObjectName(QStringLiteral("reviewNoteAction"));
     cardMenu->addAction(i18n("Skip"), this, &ReviewOverview::chooseSkip)->setObjectName(QStringLiteral("reviewSkipAction"));
     cardMenu->addAction(i18n("Undo"), this, &ReviewOverview::undoPrevious)->setObjectName(QStringLiteral("reviewUndoAction"));
     // Flip hides the answer's context instead, so the passage itself prompts recall; it reads Unflip then.
@@ -6007,6 +6314,7 @@ void ReviewOverview::buildUi()
     m_agentConversationsMenu = cardMenu->addMenu(i18n("Agent conversations"));
     m_agentConversationsMenu->setObjectName(QStringLiteral("reviewAgentConversationsMenu"));
     m_agentConversationsMenu->menuAction()->setObjectName(QStringLiteral("reviewAgentConversationsAction"));
+    // The card's kind (knowledge or project, review-card-kinds.md §5) is chosen in Edit since 23 Nov 2026.
     // Retire, right above Delete: out of review for good, history kept; Undo brings it back.
     cardMenu->addAction(i18n("Retire card"), this, &ReviewOverview::retireCard)->setObjectName(QStringLiteral("reviewRetireAction"));
     cardMenu->addAction(i18n("Delete card"), this, &ReviewOverview::deleteCard)->setObjectName(QStringLiteral("reviewDeleteAction"));
@@ -6029,13 +6337,13 @@ void ReviewOverview::buildUi()
     statusPalette.setColor(QPalette::WindowText, statusPalette.color(QPalette::PlaceholderText));
     m_reviewStatus->setPalette(statusPalette);
     sessionLayout->addWidget(m_reviewStatus);
-
-    m_noteButton = new QToolButton(m_sessionPage);
-    m_noteButton->setObjectName(QStringLiteral("reviewNoteButton"));
-    m_noteButton->setAutoRaise(true);
-    connect(m_noteButton, &QToolButton::clicked, this, &ReviewOverview::editNote);
-    sessionLayout->addWidget(m_noteButton, 0, Qt::AlignLeft);
-    m_noteButton->hide();
+    // A project card says so, and when its passage changed since it was last answered.
+    m_cardKindLine = new QLabel(m_sessionPage);
+    m_cardKindLine->setObjectName(QStringLiteral("reviewCardKindLine"));
+    m_cardKindLine->setWordWrap(true);
+    m_cardKindLine->setTextFormat(Qt::PlainText);
+    m_cardKindLine->hide();
+    sessionLayout->addWidget(m_cardKindLine);
 
     // The review in two steps (review-phases spec): under the question, before the answer is
     // shown, the groups asked before it (a slider each) and the before note; once the answer is
@@ -6070,9 +6378,15 @@ void ReviewOverview::buildUi()
             // Typing after the answer was shown is not "before": the box is hidden by then.
             if (!m_before.locked()) {
                 m_before.note = text;
+                m_before.draft = BeforeStep::Draft::Unsent;
                 m_beforeNoteSaveTimer->start();
+                // To the other devices a moment after the last keystroke; meanwhile their
+                // changes of this card wait (the last write wins).
+                m_draftSync->setEditing(m_before.cardId);
+                m_beforeDraftTimer->start();
             }
         });
+        m_beforeNote->installEventFilter(this);
         before->addWidget(m_beforeNote);
         // Locked: one line with the picks, as high as its text, and the pencil that opens them again.
         m_beforeSummaryRow = new QWidget(m_beforePanel);
@@ -6245,6 +6559,41 @@ void ReviewOverview::buildUi()
     connect(m_nextButton, &QPushButton::clicked, this, &ReviewOverview::recordNext);
     connect(m_nextButton, &QWidget::customContextMenuRequested, this, [this] { chooseAnswer(m_selectedTags); });
     ratings->addWidget(m_nextButton, 1);
+    // A project card's progress since its last answer, its diary and what the user thinks now, between
+    // the answer and its rating (user, 7 Dec 2026): shown once the answer is (updateProjectProgress).
+    m_projectProgress = new QWidget(m_sessionPage);
+    m_projectProgress->setObjectName(QStringLiteral("reviewProjectProgress"));
+    {
+        auto *column = new QVBoxLayout(m_projectProgress);
+        column->setContentsMargins(0, 6, 0, 6);
+        column->setSpacing(4);
+        auto *title = new QLabel(i18n("Progress"), m_projectProgress);
+        title->setObjectName(QStringLiteral("reviewProjectProgressTitle"));
+        QFont bold = title->font();
+        bold.setBold(true);
+        title->setFont(bold);
+        column->addWidget(title);
+        m_projectProgressLine = new QLabel(m_projectProgress);
+        m_projectProgressLine->setObjectName(QStringLiteral("reviewProjectProgressLine"));
+        m_projectProgressLine->setWordWrap(true);
+        m_projectProgressLine->setTextFormat(Qt::PlainText);
+        column->addWidget(m_projectProgressLine);
+        m_projectDiary = new FittingTextBrowser(m_projectProgress);
+        m_projectDiary->setObjectName(QStringLiteral("reviewProjectDiary"));
+        m_projectDiary->setAccessibleName(i18n("Diary"));
+        m_projectDiary->setFrameShape(QFrame::StyledPanel);
+        m_projectDiary->setOpenLinks(false);
+        column->addWidget(m_projectDiary);
+        m_projectThoughts = new QWidget(m_projectProgress);
+        m_projectThoughts->setObjectName(QStringLiteral("reviewProjectThoughts"));
+        auto *thoughts = new QVBoxLayout(m_projectThoughts);
+        thoughts->setContentsMargins(0, 4, 0, 0);
+        thoughts->setSpacing(2);
+        column->addWidget(m_projectThoughts);
+    }
+    m_projectProgress->hide();
+    sessionLayout->addWidget(m_projectProgress);
+
     m_ratingPanel->hide();
     sessionLayout->addWidget(m_ratingPanel);
 
@@ -6287,6 +6636,10 @@ void ReviewOverview::restoreVerifiedCounts()
         const auto stem = value.toString();
         if (!stem.isEmpty() && m_documentFilter->findData(stem) < 0) m_documentFilter->addItem(stem, stem);
     }
+    // The saved counts do not say which cards are project cards: Study shows them all until the
+    // background refresh counts them again.
+    m_studyDue = counts[0].toInt() + counts[1].toInt() + counts[2].toInt();
+    m_projectDue = 0;
     displayCounts(counts[0].toInt(), counts[1].toInt(), counts[2].toInt(), counts[3].toInt());
     // Shown with the queue loaded here until the background refresh counts them again.
     m_unavailableCount = counts[3].toInt();
@@ -6445,6 +6798,10 @@ ReviewOverview::BeforeStep ReviewOverview::keptBeforeStep(const ReviewCard &card
     step.note = note;
     step.answerShownAt = QDateTime::fromString(kept.value(QStringLiteral("answer_shown_at")).toString(), Qt::ISODateWithMs);
     step.reopened = step.answerShownAt.isValid() && kept.value(QStringLiteral("reopened")).toBool();
+    const QString draft = kept.value(QStringLiteral("draft")).toString();
+    step.draft = draft == QLatin1String("written") ? BeforeStep::Draft::Written
+        : draft == QLatin1String("unsent")         ? BeforeStep::Draft::Unsent
+                                                   : BeforeStep::Draft::Unknown;
     step.shown = true;
     DeveloperLog::record(QStringLiteral("review.before_step.restored"),
                          {{QStringLiteral("card_id"), card.id()}, {QStringLiteral("locked"), step.locked()}, {QStringLiteral("tags"), int(tags.size())},
@@ -6468,24 +6825,328 @@ void ReviewOverview::keepBeforeStep()
                          {QStringLiteral("saved_at"), beforeStepTime(QDateTime::currentDateTimeUtc())}};
         if (m_before.answerShownAt.isValid()) step.insert(QStringLiteral("answer_shown_at"), beforeStepTime(m_before.answerShownAt));
         if (m_before.reopened) step.insert(QStringLiteral("reopened"), true);
+        if (m_before.draft == BeforeStep::Draft::Written) step.insert(QStringLiteral("draft"), QStringLiteral("written"));
+        else if (m_before.draft == BeforeStep::Draft::Unsent) step.insert(QStringLiteral("draft"), QStringLiteral("unsent"));
         steps.insert(m_before.cardId, step);
     }
     writeBeforeSteps(path, steps);
 }
 
-void ReviewOverview::forgetBeforeSteps(const QStringList &cardIds)
+void ReviewOverview::forgetBeforeSteps(const QStringList &cardIds, const QString &draftReason)
 {
     // A note typed a moment ago must not bring the step of an answered card back.
-    if (cardIds.contains(m_before.cardId)) m_beforeNoteSaveTimer->stop();
+    if (cardIds.contains(m_before.cardId)) {
+        m_beforeNoteSaveTimer->stop();
+        m_beforeDraftTimer->stop();
+    }
     const QString path = beforeStepsPath();
     QJsonObject steps = readBeforeSteps(path);
-    bool changed = false;
+    QStringList kept;
     for (const QString &cardId : cardIds) {
         if (!steps.contains(cardId)) continue;
         steps.remove(cardId);
-        changed = true;
+        kept.append(cardId);
     }
-    if (changed) writeBeforeSteps(path, steps);
+    if (!kept.isEmpty()) writeBeforeSteps(path, steps);
+    if (draftReason.isEmpty()) return;
+    // The other devices hear of it (review-drafts.md §4.1): one showing the card moves on.
+    for (const QString &cardId : cardIds) {
+        if (kept.contains(cardId) || m_draftSync->hasDraft(cardId) || (cardId == m_before.cardId && m_before.shown)) m_draftSync->remove(cardId, draftReason);
+    }
+}
+
+void ReviewOverview::writeBeforeDraft()
+{
+    m_beforeDraftTimer->stop();
+    if (m_before.cardId.isEmpty() || !m_before.shown) return;
+    m_draftSync->write(m_before.cardId, m_before.tags, m_before.note, m_before.answeredAt);
+}
+
+void ReviewOverview::updateDraftWatching()
+{
+    const bool shown = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size()
+        && m_dueCards.at(m_currentReview).id() == m_before.cardId && m_before.shown;
+    m_draftSync->setWatching(shown);
+}
+
+bool ReviewOverview::isBeforeStepShown(const QString &cardId) const
+{
+    return !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size() && m_before.shown
+        && m_before.cardId == m_dueCards.at(m_currentReview).id() && m_before.cardId.compare(cardId, Qt::CaseInsensitive) == 0;
+}
+
+bool ReviewOverview::staleBeforeDraft(const ReviewDraftSync::Draft &draft, const QDateTime &lastAnswer)
+{
+    // Compared to the second: a device may write the answer's time without its milliseconds.
+    if (!lastAnswer.isValid()) return false;
+    return !draft.basedOnAnswerAt.isValid() || draft.basedOnAnswerAt.toSecsSinceEpoch() < lastAnswer.toSecsSinceEpoch();
+}
+
+QStringList ReviewOverview::askedBeforeTags(const QStringList &tags) const
+{
+    QStringList asked;
+    for (const QString &tag : tags) {
+        if (asked.contains(tag)) continue;
+        if (std::any_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
+                return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+            }))
+            asked.append(tag);
+    }
+    return asked;
+}
+
+void ReviewOverview::beforeDraftFetched(const QString &cardId, bool found, const ReviewDraftSync::Draft &draft)
+{
+    if (!isBeforeStepShown(cardId)) return;
+    const ReviewCard &card = m_dueCards.at(m_currentReview);
+    // Changed here since it was last written (being written, typed a moment ago, or not sent
+    // before): this computer's step stays, and is written (§4.2).
+    const bool changedHere = m_draftSync->busy(card.id()) || m_beforeDraftTimer->isActive() || m_before.draft == BeforeStep::Draft::Unsent;
+    if (!found) {
+        if (!m_before.hasContent()) return;
+        if (m_before.draft == BeforeStep::Draft::Written && !changedHere) {
+            // The server held this very step and holds it no more: cleared, or answered, elsewhere.
+            clearBeforeStepFromElsewhere(QStringLiteral("gone"));
+            return;
+        }
+        writeBeforeDraft();
+        return;
+    }
+    if (staleBeforeDraft(draft, card.schedule.lastReviewedAt)) {
+        // It belongs to an answer given since (§4.3): ignored, and replaced or deleted.
+        DeveloperLog::record(QStringLiteral("review.before_step.draft_stale"), {{QStringLiteral("card_id"), card.id()}});
+        if (m_before.hasContent()) writeBeforeDraft();
+        else m_draftSync->remove(card.id(), ReviewDraftSync::clearedReason());
+        return;
+    }
+    if (askedBeforeTags(draft.tags) == m_before.tags && ReviewTags::cutGroupNote(draft.note) == m_before.note) {
+        if (!changedHere && m_before.draft != BeforeStep::Draft::Written) {
+            m_before.draft = BeforeStep::Draft::Written;
+            keepBeforeStep();
+        }
+        return;
+    }
+    if (changedHere) {
+        writeBeforeDraft();
+        return;
+    }
+    takeBeforeDraft(draft);
+}
+
+void ReviewOverview::beforeDraftChanged(const ReviewDraftSync::Draft &change)
+{
+    if (!isBeforeStepShown(change.cardId)) {
+        keepBeforeDraftOfOtherCard(change);
+        return;
+    }
+    const ReviewCard &card = m_dueCards.at(m_currentReview);
+    if (change.deleted) {
+        const bool answered = change.reason == ReviewDraftSync::answeredReason();
+        const QString cardId = card.id();
+        clearBeforeStepFromElsewhere(answered ? ReviewDraftSync::answeredReason() : ReviewDraftSync::clearedReason());
+        if (answered) {
+            // Sync brings the answer the other device records, once it reached the server; then
+            // the review moves on (reloadFromProjections).
+            m_answeredElsewhereCardId = cardId;
+            m_answeredElsewhereTimer->start();
+        }
+        return;
+    }
+    if (staleBeforeDraft(change, card.schedule.lastReviewedAt)) {
+        DeveloperLog::record(QStringLiteral("review.before_step.draft_stale"), {{QStringLiteral("card_id"), card.id()}});
+        if (m_before.hasContent()) writeBeforeDraft();
+        else m_draftSync->remove(card.id(), ReviewDraftSync::clearedReason());
+        return;
+    }
+    if (askedBeforeTags(change.tags) == m_before.tags && ReviewTags::cutGroupNote(change.note) == m_before.note) {
+        if (m_before.draft != BeforeStep::Draft::Written) {
+            m_before.draft = BeforeStep::Draft::Written;
+            keepBeforeStep();
+        }
+        return;
+    }
+    takeBeforeDraft(change);
+}
+
+void ReviewOverview::beforeDraftWritten(const ReviewDraftSync::Draft &record)
+{
+    if (isBeforeStepShown(record.cardId)) {
+        // Stored as it is now, with no newer edit waiting: the server holds this step.
+        const bool same = record.deleted ? !m_before.hasContent() : record.tags == m_before.tags && record.note == m_before.note;
+        if (!same || m_beforeDraftTimer->isActive() || m_draftSync->busy(record.cardId)) return;
+        const BeforeStep::Draft state = record.deleted ? BeforeStep::Draft::Unknown : BeforeStep::Draft::Written;
+        if (m_before.draft == state) return;
+        m_before.draft = state;
+        keepBeforeStep();
+        return;
+    }
+    // The step of a card that left the review before its write was stored.
+    if (record.deleted) return;
+    const QString path = beforeStepsPath();
+    QJsonObject steps = readBeforeSteps(path);
+    for (auto it = steps.begin(); it != steps.end(); ++it) {
+        if (it.key().compare(record.cardId, Qt::CaseInsensitive) != 0) continue;
+        QJsonObject step = it.value().toObject();
+        QStringList tags;
+        for (const auto &tag : step.value(QStringLiteral("tags")).toArray()) {
+            if (!tag.toString().isEmpty()) tags.append(tag.toString());
+        }
+        if (step.value(QStringLiteral("draft")).toString() == QLatin1String("written") || tags != record.tags
+            || step.value(QStringLiteral("note")).toString() != record.note)
+            return;
+        step.insert(QStringLiteral("draft"), QStringLiteral("written"));
+        it.value() = step;
+        writeBeforeSteps(path, steps);
+        return;
+    }
+}
+
+void ReviewOverview::takeBeforeDraft(const ReviewDraftSync::Draft &draft)
+{
+    m_before.tags = askedBeforeTags(draft.tags);
+    m_before.note = ReviewTags::cutGroupNote(draft.note);
+    // Begun after an answer this computer has not synced yet, it is current (§4.3): the step belongs
+    // to that answer from now on, so that what is written here is current there too.
+    if (draft.basedOnAnswerAt.isValid()
+        && (!m_before.answeredAt.isValid() || draft.basedOnAnswerAt.toSecsSinceEpoch() > m_before.answeredAt.toSecsSinceEpoch()))
+        m_before.answeredAt = draft.basedOnAnswerAt;
+    m_before.draft = BeforeStep::Draft::Written;
+    m_beforeNoteSaveTimer->stop();
+    if (m_beforeNote->toPlainText() != m_before.note) {
+        const QSignalBlocker blocker(m_beforeNote);
+        m_beforeNote->setPlainText(m_before.note);
+        m_beforeNote->moveCursor(QTextCursor::End);
+    }
+    DeveloperLog::record(QStringLiteral("review.before_step.from_other_device"),
+                         {{QStringLiteral("card_id"), m_before.cardId}, {QStringLiteral("tags"), int(m_before.tags.size())},
+                          {QStringLiteral("note"), !m_before.note.trimmed().isEmpty()}, {QStringLiteral("locked"), m_before.locked()}});
+    showBeforePicks();
+}
+
+void ReviewOverview::clearBeforeStepFromElsewhere(const QString &why)
+{
+    DeveloperLog::record(QStringLiteral("review.before_step.cleared_elsewhere"),
+                         {{QStringLiteral("card_id"), m_before.cardId}, {QStringLiteral("reason"), why}, {QStringLiteral("had_content"), m_before.hasContent()}});
+    m_beforeNoteSaveTimer->stop();
+    m_beforeDraftTimer->stop();
+    m_before.tags.clear();
+    m_before.note.clear();
+    m_before.draft = BeforeStep::Draft::Unknown;
+    {
+        const QSignalBlocker blocker(m_beforeNote);
+        m_beforeNote->clear();
+    }
+    forgetBeforeSteps({m_before.cardId});
+    showBeforePicks();
+}
+
+void ReviewOverview::showBeforePicks()
+{
+    QWidget *list = m_beforeGroups ? m_beforeGroups->findChild<QWidget *>(QStringLiteral("reviewBeforeGroupList"), Qt::FindDirectChildrenOnly) : nullptr;
+    if (!list) {
+        rebuildBeforePanel();
+        positionSessionPanel();
+        return;
+    }
+    // The rows stay (and the keyboard where it is): only the steps shown move.
+    m_before.tags = askedBeforeTags(m_before.tags);
+    for (QWidget *widget : list->findChildren<QWidget *>(QStringLiteral("reviewBeforeTagScale"))) {
+        auto *scale = dynamic_cast<ReviewTagScale *>(widget);
+        if (!scale) continue;
+        const QStringList steps = scale->property("reviewTagSteps").toStringList();
+        QList<int> chosen;
+        for (int index = 0; index < steps.size(); ++index) {
+            if (m_before.tags.contains(steps.at(index))) chosen.append(index);
+        }
+        scale->setSelection(chosen);
+    }
+    // Number rows show the value picked elsewhere (another device), or nothing set.
+    for (auto *slider : list->findChildren<QSlider *>(QStringLiteral("reviewBeforeRange"))) {
+        const QString id = slider->property("reviewTagGroup").toString();
+        const auto group = std::find_if(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&id](const ReviewTags::TagGroup &candidate) { return candidate.id == id; });
+        if (group == m_barTagGroups.cend()) continue;
+        std::optional<int> held;
+        for (const QString &tag : std::as_const(m_before.tags)) {
+            if ((held = ReviewTags::rangeValue(*group, tag))) break;
+        }
+        {
+            const QSignalBlocker blocker(slider);
+            slider->setValue(held.value_or(group->range.value(QStringLiteral("min")).toInt()));
+        }
+        for (auto *label : list->findChildren<QLabel *>(QStringLiteral("reviewBeforeRangeValue"))) {
+            if (label->property("reviewTagGroup").toString() == id) label->setText(held ? ReviewTags::rangeTag(*group, *held) : i18n("Not set"));
+        }
+    }
+    updateBeforePanel();
+    keepBeforeStep();
+    positionSessionPanel();
+}
+
+void ReviewOverview::keepBeforeDraftOfOtherCard(const ReviewDraftSync::Draft &change)
+{
+    const QString path = beforeStepsPath();
+    QJsonObject steps = readBeforeSteps(path);
+    QString key = change.cardId;
+    bool keptHere = false;
+    for (auto it = steps.constBegin(); it != steps.constEnd(); ++it) {
+        if (it.key().compare(change.cardId, Qt::CaseInsensitive) != 0) continue;
+        key = it.key();
+        keptHere = true;
+        break;
+    }
+    // The card's last answer as this computer knows it, when the card is in this review.
+    std::optional<QDateTime> known;
+    for (const ReviewCard &card : std::as_const(m_dueCards)) {
+        if (card.id().compare(change.cardId, Qt::CaseInsensitive) != 0) continue;
+        known = card.schedule.lastReviewedAt;
+        if (!keptHere) key = card.id();
+        break;
+    }
+    const QJsonObject kept = steps.value(key).toObject();
+    // Changed here since it was last written: this computer's step is written when the card is shown.
+    const bool unsent = kept.value(QStringLiteral("draft")).toString() == QLatin1String("unsent");
+    if (change.deleted) {
+        // Answered elsewhere: done with. Cleared elsewhere: cleared, unless changed here since.
+        if (!keptHere || (unsent && change.reason != ReviewDraftSync::answeredReason())) return;
+        steps.remove(key);
+        writeBeforeSteps(path, steps);
+        DeveloperLog::record(QStringLiteral("review.before_step.cleared_elsewhere"), {{QStringLiteral("card_id"), key}, {QStringLiteral("reason"), change.reason}, {QStringLiteral("shown"), false}});
+        return;
+    }
+    if (unsent) return;
+    if (known && staleBeforeDraft(change, *known)) {
+        DeveloperLog::record(QStringLiteral("review.before_step.draft_stale"), {{QStringLiteral("card_id"), key}});
+        m_draftSync->remove(change.cardId, ReviewDraftSync::clearedReason());
+        return;
+    }
+    // The answer the step belongs to as keptBeforeStep compares it: the card's own last answer
+    // (or the one kept) when the draft names the same one, to the second.
+    const auto sameSecond = [](const QDateTime &a, const QDateTime &b) {
+        return a.isValid() == b.isValid() && (!a.isValid() || a.toSecsSinceEpoch() == b.toSecsSinceEpoch());
+    };
+    QString answeredAt = beforeStepTime(change.basedOnAnswerAt);
+    const QString keptAnsweredAt = kept.value(QStringLiteral("answered_at")).toString();
+    if (known && sameSecond(*known, change.basedOnAnswerAt)) answeredAt = beforeStepTime(*known);
+    else if (keptHere && sameSecond(QDateTime::fromString(keptAnsweredAt, Qt::ISODateWithMs), change.basedOnAnswerAt)) answeredAt = keptAnsweredAt;
+    if (!change.hasContent()) {
+        if (!keptHere) return;
+        steps.remove(key);
+    } else {
+        QJsonObject step{{QStringLiteral("tags"), QJsonArray::fromStringList(change.tags)},
+                         {QStringLiteral("note"), ReviewTags::cutGroupNote(change.note)},
+                         {QStringLiteral("answered_at"), answeredAt},
+                         {QStringLiteral("saved_at"), beforeStepTime(QDateTime::currentDateTimeUtc())},
+                         {QStringLiteral("draft"), QStringLiteral("written")}};
+        // When the answer was shown here, and whether the step was opened again, stay this computer's.
+        if (keptHere && keptAnsweredAt == answeredAt) {
+            for (const QString &field : {QStringLiteral("answer_shown_at"), QStringLiteral("reopened")}) {
+                if (kept.contains(field)) step.insert(field, kept.value(field));
+            }
+        }
+        steps.insert(key, step);
+    }
+    writeBeforeSteps(path, steps);
+    DeveloperLog::record(QStringLiteral("review.before_step.kept_from_other_device"), {{QStringLiteral("card_id"), key}}, true);
 }
 
 void ReviewOverview::saveVerifiedCounts(int newCards, int learningCards, int reviewCards, int unavailable) const
@@ -6528,7 +7189,7 @@ void ReviewOverview::applyDeferredState()
     // ended, after the deferral began).
     if (m_countsShown) {
         m_documentFilter->setEnabled(true);
-        m_startButton->setEnabled(m_currentReview < 0 && m_displayedDue > 0);
+        updateEntryButtons();
     }
     // Sync's end reloads by itself. A source scan that outlasts Sync only says so
     // through projection updates, which may already have come: retry until it is done.
@@ -6621,6 +7282,7 @@ void ReviewOverview::setSessionControlsVisible(bool visible)
         m_sessionPage->hide();
         if (m_reviewVisibilityButton) m_reviewVisibilityButton->hide();
         if (m_conversationStatusTimer) m_conversationStatusTimer->stop();
+        updateDraftWatching();
         return;
     }
     updateCardMenu();
@@ -6806,7 +7468,8 @@ void ReviewOverview::updateRatingLabels(const ReviewCard &card)
     // As on the phone, each card starts with the tags of its last answer (none for a card never
     // answered) and twice its last interval (two weeks for a new card); a refresh while it is
     // shown keeps what was chosen.
-    m_barTagGroups = m_store.tagGroups();
+    // Only the groups asked on this kind of card (a project card has its own rows).
+    m_barTagGroups = ReviewTags::groupsFor(m_store.tagGroups(), card.reviewKind);
     if (card.id() != m_barCardId) {
         m_barCardId = card.id();
         m_interval = ReviewInterval::suggested(card.schedule.suggestionReviewedAt, card.schedule.suggestionDueAt);
@@ -6891,10 +7554,13 @@ void ReviewOverview::reviewCard(const QString &cardId)
     m_tagUsage.reset(); // Counted from the store once per session (see tagUsage()).
     clearRecallPredictions();
     m_singleCardSession = true;
+    // Review now keeps the card whatever its kind.
+    m_sessionKind.clear();
+    m_sessionProjectId.clear();
     m_dueCards = {selected->card};
     m_currentReview = 0;
     m_sessionComplete = false;
-    m_startButton->setEnabled(false);
+    updateEntryButtons();
     showCurrentCard();
     if (m_currentReview >= 0) Q_EMIT reviewStarted();
 }
@@ -6976,6 +7642,19 @@ void ReviewOverview::reloadFromProjections()
     const auto same = std::find_if(read.cbegin(), read.cend(), [&currentCardId](const ReviewCard &card) { return card.id() == currentCardId; });
     const bool reviewable = same != read.cend() && same->isApproved() && !same->schedule.deleted
         && (m_singleCardSession ? !same->schedule.retired : !same->schedule.retained && ReviewStore::isDueNow(*same, now));
+    // Answered on another device (its draft said so, review-drafts.md §4.2): once Sync brought
+    // that answer, the review moves on, to the next card, or to this one afresh when it is due again.
+    if (!m_answeredElsewhereCardId.isEmpty() && m_answeredElsewhereCardId == currentCardId && same != read.cend()
+        && same->schedule.lastReviewedAt != m_dueCards.at(m_currentReview).schedule.lastReviewedAt) {
+        m_answeredElsewhereCardId.clear();
+        m_answeredElsewhereTimer->stop();
+        DeveloperLog::record(QStringLiteral("review.current_card.answered_elsewhere"), {{QStringLiteral("card_id"), currentCardId}, {QStringLiteral("due_again"), reviewable}});
+        if (reviewable && !m_singleCardSession) m_dueCards[m_currentReview] = *same;
+        else m_dueCards.removeAt(m_currentReview);
+        showCurrentCard();
+        updateDueSummary();
+        return;
+    }
     if (!reviewable) {
         if (const QString keptId = mergedIntoCard(m_store, &read, currentCardId); !keptId.isEmpty()) {
             // Merged into another card (Merge cards here, thoughtsctl or another device): the review
@@ -6991,11 +7670,13 @@ void ReviewOverview::reloadFromProjections()
                     carried = {keptId, m_before.tags, m_before.note, {}, false};
                     // Kept from now on for the answer the card it became has.
                     carried.answeredAt = kept->schedule.lastReviewedAt;
+                    // The card it became has it now, on the other devices too once shown.
+                    if (carried.hasContent()) carried.draft = BeforeStep::Draft::Unsent;
                 }
                 m_dueCards = std::move(queue);
                 m_currentReview = 0;
                 // The merged card is gone: what it kept is carried, or dropped.
-                forgetBeforeSteps({currentCardId});
+                forgetBeforeSteps({currentCardId}, ReviewDraftSync::clearedReason());
                 DeveloperLog::record(QStringLiteral("review.current_card.merged"),
                                      {{QStringLiteral("card_id"), currentCardId}, {QStringLiteral("kept_card_id"), keptId},
                                       {QStringLiteral("before_carried"), !carried.cardId.isEmpty()}});
@@ -7071,7 +7752,9 @@ void ReviewOverview::refreshDueQueue()
         applyDeferredState();
         return;
     }
-    m_dueCards = m_store.dueCards(QDateTime::currentDateTimeUtc(), m_documentFilter->currentData().toString());
+    const QList<ReviewCard> due = m_store.dueCards(QDateTime::currentDateTimeUtc(), m_documentFilter->currentData().toString());
+    // During a session the queue keeps to its entry; otherwise it is every due card (the counts).
+    m_dueCards = m_currentReview >= 0 && !m_sessionComplete ? entryCards(due) : due;
     updateDueSummary();
     if (m_currentReview < 0 && !m_sessionComplete) {
         m_reviewQuestion->clear();
@@ -7088,7 +7771,7 @@ void ReviewOverview::updateDueSummary()
     const bool reviewing = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
     if (!reviewing) displayQueueCounts(m_dueCards, m_unavailableCount);
     m_documentFilter->setEnabled(true);
-    m_startButton->setEnabled(m_currentReview < 0 && !m_dueCards.isEmpty());
+    updateEntryButtons();
     requestQueueRefresh();
 }
 
@@ -7097,7 +7780,10 @@ void ReviewOverview::displayQueueCounts(const QList<ReviewCard> &due, int unavai
     int newCards = 0;
     int learningCards = 0;
     int reviewCards = 0;
+    m_studyDue = 0;
+    m_projectDue = 0;
     for (const ReviewCard &card : due) {
+        ++(card.isProjectCard() ? m_projectDue : m_studyDue);
         if (!card.schedule.reviewed) {
             ++newCards;
         } else if (card.schedule.intervalDays == 0) {
@@ -7150,6 +7836,13 @@ void ReviewOverview::startQueueRefresh()
         }
         request.stems = stems.values();
         request.due = store.dueCardsOf(cards, now, request.filter);
+        // The Projects entry lists the Projects that hold an active project card (review-card-kinds.md §7).
+        for (const ReviewCard &card : cards) {
+            if (!card.isProjectCard() || card.schedule.deleted || card.schedule.retired || card.status() == QLatin1String("candidate")
+                || card.status() == QLatin1String("rejected")) continue;
+            for (const QString &id : card.kindProjectIds)
+                if (!request.projectIds.contains(id)) request.projectIds.append(id);
+        }
         for (const ReviewBrowserCard &item : store.browserCardsOf(cards, now)) {
             if ((request.filter.isEmpty() || item.card.pdfStem() == request.filter) && item.hasIssues) ++request.unavailable;
         }
@@ -7182,7 +7875,7 @@ void ReviewOverview::applyQueueRefresh(const QueueRefresh &result)
             // The card under review stays where the bar has it, as it was last read; the queue
             // around it is the new one.
             if (!m_singleCardSession) {
-                QList<ReviewCard> queue = result.due;
+                QList<ReviewCard> queue = entryCards(result.due);
                 const auto at = std::find_if(queue.cbegin(), queue.cend(), [&shown](const ReviewCard &card) { return card.id() == shown; });
                 const int index = at == queue.cend() ? 0 : int(std::distance(queue.cbegin(), at));
                 queue.removeIf([&shown](const ReviewCard &card) { return card.id() == shown; });
@@ -7193,9 +7886,16 @@ void ReviewOverview::applyQueueRefresh(const QueueRefresh &result)
         } else {
             m_dueCards = result.due;
         }
+        m_projectEntryIds = result.projectIds;
         displayQueueCounts(result.due, result.unavailable);
+        // No card at all, or none due: say so and what to do, not "0 cards due".
+        if (result.cards == 0) {
+            m_dueSummary->setText(noReviewCardsText());
+        } else if (result.due.isEmpty()) {
+            m_dueSummary->setText(i18n("Nothing due now."));
+        }
         m_documentFilter->setEnabled(true);
-        m_startButton->setEnabled(m_currentReview < 0 && !m_dueCards.isEmpty());
+        updateEntryButtons();
     }
     if (again) requestQueueRefresh();
 }
@@ -7223,6 +7923,72 @@ void ReviewOverview::displayCounts(int newCards, int learningCards, int reviewCa
 
 void ReviewOverview::startReview()
 {
+    // Library-wide, Start Review is the Study entry; a document's review keeps every card.
+    startEntryReview(m_documentFilter->currentData().toString().isEmpty() ? ReviewKinds::knowledge() : QString(), {});
+}
+
+QList<ReviewCard> ReviewOverview::entryCards(const QList<ReviewCard> &due) const
+{
+    if (m_sessionKind.isEmpty() || m_singleCardSession) return due;
+    QList<ReviewCard> offered;
+    for (const ReviewCard &card : due) {
+        if (card.reviewKind != m_sessionKind) continue;
+        if (!m_sessionProjectId.isEmpty() && !card.kindProjectIds.contains(m_sessionProjectId)) continue;
+        offered.append(card);
+    }
+    return offered;
+}
+
+void ReviewOverview::updateEntryButtons()
+{
+    const bool libraryWide = m_documentFilter->currentData().toString().isEmpty();
+    const bool idle = m_currentReview < 0;
+    m_startButton->setText(libraryWide ? i18n("Study · %1 due", m_studyDue) : i18n("Start Review"));
+    m_startButton->setToolTip(libraryWide ? i18n("Review the knowledge cards: what you are studying") : QString());
+    m_startButton->setEnabled(idle && (libraryWide ? m_studyDue : m_displayedDue) > 0);
+    m_startProjectsButton->setText(i18n("Projects · %1 due", m_projectDue));
+    // Shown once there is a project card; a document's review keeps every card.
+    m_startProjectsButton->setVisible(libraryWide && (m_projectDue > 0 || !m_projectEntryIds.isEmpty()));
+    m_startProjectsButton->setEnabled(idle && m_projectDue > 0);
+}
+
+void ReviewOverview::fillProjectsMenu()
+{
+    m_projectsMenu->clear();
+    // Due per Project, from the due cards of the whole Library.
+    QHash<QString, int> due;
+    if (m_currentReview < 0) {
+        for (const ReviewCard &card : std::as_const(m_dueCards)) {
+            if (!card.isProjectCard()) continue;
+            for (const QString &id : card.kindProjectIds) ++due[id];
+        }
+    }
+    QStringList ids = m_projectEntryIds;
+    for (auto it = due.cbegin(); it != due.cend(); ++it)
+        if (!ids.contains(it.key())) ids.append(it.key());
+    auto *all = m_projectsMenu->addAction(i18n("All Projects · %1 due", m_projectDue));
+    all->setObjectName(QStringLiteral("reviewProjectsAllAction"));
+    all->setEnabled(m_projectDue > 0);
+    connect(all, &QAction::triggered, this, [this] { startEntryReview(ReviewKinds::project(), {}); });
+    if (!ids.isEmpty()) m_projectsMenu->addSeparator();
+    const QJsonArray catalogue = ReviewKinds::catalogue(m_docsRoot);
+    QList<QPair<QString, QString>> named;
+    for (const QString &id : std::as_const(ids)) {
+        const QString name = ReviewKinds::catalogueProject(catalogue, id).value(QStringLiteral("name")).toString();
+        named.append({name.isEmpty() ? id : name, id});
+    }
+    std::sort(named.begin(), named.end(), [](const auto &a, const auto &b) { return QString::localeAwareCompare(a.first, b.first) < 0; });
+    for (const auto &[name, id] : std::as_const(named)) {
+        auto *entry = m_projectsMenu->addAction(i18n("%1 · %2 due", name, due.value(id)));
+        entry->setObjectName(QStringLiteral("reviewProjectsProjectAction"));
+        entry->setData(id);
+        entry->setEnabled(due.value(id) > 0);
+        connect(entry, &QAction::triggered, this, [this, id] { startEntryReview(ReviewKinds::project(), id); });
+    }
+}
+
+void ReviewOverview::startEntryReview(const QString &kind, const QString &projectId)
+{
     m_pendingSkip = {};
     m_reviewHidden = false;
     m_lastActionWasSkip = false;
@@ -7233,17 +7999,22 @@ void ReviewOverview::startReview()
     m_tagUsage.reset(); // Counted from the store once per session (see tagUsage()).
     clearRecallPredictions();
     m_sessionComplete = false;
+    m_sessionKind = kind;
+    m_sessionProjectId = projectId;
     if (refreshDeferred()) {
         // During Sync the counts stay frozen, but the queue follows the chosen document.
         m_dueCards = m_store.dueCards(QDateTime::currentDateTimeUtc(), m_documentFilter->currentData().toString());
     } else {
         refreshDueQueue();
     }
+    // A session started from one entry offers only that entry's cards.
+    m_dueCards = entryCards(m_dueCards);
     if (m_dueCards.isEmpty()) {
+        updateEntryButtons();
         return;
     }
     m_currentReview = 0;
-    m_startButton->setEnabled(false);
+    updateEntryButtons();
     showCurrentCard();
     if (m_currentReview >= 0) Q_EMIT reviewStarted();
 }
@@ -7296,6 +8067,7 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
 {
     // The before step on screen is kept before another one (or the same card's, read back) replaces it.
     if (m_beforeNoteSaveTimer->isActive()) keepBeforeStep();
+    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     closeTagsDialog();
     m_lostPresentationCardId.clear();
     m_answerNotFoundCardId.clear();
@@ -7325,6 +8097,7 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
         // under review by a merge), else the one kept on disk since its last answer (the card left
         // the review before it was answered: unavailable for a while, skipped, the review ended).
         m_before = kept.cardId == card.id() ? kept : keptBeforeStep(card);
+        prefillBeforeStep(card);
         {
             const QSignalBlocker blocker(m_beforeNote);
             m_beforeNote->setPlainText(m_before.note);
@@ -7332,6 +8105,13 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
         rebuildBeforePanel();
         // Kept locked (its answer had been shown): the after step starts where Reveal started it.
         if (m_before.locked()) startAfterStepAtPrediction();
+        if (card.id() != m_answeredElsewhereCardId) m_answeredElsewhereCardId.clear();
+        // The step as the other devices have it (review-drafts.md §4.2); one changed here and not
+        // written yet (offline, or carried by a merge) goes first.
+        if (m_before.shown) {
+            if (m_before.draft == BeforeStep::Draft::Unsent) writeBeforeDraft();
+            m_draftSync->fetch(card.id());
+        }
         requestRecallPrediction(card);
         // A new card: its conversation line may appear or go once the bar shows (below).
         m_conversationCardId.clear();
@@ -7399,7 +8179,9 @@ void ReviewOverview::updateAnswerControls()
         m_reviewStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
         m_reviewStatus->show();
     }
+    updateCardKindLine();
     updateBeforePanel();
+    updateProjectProgress();
     refreshAnswerFeedback();
     positionSessionPanel();
 }
@@ -7605,7 +8387,7 @@ void ReviewOverview::rebuildBeforePanel()
     // Picks of groups no longer asked before (changed here or by Sync) are not kept.
     m_before.tags.removeIf([this](const QString &tag) {
         return std::none_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-            return ReviewTags::askedBefore(group) && group.scale.contains(tag);
+            return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
         });
     });
     auto *list = new QWidget(m_beforeGroups);
@@ -7616,7 +8398,8 @@ void ReviewOverview::rebuildBeforePanel()
     // As in the tag sheet, groups are sliders; a group's menu chooses when it is asked.
     int asked = 0;
     for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
-        if (!ReviewTags::askedBefore(group) || group.scale.isEmpty()) continue;
+        const bool range = ReviewTags::isRangeGroup(group), text = ReviewTags::isTextGroup(group);
+        if (!ReviewTags::askedBefore(group) || (group.scale.isEmpty() && !range && !text)) continue;
         ++asked;
         auto *row = new QHBoxLayout;
         row->setSpacing(6);
@@ -7633,7 +8416,7 @@ void ReviewOverview::rebuildBeforePanel()
         menuButton->setProperty("reviewTagGroup", group.id);
         menuButton->setText(QStringLiteral("⋯"));
         menuButton->setAutoRaise(true);
-        menuButton->setToolTip(i18n("When %1 is asked", group.name));
+        menuButton->setToolTip(i18n("When and on which cards %1 is asked", group.name));
         menuButton->setAccessibleName(menuButton->toolTip());
         menuButton->setPopupMode(QToolButton::InstantPopup);
         menuButton->setStyleSheet(QStringLiteral("QToolButton { border: none; padding: 0px 4px; } QToolButton::menu-indicator { image: none; width: 0px; }"));
@@ -7646,13 +8429,92 @@ void ReviewOverview::rebuildBeforePanel()
                 KMessageBox::error(m_sessionPage, error.isEmpty() ? i18n("The tag groups could not be saved.") : error, i18n("Tag Groups"));
                 return;
             }
-            m_barTagGroups = m_store.tagGroups();
+            m_barTagGroups = currentCardTagGroups();
+            rebuildBeforePanel();
+            positionSessionPanel();
+        });
+        addCardKindMenu(menu, group.cardKind, [this, id](const QString &kind) {
+            QList<ReviewTags::TagGroup> groups = m_store.tagGroups();
+            QString error;
+            if (!ReviewTags::setCardKind(groups, id, kind, &error) || !m_store.saveTagGroups(groups, &error)) {
+                KMessageBox::error(m_sessionPage, error.isEmpty() ? i18n("The tag groups could not be saved.") : error, i18n("Tag Groups"));
+                return;
+            }
+            m_barTagGroups = currentCardTagGroups();
             rebuildBeforePanel();
             positionSessionPanel();
         });
         menuButton->setMenu(menu);
         row->addWidget(menuButton, 0, Qt::AlignVCenter);
         column->addLayout(row);
+        if (text) {
+            // A free-text row (the project card's Goal): its note, recorded with the answer.
+            auto *box = new QPlainTextEdit(list);
+            box->setObjectName(QStringLiteral("reviewBeforeTextNote"));
+            box->setProperty("reviewTagGroup", group.id);
+            box->setAccessibleName(group.name);
+            box->setPlaceholderText(i18n("Write it here…"));
+            box->setTabChangesFocus(true);
+            box->setPlainText(m_groupNotes.value(group.id));
+            box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            box->setFixedHeight(box->fontMetrics().lineSpacing() * 2 + int(std::ceil(2 * box->document()->documentMargin())) + 2 * box->frameWidth() + 2);
+            box->setReadOnly(m_before.locked());
+            const QString id = group.id;
+            connect(box, &QPlainTextEdit::textChanged, this, [this, box, id] {
+                QString value = box->toPlainText();
+                if (const QString cut = ReviewTags::cutGroupNote(value); cut.size() < value.size()) {
+                    value = cut;
+                    const QSignalBlocker blocker(box);
+                    box->setPlainText(value);
+                    box->moveCursor(QTextCursor::End);
+                }
+                if (value.trimmed().isEmpty()) m_groupNotes.remove(id);
+                else m_groupNotes.insert(id, value);
+            });
+            column->addWidget(box);
+            continue;
+        }
+        if (range) {
+            // A number row (Completion): any whole number of its range, shown beside the slider.
+            const int low = group.range.value(QStringLiteral("min")).toInt(), high = group.range.value(QStringLiteral("max")).toInt();
+            auto *line = new QHBoxLayout;
+            auto *slider = new QSlider(Qt::Horizontal, list);
+            slider->setObjectName(QStringLiteral("reviewBeforeRange"));
+            slider->setProperty("reviewTagGroup", group.id);
+            slider->setAccessibleName(group.name);
+            slider->setRange(low, high);
+            slider->setSingleStep(1);
+            slider->setPageStep(std::max(1, (high - low) / 10));
+            auto *value = new QLabel(list);
+            value->setObjectName(QStringLiteral("reviewBeforeRangeValue"));
+            value->setProperty("reviewTagGroup", group.id);
+            value->setMinimumWidth(value->fontMetrics().horizontalAdvance(ReviewTags::rangeTag(group, high)) + 8);
+            value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            std::optional<int> held;
+            for (const QString &tag : std::as_const(m_before.tags)) {
+                if ((held = ReviewTags::rangeValue(group, tag))) break;
+            }
+            {
+                const QSignalBlocker blocker(slider);
+                slider->setValue(held.value_or(low));
+            }
+            value->setText(held ? ReviewTags::rangeTag(group, *held) : i18n("Not set"));
+            slider->setEnabled(!m_before.locked());
+            const ReviewTags::TagGroup shown = group;
+            connect(slider, &QSlider::valueChanged, this, [this, shown, value](int number) {
+                if (m_before.locked()) return;
+                m_before.tags.removeIf([&shown](const QString &tag) { return ReviewTags::rangeValue(shown, tag).has_value(); });
+                m_before.tags.append(ReviewTags::rangeTag(shown, number));
+                value->setText(ReviewTags::rangeTag(shown, number));
+                m_before.draft = BeforeStep::Draft::Unsent;
+                keepBeforeStep();
+                writeBeforeDraft();
+            });
+            line->addWidget(slider, 1);
+            line->addWidget(value, 0);
+            column->addLayout(line);
+            continue;
+        }
         QStringList labels;
         for (const QString &step : group.scale) labels.append(reviewTagLabel(step));
         auto *scale = new ReviewTagScale(group.name, labels, list);
@@ -7675,9 +8537,15 @@ void ReviewOverview::rebuildBeforePanel()
                 for (const QString &step : shown.scale) {
                     if (m_before.tags.contains(step) && !ordered.contains(step)) ordered.append(step);
                 }
+                for (const QString &tag : std::as_const(m_before.tags)) {
+                    if (ReviewTags::rangeValue(shown, tag) && !ordered.contains(tag)) ordered.append(tag);
+                }
             }
             m_before.tags = ordered;
+            m_before.draft = BeforeStep::Draft::Unsent;
             keepBeforeStep();
+            // On the other devices at once (review-drafts.md §4.1), the note typed with it.
+            writeBeforeDraft();
         };
         column->addWidget(scale);
     }
@@ -7690,12 +8558,47 @@ void ReviewOverview::rebuildBeforePanel()
     keepBeforeStep();
 }
 
+void ReviewOverview::prefillBeforeStep(const ReviewCard &card)
+{
+    if (m_before.locked() || card.id() != m_before.cardId) return;
+    const QList<QJsonObject> answers = card.answers();
+    if (answers.isEmpty()) return;
+    const QJsonObject &last = answers.constLast();
+    const QHash<QString, QString> notes = ReviewTags::groupNotesOfEvent(last);
+    QStringList lastTags;
+    for (const auto &value : last.value(QStringLiteral("review_tags")).toArray()) lastTags.append(value.toString());
+    for (const auto &value : ReviewPhases::ofEvent(last).beforeTags) {
+        if (!lastTags.contains(value)) lastTags.append(value);
+    }
+    for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
+        if (!ReviewTags::askedBefore(group)) continue;
+        if (ReviewTags::isTextGroup(group) && !m_groupNotes.contains(group.id) && !notes.value(group.id).trimmed().isEmpty())
+            m_groupNotes.insert(group.id, notes.value(group.id));
+        if (ReviewTags::isRangeGroup(group)
+            && std::none_of(m_before.tags.cbegin(), m_before.tags.cend(), [&group](const QString &tag) { return ReviewTags::rangeValue(group, tag).has_value(); })) {
+            for (const QString &tag : std::as_const(lastTags)) {
+                if (ReviewTags::rangeValue(group, tag)) {
+                    m_before.tags.append(tag);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+QList<ReviewTags::TagGroup> ReviewOverview::currentCardTagGroups() const
+{
+    if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return m_store.tagGroups();
+    return ReviewTags::groupsFor(m_store.tagGroups(), m_dueCards.at(m_currentReview).reviewKind);
+}
+
 void ReviewOverview::updateBeforePanel()
 {
     if (!m_beforePanel) return;
     const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size()
         && m_dueCards.at(m_currentReview).id() == m_before.cardId && m_before.shown;
     m_beforePanel->setVisible(current);
+    updateDraftWatching();
     if (!current) return;
     const bool locked = m_before.locked();
     m_beforeGroups->setVisible(!locked);
@@ -7714,6 +8617,12 @@ void ReviewOverview::updateBeforePanel()
                 named.append(step);
                 picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name,
                                     ReviewTags::shortLabel(reviewTagLabel(step))));
+                break;
+            }
+            for (const QString &tag : std::as_const(m_before.tags)) {
+                if (named.contains(tag) || !ReviewTags::rangeValue(group, tag)) continue;
+                named.append(tag);
+                picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name, tag));
                 break;
             }
         }
@@ -7765,6 +8674,8 @@ void ReviewOverview::lockBeforeStep()
     if (!m_before.answerShownAt.isValid()) m_before.answerShownAt = QDateTime::currentDateTimeUtc();
     m_before.reopened = false;
     keepBeforeStep();
+    // Reveal writes the note typed a moment ago at once (review-drafts.md §4.1).
+    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     startAfterStepAtPrediction();
 }
 
@@ -7973,8 +8884,8 @@ void ReviewOverview::rateCurrent(const QString &rating, const QDateTime &schedul
         KMessageBox::error(this, error, i18n("Could Not Record Review"));
         return;
     }
-    // Answered (or deleted): the before step kept for the card is done with.
-    forgetBeforeSteps({cardId});
+    // Answered (or deleted): the before step kept for the card is done with, on every device.
+    forgetBeforeSteps({cardId}, rating == QLatin1String("delete") ? ReviewDraftSync::clearedReason() : ReviewDraftSync::answeredReason());
     if (rating == QLatin1String("delete")) {
         m_reviewHistory.removeIf([&cardId](const auto &entry) { return entry.first == cardId; });
         moveTagUsage(previousTags, {});
@@ -8027,12 +8938,18 @@ void ReviewOverview::refreshBarLabels()
         : m_interval.unit == ReviewInterval::Hours ? i18n("%1 h", amount)
         : intervalLabel(m_interval);
     setValue(m_intervalField, interval);
-    m_intervalField->setAccessibleName(i18n("Again in %1. Change the interval", intervalLabel(m_interval)));
+    // A project card comes back within a week whatever the interval (review-card-kinds.md §6.2).
+    const bool project = m_currentReview >= 0 && m_currentReview < m_dueCards.size() && m_dueCards.at(m_currentReview).isProjectCard();
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QDateTime chosenDue = m_interval.dueAt(now);
+    const bool capped = project && (!chosenDue.isValid() || chosenDue > now.addDays(ReviewKinds::projectIntervalDays()));
+    const QString again = capped ? i18n("7 days (a project card; %1 as a knowledge card)", intervalLabel(m_interval)) : intervalLabel(m_interval);
+    m_intervalField->setAccessibleName(i18n("Again in %1. Change the interval", again));
     m_intervalField->setToolTip(m_intervalField->accessibleName());
     const QString answerTags = m_selectedTags.isEmpty() ? i18n("Not rated") : reviewTagLabels(m_selectedTags);
-    m_nextButton->setAccessibleName(i18n("%1, again in %2", answerTags, intervalLabel(m_interval)));
+    m_nextButton->setAccessibleName(i18n("%1, again in %2", answerTags, again));
     m_nextButton->setToolTip(i18n("%1, again in %2\nRight-click for Never, or to answer for a whole document or project.",
-                                  answerTags, intervalLabel(m_interval)));
+                                  answerTags, again));
     positionSessionPanel();
 }
 
@@ -8056,7 +8973,7 @@ void ReviewOverview::chooseTags()
     dialog->resize(420, 260);
     auto *layout = new QVBoxLayout(dialog);
     auto *picker = new ReviewTagPicker(ReviewTags::byPopularity(tagUsage(), createdReviewTags(card.tagMerges), card.tagMerges), m_selectedTags, card.tagMerges, &m_store, dialog,
-                                       m_groupNotes, tagUsage(), card.currentTags(), &contextDraft(card));
+                                       m_groupNotes, tagUsage(), card.currentTags(), &contextDraft(card), card.reviewKind);
     picker->onChanged = [this, picker, cardId] {
         if (m_currentReview < 0 || m_currentReview >= m_dueCards.size() || m_dueCards.at(m_currentReview).id() != cardId) return;
         m_selectedTags = picker->selectedTags();
@@ -8079,8 +8996,11 @@ void ReviewOverview::chooseTags()
     delete guard.data();
     if (!self) return;
     // The groups may have changed in the picker (a slider made or taken away).
-    m_barTagGroups = m_store.tagGroups();
+    m_barTagGroups = currentCardTagGroups();
     refreshBarLabels();
+    // "What I think now" may have been written there too.
+    m_projectThoughtsCardId.clear();
+    updateProjectProgress();
 }
 
 void ReviewOverview::closeTagsDialog()
@@ -8249,7 +9169,7 @@ void ReviewOverview::rateScoped(const QString &rating, const QDateTime &schedule
         m_barDrafts.remove(id);
     }
     saveBarDrafts();
-    forgetBeforeSteps(targets);
+    forgetBeforeSteps(targets, ReviewDraftSync::answeredReason());
     // Every card it was given to now has these tags, as ReviewStore::reviewTagUsage() counts them.
     const QStringList answered = countedReviewTags(recordedTags, m_tagMerges);
     for (const QStringList &previous : std::as_const(previousTags)) moveTagUsage(previous, answered);
@@ -8279,7 +9199,7 @@ void ReviewOverview::undoSkip()
     m_pendingSkip = {};
     m_lastActionWasSkip = false;
     m_singleCardSession = m_skippedSingleCardSession;
-    m_dueCards = m_store.dueCards(QDateTime::currentDateTimeUtc(), m_documentFilter->currentData().toString());
+    m_dueCards = entryCards(m_store.dueCards(QDateTime::currentDateTimeUtc(), m_documentFilter->currentData().toString()));
     const auto cards = m_store.cardsWithIds({id});
     const auto selected = std::find_if(cards.cbegin(), cards.cend(), [&](const auto &card) { return card.id() == id; });
     if (selected != cards.cend() && selected->isApproved() && !selected->schedule.deleted && !selected->schedule.retained && !selected->schedule.retired
@@ -8306,26 +9226,7 @@ void ReviewOverview::undoPrevious()
 
 void ReviewOverview::updateSessionExtras()
 {
-    const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
-    const auto card = current ? m_dueCards.at(m_currentReview) : ReviewCard{};
-    const QString note = card.record.value(QStringLiteral("note")).toString();
-    m_noteButton->setVisible(current && !note.isEmpty());
-    m_noteButton->setText(i18n("Note: %1", note.simplified().left(120)));
-    m_noteButton->setToolTip(note);
     positionSessionPanel();
-}
-
-void ReviewOverview::editNote()
-{
-    if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return;
-    const auto card = m_dueCards.at(m_currentReview);
-    QString note;
-    if (!editCardNote(m_store, card, m_sessionPage, &note)) return;
-    for (auto &item : m_dueCards) {
-        if (item.id() == card.id()) item.record.insert(QStringLiteral("note"), note);
-    }
-    updateSessionExtras();
-    updateCardMenu();
 }
 
 void ReviewOverview::deleteCard()
@@ -8360,15 +9261,195 @@ void ReviewOverview::retireCard()
     Q_EMIT reviewRecorded();
 }
 
+void ReviewOverview::setCurrentCardKind(const QString &kind)
+{
+    if (m_sessionComplete || m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return;
+    const QString cardId = m_dueCards.at(m_currentReview).id();
+    QString error;
+    if (!m_store.setCardKind(cardId, kind, &error)) {
+        KMessageBox::error(m_sessionPage, error, i18n("Cannot Change the Card's Kind"));
+        return;
+    }
+    // The card stays under review with its new kind (its mark and due time); the queue around it
+    // follows at the next refresh.
+    for (const ReviewCard &read : m_store.cardsWithIds({cardId})) {
+        if (read.id() != cardId) continue;
+        ReviewCard &shown = m_dueCards[m_currentReview];
+        shown.reviewKind = read.reviewKind;
+        shown.reviewKindSource = read.reviewKindSource;
+        shown.kindProjectIds = read.kindProjectIds;
+        shown.projectsKind = read.projectsKind;
+        shown.passageChanged = read.passageChanged;
+        shown.schedule.dueAt = read.schedule.dueAt;
+        shown.schedule.retained = read.schedule.retained;
+        shown.history = read.history;
+    }
+    updateCardKindLine();
+    refreshBarLabels();
+    Q_EMIT reviewRecorded();
+}
+
+namespace
+{
+QString progressNumber(const ReviewProgress::Number &number)
+{
+    return QString::number(number.value) + number.unit;
+}
+
+// The line over the diary: how the number rows moved since the last answer and whether a text row
+// asked before the answer (the Goal) changed, e.g. "Since 3 Dec (4 days ago): Completion 10% → 25% (+15)".
+QString projectProgressLine(const QList<ReviewProgress::Entry> &diary, const ReviewProgress::Entry &now, const QDateTime &at)
+{
+    if (diary.isEmpty()) return i18n("The first review of this project: its diary starts with this answer.");
+    const ReviewProgress::Entry &last = diary.first();
+    QString since = i18n("Since the last review");
+    if (last.at.isValid()) {
+        const qint64 days = last.at.toLocalTime().date().daysTo(at.toLocalTime().date());
+        const QString day = QLocale().toString(last.at.toLocalTime().date(), QStringLiteral("d MMM"));
+        since = days <= 0 ? i18n("Since earlier today") : days == 1 ? i18n("Since yesterday (%1)", day)
+                                                         : i18np("Since %2 (%1 day ago)", "Since %2 (%1 days ago)", days, day);
+    }
+    QStringList parts;
+    for (const ReviewProgress::Number &number : now.numbers) {
+        const auto before = ReviewProgress::numberOf(last, number.groupId);
+        if (!before) parts.append(i18nc("@info a number row first given today", "%1 %2 (first time)", number.name, progressNumber(number)));
+        else if (before->value == number.value) parts.append(i18nc("@info a number row unchanged", "%1 %2 (no change)", number.name, progressNumber(number)));
+        else parts.append(i18nc("@info a number row, from, to, the difference", "%1 %2 → %3 (%4)", number.name, progressNumber(*before), progressNumber(number),
+                                (number.value > before->value ? QStringLiteral("+") : QString()) + QString::number(number.value - before->value)));
+    }
+    for (const ReviewProgress::Number &number : last.numbers)
+        if (!ReviewProgress::numberOf(now, number.groupId)) parts.append(i18n("%1 not given today (was %2)", number.name, progressNumber(number)));
+    for (const ReviewProgress::Text &text : now.texts) {
+        if (!text.before) continue;
+        const QString before = ReviewProgress::textOf(last, text.groupId);
+        if (before.isEmpty()) parts.append(i18n("%1 written for the first time", text.name));
+        else if (before != text.note) parts.append(i18n("%1 changed", text.name));
+    }
+    if (parts.isEmpty()) return since + QLatin1Char('.');
+    return i18nc("@info since …: what changed", "%1: %2.", since, parts.join(QStringLiteral("; ")));
+}
+
+// Every earlier answer, newest first: its date, its number rows (with the step from the answer before),
+// the text rows it wrote anew (a Goal only when it changed) and its notes.
+QString projectDiaryHtml(const QList<ReviewProgress::Entry> &diary)
+{
+    QString html;
+    for (int i = 0; i < diary.size(); ++i) {
+        const ReviewProgress::Entry &entry = diary.at(i);
+        const ReviewProgress::Entry older = i + 1 < diary.size() ? diary.at(i + 1) : ReviewProgress::Entry{};
+        const QString day = entry.at.isValid() ? QLocale().toString(entry.at.toLocalTime().date(), QStringLiteral("ddd d MMM yyyy")) : i18n("Undated");
+        QStringList lines;
+        QStringList numbers;
+        for (const ReviewProgress::Number &number : entry.numbers) {
+            QString value = number.name.toHtmlEscaped() + QLatin1Char(' ') + progressNumber(number).toHtmlEscaped();
+            if (const auto before = ReviewProgress::numberOf(older, number.groupId); before && before->value != number.value)
+                value += QStringLiteral(" (") + (number.value > before->value ? QStringLiteral("+") : QString()) + QString::number(number.value - before->value) + QLatin1Char(')');
+            numbers.append(value);
+        }
+        if (!numbers.isEmpty()) lines.append(numbers.join(QStringLiteral(" · ")));
+        for (const ReviewProgress::Text &text : entry.texts)
+            if (text.note != ReviewProgress::textOf(older, text.groupId))
+                lines.append(QStringLiteral("<b>") + text.name.toHtmlEscaped() + QStringLiteral(":</b> ") + text.note.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (!entry.beforeNote.isEmpty())
+            lines.append(QStringLiteral("<b>") + i18n("Before the answer").toHtmlEscaped() + QStringLiteral(":</b> ") + entry.beforeNote.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (!entry.note.isEmpty())
+            lines.append(QStringLiteral("<b>") + i18n("Note").toHtmlEscaped() + QStringLiteral(":</b> ") + entry.note.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        if (lines.isEmpty()) lines.append(i18n("Reviewed; nothing written").toHtmlEscaped());
+        html += QStringLiteral("<p style=\"margin-top:0; margin-bottom:8px\"><b>") + day.toHtmlEscaped() + QStringLiteral("</b><br>") + lines.join(QStringLiteral("<br>")) + QStringLiteral("</p>");
+    }
+    return html;
+}
+}
+
+void ReviewOverview::updateProjectProgress()
+{
+    if (!m_projectProgress) return;
+    const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
+    const bool shown = current && m_dueCards.at(m_currentReview).isProjectCard() && !m_ratingPanel->isHidden();
+    if (!shown) {
+        m_projectProgress->hide();
+        // Made again from m_groupNotes when shown next: another card, or this one answered and back.
+        m_projectThoughtsCardId.clear();
+        return;
+    }
+    const ReviewCard &card = m_dueCards.at(m_currentReview);
+    const QList<ReviewProgress::Entry> diary = ReviewProgress::diary(card, m_barTagGroups);
+    const ReviewProgress::Entry now = ReviewProgress::entryOf(m_before.tags + m_selectedTags, m_groupNotes, m_barTagGroups);
+    m_projectProgressLine->setText(projectProgressLine(diary, now, QDateTime::currentDateTimeUtc()));
+    m_projectDiary->setHtml(projectDiaryHtml(diary));
+    m_projectDiary->setVisible(!diary.isEmpty());
+    // As tall as its entries, up to about a dozen lines (more scroll); fitted again when its width settles.
+    static_cast<FittingTextBrowser *>(m_projectDiary)->fit();
+    // What the user thinks now: the free-text rows asked after the answer on this card's kind, made once
+    // per card so typing keeps its place; what is typed goes into m_groupNotes, recorded with the answer.
+    if (m_projectThoughtsCardId != card.id()) {
+        m_projectThoughtsCardId = card.id();
+        auto *layout = m_projectThoughts->layout();
+        while (QLayoutItem *item = layout->takeAt(0)) {
+            if (QWidget *widget = item->widget()) {
+                widget->hide();
+                widget->deleteLater();
+            }
+            delete item;
+        }
+        for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
+            if (!ReviewTags::isTextGroup(group) || ReviewTags::askedBefore(group) || !ReviewTags::askedOn(group, card.reviewKind)) continue;
+            auto *caption = new QLabel(group.name, m_projectThoughts);
+            caption->setObjectName(QStringLiteral("reviewProjectThoughtCaption"));
+            QFont bold = caption->font();
+            bold.setBold(true);
+            caption->setFont(bold);
+            layout->addWidget(caption);
+            auto *box = new QPlainTextEdit(m_projectThoughts);
+            box->setObjectName(QStringLiteral("reviewProjectThoughtNote"));
+            box->setProperty("reviewTagGroup", group.id);
+            box->setAccessibleName(group.name);
+            box->setPlaceholderText(i18n("Having seen the progress, what do you think now?"));
+            box->setTabChangesFocus(true);
+            box->setPlainText(m_groupNotes.value(group.id));
+            box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            box->setFixedHeight(box->fontMetrics().lineSpacing() * 3 + int(std::ceil(2 * box->document()->documentMargin())) + 2 * box->frameWidth() + 2);
+            caption->setBuddy(box);
+            const QString id = group.id;
+            connect(box, &QPlainTextEdit::textChanged, this, [this, box, id] {
+                QString value = box->toPlainText();
+                if (const QString cut = ReviewTags::cutGroupNote(value); cut.size() < value.size()) {
+                    value = cut;
+                    const QSignalBlocker blocker(box);
+                    box->setPlainText(value);
+                    box->moveCursor(QTextCursor::End);
+                }
+                if (value.trimmed().isEmpty()) m_groupNotes.remove(id);
+                else m_groupNotes.insert(id, value);
+                refreshBarLabels();
+            });
+            layout->addWidget(box);
+        }
+    }
+    m_projectThoughts->setVisible(m_projectThoughts->layout()->count() > 0);
+    m_projectProgress->show();
+}
+
+void ReviewOverview::updateCardKindLine()
+{
+    const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
+    const bool project = current && m_dueCards.at(m_currentReview).isProjectCard();
+    QStringList parts;
+    if (project) parts.append(i18n("Project card"));
+    if (project && m_dueCards.at(m_currentReview).passageChanged) parts.append(passageChangedText());
+    m_cardKindLine->setText(parts.join(QStringLiteral(" · ")));
+    m_cardKindLine->setToolTip(project ? i18n("A card about work in progress: it comes back at least once a week, and at once when its passage changes.") : QString());
+    m_cardKindLine->setVisible(project);
+}
+
 void ReviewOverview::updateCardMenu()
 {
     const bool current = !m_sessionComplete && m_currentReview >= 0 && m_currentReview < m_dueCards.size();
     auto *menu = m_cardMenuButton->menu();
     for (const auto &name : {"reviewFocusAction", "reviewMoreInfoAction", "reviewCopyForAgentAction", "reviewEditAction", "reviewRetireAction",
-                              "reviewDeleteAction", "reviewNoteAction", "reviewSkipAction"}) {
+                              "reviewDeleteAction", "reviewSkipAction"}) {
         menu->findChild<QAction *>(QString::fromLatin1(name))->setEnabled(current);
     }
-    menu->findChild<QAction *>(QStringLiteral("reviewNoteAction"))->setText(current && !m_dueCards.at(m_currentReview).record.value(QStringLiteral("note")).toString().isEmpty() ? i18n("Edit note") : i18n("Add note"));
     menu->findChild<QAction *>(QStringLiteral("reviewUndoAction"))->setEnabled(!m_reviewHistory.isEmpty() || !m_pendingSkip.id.isEmpty());
     const bool answerVisible = current && !m_ratingPanel->isHidden();
     // Like the phone, Skip is offered before the answer is revealed too.
@@ -8590,19 +9671,25 @@ void ReviewOverview::fillAgentConversationsMenu()
     }
 }
 
-// What the Tag | Interval | Next bar holds for @p card, as the agent texts show it: the tags by
-// group, the interval and the notes typed for this answer. Empty unless the bar is showing for it.
+// The answer being given now for @p card, as the agent texts show it: the before step (its tags
+// and note) once shown, then what the Tag | Interval | Next bar holds (the tags by group, the
+// interval and the notes typed for this answer) once it shows for the card. Empty before either.
+// The phone writes the same lines (ReviewCardAgentDescription.kt, reviewCardCurrentReview).
 QString ReviewOverview::currentReviewText(const ReviewCard &card) const
 {
-    if (!m_ratingPanel || m_ratingPanel->isHidden() || m_barCardId != card.id()) return {};
+    const bool bar = m_ratingPanel && !m_ratingPanel->isHidden() && m_barCardId == card.id();
+    const bool beforeStep = m_before.cardId == card.id() && m_before.shown;
+    if (!bar && !beforeStep) return {};
     QStringList lines{QStringLiteral("Current review (being given now, not saved yet):")};
-    if (m_before.cardId == card.id() && m_before.shown) {
+    if (beforeStep) {
         QStringList before;
         for (const QString &tag : m_before.tags) before.append(reviewTagLabel(tag));
         QString line = QStringLiteral("- Before seeing the answer: %1").arg(before.isEmpty() ? QStringLiteral("no tags") : before.join(QStringLiteral(", ")));
         if (const QString note = m_before.note.simplified(); !note.isEmpty()) line += QStringLiteral(" (note: %1)").arg(note);
         lines.append(line);
     }
+    // Before the answer shows (the before step is asked first): nothing else is given yet.
+    if (!bar) return lines.join(QLatin1Char('\n'));
     QStringList listed;
     for (const auto &group : std::as_const(m_barTagGroups)) {
         QStringList chosen;
@@ -8678,13 +9765,16 @@ void ReviewOverview::editCurrentCard()
         Q_EMIT openSourceRequested(source, line);
     };
     bool editAreas = false;
+    QString kind;
     const QString pdfPath = currentPdfPath(card);
     if (editReviewCardRegion(m_sessionPage, card, m_cardPresenter, &rect, &question, editMarkers,
-                             canPlaceReviewCardByAreas(card) && QFileInfo::exists(pdfPath) ? &editAreas : nullptr)) {
+                             canPlaceReviewCardByAreas(card) && QFileInfo::exists(pdfPath) ? &editAreas : nullptr, &kind)) {
         QString error;
         if (!m_store.updateCardContent(card, rect, question, &error)) {
             KMessageBox::error(m_sessionPage, error, i18n("Cannot Edit Review Card"));
         }
+        if (!kind.isEmpty() && m_currentReview >= 0 && m_currentReview < m_dueCards.size() && m_dueCards.at(m_currentReview).id() == card.id())
+            setCurrentCardKind(kind);
     } else if (editAreas) {
         editReviewCardAreas(m_sessionPage, m_store, m_docsRoot, card, pdfPath, reviewCardNeedsPlacingAgain(card));
     }
@@ -8780,10 +9870,15 @@ MentalModelView::MentalModelView(QWidget *parent)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path()).absolutePath()));
     });
     bar->addWidget(reveal);
+    m_ownWords = new QPushButton(i18n("Your Words…"), this);
+    m_ownWords->setObjectName(QStringLiteral("mentalModelOwnWords"));
+    m_ownWords->setToolTip(i18n("Write part of the Mental Model yourself. It is shown first, as you wrote it, and Refresh never changes it."));
+    connect(m_ownWords, &QPushButton::clicked, this, &MentalModelView::editOwnWords);
+    bar->addWidget(m_ownWords);
     m_refresh = new QPushButton(i18n("Refresh"), this);
     m_refresh->setObjectName(QStringLiteral("mentalModelRefresh"));
-    m_refresh->setToolTip(i18n("Write the Mental Model again from your review cards"));
-    connect(m_refresh, &QPushButton::clicked, this, &MentalModelView::rewrite);
+    m_refresh->setToolTip(i18n("Write the Mental Model again from your review cards, the feedback you starred and your own words"));
+    connect(m_refresh, &QPushButton::clicked, this, [this] { rewrite(); });
     bar->addWidget(m_refresh);
     layout->addLayout(bar);
     m_text = new QTextBrowser(this);
@@ -8802,7 +9897,97 @@ QString MentalModelView::path()
     return QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("mental-model/mental-model.md"));
 }
 
-void MentalModelView::rewrite()
+void MentalModelView::setDocsRoot(const QString &docsRoot)
+{
+    m_docsRoot = docsRoot;
+}
+
+QString MentalModelView::libraryNotePath(const QString &name) const
+{
+    if (m_docsRoot.isEmpty()) return {};
+    QFile file(QDir(m_docsRoot).filePath(QStringLiteral(".thoughts/library-projects.json")));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    // As build.py finds it: any Project's file of that name; with several, the newest.
+    QString found;
+    QDateTime newest;
+    for (const QJsonValue &project : QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("projects")).toArray()) {
+        for (const QJsonValue &source : project.toObject().value(QStringLiteral("sources")).toArray()) {
+            for (const QJsonValue &entry : source.toObject().value(QStringLiteral("files")).toArray()) {
+                const QString relative = entry.toObject().value(QStringLiteral("id")).toString();
+                if (QFileInfo(relative).fileName().compare(name, Qt::CaseInsensitive) != 0 || relative.split(QLatin1Char('/')).contains(QStringLiteral(".."))) continue;
+                const QFileInfo info(QDir(m_docsRoot).filePath(relative));
+                if (info.isFile() && (found.isEmpty() || info.lastModified() > newest)) {
+                    found = info.filePath();
+                    newest = info.lastModified();
+                }
+            }
+        }
+    }
+    return found;
+}
+
+QString MentalModelView::ownWordsPath(bool create) const
+{
+    const QString note = libraryNotePath(QStringLiteral("mental-model-manual.md"));
+    if (!note.isEmpty()) return note;
+    // Next to the generated note, in the same Project, so the phone and agents read it as well.
+    const QString generated = libraryNotePath(QStringLiteral("mental-model.md"));
+    const QString path = !generated.isEmpty() ? QFileInfo(generated).dir().filePath(QStringLiteral("mental-model-manual.md"))
+                                              : QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md"));
+    if (create && !QFileInfo::exists(path)) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (file.open(QIODevice::NewOnly | QIODevice::WriteOnly))
+            file.write(i18n("# Mental Model: in my own words\n\n<!-- Write here what an agent should know about you before it explains something new: what you know, "
+                            "how you learn, what you want from an explanation. The Mental Model shows it first, as you wrote it, and its writer reads it "
+                            "as your own words. Refresh never changes this note. -->\n\n")
+                           .toUtf8());
+    }
+    return path;
+}
+
+void MentalModelView::editOwnWords()
+{
+    const QString path = ownWordsPath(true);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        m_status->setText(i18n("Your own words could not be opened: %1", path));
+        return;
+    }
+    const QString before = QString::fromUtf8(file.readAll());
+    file.close();
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("mentalModelOwnWordsDialog"));
+    dialog.setWindowTitle(i18n("Mental Model: Your Words"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *explanation = new QLabel(i18n("What you write here is shown first on the Mental Model, as you wrote it, and the agent that writes the rest reads it "
+                                        "as your own words. Refresh never changes it. It is the note “%1”.",
+                                        QFileInfo(path).fileName()),
+                                   &dialog);
+    explanation->setWordWrap(true);
+    layout->addWidget(explanation);
+    auto *editor = new QPlainTextEdit(&dialog);
+    editor->setObjectName(QStringLiteral("mentalModelOwnWordsText"));
+    editor->setPlainText(before);
+    editor->moveCursor(QTextCursor::End);
+    editor->setMinimumSize(560, 360);
+    layout->addWidget(editor, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted || editor->toPlainText() == before) return;
+    QSaveFile saved(path);
+    if (!saved.open(QIODevice::WriteOnly) || saved.write(editor->toPlainText().toUtf8()) < 0 || !saved.commit()) {
+        m_status->setText(i18n("Your own words could not be saved in %1.", path));
+        return;
+    }
+    // A Library note goes to the server with a Sync; the page shows the words at once.
+    if (!path.startsWith(QFileInfo(MentalModelView::path()).absolutePath())) Q_EMIT libraryNoteWritten();
+    if (QFileInfo::exists(QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("summary.md")))) rewrite(true);
+}
+
+void MentalModelView::rewrite(bool ownWordsOnly)
 {
     if (m_writer) return;
     // The generator and its prompt ship in the app; they run from a copy next to the document.
@@ -8819,13 +10004,15 @@ void MentalModelView::rewrite()
     m_writer = new QProcess(this);
     m_writer->setProcessChannelMode(QProcess::SeparateChannels);
     m_refresh->setEnabled(false);
-    m_status->setText(i18n("Writing from your review cards… (a minute or two)"));
+    m_ownWords->setEnabled(false);
+    m_status->setText(ownWordsOnly ? i18n("Adding your own words…") : i18n("Writing from your review cards, starred feedback and your own words… (a few minutes)"));
     connect(m_writer, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
         const QString error = QString::fromUtf8(m_writer->readAllStandardError());
         const QString output = QString::fromUtf8(m_writer->readAllStandardOutput());
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
+        m_ownWords->setEnabled(true);
         if (status == QProcess::NormalExit && exitCode == 0) {
             reload();
             // build.py rewrote the Library note (it says so on a line of its own).
@@ -8842,11 +10029,15 @@ void MentalModelView::rewrite()
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
+        m_ownWords->setEnabled(true);
         m_status->setText(i18n("The Mental Model was not rewritten: python3 could not be started."));
     });
-    m_writer->start(QStringLiteral("python3"), {folder.filePath(QStringLiteral("build.py")), QStringLiteral("--thoughtsctl"),
-                                                 QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("thoughtsctl")),
-                                                 QStringLiteral("--out"), path()});
+    QStringList arguments{folder.filePath(QStringLiteral("build.py")), QStringLiteral("--thoughtsctl"),
+                          QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("thoughtsctl")), QStringLiteral("--out"), path()};
+    if (!m_docsRoot.isEmpty()) arguments << QStringLiteral("--docs") << m_docsRoot;
+    // The page the model wrote last, with the user's own words as they are now.
+    if (ownWordsOnly) arguments << QStringLiteral("--summary") << QDir(QFileInfo(path()).absolutePath()).filePath(QStringLiteral("summary.md"));
+    m_writer->start(QStringLiteral("python3"), arguments);
 }
 
 void MentalModelView::reload()
@@ -8854,13 +10045,14 @@ void MentalModelView::reload()
     QFile file(path());
     if (!file.open(QIODevice::ReadOnly)) {
         m_status->setText(i18n("No Mental Model yet."));
-        m_text->setMarkdown(i18n("A Mental Model describes you from your review cards: what you know well and what not yet, "
-                                 "what interests you, how you study, and what you like in answers. Each point links to the cards "
-                                 "it comes from. It is written by an agent from your cards and appears here."));
+        m_text->setMarkdown(i18n("A Mental Model describes you from your review cards, the feedback you starred and your own words: "
+                                 "what you know well and what not yet, what interests you, how you study, and what you like in answers. "
+                                 "Each point links to the cards it comes from. It is written by an agent and appears here; "
+                                 "what you write under Your Words is shown first, as you wrote it."));
         return;
     }
     m_loaded = QFileInfo(file).lastModified();
-    m_status->setText(i18n("Written from your review cards · updated %1", QLocale().toString(m_loaded, QLocale::ShortFormat)));
+    m_status->setText(i18n("Written from your review cards, starred feedback and your own words · updated %1", QLocale().toString(m_loaded, QLocale::ShortFormat)));
     // No HTML: quoted card text such as "docs-import-<id>" must show as written, not as a tag.
     m_text->document()->setMarkdown(QString::fromUtf8(file.readAll()),
                                     QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub | QTextDocument::MarkdownNoHTML));

@@ -263,6 +263,102 @@ void expireProposalClaims(SourcePublisher &publisher, const Json &result)
     publisher.state.remove(pendingKey);
 }
 
+std::optional<Json> applyProposalClaims(SourcePublisher &publisher, const QString &path, const QByteArray &content)
+{
+    QString error;
+    const QList<QJsonObject> claims = ProposalDecisions::claimsForConflictResolution(proposalClaimDatabase(publisher), path, QString::fromUtf8(content), &error);
+    if (!error.isEmpty()) {
+        publisher.report(QStringLiteral("Proposal decisions for %1 are unavailable and wait for the next Sync: %2").arg(path, error));
+        return std::nullopt;
+    }
+    if (claims.isEmpty()) {
+        return std::nullopt;
+    }
+    const std::optional<bool> capable = serverReadsClaims(publisher.api);
+    if (!capable || !*capable) {
+        // A later upload of the file carries them; the server then matches them late.
+        return std::nullopt;
+    }
+    Json result = Json::array();
+    for (const QJsonObject &claim : claims) {
+        result.append(toJson(claim));
+    }
+    publisher.report(QStringLiteral("Recording %1 proposal decision(s) with the source change %2.").arg(claims.size()).arg(path));
+    return result;
+}
+
+void expireApplyProposalClaims(SourcePublisher &publisher, const Json &mutation, const Json &result)
+{
+    QStringList ids;
+    for (const Json &claim : Py::iterate(Py::get(mutation, QStringLiteral("proposal_decisions"), Json::array()))) {
+        const Json id = Py::get(claim, QStringLiteral("decision_id"));
+        if (id.isString()) ids.append(id.toString());
+    }
+    if (ids.isEmpty() || Py::get(result, QStringLiteral("outcome")) == Json(QStringLiteral("conflict"))) {
+        return;
+    }
+    qint64 matched = 0, other = 0;
+    for (const Json &answer : Py::iterate(Py::get(result, QStringLiteral("proposal_decisions"), Json::array()))) {
+        const Json outcome = Py::get(answer, QStringLiteral("outcome"));
+        (outcome == Json(QStringLiteral("matched")) || outcome == Json(QStringLiteral("matched_late")) ? matched : other) += 1;
+    }
+    QString error;
+    if (!ProposalDecisions::forgetClaims(proposalClaimDatabase(publisher), ids, &error)) {
+        publisher.report(QStringLiteral("Answered proposal decisions could not be removed: ") + error);
+    } else if (matched || other) {
+        publisher.report(QStringLiteral("The server recorded %1 proposal decision(s); %2 needed no change.").arg(matched).arg(other));
+    }
+}
+
+std::optional<QByteArray> withClaimedDecisions(const SourcePublisher &publisher, const QString &path, const QByteArray &text)
+{
+    QString error;
+    const QList<QJsonObject> claims = ProposalDecisions::storedClaims(proposalClaimDatabase(publisher), &error, {path});
+    if (!error.isEmpty() || claims.isEmpty()) {
+        return std::nullopt;
+    }
+    QString source = QString::fromUtf8(text);
+    if (source.toUtf8() != text) {
+        return std::nullopt;
+    }
+    QHash<QString, QString> wrappers; // proposal ID -> SHA-256 of its wrapper in `text`
+    for (const AgentProposedEdit &proposal : parseAgentProposals(path, source).proposals) {
+        wrappers.insert(proposal.id, ProposalDecisions::wrapperSha256(source, proposal));
+    }
+    // A claim stands for its decision only on the wrapper it was made on.
+    QStringList accepted, rejected;
+    for (const QJsonObject &claim : claims) {
+        const QString id = claim.value(QStringLiteral("proposal_id")).toString();
+        const auto wrapper = wrappers.constFind(id);
+        if (wrapper == wrappers.cend() || wrapper.value() != claim.value(QStringLiteral("wrapper_sha256")).toString()) {
+            continue;
+        }
+        accepted.removeAll(id);
+        rejected.removeAll(id);
+        const QString action = claim.value(QStringLiteral("action")).toString();
+        if (action == QLatin1String("accept")) {
+            accepted.append(id);
+        } else if (action == QLatin1String("reject") || action == QLatin1String("withdraw")) {
+            rejected.append(id);
+        }
+        // A partial decision also edited the text, in a way no claim records.
+    }
+    if (accepted.isEmpty() && rejected.isEmpty()) {
+        return std::nullopt;
+    }
+    for (const auto &[ids, action] : {std::pair {accepted, QStringLiteral("accept")}, std::pair {rejected, QStringLiteral("reject")}}) {
+        if (ids.isEmpty()) {
+            continue;
+        }
+        QString decided;
+        if (!decideAgentProposals(path, source, ids, action, &decided, nullptr, nullptr)) {
+            return std::nullopt;
+        }
+        source = decided;
+    }
+    return source.toUtf8();
+}
+
 int dropInapplicableProposalClaims(const QString &docsRoot, const QString &manifestPath, const QString &sourceStatePath, const QString &database,
                                    const std::function<void(const QString &)> &report)
 {

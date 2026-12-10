@@ -27,7 +27,14 @@
 #include <optional>
 
 #include "agentproposalparser.h"
+#include "appsignin.h"
+#include "projectsharedialog.h"
 
+class QNetworkAccessManager;
+#include "reviewstore.h"
+
+class KMessageWidget;
+class QAction;
 class QCloseEvent;
 class QCheckBox;
 class QComboBox;
@@ -281,6 +288,9 @@ public:
     void setFedoraProjections(const QJsonObject &projections);
     void setPdfSyncState(const QJsonObject &state);
     void showServerDetails();
+    // Sign In (signindialog.h), filled from a thoughts://connect link when one is given. An open
+    // Sign In is brought forward (and filled again) rather than opened twice.
+    void showSignIn(const std::optional<AppSignIn::ConnectLink> &link = std::nullopt);
     void showSummary();
     void reloadReviewCards();
     // An agent created a Project or imported a PDF through the app (create-project, import-document).
@@ -311,10 +321,15 @@ public:
                                           const QVariantMap &information);
     Q_INVOKABLE void applySourceMonitoringBatch(quint64 requestId, const QVariantMap &information);
 
+    // Where Sign In, Share… and Report a Problem… find the server's tokens (tests: a fake store).
+    AppSignIn::Hooks serverAccountHooks() const;
+
 Q_SIGNALS:
     void noteAttachmentOpenRequested(const QVariantMap &attachment);
     void sourceMonitoringBatchRequested(quint64 requestId, const QStringList &targets);
     void documentActivated(const QString &pdfPath);
+    // A web page of a project's folder, from the Library: in a tab beside `pdfPath`, a PDF of its folder.
+    void htmlPageActivated(const QString &pdfPath, const QString &pagePath);
     void documentPageActivated(const QString &pdfPath, int page, const QString &documentId = {}, const QString &displayTitle = {}, const QString &projectId = {});
     // A Library search result: open the PDF, mark the query's words, and go to page (if > 0).
     void librarySearchPageActivated(const QString &pdfPath, int page, const QString &query);
@@ -345,11 +360,16 @@ Q_SIGNALS:
     void libraryDisplayNameRequested(const QString &filename, const QString &sha256, const QString &displayName);
     void libraryRemovalRequested(const QString &pdfPath, const QString &filename, const QString &sha256, const QString &displayName);
     void projectAttachmentChangedLocally(const QString &target);
+    // Review cards changed kind or were retired here (a Project's Review cards menu): reviews and
+    // the readers' Cards lists read them again.
+    void reviewCardsChangedLocally();
     void projectExportRequested(const QJsonObject &project, const QString &destination);
     void trackPdfRequested();
     void syncRequested();
     void reviewOverviewRequested();
     void agentNotesRequested();
+    // Viewer: the reader windows with the documents open in them.
+    void viewerRequested();
     void sourceMonitoringInformationRequested(const QString &pdfPath);
     void syncOperationsRequested();
     void syncOperationLogsRequested(const QString &operationId);
@@ -358,10 +378,14 @@ Q_SIGNALS:
     void agentProposalsResolveRequested(const QString &bundleId, const QString &action, const QStringList &proposalIds);
     // The user accepted or rejected proposals here, or undid that, and the
     // sources on this computer changed: the app sends it by itself shortly.
-    void agentProposalsDecidedLocally();
+    // action "accept", "disregard" or "undo"; sourcePaths the files written (absolute).
+    void agentProposalsDecidedLocally(const QString &action, const QStringList &sourcePaths);
     void reviewCorrespondenceReviewRequested(const QVariantMap &payload);
     // "Remove from Project" on an agent conversation row: @p record is the removed next revision to queue.
     void agentConversationRemoveRequested(const QVariantMap &record);
+    // This computer signed in or out, or a server address or device token was saved in the
+    // Server dialog: the app connects with what is stored now, without a restart.
+    void serverConnectionChanged();
 
 protected:
     void showEvent(QShowEvent *event) override;
@@ -419,7 +443,17 @@ private Q_SLOTS:
     void moveLibrarySourceDocument(const QJsonObject &project, const QJsonObject &document);
     void setSourceMovePlanner(SourceMovePlanner planner) { m_sourceMovePlanner = std::move(planner); }
     void setServerTokenWriter(ServerTokenWriter writer) { m_serverTokenWriter = std::move(writer); }
+    // Where Sign In and the Server dialog keep tokens and send requests (tests: a fake secret
+    // store and server). A token writer set above is used when these give none.
+    void setServerAccountHooks(AppSignIn::Hooks hooks) { m_serverAccountHooks = std::move(hooks); }
     void editLibraryProject(const QJsonObject &project, const QString &action, const QJsonObject &document = {});
+    // Removes several of a Project's documents after one confirmation: each entry is a document
+    // and whether its source is missing (those start ticked).
+    void removeLibraryDocuments(const QJsonObject &project, const QList<QPair<QJsonObject, bool>> &documents);
+    // A Project's Review cards menu (review-card-kinds.md §2.3, §6.4): the kind its cards follow,
+    // queued as a set_review_kind Library-project action, and Retire project cards….
+    void setLibraryProjectReviewKind(const QJsonObject &project, const QString &kind);
+    void retireLibraryProjectCards(const QJsonObject &project);
     void showDocumentInformation(const QString &pdfPath);
     void undoOverviewChange();
     void redoOverviewChange();
@@ -434,6 +468,7 @@ private Q_SLOTS:
 private:
     SourceMovePlanner m_sourceMovePlanner;
     ServerTokenWriter m_serverTokenWriter;
+    AppSignIn::Hooks m_serverAccountHooks;
     void requestSourceMovePlan(const QJsonObject &request, QObject *context,
                                std::function<void(const QJsonObject &plan, const QString &error)> reply);
     struct CommentState {
@@ -541,7 +576,8 @@ private:
     void finishDocumentReload(const QString &stem, const std::optional<TrackedCommentDocument> &document);
     void startFullReload(bool discoverIncludedSources = false, const QString &reason = {});
     void finishFullReload(const QList<TrackedCommentDocument> &documents, bool liveSourcesValid = true, std::optional<quint64> generation = std::nullopt,
-                          const QByteArray &catalogBaseline = {}, const QMap<QString, QString> &settingsIdentity = {});
+                          const QByteArray &catalogBaseline = {}, const QMap<QString, QString> &settingsIdentity = {},
+                          const QString &projectStoreIdentity = {});
     void enqueueMutation(PendingMutation mutation);
     void startNextMutation();
     void finishMutation(const PendingMutation &mutation, const QVariantMap &result);
@@ -549,7 +585,7 @@ private:
     bool shouldIgnoreLocalWrite(const QString &path);
     void flushQueuedMutations();
     void refreshWatchPaths();
-    void requestCatalogCheck(bool inventory);
+    void requestCatalogCheck(bool inventory, const QString &reason = QStringLiteral("request"));
     void refreshFileSnapshots();
     void restoreWindowState();
     void saveWindowState();
@@ -558,6 +594,8 @@ private:
     void applyLibraryColumnDefaults();
     void setLibraryColumnVisible(int column, bool visible);
     void saveLibraryColumns();
+    // No widths saved yet: each column fits its contents and Project takes what is left.
+    void fitLibraryColumns();
     void updateCommentSummary();
     void updateDashboardSummary(bool refreshLibrary = true);
     void updateSyncBuildSummary();
@@ -580,6 +618,17 @@ private:
     void applyLibraryModificationDates(const QList<QTreeWidgetItem *> *detached = nullptr);
     void applyLibraryReviewCounts(const QList<QTreeWidgetItem *> *detached = nullptr);
     QList<QTreeWidgetItem *> libraryProjectItems(const QList<QTreeWidgetItem *> *detached) const;
+    // Who has each Library project (GET /v1/project-links): a chain on a shared project's row, a
+    // broken one when its sharing ended, the sentence in its tooltip; asked at most once a minute.
+    void refreshProjectLinks();
+    // Once per link: the member's copy stopped following (or the member left the owner's project).
+    void noticeEndedProjectLinks();
+    QHash<QString, ProjectShares::LinkState> m_projectLinks;
+    // Every link, live or ended (a project shared with several people has one per person).
+    QList<ProjectShares::LinkState> m_projectLinkList;
+    QElapsedTimer m_projectLinksAsked;
+    bool m_projectLinksPending = false;
+    QNetworkAccessManager *m_projectLinksNetwork = nullptr;
     QTimer *m_libraryTreeTimer = nullptr;
     bool m_libraryTreeDirty = false;
     QStringList m_libraryTreeReasons;
@@ -610,7 +659,19 @@ private:
     QTimer *m_reloadTimer = nullptr;
     QTimer *m_autoSaveTimer = nullptr;
     QTimer *m_persistenceRetryTimer = nullptr;
+    // The Library change check (catalogue signature): after a change event, at
+    // most one per CatalogCheckSpacingMs, none during a full reload, and a
+    // fallback every CatalogFallbackCheckMs while the window is shown.
+    static constexpr int CatalogCheckDelayMs = 500;
+    static constexpr int CatalogCheckSpacingMs = 2000;
+    static constexpr int CatalogFallbackCheckMs = 60000;
     QTimer *m_catalogPollTimer = nullptr;
+    QTimer *m_catalogFallbackTimer = nullptr;
+    int m_catalogCheckDelayMs = CatalogCheckDelayMs;
+    int m_catalogCheckSpacingMs = CatalogCheckSpacingMs;
+    QElapsedTimer m_lastCatalogCheck;
+    // What asked for the next check (developer log).
+    QSet<QString> m_catalogCheckReasons;
     bool m_catalogSignatureCheckRunning = false;
     bool m_catalogCheckRequested = false;
     // Canonical source path -> Library PDF filenames published from it.
@@ -678,6 +739,17 @@ private:
     // Review: Browse cards and Mental Model, as on the phone.
     QTabWidget *m_reviewPage = nullptr;
     ReviewCardsWidget *m_reviewCardsWidget = nullptr;
+    // Cards Thoughts retired because their passage left the note (ReviewAutoRetire): one notice
+    // above the tabs, with Restore for one card and Show (Browse cards, Retired) for several. Each
+    // retirement is told once: remembered as shown when the notice is on screen.
+    KMessageWidget *m_autoRetireNotice = nullptr;
+    QAction *m_autoRetireRestoreAction = nullptr;
+    QAction *m_autoRetireShowAction = nullptr;
+    QList<ReviewAutoRetire::Notice> m_autoRetireNotices; // What the notice tells, oldest first.
+    void addAutoRetireNotices(const QList<ReviewAutoRetire::Notice> &notices);
+    // The notice as the cards stand now: a card restored since (here or elsewhere) leaves it.
+    void updateAutoRetireNotice();
+    void rememberShownAutoRetireNotices();
     MentalModelView *m_mentalModelView = nullptr;
     QLabel *m_librarySummary = nullptr;
     QLabel *m_librarySelectionDetails = nullptr;
@@ -688,6 +760,7 @@ private:
     QComboBox *m_typeFilter = nullptr;
     QPushButton *m_reviewCardsButton = nullptr;
     QPushButton *m_agentNotesButton = nullptr;
+    QPushButton *m_viewerButton = nullptr;
     QPushButton *m_syncButton = nullptr;
     QPushButton *m_fedoraDetailsButton = nullptr;
     QLabel *m_pdfSyncStatus = nullptr;
@@ -797,6 +870,10 @@ private:
     bool m_restoredWindowState = false;
     // Set while code moves Library columns, so only the user's moves are saved.
     bool m_libraryColumnsUpdating = false;
+    // Whether the Library columns have widths of their own (restored, or set by the user); until then
+    // they fit their contents after each rebuild.
+    bool m_libraryColumnsSized = false;
+    QTimer *m_libraryColumnsSaveTimer = nullptr;
     bool m_editorDirty = false;
     bool m_chatGptUrlDirty = false;
     bool m_openChatGptAfterSave = false;

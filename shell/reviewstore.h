@@ -19,6 +19,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "reviewinterval.h"
 
@@ -80,6 +81,63 @@ struct State {
 // The spec's section 4 for every card with events (card_id -> state); a card without any is
 // active. A pure function of the set of events: their order does not matter.
 QHash<QString, State> fold(const QList<QJsonObject> &events);
+}
+
+/**
+ * Knowledge cards and project cards (thoughts-server protocol/review-card-kinds.md). Knowledge cards
+ * keep today's schedule; project cards come back at least a week after their latest answer, and
+ * at once when their passage changed. A card follows its Library Projects unless the user chose
+ * its kind (a set_review_kind queue action, or the kind it was made with in its record).
+ */
+namespace ReviewKinds
+{
+QString capability();     // "review_card_kinds_v1"
+QString action();         // "set_review_kind": the review event queue action and the Library-project action
+QString field();          // "review_kind": of kind events, card records and catalogue entries
+QString knowledge();      // "knowledge"
+QString project();        // "project"
+QString followProject();  // "follow_project": the card follows its Projects again
+QString sourceCard();     // "card": the user chose the card's kind
+QString sourceProject();  // "project": a Project holds the card
+QString sourceDefault();  // "default": no Project holds it
+QString passageField();   // "passage": the passage an answer was given on
+int projectIntervalDays(); // 7: at most this many days between reviews of a project card
+// Whether @p event is a kind event (queue_action set_review_kind), valid or not.
+bool isEvent(const QJsonObject &event);
+// The kind a catalogue entry gives its cards: knowledge unless it says project.
+QString projectKind(const QJsonObject &project);
+// Section 4: the catalogue entries that hold the card, in catalogue order.
+QList<QJsonObject> cardProjects(const QJsonObject &cardRecord, const QJsonArray &projects);
+struct Kind {
+    QString kind;           // knowledge() or project()
+    QString source;         // sourceCard(), sourceProject() or sourceDefault()
+    QStringList projectIds; // The Projects that hold the card, in catalogue order.
+    QString projectsKind;   // The kind the card would follow: project() when any of them is a project Project.
+    bool isProject() const { return kind == project(); }
+};
+// Section 3: a pure function of the card's events, its record and the catalogue; the order of the
+// events does not matter.
+Kind fold(const QJsonObject &cardRecord, const QList<QJsonObject> &events, const QJsonArray &projects);
+// The card's latest valid kind event (section 3 step 1), or an empty object.
+QJsonObject latestEvent(const QString &cardId, const QList<QJsonObject> &events);
+// Section 6.1: the card's latest answer that no retraction took back, or an empty object.
+QJsonObject latestAnswer(const QString &cardId, const QList<QJsonObject> &events);
+// Section 6.3: what an answer given now carries as "passage" ({"segments": [{segment_id,
+// content_sha256}…]}), or an empty object when the card has no complete version-2 segments.
+QJsonObject passageStamp(const QJsonObject &cardRecord);
+// Section 6.3: the passage differs from the one the latest answer was given on.
+bool passageChanged(const QJsonObject &cardRecord, const QList<QJsonObject> &events);
+// Sections 6.2 and 6.3: a project card's due time from the knowledge schedule's @p scheduledDueAt
+// (invalid: not scheduled). A card never answered keeps it.
+QDateTime projectDueAt(const QJsonObject &cardRecord, const QList<QJsonObject> &events, const QDateTime &scheduledDueAt);
+// An ISO 8601 time with a zone, else invalid (kind events and answers need one).
+QDateTime parseTime(const QString &value);
+// The catalogue the fold reads: the Library-project records as this computer last received them
+// (GET /v1/library/projects, kept in .thoughts/library-projects.json), with this computer's queued
+// set_review_kind and remove actions applied. Read again only when the file changed.
+QJsonArray catalogue(const QString &docsRoot);
+// The catalogue entry @p projectId of @p projects, or an empty object.
+QJsonObject catalogueProject(const QJsonArray &projects, const QString &projectId);
 }
 
 /**
@@ -158,6 +216,12 @@ struct TagGroup {
     QJsonObject extra = {};
     // beforePhase(), beforeAndAfterPhase(), or empty: asked after the answer only.
     QString phase = {};
+    // ReviewKinds::knowledge() or ReviewKinds::project(): asked only on that kind of card; empty: on
+    // every card (review_tag_card_kinds_v1, 4 Dec 2026).
+    QString cardKind = {};
+    // A number row (review_tag_ranges_v1): {"min", "max", "unit"}, any whole number from min to max,
+    // recorded as the tag "<number><unit>" ("37%"); empty for every other group.
+    QJsonObject range = {};
     bool operator==(const TagGroup &other) const = default;
 };
 QString groupsEntityType();
@@ -211,6 +275,29 @@ bool setPhase(QList<TagGroup> &groups, const QString &groupId, const QString &ph
 bool askedBefore(const TagGroup &group);
 // Whether the group is asked after the answer (not "before" only).
 bool askedAfter(const TagGroup &group);
+// A group without steps or tags is a free-text row (4 Dec 2026, "Feedback from people"): the review
+// shows a box for the group's note (review_group_notes under its id) instead of a slider.
+bool isTextGroup(const TagGroup &group);
+// A number row (4 Dec 2026, Completion 0-100%): a slider over every whole number of its range.
+bool isRangeGroup(const TagGroup &group);
+// The tag a number row records for @p value: "37%" for 37 with unit "%".
+QString rangeTag(const TagGroup &group, int value);
+// The number @p tag stands for in the number row @p group, or nothing when it is no value of it.
+std::optional<int> rangeValue(const TagGroup &group, const QString &tag);
+// Servers that accept groups with a `range`; until one does, such records stay queued.
+QString rangeCapability();
+// Servers that accept groups with a `card_kind`; until one does, such records stay queued.
+QString cardKindCapability();
+// Whether a stored record has a group with a card kind, which needs cardKindCapability().
+bool recordHasCardKind(const QJsonObject &record);
+// Asks @p groupId only on knowledge or only on project cards (ReviewKinds::knowledge(),
+// ReviewKinds::project()), or on every card (empty). False (and @p error) for another value or a
+// group that no longer exists.
+bool setCardKind(QList<TagGroup> &groups, const QString &groupId, const QString &cardKind, QString *error = nullptr);
+// Whether the group is asked on a card of @p cardKind (ReviewCard::reviewKind).
+bool askedOn(const TagGroup &group, const QString &cardKind);
+// The groups asked on a card of @p cardKind, in layout order.
+QList<TagGroup> groupsFor(const QList<TagGroup> &groups, const QString &cardKind);
 // The group the agent predicts recall for: the first "before_and_after" group with a scale; null
 // when there is none (then no prediction is asked for).
 const TagGroup *recallGroup(const QList<TagGroup> &groups);
@@ -313,6 +400,10 @@ struct ReviewCard {
     QDateTime skippedUntil;
     QList<QJsonObject> history;
     QJsonObject sourceLocation; // Disposable local location, never written into the card record.
+    // The record as stored, before this computer's view of its sources changed it (cards() lines a
+    // card up with the source as it is now). An edit checks that this, not the view, is unchanged.
+    QJsonObject savedRecord;
+    const QJsonObject &stored() const { return savedRecord.isEmpty() ? record : savedRecord; }
 
     QString id() const;
     QString status() const;
@@ -344,10 +435,100 @@ struct ReviewCard {
     QStringList tagsOfEvent(const QJsonObject &event) const;
 
     QHash<QString, QString> tagMerges; // ReviewTags::mergeMapping of the synced merges.
+
+    // Its kind (ReviewKinds::fold), as ReviewStore::cards() reads it. A project card's
+    // schedule.dueAt is the capped due time (ReviewKinds::projectDueAt); scheduledDueAt is the
+    // knowledge schedule's (invalid when it gives none).
+    QString reviewKind = QStringLiteral("knowledge");
+    QString reviewKindSource = QStringLiteral("default");
+    QStringList kindProjectIds;
+    QString projectsKind = QStringLiteral("knowledge");
+    bool passageChanged = false; // Project cards only: "Changed since you last saw it".
+    QDateTime scheduledDueAt;
+    bool isProjectCard() const { return reviewKind == QLatin1String("project"); }
 };
+
+// A project card's progress and diary (user, 7 Dec 2026: "for project cards it should open the progress
+// since previous times and also the previous iterations (like a diary) and then ask our feedback"):
+// what each answer recorded in the number rows (Completion), the free-text rows (Goal, Feedback from
+// people, What I think now) and the notes, read with the current tag groups.
+namespace ReviewProgress
+{
+struct Number {
+    QString groupId;
+    QString name;
+    int value = 0;
+    QString unit;
+};
+struct Text {
+    QString groupId;
+    QString name;
+    QString note;
+    bool before = false; // asked before the answer (the Goal)
+};
+struct Entry {
+    QDateTime at; // when it was answered; invalid for the step being answered now
+    QList<Number> numbers; // in the groups' order
+    QList<Text> texts; // in the groups' order
+    QString beforeNote; // the before step's note
+    QString note; // the answer's note
+    bool isEmpty() const { return numbers.isEmpty() && texts.isEmpty() && beforeNote.isEmpty() && note.isEmpty(); }
+};
+// What @p tags and @p notes (review_group_notes) say in @p groups' number and text rows.
+Entry entryOf(const QStringList &tags, const QHash<QString, QString> &notes, const QList<ReviewTags::TagGroup> &groups);
+// The card's answers still in effect, newest first, each read with @p groups.
+QList<Entry> diary(const ReviewCard &card, const QList<ReviewTags::TagGroup> &groups);
+// The number row of @p entry for @p groupId, if it has one.
+std::optional<Number> numberOf(const Entry &entry, const QString &groupId);
+// The text row of @p entry for @p groupId, empty when it has none.
+QString textOf(const Entry &entry, const QString &groupId);
+}
 
 // The Project document a card belongs to (protocol/project-document-publication.md §4).
 QString cardDocumentId(const ReviewCard &card, const QString &docsRoot);
+
+/**
+ * Cards Thoughts retired itself (server review_card_auto_retire_v1): when a card's whole passage
+ * was removed from its note, the server writes an ordinary retire event (ReviewRetire) with
+ * origin_id "thoughts-passage-check", reason "passage_removed" and
+ * "passage_removed": {"source_files": [...], "pdf": "<Library PDF>"}; when the passage comes back,
+ * a restore with reason "passage_returned". The Library tells the user once about each such
+ * retirement still in effect; this Mac remembers which ones it told (shownNoticesPath()).
+ */
+namespace ReviewAutoRetire
+{
+QString originId();              // "thoughts-passage-check"
+QString passageRemovedField();   // "passage_removed": the reason, and the field naming the note
+int noticeDays();                // 7: an older retirement is not announced (a fresh Mac syncing history).
+// Whether Thoughts wrote @p event (its origin_id is originId()).
+bool isAutomatic(const QJsonObject &event);
+struct Notice {
+    QString eventId; // The retire event.
+    QString cardId;
+    QString question;
+    QDateTime retiredAt;
+    QString pdf;             // passage_removed.pdf, else the card's Library PDF.
+    QStringList sourceFiles; // passage_removed.source_files (Library paths).
+};
+// The retirement by Thoughts in effect for @p card: its retire event is the one in effect
+// (schedule.retireEventId) and came from originId(). Nothing for a card the user retired again
+// since, or that was restored or deleted.
+std::optional<Notice> retirementOf(const ReviewCard &card);
+// The retirements of @p cards the user was not told about yet: in effect (retirementOf), not
+// in @p shown (event_id -> when it was shown) and made at most noticeDays() before @p now.
+// Oldest first.
+QList<Notice> pendingNotices(const QList<ReviewCard> &cards, const QHash<QString, QDateTime> &shown, const QDateTime &now);
+// The note a notice names: the name of the Library Project document of its PDF (@p projects as
+// LibraryProjectStore::projects gives them), else the file name of its first source, else its PDF.
+QString noteName(const Notice &notice, const QJsonArray &projects);
+// This Mac's record of the notices shown: a JSON file of the application data, never synced.
+QString shownNoticesPath();
+// event_id -> when its notice was shown; empty when the file is missing or unreadable.
+QHash<QString, QDateTime> shownNotices(const QString &path = shownNoticesPath());
+// Adds @p notices to the record as shown at @p now; entries shown more than 30 days before @p now
+// are dropped (their retirements are older than noticeDays() by then).
+bool rememberShown(const QList<Notice> &notices, const QDateTime &now, const QString &path = shownNoticesPath());
+}
 
 // What a reader tab's "Copy for agent" adds about the PDF version on screen (@p pdfSha256): the
 // cards of @p cards answered on that version (their answers given on it, with tags by @p groups
@@ -359,6 +540,10 @@ QString cardDocumentId(const ReviewCard &card, const QString &docsRoot);
 // there is none.
 QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonObject> &answerFeedback, const QList<QJsonObject> &textFeedback,
                              const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256);
+// "Copy for agent" on an HTML page's tab: the document feedback of @p textFeedback given in the page
+// @p path (its Library path) on its version @p pageSha256, without comments, then what each kind
+// asks of the agent. Empty when there is none.
+QString agentHtmlPageFeedback(const QList<QJsonObject> &textFeedback, const QString &path, const QString &pageSha256);
 
 
 /**
@@ -520,6 +705,16 @@ public:
     // Rebuildable, read-only-to-consumers SQL projection of cards and their complete history.
     bool refreshQueryDatabase(const QString &databasePath, QString *error = nullptr) const;
     QJsonObject sourceCardCommand(const QJsonObject &request, const QString &bundleRoot);
+    // thoughtsctl create-pdf-review-card (an agent's card on a Library PDF, also one without
+    // editable source such as an imported paper; sourceCardCommand routes it here): the same card
+    // as Add Review Card on an area of the PDF. Fields: document (the exact Library PDF filename in
+    // current_pdfs), page (one-based), text (words of that page; the card's areas are around them,
+    // one per column) or rect ([x0, y0, x1, y1] of the page, 0 to 1) or neither (the page's text
+    // area), question, due_at (ISO with timezone), request_id (UUID, the card's ID: an identical
+    // retry replays, other arguments give request_conflict) and kind (knowledge or project; left
+    // out, the card follows its Project). A PDF built from a source gets markers in it as in the
+    // app; when its source cannot be linked the request is refused (not_linkable).
+    QJsonObject pdfCardCommand(const QJsonObject &request, const QString &bundleRoot);
     ReviewImportResult importAgentOutput(const QByteArray &output, const QVariantMap &document, int maxCandidates = 6);
     ReviewImportResult createBasicCards(const QVariantMap &document, int *skipped = nullptr);
     bool createManualCard(const QVariantMap &document,
@@ -531,7 +726,8 @@ public:
                           QString *error = nullptr,
                           int firstDueDays = 0,
                           const QDateTime &customFirstDueAt = {},
-                          const ReviewAnchorPlan *preparedPlan = nullptr, const QString &preparedCardId = {});
+                          const ReviewAnchorPlan *preparedPlan = nullptr, const QString &preparedCardId = {},
+                          const QJsonObject &extraFields = {});
     // A card made from a selection in the HTML view (thoughts-html-view-SPEC.md): no page, rect or
     // regions; @p html carries created_in "html", html_edition_sha256, text_quote and optionally
     // source_range. Saved with source_link.state = pending_server_link: the server places its
@@ -549,8 +745,9 @@ public:
     bool markNeedsReanchor(const QString &cardId, QString *error = nullptr);
     // Removes the markers of deleted cards whose removal was left pending, once that is safe. Returns how many.
     int retryPendingMarkerRemovals(QStringList *errors = nullptr) const;
-    // Except for a deletion, the event records the PDF on screen (reviewVersion()): from @p cardRecord
-    // when given (the caller's copy of the card), else from the card read again. @p reviewPhases
+    // Except for a deletion, the event records the PDF on screen (reviewVersion()) and the passage the
+    // answer is given on (ReviewKinds::passageStamp): from @p cardRecord when given (the caller's copy
+    // of the card), else from the card read again. @p reviewPhases
     // (ReviewPhases::toField) is recorded with an answer given in two steps.
     bool recordRating(const QString &cardId, const QString &rating, const QDateTime &reviewedAt = QDateTime::currentDateTimeUtc(), QString *error = nullptr, const QDateTime &scheduledDueAt = {}, QString *recordedEventId = nullptr, const QString &reviewAction = {}, const QStringList &reviewTags = {},
                       const QHash<QString, QString> &groupNotes = {}, const QHash<QString, ReviewContextNotes::Note> &contextNotes = {},
@@ -655,6 +852,17 @@ public:
     bool restoreRetiredCard(const QString &cardId, QString *error = nullptr, const QDateTime &now = QDateTime::currentDateTimeUtc(),
                             QString *recordedEventId = nullptr);
     bool undoRetire(const QString &eventId, QString *error = nullptr, const QDateTime &now = QDateTime::currentDateTimeUtc());
+    // Make project card, Make knowledge card, Follow the Project (ReviewKinds): one set_review_kind
+    // queue action with @p kind (knowledge, project or follow_project), written and queued like a
+    // retire, after the card's earlier kind events (1 ms later when the clock says otherwise).
+    bool setCardKind(const QString &cardId, const QString &kind, QString *error = nullptr, const QDateTime &now = QDateTime::currentDateTimeUtc(),
+                     QString *recordedEventId = nullptr);
+    // The active (not retired, not deleted) project cards that the Project @p projectId holds, of @p cards.
+    static QList<ReviewCard> activeProjectCards(const QList<ReviewCard> &cards, const QString &projectId);
+    // "Retire project cards…" of a Project: one retire for each of its active project cards, all with
+    // the same reviewed_at, queued in one batch. @p retiredIds: the cards retired.
+    bool retireProjectCards(const QString &projectId, QString *error = nullptr, const QDateTime &now = QDateTime::currentDateTimeUtc(),
+                            QStringList *retiredIds = nullptr);
     bool setCardsDeleted(const QStringList &cardIds, bool deleted, const QDateTime &now, QString *error = nullptr);
     bool deleteCard(const QString &cardId, const QDateTime &deletedAt = QDateTime::currentDateTimeUtc(), QString *error = nullptr);
     bool restoreCard(const QString &cardId, const QDateTime &restoredAt = QDateTime::currentDateTimeUtc(), QString *error = nullptr);

@@ -34,6 +34,7 @@ class AgentProposalOverlayUtilsTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void onlyChangedWordsAreHighlightedWhenMarked();
     void preservesProseFragments();
     void joinsWordsOnTheSameRenderedLine();
     void keepsDistantFragmentsSeparate();
@@ -312,6 +313,26 @@ void AgentProposalOverlayUtilsTest::anchorsMarkerOnOwnOccurrence()
     QCOMPARE(anchors.value(QStringLiteral("copies")), 5);
     QCOMPARE(anchors.value(QStringLiteral("legacy")), 7);
     QCOMPARE(anchors.value(QStringLiteral("unsized")), 9);
+}
+
+// The server marks which words of a proposal differ from its original text (28 Nov 2026): only
+// those are highlighted then; places with no mark, from an older server, all are.
+void AgentProposalOverlayUtilsTest::onlyChangedWordsAreHighlightedWhenMarked()
+{
+    const auto place = [](int index, QJsonValue changed) {
+        QJsonObject object {{QStringLiteral("index"), index}};
+        if (!changed.isUndefined()) object.insert(QStringLiteral("changed"), changed);
+        return object;
+    };
+    const QJsonArray marked {place(0, false), place(1, true), place(2, false), place(3, true)};
+    const QJsonArray kept = Thoughts::changedAgentProposalPlaces(marked);
+    QCOMPARE(kept.size(), 2);
+    QCOMPARE(kept.at(0).toObject().value(QStringLiteral("index")).toInt(), 1);
+    QCOMPARE(kept.at(1).toObject().value(QStringLiteral("index")).toInt(), 3);
+    const QJsonArray unmarked {place(0, QJsonValue::Undefined), place(1, QJsonValue::Undefined)};
+    QCOMPARE(Thoughts::changedAgentProposalPlaces(unmarked), unmarked);
+    const QJsonArray noneChanged {place(0, false), place(1, false)};
+    QCOMPARE(Thoughts::changedAgentProposalPlaces(noneChanged), noneChanged);
 }
 
 QTEST_GUILESS_MAIN(AgentProposalOverlayUtilsTest)

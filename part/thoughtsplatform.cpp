@@ -11,6 +11,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QThread>
 #include <QUuid>
 
@@ -34,6 +35,7 @@
 #include <unistd.h>
 #endif
 #ifdef Q_OS_MACOS
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #endif
@@ -364,6 +366,31 @@ QString desktopDeviceAccount()
 #endif
 }
 
+QString computerName()
+{
+#if defined(Q_OS_MACOS)
+    // The name in System Settings › General › Sharing, e.g. "Alex's MacBook Pro".
+    if (CFStringRef name = SCDynamicStoreCopyComputerName(nullptr, nullptr)) {
+        const QString text = QString::fromCFString(name).trimmed();
+        CFRelease(name);
+        if (!text.isEmpty()) {
+            return text;
+        }
+    }
+#elif defined(Q_OS_WIN)
+    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+    if (GetComputerNameW(name, &size) && size > 0) {
+        return QString::fromWCharArray(name, int(size));
+    }
+#endif
+    QString host = QSysInfo::machineHostName().trimmed();
+    if (host.endsWith(QLatin1String(".local"), Qt::CaseInsensitive)) {
+        host.chop(6);
+    }
+    return host;
+}
+
 QString desktopOriginId()
 {
 #if defined(Q_OS_MACOS)
@@ -522,6 +549,37 @@ QString directoryLinkTarget(const QFileInfo &info)
 #endif
 }
 
+QString resolvedFilePath(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    const HANDLE handle = CreateFileW(reinterpret_cast<const wchar_t *>(native.utf16()), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    std::wstring buffer(MAX_PATH, wchar_t(0));
+    DWORD length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length >= buffer.size()) {
+        buffer.resize(length + 1);
+        length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(handle);
+    if (length == 0 || length >= buffer.size()) {
+        return {};
+    }
+    QString resolved = QString::fromWCharArray(buffer.data(), int(length));
+    if (resolved.startsWith(QLatin1String("\\\\?\\UNC\\"))) {
+        resolved = QLatin1String("\\\\") + resolved.mid(8);
+    } else if (resolved.startsWith(QLatin1String("\\\\?\\"))) {
+        resolved = resolved.mid(4);
+    }
+    return QFileInfo(QDir::fromNativeSeparators(resolved)).canonicalFilePath();
+#else
+    return QFileInfo(path).canonicalFilePath();
+#endif
+}
+
 bool replaceDirectoryLink(const QString &link, const QString &target, QString *error)
 {
 #ifdef Q_OS_WIN
@@ -622,12 +680,15 @@ void keepStandardStreamsPrivate()
 #endif
 }
 
-bool startInNewConsole(const QString &program, const QStringList &arguments, const QProcessEnvironment &environment)
+bool startInNewConsole(const QString &program, const QStringList &arguments, const QProcessEnvironment &environment, const QString &workingDirectory)
 {
     QProcess process;
     process.setProgram(program);
     process.setArguments(arguments);
     process.setProcessEnvironment(environment);
+    if (!workingDirectory.isEmpty()) {
+        process.setWorkingDirectory(workingDirectory);
+    }
 #ifdef Q_OS_WIN
     process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) {
         arguments->flags &= ~DWORD(CREATE_NO_WINDOW | DETACHED_PROCESS);
@@ -654,6 +715,39 @@ bool processIsRunning(const QString &pid)
     return running;
 #else
     return ::kill(pid_t(id), 0) == 0 || errno == EPERM;
+#endif
+}
+
+bool endWithThisProcess(qint64 pid)
+{
+#ifdef Q_OS_WIN
+    // One job for the whole run, never closed before this process ends: closing its last handle
+    // (when this process ends, also by a crash) ends every process in it.
+    static HANDLE job = [] {
+        HANDLE created = CreateJobObjectW(nullptr, nullptr);
+        if (created) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(created, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+                CloseHandle(created);
+                created = nullptr;
+            }
+        }
+        return created;
+    }();
+    if (!job || pid <= 0) {
+        return false;
+    }
+    HANDLE process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, DWORD(pid));
+    if (!process) {
+        return false;
+    }
+    const bool assigned = AssignProcessToJobObject(job, process);
+    CloseHandle(process);
+    return assigned;
+#else
+    Q_UNUSED(pid)
+    return false;
 #endif
 }
 
@@ -718,6 +812,10 @@ bool markDownloaded(const QString &path)
     const QByteArray value = "0081;" + QByteArray::number(QDateTime::currentSecsSinceEpoch(), 16) + ";Thoughts;";
     return ::setxattr(QFile::encodeName(path).constData(), "com.apple.quarantine", value.constData(), size_t(value.size()), 0, XATTR_NOFOLLOW) == 0;
 #elif defined(Q_OS_WIN)
+    // Opening the stream of a missing file would create the file, empty.
+    if (!QFileInfo(path).isFile()) {
+        return false;
+    }
     QFile zone(path + QStringLiteral(":Zone.Identifier"));
     const QByteArray value("[ZoneTransfer]\r\nZoneId=3\r\n");
     return zone.open(QIODevice::WriteOnly | QIODevice::Truncate) && zone.write(value) == value.size();

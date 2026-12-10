@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""build.py's Library note: found in the Library, rewritten with its generated-file line, only when it changed.
+"""build.py: the Library note (found in the Library, rewritten with its generated-file line, only when it changed), the
+user's own words (read, never written, shown first), all cards, and only starred feedback with the text around it.
 
 Run: python3 -m pytest tools/mental-model/test_build.py
 """
@@ -43,3 +44,117 @@ def test_the_note_is_rewritten_as_generated_only_when_it_changed(tmp_path):
     assert text.endswith("\n\n" + page)
     assert not build.write_note(note, page + "\n")  # the same page: nothing written, no Sync needed
     assert [path.name for path in tmp_path.iterdir()] == ["mental-model.md"]  # no temporary file left
+
+
+def test_project_cards_are_listed_apart(tmp_path, monkeypatch):
+    """Project cards describe work in progress, not what the user knows: they come under their own heading."""
+    def card(card_id, question, kind=None):
+        listed = {"card_id": card_id, "question": question, "project": "Project A", "document": {"name": "Notes"},
+                  "history": [], "status": "scheduled", "due_at": "2026-11-20T09:00:00.000Z"}
+        if kind:
+            listed["review_kind"] = kind
+        return listed
+
+    cards = [card("11111111-0000-4000-8000-000000000001", "What does the notation mean?", "knowledge"),
+             card("22222222-0000-4000-8000-000000000002", "Is the draft's second section done?", "project"),
+             card("33333333-0000-4000-8000-000000000003", "A card from before kinds?")]
+    knowledge, projects = build.by_kind(cards)
+    assert [c["card_id"][:8] for c in knowledge] == ["11111111", "33333333"]
+    assert [c["card_id"][:8] for c in projects] == ["22222222"]
+
+    request = tmp_path / "request.md"
+    monkeypatch.setattr(build, "args", type("Args", (), {"out": tmp_path / "mental-model.md", "request": request})(), raising=False)
+    monkeypatch.setattr(build, "note_data", lambda since: (0, "", []))
+    monkeypatch.setattr(build, "feedback_data", lambda images, first: (0, "", []))
+    since = build.when("2026-01-01T00:00:00Z")
+    assert build.write_page(cards, [], since, 3) is None
+    text = request.read_text()
+    reviews, rest = text.split("# Review cards", 1)[1].split(build.PROJECT_HEADING, 1)
+    assert "[[11111111]]" in reviews and "[[33333333]]" in reviews and "[[22222222]]" not in reviews
+    project_part = rest.split("# Feedback on documents", 1)[0]
+    assert "work in progress, not what the user knows" in build.PROJECT_HEADING
+    assert "[[22222222]]" in project_part and "All 1 project cards" in project_part
+
+    # Without project cards the input has no such heading.
+    build.write_page(knowledge, [], since, 3)
+    assert build.PROJECT_HEADING not in request.read_text()
+
+
+def test_every_card_goes_in_however_old(tmp_path, monkeypatch):
+    """All cards: one reviewed long before the drawings' window is there too."""
+    old = {"card_id": "44444444-0000-4000-8000-000000000004", "question": "An old card?", "project": "P", "document": {"name": "N"},
+           "history": [{"reviewed_at": "2025-01-02T09:00:00Z", "tags": ["Recalled"], "interval_days": 30}], "status": "scheduled"}
+    request = tmp_path / "request.md"
+    monkeypatch.setattr(build, "args", type("Args", (), {"out": tmp_path / "mental-model.md", "request": request})(), raising=False)
+    monkeypatch.setattr(build, "note_data", lambda since: (0, "", []))
+    monkeypatch.setattr(build, "feedback_data", lambda images, first: (0, "", []))
+    build.write_page([old], [], build.when("2026-06-01T00:00:00Z"), 6, manual="I learn by drawing.")
+    text = request.read_text()
+    assert "[[44444444]]" in text and "All 1 review cards" in text
+    # Their own words come first, as theirs.
+    assert text.index("# Their own words") < text.index("# Review cards") and "I learn by drawing." in text
+
+
+def test_only_starred_feedback_is_asked_for(monkeypatch, tmp_path):
+    asked = []
+
+    def thoughtsctl(command, request):
+        asked.append((command, request))
+        return {"accepted": True, "feedback": [], "versions": []}
+
+    monkeypatch.setattr(build, "thoughtsctl", thoughtsctl)
+    assert build.feedback_data(tmp_path, 1) == (0, "", [])
+    assert asked == [("list-document-feedback", {"starred": True, "images_dir": str(tmp_path)})]
+    # A thoughtsctl from before stars refuses the request: no feedback then, not all of it.
+    monkeypatch.setattr(build, "thoughtsctl", lambda command, request: {"accepted": False, "message": "unknown key starred"})
+    assert build.feedback_data(tmp_path, 1) == (0, "", [])
+
+
+def test_feedback_goes_with_the_text_around_it_not_its_page(monkeypatch, tmp_path):
+    """A passage in the middle of a long page: the model gets the passage and about CONTEXT characters around it."""
+    before = " ".join(f"before{n}" for n in range(400))
+    after = " ".join(f"after{n}" for n in range(400))
+    page = f"{before} The loss is the KL divergence to the teacher. {after}"
+    item = {"feedback_id": "f1", "kind": "dislike", "created_at": "2026-11-20T10:00:00Z", "comment": "Define KL first",
+            "starred": True, "document": {"document_id": "d1", "name": "Notes", "project": "P"}, "pdf_sha256": "a" * 64,
+            "current_version": True, "pages": [3], "quote": {"exact": "the KL divergence to the teacher", "prefix": "", "suffix": ""}}
+    mark = {"feedback_id": "f2", "kind": "drawing", "created_at": "2026-11-21T10:00:00Z", "comment": "", "starred": True,
+            "document": {"document_id": "d1", "name": "Notes", "project": "P"}, "pdf_sha256": "a" * 64, "current_version": True,
+            "pages": [5], "area": [0.1, 0.2, 0.3, 0.1], "area_text": "Figure 2: the teacher and the student"}
+    monkeypatch.setattr(build, "thoughtsctl", lambda command, request: {
+        "accepted": True, "feedback": [mark, item],
+        "versions": [{"pdf_sha256": "a" * 64, "available": True, "pages": [{"page": 3, "text": page}, {"page": 5, "text": "x " * 3000}]}]})
+    count, text, pictures = build.feedback_data(tmp_path, 1)
+    assert count == 2 and pictures == []
+    assert "⟦1⟧the KL divergence to the teacher⟦/1⟧" in text and "Define KL first" in text
+    assert "before399" in text and "before0 " not in text and "after399" not in text and "… " in text
+    assert len(text) < 3 * build.CONTEXT + 600
+    # A drawing has no passage: the text of its page around it goes in its line, not the page.
+    assert "the text there: Figure 2: the teacher and the student" in text and "x x x x x x x x" not in text
+
+
+def test_own_words_are_read_from_the_library_note_and_shown_first(tmp_path):
+    out = tmp_path / "app/mental-model/mental-model.md"
+    out.parent.mkdir(parents=True)
+    (out.parent / "manual.md").write_text("Local words.\n")
+    assert build.manual_path(tmp_path / "docs", out) == out.parent / "manual.md"  # no Library: the local file
+    # Made next to mental-model.md, before the Library lists it.
+    library(tmp_path / "docs", {".thoughts/projects/p1/default/mental-model.md": "# Generated\n"})
+    (tmp_path / "docs/.thoughts/projects/p1/default/mental-model-manual.md").write_text("New words.\n")
+    assert build.manual_path(tmp_path / "docs", out) == tmp_path / "docs/.thoughts/projects/p1/default/mental-model-manual.md"
+    library(tmp_path / "docs", {".thoughts/projects/p1/default/mental-model.md": "# Generated\n",
+                                ".thoughts/projects/p1/default/mental-model-manual.md":
+                                    "# Mental Model: in my own words\n\n<!-- Write here; Refresh never changes this note. -->\n\n"
+                                    "I think in pictures.\n\n# Notation\n\nT is the teacher, never a transpose [[12345678]].\n"})
+    path = build.manual_path(tmp_path / "docs", out)
+    assert path == tmp_path / "docs/.thoughts/projects/p1/default/mental-model-manual.md"
+    words = build.manual_text(path)
+    assert words.startswith("I think in pictures.") and "<!--" not in words and "Mental Model: in my own words" not in words
+    page = "# Mental Model\n\nWritten on 30 November 2026.\n\n## Firm ground\n\nThey know KL.\n"
+    shown = build.with_manual(page, words)
+    assert shown.index(build.MANUAL_HEADING) < shown.index("## Firm ground")
+    assert shown.index("Written on 30 November") < shown.index(build.MANUAL_HEADING)
+    # As written, its headings under the section's.
+    assert "### Notation" in shown and "T is the teacher, never a transpose [[12345678]]." in shown
+    assert build.with_manual(page, "") == page
+    assert build.manual_text(tmp_path / "missing.md") == ""

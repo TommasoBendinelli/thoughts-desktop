@@ -639,8 +639,8 @@ QJsonObject decideProposal(const QString &docsRoot, const QJsonObject &request, 
     const QString wrapper = request.value(QStringLiteral("wrapper_sha256")).toString();
     const QString action = request.value(QStringLiteral("action")).toString();
     const QString origin = request.value(QStringLiteral("origin")).toString();
-    // Whole decisions only (§7): there are no partial decisions through thoughtsctl,
-    // and agents never decide (MCP does not expose this command).
+    // Whole decisions only (§7): there are no partial decisions through thoughtsctl. Agents
+    // decide only through accept-proposals, when the user told them to (Shell::acceptProposalsCommand).
     if (action != QLatin1String("accept") && action != QLatin1String("reject"))
         return commandError(QStringLiteral("invalid_request"), QStringLiteral("action must be accept or reject."));
     if (origin != QLatin1String("vscode") && origin != QLatin1String("thoughtsctl"))

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "agentnoteswindow.h"
 
+#include "../part/agentsessionsettings.h"
+#include "../part/claudecode.h"
+#include "../part/thoughtsplatform.h"
+
 #include "agentnotecomposer.h"
+#include "commentcodexlauncher.h"
+#include "sessionstarter.h"
 
 #include <KLocalizedString>
 
@@ -14,6 +20,8 @@
 #include <QContextMenuEvent>
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -28,6 +36,9 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QAction>
+#include <QSettings>
+#include <QUuid>
 #include <QShortcut>
 #include <QStyle>
 #include <QSplitter>
@@ -225,10 +236,24 @@ void AgentNoteImageView::paintEvent(QPaintEvent *)
         m_scaled.setDevicePixelRatio(ratio);
     }
     painter.drawPixmap(0, 0, m_scaled);
+    if (m_drawing && !m_drawing->isEmpty() && m_drawing->imageWidth() == m_image.width() && m_drawing->imageHeight() == m_image.height()) {
+        // The reply's highlights stay on the note after drawing in place (AgentNotesView::setDrawTool).
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(width() / qreal(m_image.width()), height() / qreal(m_image.height()));
+        m_drawing->paint(&painter);
+        painter.restore();
+    }
     QColor frame = palette().color(QPalette::WindowText);
     frame.setAlphaF(0.12);
     painter.setPen(frame);
     painter.drawRect(rect().adjusted(0, 0, -1, -1));
+}
+
+void AgentNoteImageView::setDrawing(const AgentNotes::AnnotationDocument *drawing)
+{
+    m_drawing = drawing;
+    update();
 }
 
 void AgentNoteImageView::setClickable(bool clickable)
@@ -269,7 +294,8 @@ void AgentNoteImageView::mouseMoveEvent(QMouseEvent *event)
         updateCursor(link);
         if (link >= 0) {
             const AgentNotes::NoteLink &target = m_links.at(link);
-            const QString where = target.href.startsWith(QLatin1String("thoughts-pdf-link:"))
+            // A Library PDF's place or a reading overlay (thoughts://open/document?…&overlay=…): here.
+            const QString where = target.href.startsWith(QLatin1String("thoughts-pdf-link:")) || target.href.startsWith(QLatin1String("thoughts://"))
                 ? i18n("Open in Thoughts") : target.href;
             QToolTip::showText(event->globalPosition().toPoint(), target.label.isEmpty() ? where : i18n("%1 — %2", target.label, where), this);
         } else {
@@ -301,7 +327,7 @@ void AgentNoteImageView::contextMenuEvent(QContextMenuEvent *event)
     QAction *copy = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Picture"));
     connect(copy, &QAction::triggered, this, [this] { QApplication::clipboard()->setImage(m_image); });
     if (!m_cachedPath.isEmpty() && QFileInfo::exists(m_cachedPath)) {
-        QAction *open = menu.addAction(QIcon::fromTheme(QStringLiteral("document-open")), i18n("Open in Preview"));
+        QAction *open = menu.addAction(QIcon::fromTheme(QStringLiteral("document-open")), i18n("Open Picture"));
         connect(open, &QAction::triggered, this, [path = m_cachedPath] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
     }
     menu.exec(event->globalPos());
@@ -381,9 +407,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         second->addWidget(m_status, 1);
         second->addWidget(m_markAllRead, 0, Qt::AlignTop);
         barLayout->addLayout(second);
-        // The phone's study mode: the page beside these notes, to the agent.
+        // A new note to an agent: words, and the reader's page on screen when there is one.
         auto *sendPage = new QToolButton(bar);
-        sendPage->setText(i18n("Send Page to Agent…"));
+        sendPage->setText(i18n("New Note…"));
         sendPage->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         sendPage->setAutoRaise(true);
         m_sendPage = sendPage;
@@ -391,9 +417,27 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
     } else {
         m_markAllRead = new QPushButton(i18n("Mark All as Read"), bar);
         m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Refresh"), bar);
-        m_sendPage = new QPushButton(i18n("Send Page to Agent…"), bar);
+        m_sendPage = new QPushButton(i18n("New Note…"), bar);
         auto *barLayout = new QHBoxLayout(bar);
         barLayout->setContentsMargins(12, 8, 12, 8);
+        // The notes list beside the open note, hidden or shown as the reader's sidebar (⌘B).
+        m_toggleList = new QAction(QIcon::fromTheme(QStringLiteral("sidebar-expand-left"), QIcon::fromTheme(QStringLiteral("view-sidetree"))), i18n("Show Sidebar"), this);
+        m_toggleList->setObjectName(QStringLiteral("agentNotesToggleList"));
+        m_toggleList->setCheckable(true);
+        QList<QKeySequence> listShortcuts{QKeySequence(Qt::CTRL | Qt::Key_B)};
+#ifdef Q_OS_MACOS
+        listShortcuts.append(QKeySequence(Qt::META | Qt::Key_B));
+#endif
+        m_toggleList->setShortcuts(listShortcuts);
+        // This window's own: a reader window open beside it keeps ⌘B for its sidebar.
+        m_toggleList->setShortcutContext(Qt::WindowShortcut);
+        addAction(m_toggleList);
+        auto *toggleListButton = new QToolButton(bar);
+        toggleListButton->setObjectName(QStringLiteral("agentNotesToggleListButton"));
+        toggleListButton->setAutoRaise(true);
+        toggleListButton->setDefaultAction(m_toggleList);
+        barLayout->addWidget(toggleListButton);
+        barLayout->addSpacing(4);
         barLayout->addWidget(new QLabel(i18n("Show:"), bar));
         barLayout->addWidget(m_filterBox);
         barLayout->addSpacing(8);
@@ -402,10 +446,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         barLayout->addWidget(m_markAllRead);
         barLayout->addWidget(m_refresh);
     }
-    m_sendPage->setObjectName(QStringLiteral("agentNotesSendPage"));
-    m_sendPage->setIcon(QIcon::fromTheme(QStringLiteral("document-send")));
-    m_sendPage->setToolTip(i18n("Send the page on screen in the reader to the agent, drawn on or as it is, with a comment"));
-    m_sendPage->hide();
+    m_sendPage->setObjectName(QStringLiteral("agentNotesNewNote"));
+    m_sendPage->setIcon(QIcon::fromTheme(QStringLiteral("document-new"), QIcon::fromTheme(QStringLiteral("document-send"))));
+    m_sendPage->setToolTip(i18n("Write to an agent: your words, with the reader's page on screen when a PDF is open (drawn on or as it is)"));
     m_markAllRead->setObjectName(QStringLiteral("agentNotesMarkAllRead"));
     m_refresh->setObjectName(QStringLiteral("agentNotesRefresh"));
     m_refresh->setToolTip(refreshTip);
@@ -508,6 +551,20 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         paneLayout->addWidget(answerLine);
         m_scroll->setParent(m_notePane);
         paneLayout->addWidget(m_scroll, 1);
+        // The reply under the note, always in view: no scrolling to the end to answer.
+        m_replyDock = new QWidget(m_notePane);
+        m_replyDock->setObjectName(QStringLiteral("agentNoteReplyDock"));
+        auto *dockLayout = new QVBoxLayout(m_replyDock);
+        dockLayout->setContentsMargins(24, 0, 24, 12);
+        dockLayout->setSpacing(10);
+        auto *rule = new QFrame(m_replyDock);
+        rule->setFrameShape(QFrame::HLine);
+        rule->setFrameShadow(QFrame::Plain);
+        rule->setForegroundRole(QPalette::Mid);
+        dockLayout->addWidget(rule);
+        m_replyBox->setParent(m_replyDock);
+        dockLayout->addWidget(m_replyBox);
+        paneLayout->addWidget(m_replyDock);
         m_detailStack->addWidget(m_placeholder);
         m_detailStack->addWidget(m_notePane);
         splitter->addWidget(m_list);
@@ -517,6 +574,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         splitter->setSizes({360, 760});
         outer->addWidget(splitter, 1);
         connect(m_list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *current) { currentChanged(current); });
+        // Shown or hidden as last time.
+        setListShown(QSettings().value(QStringLiteral("AgentNotes/ListShown"), true).toBool(), false);
+        connect(m_toggleList, &QAction::toggled, this, [this](bool shown) { setListShown(shown, true); });
     }
 
     connect(m_refresh, &QAbstractButton::clicked, this, [this] {
@@ -540,7 +600,6 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         if (m_settingReply || !m_center || m_shownNoteId.isEmpty()) return;
         m_center->setDraftMessage(m_shownNoteId, m_replyField->toPlainText());
     });
-    connect(m_drawButton, &QPushButton::clicked, this, [this] { openComposer(m_shownNoteId); });
     const auto showSources = [this] {
         const QString value = m_center ? m_center->replySources() : AgentNotes::ReplySources::defaultValue();
         const QSignalBlocker blocker(m_sourcesBox);
@@ -566,7 +625,9 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
     };
     if (m_center) {
         connect(m_center, &AgentNotes::Center::draftChanged, this, [this](const QString &noteId) {
-            if (noteId == m_shownNoteId) updateReplyBox();
+            if (noteId != m_shownNoteId) return;
+            updateReplyBox();
+            syncDrawing();
         });
         connect(m_center, &AgentNotes::Center::notesChanged, this, &AgentNotesView::rebuildList);
         connect(m_center, &AgentNotes::Center::listeningChanged, this, [this](const QString &noteId) {
@@ -660,9 +721,6 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     replyLayout->addWidget(m_replyField);
     auto *replyButtons = new QBoxLayout(sidebar ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     replyButtons->setSpacing(6);
-    m_drawButton = new QPushButton(QIcon::fromTheme(QStringLiteral("draw-freehand")), i18n("Draw on the Picture…"), m_replyBox);
-    m_drawButton->setObjectName(QStringLiteral("agentNoteDraw"));
-    m_drawButton->setToolTip(i18n("Draw on the note's picture with the pen, highlighter, eraser and numbered markers, then send it"));
     m_replyStatus = new QLabel(m_replyBox);
     m_replyStatus->setObjectName(QStringLiteral("agentNoteReplyStatus"));
     m_replyStatus->setWordWrap(true);
@@ -684,24 +742,32 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
         m_sourcesBox->setItemData(m_sourcesBox->count() - 1, AgentNotes::ReplySources::description(value), Qt::ToolTipRole);
     }
     m_sourcesBox->setAccessibleName(i18n("What the agent may use to answer"));
-    auto *sourcesLabel = new QLabel(i18nc("what the agent may use to answer a reply", "Sources:"), m_replyBox);
-    sourcesLabel->setBuddy(m_sourcesBox);
+    m_sourcesLabel = new QLabel(i18nc("what the agent may use to answer a reply", "Sources:"), m_replyBox);
+    m_sourcesLabel->setBuddy(m_sourcesBox);
+    // In the choice's place when the reply continues the conversation that sent the note: that
+    // chat has the note and its sources open already, so there is nothing to choose.
+    m_continuesConversation = new QLabel(m_replyBox);
+    m_continuesConversation->setObjectName(QStringLiteral("agentNoteReplyContinues"));
+    m_continuesConversation->setWordWrap(true);
+    m_continuesConversation->setToolTip(i18n("The agent conversation that sent this note answers your reply, with what it already has open."));
+    setSecondary(m_continuesConversation);
+    m_continuesConversation->hide();
     if (sidebar) {
         auto *sourcesRow = new QHBoxLayout;
-        sourcesRow->addWidget(sourcesLabel);
+        sourcesRow->addWidget(m_sourcesLabel);
         sourcesRow->addWidget(m_sourcesBox, 1);
         replyButtons->addLayout(sourcesRow);
+        replyButtons->addWidget(m_continuesConversation);
         auto *row = new QHBoxLayout;
-        row->addWidget(m_drawButton);
         row->addStretch(1);
         row->addWidget(m_sendReply);
         replyButtons->addLayout(row);
         replyButtons->addWidget(m_replyStatus);
     } else {
-        replyButtons->addWidget(m_drawButton);
         replyButtons->addWidget(m_replyStatus, 1);
-        replyButtons->addWidget(sourcesLabel);
+        replyButtons->addWidget(m_sourcesLabel);
         replyButtons->addWidget(m_sourcesBox);
+        replyButtons->addWidget(m_continuesConversation);
         replyButtons->addWidget(m_sendReply);
     }
     replyLayout->addLayout(replyButtons);
@@ -718,15 +784,87 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     m_repliesLayout->setContentsMargins(0, 0, 0, 0);
     m_repliesLayout->setSpacing(10);
 
+    // The drawing tools are with the reply, always in view under the note: drawing happens on the
+    // note itself, where the reader is (25 Nov 2026: "Draw on the Picture…" opened a window, and
+    // the tools at the top of the note were out of sight at its end).
+    m_drawTools = new QWidget(m_replyBox);
+    m_drawTools->setObjectName(QStringLiteral("agentNoteDrawTools"));
+    // One row; in the reader's narrow sidebar the drawing tools, then Undo, Redo and Clear under them.
+    auto *toolRows = new QVBoxLayout(m_drawTools);
+    toolRows->setContentsMargins(0, 0, 0, 0);
+    toolRows->setSpacing(2);
+    auto *tools = new QHBoxLayout;
+    tools->setSpacing(4);
+    toolRows->addLayout(tools);
+    auto *editTools = tools;
+    if (sidebar) {
+        editTools = new QHBoxLayout;
+        editTools->setSpacing(4);
+        toolRows->addLayout(editTools);
+    }
+    const auto tool = [this, tools, editTools](QToolButton *&button, const QString &name, const QString &icon, const QString &text, const QString &tip, int which) {
+        button = new QToolButton(m_drawTools);
+        button->setObjectName(name);
+        button->setIcon(QIcon::fromTheme(icon));
+        button->setText(text);
+        button->setToolTip(tip);
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        button->setAutoRaise(true);
+        if (which >= 0) {
+            button->setCheckable(true);
+            // A second click on the chosen tool goes back to reading the note.
+            connect(button, &QToolButton::clicked, this, [this, which](bool checked) { setDrawTool(checked ? which : int(AgentNoteCanvas::Tool::None)); });
+        }
+        (which >= 0 ? tools : editTools)->addWidget(button);
+    };
+    tool(m_highlightTool, QStringLiteral("agentNoteInlineHighlight"), QStringLiteral("draw-highlight"), i18n("Highlight"),
+         i18n("Highlight on the note; it goes with your reply"), int(AgentNoteCanvas::Tool::Highlighter));
+    tool(m_penTool, QStringLiteral("agentNoteInlinePen"), QStringLiteral("draw-freehand"), i18n("Pen"), i18n("Draw on the note; it goes with your reply"),
+         int(AgentNoteCanvas::Tool::Pen));
+    tool(m_eraseTool, QStringLiteral("agentNoteInlineErase"), QStringLiteral("draw-eraser"), i18n("Erase"), i18n("Remove marks you made"),
+         int(AgentNoteCanvas::Tool::Eraser));
+    tool(m_numberTool, QStringLiteral("agentNoteInlineNumber"), QStringLiteral("format-list-ordered"), i18n("Number"),
+         i18n("Put the next number on the note, to refer to it in your reply"), int(AgentNoteCanvas::Tool::Number));
+    tool(m_undoTool, QStringLiteral("agentNoteInlineUndo"), QStringLiteral("edit-undo"), i18n("Undo"), i18n("Undo the last mark"), -1);
+    tool(m_redoTool, QStringLiteral("agentNoteInlineRedo"), QStringLiteral("edit-redo"), i18n("Redo"), i18n("Redo the mark undone"), -1);
+    tool(m_clearTool, QStringLiteral("agentNoteInlineClear"), QStringLiteral("edit-clear"), i18n("Clear"), i18n("Remove every mark (Undo brings them back)"), -1);
+    const auto edit = [this](void (AgentNotes::AnnotationDocument::*change)(), bool (AgentNotes::AnnotationDocument::*possible)() const) {
+        auto draft = m_center ? m_center->existingDraft(m_shownNoteId) : nullptr;
+        if (!draft || !(draft->drawing.*possible)()) return;
+        (draft->drawing.*change)();
+        if (m_canvas) m_canvas->update();
+        m_center->draftDrawingChanged(m_shownNoteId);
+    };
+    connect(m_undoTool, &QToolButton::clicked, this, [edit] { edit(&AgentNotes::AnnotationDocument::undo, &AgentNotes::AnnotationDocument::canUndo); });
+    connect(m_redoTool, &QToolButton::clicked, this, [edit] { edit(&AgentNotes::AnnotationDocument::redo, &AgentNotes::AnnotationDocument::canRedo); });
+    connect(m_clearTool, &QToolButton::clicked, this, [this] {
+        auto draft = m_center ? m_center->existingDraft(m_shownNoteId) : nullptr;
+        if (!draft || draft->drawing.isEmpty()) return;
+        draft->drawing.clear();
+        if (m_canvas) m_canvas->update();
+        m_center->draftDrawingChanged(m_shownNoteId);
+    });
+    tools->addStretch(1);
+    if (editTools != tools) editTools->addStretch(1);
+    m_canvas = new AgentNoteCanvas(m_detail);
+    m_canvas->setObjectName(QStringLiteral("agentNoteCanvas"));
+    m_canvas->hide();
+    connect(m_canvas, &AgentNoteCanvas::documentChanged, this, [this] {
+        if (m_center && !m_shownNoteId.isEmpty()) m_center->draftDrawingChanged(m_shownNoteId);
+    });
+
     detailLayout->addWidget(m_title);
     detailLayout->addWidget(m_meta);
     detailLayout->addLayout(links);
+    replyLayout->insertWidget(0, m_drawTools);
     detailLayout->addWidget(m_question);
     detailLayout->addWidget(m_message);
     detailLayout->addSpacing(4);
     detailLayout->addWidget(m_image);
+    detailLayout->addWidget(m_canvas);
     detailLayout->addSpacing(4);
-    detailLayout->addWidget(m_replyBox);
+    // The Split layout keeps the reply under the note, always in view (see the constructor).
+    if (sidebar) detailLayout->addWidget(m_replyBox);
     detailLayout->addSpacing(sidebar ? 8 : 12);
     detailLayout->addWidget(m_repliesHeader);
     detailLayout->addWidget(m_replies);
@@ -802,7 +940,8 @@ QString AgentNotesView::currentNoteId() const
 
 QString AgentNotesView::shownNoteId() const
 {
-    if (m_layout == Layout::Split) return currentNoteId();
+    // Split: the note selected, or a mark note shown with nothing selected.
+    if (m_layout == Layout::Split) return m_unlistedShown ? m_shownNoteId : currentNoteId();
     return m_pages->currentWidget() == m_notePage ? m_shownNoteId : QString();
 }
 
@@ -872,6 +1011,7 @@ void AgentNotesView::fitImages()
     const int bar = qMax(m_scroll->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, scrollBar), scrollBar->sizeHint().width());
     const int available = m_scroll->width() - 2 * m_scroll->frameWidth() - bar - margins.left() - margins.right();
     m_image->fitWidth(available);
+    if (m_canvas) m_canvas->fitWidth(qMin(available, AgentNoteImageView::MaxWidth));
     for (AgentNoteImageView *view : m_replies->findChildren<AgentNoteImageView *>()) view->fitWidth(available);
 }
 
@@ -895,7 +1035,8 @@ void AgentNotesView::updateStatus()
     if (m_layout == Layout::Sidebar) {
         setWindowTitle(unread > 0 ? i18np("Agent Notes (1 unread)", "Agent Notes (%1 unread)", unread) : i18n("Agent Notes"));
     }
-    if (m_list->count() == 0) {
+    // An empty list says so where the note goes, unless a note no list holds is shown there.
+    if (m_list->count() == 0 && !m_unlistedShown) {
         if (!m_center->hasListed()) {
             showPlaceholder(m_center->lastError().isEmpty() ? i18n("Loading agent notes…") : m_center->lastError());
         } else if (!m_filter.isEmpty()) {
@@ -922,7 +1063,7 @@ void AgentNotesView::rebuildList()
 {
     if (!m_center) return;
     const bool sidebar = m_layout == Layout::Sidebar;
-    const QString keep = !m_requestedNoteId.isEmpty() ? m_requestedNoteId : currentNoteId();
+    const QString keep = !m_requestedNoteId.isEmpty() ? m_requestedNoteId : m_unlistedShown ? m_shownNoteId : currentNoteId();
     const QDateTime now = QDateTime::currentDateTimeUtc();
     const QList<Note> notes = m_center->notes();
     {
@@ -970,6 +1111,23 @@ void AgentNotesView::rebuildList()
         updateStatus();
         return;
     }
+    // A note no list holds (a mark note, which the Center fetched by its id): shown by itself, the
+    // list beside it with nothing selected, until the user picks a note there.
+    if (const auto unlisted = select || keep.isEmpty() ? std::nullopt : m_center->note(keep); unlisted && unlisted->isUnlisted()) {
+        m_requestedNoteId.clear();
+        {
+            const QSignalBlocker blocker(m_list);
+            m_list->setCurrentItem(nullptr);
+            m_list->clearSelection();
+        }
+        const bool sameNote = m_unlistedShown && unlisted->id == m_shownNoteId;
+        m_unlistedShown = true;
+        showDetail(*unlisted, sameNote);
+        markSeenSoon(*unlisted);
+        updateStatus();
+        return;
+    }
+    m_unlistedShown = false;
     if (!select && m_list->count() > 0) select = m_list->item(0);
     if (select) {
         const QSignalBlocker blocker(m_list);
@@ -995,6 +1153,8 @@ void AgentNotesView::currentChanged(QListWidgetItem *current)
         if (m_list->count() == 0) updateStatus();
         return;
     }
+    // A note picked in the list takes the place of a mark note shown by itself.
+    m_unlistedShown = false;
     const auto note = m_center->note(current->data(NoteIdRole).toString());
     if (!note) return;
     showDetail(*note, note->id == m_shownNoteId);
@@ -1059,7 +1219,7 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
         if (title.size() > limit) title = title.left(limit - 1) + QChar(0x2026);
         m_openDocumentButton->setText(title.isEmpty() ? i18n("Open Document") : i18n("Open “%1”", title));
         m_openDocumentButton->setEnabled(!link.path.isEmpty());
-        m_openDocumentButton->setToolTip(link.path.isEmpty() ? i18n("The document of this note is not in this Mac's Library.") : link.path);
+        m_openDocumentButton->setToolTip(link.path.isEmpty() ? i18n("The document of this note is not in this computer's Library.") : link.path);
     }
     m_shownCardId = note.reviewCardId;
     m_openCardButton->setVisible(!note.reviewCardId.isEmpty());
@@ -1074,13 +1234,19 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
 
     // A picture that failed to load is asked for again when the note is shown again.
     m_image->setLinks(note.links);
-    if (!sameNote || m_image->sha256() != note.imageSha256 || m_image->failed()) {
+    // A page of words alone (New Note with no document open): its message is all of it.
+    m_image->setVisible(note.hasPicture());
+    if (note.hasPicture() && (!sameNote || m_image->sha256() != note.imageSha256 || m_image->failed())) {
         m_image->setSource(note.imageSha256, QSize(note.imageWidth, note.imageHeight));
         loadImage(m_image, note.imageUrl, note.imageSha256, note.mediaType);
     }
     rebuildReplies(note);
     // The user's own pages are answered by the agent with a note of its own; agent notes get a reply box.
     m_replyBox->setVisible(!note.isPhonePage());
+    if (m_replyDock) m_replyDock->setVisible(!note.isPhonePage());
+    m_drawTools->setVisible(!note.isPhonePage() && note.hasPicture());
+    if (!sameNote) setDrawTool(int(AgentNoteCanvas::Tool::None));
+    syncDrawing();
     if (m_center && !note.isPhonePage()) {
         // Who listens for a reply: asked when the note is shown, then every minute while it is
         // (a view out of sight asks when it comes back, see showEvent).
@@ -1109,8 +1275,41 @@ QString AgentNotesView::answerNoteId() const
     return note && !note->isPhonePage() ? id : QString();
 }
 
+void AgentNotesView::setListShown(bool shown, bool remember)
+{
+    if (!m_toggleList) return;
+    {
+        const QSignalBlocker blocker(m_toggleList);
+        m_toggleList->setChecked(shown);
+    }
+    const QString key = QKeySequence(Qt::CTRL | Qt::Key_B).toString(QKeySequence::NativeText);
+    m_toggleList->setText(shown ? i18n("Hide Sidebar") : i18n("Show Sidebar"));
+    m_toggleList->setToolTip(shown ? i18n("Hide Sidebar (%1)", key) : i18n("Show Sidebar (%1)", key));
+    // The list keeps the note chosen while it is hidden; focus in it moves to the note.
+    if (!shown && m_list->hasFocus()) m_scroll->setFocus();
+    m_list->setVisible(shown);
+    if (remember) QSettings().setValue(QStringLiteral("AgentNotes/ListShown"), shown);
+}
+
+bool AgentNotesView::listShown() const
+{
+    return !m_toggleList || m_toggleList->isChecked();
+}
+
+void AgentNotesView::updateSourcesChoice()
+{
+    const QString id = answerNoteId();
+    const auto note = id.isEmpty() ? std::nullopt : m_center->note(id);
+    const auto continued = note ? AgentNotes::continuedConversation(*note, m_center->answer(id)) : std::nullopt;
+    m_sourcesLabel->setVisible(!continued);
+    m_sourcesBox->setVisible(!continued);
+    m_continuesConversation->setVisible(continued.has_value());
+    if (continued) m_continuesConversation->setText(continued->text());
+}
+
 void AgentNotesView::updateAnswerLine()
 {
+    if (m_sourcesBox) updateSourcesChoice();
     if (!m_answerLine) return;
     const QString id = answerNoteId();
     const auto line = id.isEmpty() ? std::nullopt : AgentNotes::answerLine(m_center->answer(id), m_center->canChangeAnswerer(), m_center->serverReachable());
@@ -1273,6 +1472,53 @@ void AgentNotesView::showAnswerFailure(const QString &noteId, const QString &tex
     updateAnswerLine();
 }
 
+void AgentNotesView::setDrawTool(int which)
+{
+    const auto tool = AgentNoteCanvas::Tool(which);
+    const QImage image = m_image->image();
+    const bool drawing = m_center && !m_shownNoteId.isEmpty() && tool != AgentNoteCanvas::Tool::None && !image.isNull();
+    for (const auto &[button, value] : {std::pair {m_highlightTool, AgentNoteCanvas::Tool::Highlighter}, std::pair {m_penTool, AgentNoteCanvas::Tool::Pen},
+                                        std::pair {m_eraseTool, AgentNoteCanvas::Tool::Eraser}, std::pair {m_numberTool, AgentNoteCanvas::Tool::Number}}) {
+        const QSignalBlocker blocker(button);
+        button->setChecked(drawing && value == tool);
+    }
+    if (drawing) {
+        auto draft = m_center->draft(m_shownNoteId);
+        // The drawing is in the picture's pixels, as in Draw on the Picture…; one of another size starts again.
+        if (draft->drawing.isNull() || draft->drawing.imageWidth() != image.width() || draft->drawing.imageHeight() != image.height()) {
+            draft->drawing = AgentNotes::AnnotationDocument(image.width(), image.height());
+        }
+        m_drawnDraft = draft;
+        m_canvas->setImage(image);
+        m_canvas->setDocument(&draft->drawing);
+        m_canvas->setTool(tool);
+        m_canvas->fitWidth(m_image->width());
+        m_image->hide();
+        m_canvas->show();
+    } else {
+        m_canvas->setDocument(nullptr);
+        m_canvas->hide();
+        // A note of words alone has no picture to show again.
+        const auto shown = m_center && !m_shownNoteId.isEmpty() ? m_center->note(m_shownNoteId) : std::nullopt;
+        m_image->setVisible(!shown || shown->hasPicture());
+    }
+    syncDrawing();
+}
+
+void AgentNotesView::syncDrawing()
+{
+    auto draft = m_center && !m_shownNoteId.isEmpty() ? m_center->existingDraft(m_shownNoteId) : nullptr;
+    const bool drawingNow = m_canvas && m_canvas->isVisible();
+    // A sent reply has no draft any more: its marks leave the note.
+    if (!draft && drawingNow) setDrawTool(int(AgentNoteCanvas::Tool::None));
+    m_drawnDraft = draft;
+    m_image->setDrawing(draft && !draft->drawing.isNull() ? &draft->drawing : nullptr);
+    if (m_undoTool) m_undoTool->setEnabled(draft && draft->drawing.canUndo() && !draft->sending);
+    if (m_redoTool) m_redoTool->setEnabled(draft && draft->drawing.canRedo() && !draft->sending);
+    if (m_clearTool) m_clearTool->setEnabled(draft && !draft->drawing.isEmpty() && !draft->sending);
+    if (m_canvas && drawingNow) m_canvas->update();
+}
+
 void AgentNotesView::updateReplyBox()
 {
     if (!m_center || m_shownNoteId.isEmpty()) return;
@@ -1286,7 +1532,6 @@ void AgentNotesView::updateReplyBox()
     }
     const bool drawn = draft && !draft->drawing.isNull() && !draft->drawing.isEmpty();
     const bool sending = draft && draft->sending;
-    m_drawButton->setText(drawn ? i18n("Edit the Drawing…") : i18n("Draw on the Picture…"));
     QString status;
     if (sending) status = i18n("Sending…");
     else if (draft && !draft->error.isEmpty()) status = i18n("Not sent: %1", draft->error);
@@ -1414,8 +1659,8 @@ void AgentNotesView::rebuildFilterMenu()
 
 void AgentNotesView::setPageProvider(PageProvider provider)
 {
+    // New Note works without a page too: the button stays.
     m_pageProvider = std::move(provider);
-    m_sendPage->setVisible(bool(m_pageProvider));
 }
 
 void AgentNotesView::openComposer(const QString &noteId)
@@ -1435,28 +1680,29 @@ void AgentNotesView::openComposer(const QString &noteId)
 
 void AgentNotesView::sendPage()
 {
-    if (!m_center || !m_pageProvider) return;
-    const auto capture = m_pageProvider();
-    if (!capture) {
-        QMessageBox::information(this, i18n("Send Page to Agent"), i18n("Open a PDF in the reader first: its page on screen is what goes to the agent."));
-        return;
-    }
-    // As wide as the phone sends a page: small print stays readable, the upload quick.
-    const QImage image = capture->render ? capture->render(1600) : QImage();
-    if (image.isNull()) {
-        QMessageBox::warning(this, i18n("Send Page to Agent"), i18n("The page could not be drawn."));
-        return;
-    }
+    if (!m_center) return;
+    // New Note (29 Nov 2026, in place of Send Page to Agent): the reader's page on screen when a
+    // PDF is open there (the composer can leave it out), else words alone.
+    composeNote(m_center, m_pageProvider ? m_pageProvider() : std::nullopt, window());
+}
+
+void AgentNotesView::composeNote(AgentNotes::Center *center, const std::optional<PageCapture> &capture, QWidget *parent)
+{
+    if (!center) return;
     AgentNotes::Center::Page page;
-    page.title = capture->page > 0 ? i18nc("@title document, page number", "%1 · page %2", capture->documentName, capture->page) : capture->documentName;
-    page.documentId = capture->documentId;
-    page.documentFilename = capture->documentFilename;
-    page.documentName = capture->documentName;
-    page.reviewCardId = capture->reviewCardId;
-    page.page = capture->page;
-    page.pages = capture->pages;
-    page.image = image;
-    auto *composer = new AgentNoteComposer(m_center, page, window());
+    // As wide as the phone sends a page: small print stays readable, the upload quick.
+    const QImage image = capture && capture->render ? capture->render(1600) : QImage();
+    if (capture && !image.isNull()) {
+        page.title = capture->page > 0 ? i18nc("@title document, page number", "%1 · page %2", capture->documentName, capture->page) : capture->documentName;
+        page.documentId = capture->documentId;
+        page.documentFilename = capture->documentFilename;
+        page.documentName = capture->documentName;
+        page.reviewCardId = capture->reviewCardId;
+        page.page = capture->page;
+        page.pages = capture->pages;
+        page.image = image;
+    }
+    auto *composer = new AgentNoteComposer(center, page, parent);
     composer->setAttribute(Qt::WA_DeleteOnClose);
     composer->show();
 }
@@ -1487,7 +1733,10 @@ void AgentNotesView::showListMenu(const QPoint &position)
         menu.addSeparator();
     }
     if (!note->isPhonePage()) {
-        menu.addAction(QIcon::fromTheme(QStringLiteral("draw-freehand")), i18n("Reply with a Drawing…"), this, [this, id = note->id] { openComposer(id); });
+        menu.addAction(QIcon::fromTheme(QStringLiteral("draw-freehand")), i18n("Reply with a Drawing"), this, [this, id = note->id] {
+            selectNote(id);
+            setDrawTool(int(AgentNoteCanvas::Tool::Pen));
+        });
         menu.addSeparator();
     }
     menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), i18n("Delete Note…"), this, [this, id = note->id] { deleteNote(id); });
@@ -1614,6 +1863,329 @@ void AgentNotesWindow::showNote(const QString &noteId)
     if (windowState().testFlag(Qt::WindowMinimized)) setWindowState(windowState() & ~Qt::WindowMinimized);
     raise();
     activateWindow();
+}
+
+// ---------------------------------------------------------------- Send to Agent's sessions
+
+namespace
+{
+const QString SessionsKey = QStringLiteral("AgentNotes/SendToSessions");
+const QString LastSessionKey = QStringLiteral("AgentNotes/SendToSession");
+const QString LastSessionLabelKey = QStringLiteral("AgentNotes/SendToSessionLabel");
+const QString ServerAgentsKey = QStringLiteral("AgentNotes/ServerAgents");
+const QString ServerSessionKey = QStringLiteral("AgentNotes/ServerSession");
+// A server session's conversation id (server-agents.md §1); "new" stands for one to start.
+const QString ServerAgentPrefix = QStringLiteral("server-agent:");
+// Stands for a new session on this computer (never a real conversation id).
+const QString NewComputerSession = QStringLiteral("this-computer:new");
+}
+
+AgentSessionList::AgentSessionList(AgentNotes::Center *center, QObject *parent)
+    : QObject(parent)
+    , m_center(center)
+{
+    // The list as last fetched, at once.
+    m_sessions = AgentNotes::recipientsFromJson(QJsonDocument::fromJson(QSettings().value(SessionsKey).toByteArray()).array());
+    m_serverAgents = QSettings().value(ServerAgentsKey, false).toBool();
+    m_claudeHere = !ClaudeCode::find().isEmpty();
+    lookForAgents();
+}
+
+AgentNotes::Recipient AgentSessionList::newComputerSession(const QString &agent)
+{
+    if (agent == QLatin1String("codex"))
+        return {NewComputerSession + QStringLiteral(":codex"), i18n("New Codex session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+    if (agent == QLatin1String("antigravity"))
+        return {NewComputerSession + QStringLiteral(":antigravity"), i18n("New Antigravity session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+    return {NewComputerSession, i18n("New Claude session"), i18n("this computer"), QStringLiteral("idle"), true, {}};
+}
+
+bool AgentSessionList::isNewComputerSession(const QString &sessionId)
+{
+    return sessionId == NewComputerSession || sessionId.startsWith(NewComputerSession + QLatin1Char(':'));
+}
+
+QString AgentSessionList::newSessionAgent(const QString &sessionId)
+{
+    return sessionId.startsWith(NewComputerSession + QLatin1Char(':')) ? sessionId.mid(NewComputerSession.size() + 1) : QStringLiteral("claude");
+}
+
+void AgentSessionList::setAgentFinder(std::function<bool(const QString &agent)> find)
+{
+    m_findAgent = std::move(find);
+    lookForAgents();
+}
+
+void AgentSessionList::lookForAgents()
+{
+    m_codexHere = m_findAgent ? m_findAgent(QStringLiteral("codex")) : !CommentCodexLauncher::findCodexExecutable().isEmpty();
+    m_antigravityHere = m_findAgent ? m_findAgent(QStringLiteral("antigravity")) : !SessionStarts::antigravityServer().isEmpty();
+}
+
+void AgentSessionList::setClaudeFinder(std::function<QString()> find)
+{
+    m_findClaude = std::move(find);
+    m_claudeHere = m_findClaude && !m_findClaude().isEmpty();
+}
+
+bool AgentSessionList::isServerAgent(const QString &sessionId)
+{
+    return sessionId.startsWith(ServerAgentPrefix);
+}
+
+AgentNotes::Recipient AgentSessionList::newServerSession()
+{
+    return {ServerAgentPrefix + QStringLiteral("new"), i18n("Server agent (new session)"), i18n("Thoughts server"), QStringLiteral("idle"), true, {}};
+}
+
+AgentNotes::Recipient AgentSessionList::serverSession(const QString &conversationId)
+{
+    return {conversationId, i18n("Server agent"), i18n("Thoughts server"), QStringLiteral("idle"), true, {}};
+}
+
+void AgentSessionList::preparePage(AgentNotes::Center::Page &page, const AgentNotes::Recipient &session)
+{
+    if (page.noteId.isEmpty()) page.noteId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (session.sessionId == newServerSession().sessionId) {
+        page.origin.remove(QStringLiteral("conversation_id"));
+        page.origin.insert(QStringLiteral("start_session"), true);
+        page.origin.insert(QStringLiteral("where"), QStringLiteral("server"));
+        return;
+    }
+    if (isNewComputerSession(session.sessionId)) {
+        // For this computer's SessionStarter only: the wakers start sessions for where "computer",
+        // the server for where "server".
+        page.origin.remove(QStringLiteral("conversation_id"));
+        page.origin.insert(QStringLiteral("start_session"), true);
+        page.origin.insert(QStringLiteral("where"), AgentSessions::oneComputerWhere());
+        page.origin.insert(QStringLiteral("computer"), AgentSessions::computerId());
+        page.origin.insert(QStringLiteral("agent"), newSessionAgent(session.sessionId));
+        return;
+    }
+    page.origin.insert(QStringLiteral("conversation_id"), session.sessionId);
+}
+
+void AgentSessionList::pageSent(const AgentNotes::Center::Page &page, const AgentNotes::Recipient &session)
+{
+    if (isNewComputerSession(session.sessionId)) {
+        if (!page.noteId.isEmpty()) m_startsSentHere.insert(page.noteId);
+        return;
+    }
+    if (session.sessionId != newServerSession().sessionId || !m_center || page.noteId.isEmpty()) return;
+    // The server claimed the page for the session it started before it answered (§1).
+    QPointer<AgentSessionList> guard(this);
+    m_center->client()->handling(page.noteId, this, [guard](const AgentNotes::Client::WriteResult &result) {
+        const QString conversation = result.json.value(QStringLiteral("claim")).toObject().value(QStringLiteral("conversation_id")).toString();
+        if (!guard || !isServerAgent(conversation) || conversation == newServerSession().sessionId) return;
+        QSettings().setValue(ServerSessionKey, conversation);
+        guard->setLastSession(serverSession(conversation));
+        Q_EMIT guard->changed();
+    });
+}
+
+void AgentSessionList::sessionStarted(const QString &pageId, const QString &sessionId, const QString &name)
+{
+    if (!m_startsSentHere.remove(pageId) || sessionId.isEmpty()) return;
+    const QString computer = Platform::computerName();
+    setLastSession({sessionId, name, computer.isEmpty() ? i18n("this computer") : computer, QStringLiteral("busy"), true, QDateTime::currentDateTimeUtc()});
+    // Listed by the wakers' next answer; asked for now.
+    Q_EMIT changed();
+    refresh();
+}
+
+AgentSessionList *AgentSessionList::instance()
+{
+    static QPointer<AgentSessionList> list;
+    if (!list) list = new AgentSessionList(AgentNotes::Center::instance(), AgentNotes::Center::instance());
+    return list;
+}
+
+void AgentSessionList::setProposals(const QList<AgentNotes::ProposalAuthorship> &proposals)
+{
+    m_proposals = proposals;
+    Q_EMIT changed();
+}
+
+void AgentSessionList::refresh()
+{
+    // Who wrote which proposals, read again in the background (the menu's order).
+    if (m_loadProposals) m_loadProposals();
+    // Claude Code, Codex or Antigravity installed (or removed) since.
+    m_claudeHere = !(m_findClaude ? m_findClaude() : ClaudeCode::find()).isEmpty();
+    lookForAgents();
+    if (m_refreshing || !m_center) return;
+    m_refreshing = true;
+    QPointer<AgentSessionList> guard(this);
+    if (!m_capabilitiesAsked) {
+        m_capabilitiesAsked = true;
+        m_center->client()->capabilities(this, [guard](bool ok, const QStringList &capabilities) {
+            if (!guard || !ok) return;
+            guard->m_serverAgents = capabilities.contains(QStringLiteral("server_agents_v1"));
+            QSettings().setValue(ServerAgentsKey, guard->m_serverAgents);
+            Q_EMIT guard->changed();
+        });
+    }
+    m_center->client()->wakers(this, [guard](const std::optional<QJsonObject> &answer, const QString &error) {
+        if (!guard) return;
+        guard->m_refreshing = false;
+        if (answer) {
+            guard->m_sessions = AgentNotes::recipients(*answer);
+            guard->m_error.clear();
+            guard->m_answered = true;
+            QSettings().setValue(SessionsKey, QJsonDocument(AgentNotes::recipientsJson(guard->m_sessions)).toJson(QJsonDocument::Compact));
+        } else {
+            guard->m_error = error;
+        }
+        Q_EMIT guard->changed();
+    });
+}
+
+QString AgentSessionList::lastSession() const
+{
+    return QSettings().value(LastSessionKey).toString();
+}
+
+QString AgentSessionList::lastSessionLabel() const
+{
+    const auto known = session(lastSession());
+    return known ? known->label() : QSettings().value(LastSessionLabelKey).toString();
+}
+
+void AgentSessionList::setLastSession(const AgentNotes::Recipient &session)
+{
+    // A new session is not a session to send to again: the one it starts is (sessionStarted).
+    if (isNewComputerSession(session.sessionId)) return;
+    QSettings settings;
+    settings.setValue(LastSessionKey, session.sessionId);
+    settings.setValue(LastSessionLabelKey, session.label());
+}
+
+std::optional<AgentNotes::Recipient> AgentSessionList::session(const QString &sessionId) const
+{
+    for (const AgentNotes::Recipient &known : m_sessions) {
+        if (!sessionId.isEmpty() && known.sessionId == sessionId) return known;
+    }
+    return std::nullopt;
+}
+
+void AgentSessionList::populate(QMenu *menu, std::function<void(const AgentNotes::Recipient &)> send, bool refreshNow, DocumentProvider document)
+{
+    if (!menu) return;
+    fill(menu, send, document);
+    if (!menu->property("thoughtsSessionsFollowed").toBool()) {
+        menu->setProperty("thoughtsSessionsFollowed", true);
+        // What a refresh brings, while the menu is open; the newest list each time it opens.
+        connect(this, &AgentSessionList::changed, menu, [this, menu, send, document] {
+            if (menu->isVisible()) fill(menu, send, document);
+        });
+        connect(menu, &QMenu::aboutToShow, this, [this, menu, send, document] {
+            fill(menu, send, document);
+            refresh();
+        });
+    }
+    if (refreshNow) refresh();
+}
+
+void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNotes::Recipient &)> &send, const DocumentProvider &document)
+{
+    menu->clear();
+    // The More Sessions of an earlier fill goes with its entry.
+    for (QMenu *more : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentMore"), Qt::FindDirectChildrenOnly)) more->deleteLater();
+    for (QMenu *fresh : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentNewSession"), Qt::FindDirectChildrenOnly)) fresh->deleteLater();
+    // After the sessions there are: the server agent session started from here last, then New Session ▸
+    // with each agent that can start one, this computer's Codex, Antigravity and Claude Code and the server
+    // agent (user, 7 Dec 2026: "Change to New Session -> Codex/Antigravity/Claude ...").
+    const auto addNew = [this, menu, send] {
+        const QString started = m_serverAgents ? QSettings().value(ServerSessionKey).toString() : QString();
+        const bool lastServer = isServerAgent(started);
+        if (!m_claudeHere && !m_codexHere && !m_antigravityHere && !m_serverAgents) return;
+        if (!menu->isEmpty()) menu->addSeparator();
+        if (lastServer) {
+            const AgentNotes::Recipient session = serverSession(started);
+            QAction *action = menu->addAction(i18n("Server agent"));
+            action->setObjectName(QStringLiteral("sendToAgentServer"));
+            action->setData(session.sessionId);
+            action->setToolTip(i18n("Sends to the server agent session started from here last. It runs on the Thoughts server with your own Anthropic API key."));
+            connect(action, &QAction::triggered, menu, [send, session] {
+                if (send) send(session);
+            });
+        }
+        auto *fresh = new QMenu(i18n("New Session"), menu);
+        fresh->setObjectName(QStringLiteral("sendToAgentNewSession"));
+        fresh->setToolTipsVisible(menu->toolTipsVisible());
+        menu->addMenu(fresh);
+        const auto offer = [fresh, menu, send](const AgentNotes::Recipient &session, const QString &text, const QString &name, const QString &tip) {
+            QAction *action = fresh->addAction(text);
+            action->setObjectName(name);
+            action->setData(session.sessionId);
+            action->setToolTip(tip);
+            connect(action, &QAction::triggered, menu, [send, session] {
+                if (send) send(session);
+            });
+        };
+        if (m_codexHere) {
+            offer(newComputerSession(QStringLiteral("codex")), i18nc("@action:inmenu New Session", "Codex"), QStringLiteral("sendToAgentComputerNewCodex"),
+                  i18n("Starts Codex on this computer with this, with your own Codex sign-in and the Thoughts tools. It answers with notes, "
+                       "and Send to Agent sends to it next."));
+        }
+        if (m_antigravityHere) {
+            offer(newComputerSession(QStringLiteral("antigravity")), i18nc("@action:inmenu New Session", "Antigravity"),
+                  QStringLiteral("sendToAgentComputerNewAntigravity"),
+                  i18n("Starts a chat in Antigravity on this computer with this (Antigravity must be open). It answers with notes, "
+                       "and Send to Agent sends to it next."));
+        }
+        if (m_claudeHere) {
+            offer(newComputerSession(QStringLiteral("claude")), i18nc("@action:inmenu New Session", "Claude"), QStringLiteral("sendToAgentComputerNew"),
+                  i18n("Starts Claude Code on this computer with this, with your own Claude sign-in and the Thoughts tools. "
+                       "It answers with notes, and Send to Agent sends to it next."));
+        }
+        if (m_serverAgents) {
+            if (!fresh->isEmpty()) fresh->addSeparator();
+            offer(newServerSession(), i18nc("@action:inmenu New Session", "Server agent"), QStringLiteral("sendToAgentServerNew"),
+                  i18n("Starts a session of the server agent with this. It runs on the Thoughts server with your own Anthropic API key "
+                       "(Thoughts Web, account menu › Server agent…); no computer needs to be on."));
+        }
+    };
+    if (m_sessions.isEmpty()) {
+        // Asked for now (or about to be), or why there are none.
+        const QString why = m_refreshing || (m_error.isEmpty() && !m_answered) ? i18n("Listing the sessions…")
+            : !m_error.isEmpty()                                            ? i18n("No sessions: %1", m_error)
+            : m_serverAgents                                                ? i18n("No session on a computer can be woken now")
+                                                                            : i18n("No session can be woken now");
+        QAction *none = menu->addAction(why);
+        none->setObjectName(QStringLiteral("sendToAgentNone"));
+        none->setEnabled(false);
+        addNew();
+        return;
+    }
+    const QString last = lastSession();
+    const QHash<QString, AgentNotes::ProposalCounts> counts = AgentNotes::proposalCounts(m_proposals, document ? document() : AgentNotes::DocumentSources{});
+    const AgentNotes::SessionMenu order = AgentNotes::sessionMenu(m_sessions, counts, last);
+    const auto add = [&](QMenu *into, const AgentNotes::Recipient &session) {
+        const QString count = AgentNotes::countLabel(counts.value(session.sessionId.toLower()));
+        QAction *action = into->addAction(count.isEmpty() ? session.choiceText() : session.choiceText() + QLatin1Char(' ') + count);
+        action->setObjectName(QStringLiteral("sendToAgentSession"));
+        action->setData(session.sessionId);
+        // One session gets each send, so no tick marks the last one (20 November): its tip says it.
+        QString tip = i18n("Send the page on screen and what Copy for agent copies to %1", session.label());
+        if (session.sessionId == last) tip += QLatin1Char('\n') + i18n("Sent to last: Send to Last Agent (%1) sends here.", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A).toString(QKeySequence::NativeText));
+        if (!session.live) tip += QLatin1Char('\n') + i18n("Its machine is offline: it is woken when the machine is back, or another agent answers.");
+        else if (session.state == QLatin1String("busy")) tip += QLatin1Char('\n') + i18n("Working now: it reads the page when it is done.");
+        else if (session.state == QLatin1String("closed")) tip += QLatin1Char('\n') + i18n("Not running: it is started again to read the page.");
+        action->setToolTip(tip);
+        connect(action, &QAction::triggered, menu, [send, session] {
+            if (send) send(session);
+        });
+    };
+    for (const AgentNotes::Recipient &session : order.shown) add(menu, session);
+    if (!order.more.isEmpty()) {
+        if (!order.shown.isEmpty()) menu->addSeparator();
+        auto *more = new QMenu(i18n("More Sessions"), menu);
+        more->setObjectName(QStringLiteral("sendToAgentMore"));
+        menu->addMenu(more);
+        for (const AgentNotes::Recipient &session : order.more) add(more, session);
+    }
+    addNew();
 }
 
 }

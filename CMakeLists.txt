@@ -326,11 +326,15 @@ endif()
 # Operating-system services (secrets, file identity, directory links) behind
 # one Qt-only interface, so Windows headers stay out of shared headers, and
 # the server address that goes with this computer's device token.
-add_library(thoughtsplatform STATIC part/thoughtsplatform.cpp part/thoughtsserveraddress.cpp)
+add_library(thoughtsplatform STATIC part/thoughtsplatform.cpp part/thoughtsserveraddress.cpp part/libraryswitch.cpp)
 set_target_properties(thoughtsplatform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(thoughtsplatform PUBLIC Qt6::Core)
 if(WIN32)
     target_link_libraries(thoughtsplatform PRIVATE advapi32 user32)
+endif()
+if(APPLE)
+    # The computer's name (SCDynamicStoreCopyComputerName), which a signed-in Mac is listed by.
+    target_link_libraries(thoughtsplatform PRIVATE "-framework SystemConfiguration" "-framework CoreFoundation")
 endif()
 
 if(BUILD_DESKTOP)
@@ -353,6 +357,12 @@ if(BUILD_DESKTOP)
     )
     set_target_properties(okulardocscommentsync PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(okulardocscommentsync PUBLIC Qt6::Core Qt6::Sql KF6::Archive okularcore thoughtsplatform thoughtsagentproposals)
+
+    # The person's own Claude Code: where claude is, and Set up Claude Code, which registers the
+    # Thoughts tools an installation brings (Settings > Agent prompts; the app's waker supervisor).
+    add_library(thoughtsclaudecode STATIC part/claudecode.cpp)
+    set_target_properties(thoughtsclaudecode PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(thoughtsclaudecode PUBLIC Qt6::Core PRIVATE KF6::I18n)
 
     # Import sources › From Git repository clones with libgit2, so no installed Git
     # is needed (GPL-2.0 with the linking exception). 1.7 adds server timeouts.
@@ -422,6 +432,7 @@ set(okularcore_SRCS
    core/chooseenginedialog.cpp
    core/document.cpp
    core/htmlattachment.cpp
+   core/htmllivepage.cpp
    core/documentcommands.cpp
    core/fontinfo.cpp
    core/form.cpp
@@ -607,6 +618,7 @@ if(BUILD_DESKTOP)
     part/pdfversions.cpp
     part/reviewcardfeedback.cpp
     part/documentfeedback.cpp
+    part/readingoverlays.cpp
     part/sourcechangetracker.cpp
     part/synctransferledger.cpp
   )
@@ -640,6 +652,12 @@ if(BUILD_DESKTOP)
   # macOS, WebView2 on Windows) is optional: without it the HTML view says it is not available.
   find_package(Qt6WebView ${QT_REQUIRED_VERSION} CONFIG QUIET)
   option(THOUGHTS_HTML_VIEW "Build the HTML view with Qt WebView" ${Qt6WebView_FOUND})
+  if(WIN32)
+    # Live pages, embedded pages and HTML editions on Windows (part/*_win.cpp): Microsoft Edge
+    # WebView2, from the build/native folder of Microsoft's Microsoft.Web.WebView2 NuGet package
+    # (include/, x64/). Without it they open in the browser.
+    set(THOUGHTS_WEBVIEW2_SDK "" CACHE PATH "build/native folder of the Microsoft.Web.WebView2 NuGet package (HTML pages)")
+  endif()
   add_library(thoughtshtmlview STATIC
     part/htmledition.cpp
     part/htmleditionserver.cpp
@@ -682,6 +700,7 @@ if(BUILD_DESKTOP)
     part/agentproposalhoverbar.cpp
     part/agentproposaloverlayutils.cpp
     part/agentproposalwindow.cpp
+    part/proposalworddiff.cpp
     part/annotationactionhandler.cpp
     part/annotwindow.cpp
     part/annotationmodel.cpp
@@ -714,12 +733,18 @@ if(BUILD_DESKTOP)
     part/reviewfeedbackeditor.cpp
     part/reviewfeedbackoverlay.cpp
     part/documentfeedbackoverlay.cpp
+    part/readingoverlaylayer.cpp
+    part/readingoverlaylist.cpp
     part/htmldocumentview.cpp
+    # Its sources are per platform (htmllivewebview_mac.mm, _win.cpp, _stub.cpp): listed for AUTOMOC.
+    part/htmllivewebview.h
     part/htmlreader.cpp
     part/htmlattachmentreader.cpp
     part/parthtml.cpp
     part/partattachment.cpp
+    part/snapshotdrawingdialog.cpp
     part/html-viewer/html-viewer.qrc
+    part/html-live/html-live.qrc
     part/magnifierview.cpp
     part/pageviewutils.cpp
     part/pdflinkoverridedialog.cpp
@@ -758,7 +783,7 @@ kconfig_add_kcfg_files(okularpart_SRCS GENERATE_MOC conf/settings.kcfgc)
 add_library(okularpart SHARED ${okularpart_SRCS})
 generate_export_header(okularpart BASE_NAME okularpart)
 
-target_link_libraries(okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsreadaloud thoughtshtmlview
+target_link_libraries(okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsreadaloud thoughtshtmlview thoughtsclaudecode
     ${MATH_LIB}
     Qt6::Svg
     KF6::Archive
@@ -779,13 +804,37 @@ endif()
 if(THOUGHTS_HTML_VIEW)
     target_link_libraries(okularpart Qt6::WebView)
     target_compile_definitions(okularpart PRIVATE THOUGHTS_HAVE_QTWEBVIEW=1)
-    if(APPLE)
-        enable_language(OBJCXX)
-        target_sources(okularpart PRIVATE part/htmlmacnative.mm)
-        target_link_libraries(okularpart "-framework WebKit" "-framework AppKit")
-    endif()
 else()
     target_compile_definitions(okularpart PRIVATE THOUGHTS_HAVE_QTWEBVIEW=0)
+endif()
+# Live HTML pages: a web view of their own (part/htmllivewebview.h), apart from Qt WebView's.
+if(THOUGHTS_HTML_VIEW AND APPLE)
+    enable_language(OBJCXX)
+    # A WKWebView.
+    target_sources(okularpart PRIVATE part/htmlmacnative.mm part/htmllivewebview_mac.mm)
+    target_link_libraries(okularpart "-framework WebKit" "-framework AppKit")
+elseif(WIN32 AND THOUGHTS_WEBVIEW2_SDK)
+    # A WebView2, with Microsoft's loader linked in (no WebView2Loader.dll to ship). Embedded
+    # pages and HTML editions get one too (part/htmlpagewebview_win.cpp, QWebView's interface for
+    # HtmlDocumentView), since Qt WebView has no backend here.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+        set(_webview2_arch arm64)
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(_webview2_arch x86)
+    else()
+        set(_webview2_arch x64)
+    endif()
+    set(_webview2_loader "${THOUGHTS_WEBVIEW2_SDK}/${_webview2_arch}/WebView2LoaderStatic.lib")
+    if(NOT EXISTS "${THOUGHTS_WEBVIEW2_SDK}/include/WebView2.h" OR NOT EXISTS "${_webview2_loader}")
+        message(FATAL_ERROR "THOUGHTS_WEBVIEW2_SDK (${THOUGHTS_WEBVIEW2_SDK}) has no include/WebView2.h or ${_webview2_arch}/WebView2LoaderStatic.lib")
+    endif()
+    target_sources(okularpart PRIVATE part/webview2host_win.cpp part/webview2host_win.h part/htmllivewebview_win.cpp
+        part/htmlpagewebview_win.cpp part/htmlpagewebview_win.h)
+    target_compile_definitions(okularpart PRIVATE THOUGHTS_HAVE_WEBVIEW2=1)
+    target_include_directories(okularpart SYSTEM PRIVATE "${THOUGHTS_WEBVIEW2_SDK}/include")
+    target_link_libraries(okularpart "${_webview2_loader}" advapi32 ole32 user32)
+else()
+    target_sources(okularpart PRIVATE part/htmllivewebview_stub.cpp)
 endif()
 if(Poppler_Qt6_FOUND)
     target_link_libraries(okularpart Poppler::Qt6)

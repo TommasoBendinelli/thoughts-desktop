@@ -128,6 +128,8 @@ public:
     int loseNextApplyAnswers = 0;
     // Runs while Fedora merges, before it answers.
     std::function<void()> whileApplying;
+    // Runs once a publication is committed, before Fedora answers it.
+    std::function<void()> afterPublication;
     QList<QJsonObject> applies;
 
     // A new revision of `file` written on Fedora (another device or an agent).
@@ -229,6 +231,7 @@ private:
                                                {QStringLiteral("sha256"), digest}, {QStringLiteral("object_sha256"), digest}});
                 }
                 ++frontier;
+                if (afterPublication) afterPublication();
                 QJsonArray decisions;
                 for (const QJsonValue &value : publication.value(QStringLiteral("proposal_decisions")).toArray()) {
                     const QJsonObject claim = value.toObject();
@@ -385,10 +388,15 @@ private Q_SLOTS:
     void testClaimsWaitWhenTheServerCannotBeAsked();
     void testConflictResolutionCarriesClaims();
     void testFedoraMergeOfAConflictingSourceIsInstalled();
+    void testSourceSentAloneCarriesItsClaims();
+    void testFolderAddedOnAnotherDeviceInstalls();
     void testUnansweredSourceApplyIsRepeated();
     void testEditDuringFedoraMergeKeepsItsBase();
     void testFrozenCopyOnDesktopsEarlierBase_data();
     void testFrozenCopyOnDesktopsEarlierBase();
+    void testFedoraChangesAFileRightAfterItsPublication();
+    void testDecisionOnFedorasMergeBeforeDesktopRecordedIt_data();
+    void testDecisionOnFedorasMergeBeforeDesktopRecordedIt();
     void testClaimsAgainstServer();
     void testDecideProposalCommand();
     void testRestoreRemovedProposal();
@@ -1083,6 +1091,65 @@ void ProposalDecisionsTest::testFedoraMergeOfAConflictingSourceIsInstalled()
     QCOMPARE(read(workspace.source()), merged);
 }
 
+// 18 Nov: proposals were accepted on this computer while agents changed
+// the same file on the server, so this computer's merge conflicted and the
+// source went to the server alone. Sent without its claims, the server recorded the
+// accepted proposals as removed outside Thoughts.
+void ProposalDecisionsTest::testSourceSentAloneCarriesItsClaims()
+{
+    Workspace workspace;
+    QVERIFY(workspace.prepare());
+    FakeSourceServer server;
+    QString failure;
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    const QByteArray merged = (QStringLiteral("Intro.\nNew line.\n") + SecondWrapper).toUtf8();
+    server.commit(Relative, (Base + SecondWrapper).toUtf8());
+    {
+        // The app's own tables, which hold the claims too, as on a computer that has synced.
+        DesktopSyncStore store(workspace.database());
+        QString error;
+        QVERIFY2(store.open(&error), qPrintable(error));
+    }
+    QVERIFY(workspace.decide(QStringLiteral("accept")));
+    QCOMPARE(read(workspace.source()), QByteArray("Intro.\nNew line.\nOutro.\n"));
+    const QList<QJsonObject> claims = ProposalDecisions::storedClaims(workspace.database());
+    QCOMPARE(claims.size(), 1);
+    server.applyResult = merged;
+
+    QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
+    QCOMPARE(server.applies.size(), 1);
+    QCOMPARE(server.applies.first().value(QStringLiteral("proposal_decisions")).toArray(), QJsonArray{claims.first()});
+    // Answered: the claim expires, and no later publication sends it again.
+    QVERIFY(ProposalDecisions::storedClaims(workspace.database()).isEmpty());
+    QCOMPARE(read(workspace.source()), merged);
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    for (const QJsonObject &publication : std::as_const(server.publications)) QVERIFY(!publication.contains(QStringLiteral("proposal_decisions")));
+}
+
+// A folder a Project of this Library connects, made on another device (the server's
+// add_source_folder), installs here although this computer does not have it yet: the
+// manifest lists only the folders found here (18 Nov: the math Project's folder never came).
+void ProposalDecisionsTest::testFolderAddedOnAnotherDeviceInstalls()
+{
+    Workspace workspace;
+    QVERIFY(workspace.prepare());
+    FakeSourceServer server;
+    QString failure;
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    const QString added = QStringLiteral("docs-added/tex/source/note.tex");
+    server.commit(added, "Added on the server.\n");
+    // Not connected to a Project here: it stays on the server.
+    QVERIFY2(workspace.install(server, &failure), qPrintable(failure));
+    QVERIFY(!QFileInfo::exists(QDir(workspace.root()).filePath(added)));
+    QCOMPARE(ProjectConfiguration::missingConnectedFolders(workspace.root()), QStringList());
+    QVERIFY(connectFolder(workspace.root(), QStringLiteral("docs-added")));
+    // What makes Sync run the installer although neither the server nor the manifest changed.
+    QCOMPARE(ProjectConfiguration::missingConnectedFolders(workspace.root()), QStringList{QStringLiteral("docs-added")});
+    QVERIFY2(workspace.install(server, &failure), qPrintable(failure));
+    QCOMPARE(read(QDir(workspace.root()).filePath(added)), QByteArray("Added on the server.\n"));
+    QCOMPARE(ProjectConfiguration::missingConnectedFolders(workspace.root()), QStringList());
+}
+
 // Fedora committed the source sent alone but its answer was lost, or came
 // back without the result's identity: the retry sends the same operation,
 // which Fedora answers from its record, so the change is committed once.
@@ -1230,6 +1297,133 @@ void ProposalDecisionsTest::testFrozenCopyOnDesktopsEarlierBase()
     QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
     QCOMPARE(server.publications.size(), 2);
     QVERIFY(!workspace.state().value(QStringLiteral("superseded_bases")).toObject().contains(Relative));
+}
+
+// A proposal accepted here was published, and Fedora at once added a
+// review card's marker lines to it (a card move waiting for that acceptance)
+// before the publisher read the tree back. The publisher took that later
+// revision as the file's base although the file did not hold it, and every
+// Sync after was refused; with a matching base it would have sent the file
+// back over the markers. The base stays the published revision, and the
+// installer brings the markers in.
+void ProposalDecisionsTest::testFedoraChangesAFileRightAfterItsPublication()
+{
+    Workspace workspace;
+    QVERIFY(workspace.prepare(QStringLiteral("a\nb\nc\nd\n")));
+    FakeSourceServer server;
+    QString failure;
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    const QByteArray accepted = "a\nB\nc\nd\n";
+    const QByteArray marked = "a\nB\n%start\nc\n%end\nd\n";
+    QVERIFY(write(workspace.source(), accepted));
+    bool changed = false;
+    server.afterPublication = [&server, &changed, marked] {
+        if (!std::exchange(changed, true)) server.commit(Relative, marked);
+    };
+    QStringList messages;
+    QVERIFY2(workspace.publishFrozen(server, &failure, &messages), qPrintable(failure));
+    QCOMPARE(server.publications.size(), 2);
+    QCOMPARE(server.heads.value(Relative).value(QStringLiteral("sha256")).toString(), sha(marked));
+    const auto base = [&workspace] {
+        return workspace.state().value(QStringLiteral("bases")).toObject().value(Relative).toObject().value(QStringLiteral("sha256")).toString();
+    };
+    QCOMPARE(base(), sha(accepted));
+    QVERIFY2(messages.join(QLatin1Char('\n')).contains(QStringLiteral("The server changed ") + Relative + QStringLiteral(" again after this run")),
+             qPrintable(messages.join(QLatin1Char('\n'))));
+
+    // Sync before the installer ran: the file is on its base, nothing to send.
+    QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
+    QCOMPARE(server.publications.size(), 2);
+    QCOMPARE(server.heads.value(Relative).value(QStringLiteral("sha256")).toString(), sha(marked));
+
+    // The installer brings the markers in; then nothing more to send.
+    QVERIFY2(workspace.install(server, &failure), qPrintable(failure));
+    QCOMPARE(read(workspace.source()), marked);
+    QCOMPARE(base(), sha(marked));
+    QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
+    QCOMPARE(server.publications.size(), 2);
+}
+
+void ProposalDecisionsTest::testDecisionOnFedorasMergeBeforeDesktopRecordedIt_data()
+{
+    QTest::addColumn<QString>("action");
+    QTest::addColumn<QByteArray>("savedAfter");
+    QTest::addColumn<QByteArray>("expected");
+    QTest::addColumn<bool>("onMergedBase");
+    QTest::newRow("accepted on the merge") << QStringLiteral("accept") << QByteArray() << QByteArray("Intro.\nNew line.\nEnd.\n") << true;
+    QTest::newRow("rejected on the merge") << QStringLiteral("disregard") << QByteArray() << QByteArray("Intro.\nNew line.\nOutro.\n") << true;
+    // The decision was made on the merge, but an editor then saved its copy
+    // from before the merge over it: agent-2's offer is missing from the file
+    // and no decision explains it, so Fedora keeps the offer.
+    QTest::newRow("accepted, then an older copy saved over it") << QStringLiteral("accept") << QByteArray("Intro.\nNew line.\nOutro.\n")
+                                                                << QByteArray("Intro.\nNew line.\nOutro.\n") << false;
+}
+
+// A conflict seen in use: the user accepted agent-1 here
+// while an agent proposed agent-2 on Fedora. Fedora merged the two and the
+// publisher installed the merge, but Desktop kept its base from before the
+// accept (it records the merge only once a later check finds the file
+// unchanged), and the user accepted agent-2 on the installed merge before
+// that. The next Sync named the old base; the file, with agent-2 decided
+// where Fedora's revision holds its wrapper, clashed with that revision, so
+// it went to Fedora against the old base and Fedora reported a conflict.
+// The claim of the decision, made on the wrapper of the merged revision, shows
+// the file was written on it: it is published against that revision.
+void ProposalDecisionsTest::testDecisionOnFedorasMergeBeforeDesktopRecordedIt()
+{
+    QFETCH(QString, action);
+    QFETCH(QByteArray, savedAfter);
+    QFETCH(QByteArray, expected);
+    QFETCH(bool, onMergedBase);
+    Workspace workspace;
+    QVERIFY(workspace.prepare());
+    FakeSourceServer server;
+    QString failure;
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    const QByteArray accepted = "Intro.\nNew line.\nOutro.\n";
+    const QByteArray merged = (QStringLiteral("Intro.\nNew line.\n") + SecondWrapper).toUtf8();
+    server.commit(Relative, (Base + SecondWrapper).toUtf8());
+    QVERIFY(write(workspace.source(), accepted));
+    server.applyResult = merged;
+    QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
+    QCOMPARE(read(workspace.source()), merged);
+    QCOMPARE(server.applies.size(), 1);
+
+    // The user decides Fedora's new proposal in Thoughts.
+    workspace.proposalId = QStringLiteral("agent-2");
+    QVERIFY(workspace.decide(action));
+    QCOMPARE(ProposalDecisions::storedClaims(workspace.database()).size(), 1);
+    if (!savedAfter.isEmpty()) QVERIFY(write(workspace.source(), savedAfter));
+    QCOMPARE(read(workspace.source()), expected);
+
+    // Desktop's own record still names the base from before the first accept.
+    QStringList messages;
+    QVERIFY2(workspace.publishFrozen(server, &failure, &messages, sha(Base.toUtf8())), qPrintable(failure));
+    const QString log = messages.join(QLatin1Char('\n'));
+    if (!onMergedBase) {
+        // Sent against the old base, alone or not, so Fedora merges its offer back in.
+        const QJsonObject sent = server.applies.size() == 2 ? server.applies.last()
+                                                            : server.publications.last().value(QStringLiteral("mutations")).toArray().first().toObject();
+        QCOMPARE(sent.value(QStringLiteral("content_sha256")).toString(), sha(expected));
+        QCOMPARE(sent.value(QStringLiteral("base_sha256")).toString(), sha(Base.toUtf8()));
+        QVERIFY2(log.contains(QStringLiteral("merged against that earlier base")), qPrintable(log));
+        return;
+    }
+    QCOMPARE(server.applies.size(), 1);
+    QCOMPARE(server.publications.size(), 2);
+    const QJsonObject sent = server.publications.last().value(QStringLiteral("mutations")).toArray().first().toObject();
+    QCOMPARE(sent.value(QStringLiteral("content_sha256")).toString(), sha(expected));
+    QCOMPARE(sent.value(QStringLiteral("base_sha256")).toString(), sha(merged));
+    QVERIFY2(log.contains(QStringLiteral("with proposals decided here, so it is published against revision 3")), qPrintable(log));
+    // The decision travels with the publication and expires with its answer.
+    const QJsonArray decisions = server.publications.last().value(QStringLiteral("proposal_decisions")).toArray();
+    QCOMPARE(decisions.size(), 1);
+    QCOMPARE(decisions.first().toObject().value(QStringLiteral("proposal_id")).toString(), QStringLiteral("agent-2"));
+    QVERIFY(ProposalDecisions::storedClaims(workspace.database()).isEmpty());
+    // Nothing more to send.
+    QVERIFY2(workspace.publishFrozen(server, &failure), qPrintable(failure));
+    QCOMPARE(server.publications.size(), 2);
+    QCOMPARE(server.applies.size(), 1);
 }
 
 void ProposalDecisionsTest::testDecideProposalCommand()

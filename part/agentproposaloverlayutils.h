@@ -50,6 +50,11 @@ QList<AgentProposalOverlay> agentProposalOverlays(const QString &id,
                                                   const QString &pdfFilename,
                                                   int pageCount);
 
+// The places of a pending proposal to highlight (its quad fragments, or its correspondence
+// locations): only those the server marked "changed" (words that differ from the original
+// text) when it marked any; all of them otherwise (28 Nov 2026).
+QJsonArray changedAgentProposalPlaces(const QJsonArray &places);
+
 }
 
 #endif

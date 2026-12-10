@@ -16,6 +16,7 @@
 #include "shellutils.h"
 #include "thoughtscommandprotocol.h"
 #include "../part/thoughtsserveraddress.h"
+#include "../part/libraryswitch.h"
 #if defined(Q_OS_MACOS)
 #include "agentnotesnotifier.h"
 #include "macquitevent.h"
@@ -36,6 +37,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -75,6 +77,13 @@ static bool forwardToRunningThoughts(const QStringList &arguments)
 
 int main(int argc, char **argv)
 {
+#ifdef Q_OS_WIN
+    // A Thoughts that an autotest starts (mainshelltest) keeps to the test's QStandardPaths test-mode folders, as the
+    // test itself does (autotests/testhome.cpp), instead of the user's AppData.
+    if (qEnvironmentVariableIsSet("THOUGHTS_AUTOTEST_APPDATA")) {
+        QStandardPaths::setTestModeEnabled(true);
+    }
+#endif
     /**
      * trigger initialisation of proper icon theme
      */
@@ -161,6 +170,26 @@ int main(int argc, char **argv)
     // the address it used (see Thoughts::ServerAddress::configured).
     Thoughts::ServerAddress::configured();
 
+    // A Sign In to another server or account set this computer's Library aside for this
+    // start (libraryswitch.h): before anything opens the Library.
+    if (!app.isSessionRestored() && qEnvironmentVariableIsEmpty("THOUGHTS_HOME")) {
+        const Thoughts::LibrarySwitch::Result switched = Thoughts::LibrarySwitch::runPending();
+        if (switched.ran && switched.succeeded) {
+            KMessageBox::information(nullptr,
+                                     i18n("Thoughts now opens your Library on the server you signed in to; the next Sync downloads it.\n\n"
+                                          "The previous Library stays on this computer:\n%1\n%2",
+                                          QDir::toNativeSeparators(switched.keptLibrary.isEmpty() ? QString() : switched.keptLibrary),
+                                          QDir::toNativeSeparators(switched.keptIn)),
+                                     i18n("Library set aside"));
+        } else if (switched.ran) {
+            KMessageBox::error(nullptr,
+                               i18n("Thoughts could not set the previous Library aside, so Sync waits.\n\n%1\n\n"
+                                    "Close any program that uses those files and open Thoughts again.",
+                                    switched.error),
+                               i18n("Library not switched"));
+        }
+    }
+
     // see if we are starting with session management
     if (app.isSessionRestored()) {
         kRestoreMainWindows<Shell>();
@@ -187,6 +216,10 @@ int main(int argc, char **argv)
             // Do nothing
             break;
         }
+        // Nothing to open: the windows, tabs and pages open when Thoughts last closed.
+        if (paths.isEmpty() && thoughtsLinks.isEmpty() && !parser.isSet(QStringLiteral("presentation")) && !parser.isSet(QStringLiteral("print-and-exit"))) {
+            Shell::reopenLastSession();
+        }
         for (const QString &link : std::as_const(thoughtsLinks)) {
             QTimer::singleShot(0, &app, [link] {
                 QFileOpenEvent event{QUrl(link)};
@@ -197,6 +230,8 @@ int main(int argc, char **argv)
 
     if (!parser.isSet(QStringLiteral("presentation")) && !parser.isSet(QStringLiteral("print-and-exit"))) {
         Shell::showCommentsOverviewOnStartup();
+        // Not connected to the configured server: Sign In rather than silently unconnected.
+        Shell::offerSignInOnStartup();
     }
 
 #if defined(Q_OS_MACOS)

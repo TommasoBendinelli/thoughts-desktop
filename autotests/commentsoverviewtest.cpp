@@ -7,6 +7,7 @@
 
 #include "../shell/commentsoverview.h"
 #include "../part/agentconversations.h"
+#include "../core/htmllivepage.h"
 #include "../part/commentmissingstate.h"
 #include "../shell/reviewoverview.h"
 #include "../shell/rowbrowsertree.h"
@@ -19,10 +20,13 @@
 #include "../part/docscommentsynchronizer.h"
 #include "../part/libraryprojectstore.h"
 #include "../part/librarysourceinventory.h"
+#include "../part/fileidentitycache.h"
+#include "../part/thoughtsplatform.h"
 #include "../shell/librarymodificationdates.h"
 #include "../shell/documentmanagementdialog.h"
 #include "../shell/developerlog.h"
 #include "../shell/librarysearch.h"
+#include "../shell/signindialog.h"
 #include "../part/thoughtsserveraddress.h"
 
 #include <QApplication>
@@ -67,6 +71,7 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSignalSpy>
+#include <QToolButton>
 #include <QDesktopServices>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -90,6 +95,7 @@
 #include <QWheelEvent>
 
 #include <KConfigGroup>
+#include <KMessageWidget>
 #include <KSharedConfig>
 
 #include <algorithm>
@@ -100,6 +106,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
+#ifdef Q_OS_MACOS
+#include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -562,6 +575,7 @@ private Q_SLOTS:
     void initTestCase();
     void init();
     void testProjectAttachmentManifestMutation();
+    void testMentalModelOwnWords();
     void testEmptyLibraryProjectPersistence();
     void testLibraryRequiresCurrentProjectManifest();
     void testProjectSizeIncludesAllSourcesAndUpdatesInPlace();
@@ -570,7 +584,10 @@ private Q_SLOTS:
     void testCreatedProjectManifestFollowsFedora();
     void testLibraryDateFormatting();
     void testLibraryMetadataColumns();
+    void testLibraryListsSourcedDocumentsFirst();
+    void testLibrarySortsEachGroupByName();
     void testLibraryPagesByKindAndDueCards();
+    void testLibraryDatesShowContentChanges();
     void testLibraryHeaderColumnsMenu();
     void testProjectPagesCountBuiltDocuments();
     void testLibraryContentModificationDates();
@@ -592,6 +609,7 @@ private Q_SLOTS:
     void testFailedProjectShowsWarningInLibrary();
     void testSourceFileRenameAndDelete();
     void testWebsiteImportPersistence();
+    void testRefusedImportIsTakenBack();
     void testServerImportSourceLink();
     void testWebsiteImportMenu_data();
     void testWebsiteImportMenu();
@@ -604,16 +622,19 @@ private Q_SLOTS:
     void testManageDocumentsReusesRemovedIdentity();
     void testSingleProjectDocumentManagement();
     void testManageDefaultFolderDocuments();
+    void testAddAsDocumentTicksTheFile();
     void testPdfOnlyDocumentActions();
     void testMoveDocumentDialog();
     void testMoveSourceDocumentDialog();
     void testMoveSourceDocumentStaysInItsTwoFolders();
     void testUnlinkedDocumentMenu();
     void testDocumentSettingsTransaction();
-    void testProjectMenuCopiesProjectName();
+    void testProjectMenuHasNoCopyProjectName();
+    void testProjectMenuChoosesReviewCardKind();
     void testLibrarySummarySaysLoadingUntilFirstLoad();
     void testLibraryMenuSurvivesRefresh_data();
     void testLibraryMenuSurvivesRefresh();
+    void testLibraryRemovesSeveralDocumentsAtOnce();
     void testLibraryDocumentDoubleClickWithoutPage();
     void testLibrarySearchFindsSourceLines();
     void testLibrarySearchDocumentHitsOpenTheirSearch();
@@ -631,6 +652,7 @@ private Q_SLOTS:
     void testDiaryEntriesListedInDiaryNotTodos();
     void testOverviewTabs();
     void testReviewCardsRefreshWhenSourceLocationsChange();
+    void testLibraryTellsOfCardsThoughtsRetired();
     void testPersistentBrowsersKeepState();
     void testSyncStateChangeUpdatesDocumentRowsInPlace();
     void testTabSwitchScales_data();
@@ -686,6 +708,7 @@ private Q_SLOTS:
     void testFedoraDetailsDialog();
     void testServerDialogSavesAddress();
     void testServerDialogAsksForTheTokenOfAnotherServer();
+    void testServerDialogOffersSignIn();
     void testDocumentSyncPresentationAggregation();
     void testDocumentSyncActivityPresentation();
     void testSyncOutcomeSummary();
@@ -709,12 +732,18 @@ private Q_SLOTS:
     void testFilteringActivationAndRefresh();
     void testRevealCommentClearsFiltersAndSelectsExactRecord();
     void testShiftSelectsCommentRange();
+    void testSmallWindowKeepsTheCommentListAndMovableDividers();
     void testDoubleClickNavigationWaitsForRelease();
     void testRowRevealPreservesHorizontalPosition();
     void testReloadPreservesScrollPosition();
     void testStartupCombinesLibraryLoads();
     void testSourceEditReloadsOnlyItsDocuments();
     void testCatalogueChangeDuringAFullReloadOfIt();
+    void testUnchangedLibraryIsNotReadAgain();
+    void testClonedLibraryPdfKeepsItsDigest();
+    void testCatalogueCheckIgnoresFilesItDoesNotCompare();
+    void testCatalogueCheckWaitsForTheFullReload();
+    void benchmarkLibraryShapedLoad();
     void testSourceEditRebuildsLibraryTreeOnce();
     void testLibraryChangeBurstRebuildsTreeOnce();
     void testLibraryMarksFailedDocuments();
@@ -739,6 +768,7 @@ private Q_SLOTS:
     void testDeleteKeepsUnrelatedRows();
     void testHistoryInvalidationIsPerDocument();
     void testLibraryAgentConversations();
+    void testLibraryWebPages();
 
 public Q_SLOTS:
     // QDesktopServices handler: records the conversation links the Library opens.
@@ -1062,6 +1092,141 @@ void CommentsOverviewTest::testReviewCardsRefreshWhenSourceLocationsChange()
     overview.setFedoraProjections({});
     QTRY_VERIFY(!refreshed.isEmpty());
     QCOMPARE(overview.m_reviewSourceLocationIndex, sourceLocations);
+}
+
+// Thoughts retires a card whose whole passage was removed from its note (an ordinary retire event
+// of origin thoughts-passage-check, which Sync brings). The Library says so once, above its tabs:
+// one card with Restore, several with Show; the card's History says who retired and restored it.
+void CommentsOverviewTest::testLibraryTellsOfCardsThoughtsRetired()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString shownPath = temporary.filePath(QStringLiteral("application-data/review-auto-retire-notices.json"));
+    Thoughts::LibraryProjectStore projects(temporary.path());
+    const QJsonObject document{{QStringLiteral("id"), QStringLiteral("grpo.pdf")}, {QStringLiteral("filename"), QStringLiteral("grpo.pdf")},
+                               {QStringLiteral("document_id"), QStringLiteral("aaaaaaaa-0000-4000-8000-00000000000b")}, {QStringLiteral("name"), QStringLiteral("GRPO")}};
+    const QJsonObject project{{QStringLiteral("id"), QStringLiteral("new:concepts")}, {QStringLiteral("name"), QStringLiteral("Concepts")},
+                              {QStringLiteral("documents"), QJsonArray{document}}, {QStringLiteral("revision"), 1}};
+    QVERIFY(projects.receive({{QStringLiteral("projects"), QJsonArray{project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    QStringList cardIds;
+    for (int index = 1; index <= 6; ++index) {
+        const QString cardId = QStringLiteral("00000000-0000-4000-8000-0000000000c%1").arg(index);
+        cardIds.append(cardId);
+        const QJsonObject card{{QStringLiteral("schema_version"), 3}, {QStringLiteral("card_type"), QStringLiteral("visual_region")}, {QStringLiteral("card_id"), cardId},
+                               {QStringLiteral("status"), QStringLiteral("approved")},
+                               {QStringLiteral("primary"), QJsonObject{{QStringLiteral("pdf_stem"), QStringLiteral("grpo")}, {QStringLiteral("pdf_sha256"), QString(64, QLatin1Char('a'))},
+                                                                       {QStringLiteral("page"), 1}, {QStringLiteral("rect"), QJsonArray{0.1, 0.2, 0.5, 0.4}},
+                                                                       {QStringLiteral("question"), QStringLiteral("Question %1?").arg(index)}}}};
+        QVERIFY(writeFile(temporary.filePath(QStringLiteral("reviews/cards/%1.json").arg(cardId)), QJsonDocument(card).toJson()));
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    // The server's events, as Sync brings them.
+    const auto serverEvent = [&temporary](const QString &cardId, const QString &action, const QDateTime &at) {
+        const QString eventId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QJsonObject event{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), cardId},
+                          {QStringLiteral("queue_action"), action}, {QStringLiteral("reviewed_at"), at.toString(Qt::ISODateWithMs)},
+                          {QStringLiteral("origin_id"), QStringLiteral("thoughts-passage-check")},
+                          {QStringLiteral("reason"), action == QLatin1String("retire") ? QStringLiteral("passage_removed") : QStringLiteral("passage_returned")}};
+        if (action == QLatin1String("retire"))
+            event.insert(QStringLiteral("passage_removed"), QJsonObject{{QStringLiteral("source_files"), QJsonArray{QStringLiteral("docs-concepts-a6fe5d/tex/source/grpo.tex")}},
+                                                                        {QStringLiteral("pdf"), QStringLiteral("grpo.pdf")}});
+        return writeFile(temporary.filePath(QStringLiteral("reviews/events/thoughts-passage-check/%1.json").arg(eventId)), QJsonDocument(event).toJson()) ? eventId : QString();
+    };
+    const auto cardOf = [&temporary](const QString &id) {
+        const auto cards = Thoughts::ReviewStore(temporary.path()).cards();
+        return *std::find_if(cards.cbegin(), cards.cend(), [&id](const Thoughts::ReviewCard &card) { return card.id() == id; });
+    };
+    const QString firstRetire = serverEvent(cardIds.at(0), QStringLiteral("retire"), now.addSecs(-3600));
+    QVERIFY(!firstRetire.isEmpty());
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    auto *cards = overview.m_reviewCardsWidget;
+    cards->setAutoRetireNoticesPath(shownPath);
+    QSignalSpy read(cards, &Thoughts::ReviewCardsWidget::countsChanged);
+    overview.show();
+    KMessageWidget *notice = overview.m_autoRetireNotice;
+    QVERIFY(notice);
+    QTRY_VERIFY(notice->isVisible());
+    QCOMPARE(notice->text(), QStringLiteral("Thoughts retired the card “Question 1?”: its passage is no longer in GRPO."));
+    QVERIFY(notice->actions().contains(overview.m_autoRetireRestoreAction));
+    QVERIFY(!notice->actions().contains(overview.m_autoRetireShowAction));
+    QCOMPARE(overview.m_autoRetireRestoreAction->text(), QStringLiteral("Restore"));
+    QVERIFY(notice->isCloseButtonVisible());
+    // Remembered as shown; the retired card is out of the due count like any retired card.
+    QVERIFY(Thoughts::ReviewAutoRetire::shownNotices(shownPath).contains(firstRetire));
+    QCOMPARE(cards->dueCardCount(), 5);
+    // Read again: still one notice of one card.
+    read.clear();
+    overview.reloadReviewCards();
+    QTRY_VERIFY(!read.isEmpty());
+    QCOMPARE(overview.m_autoRetireNotices.size(), 1);
+    QVERIFY(notice->isVisible());
+    // The History says who retired it.
+    cards->selectCard(cardIds.at(0));
+    QTRY_VERIFY(cards->selectedBrowseCard() && cards->selectedBrowseCard()->card.id() == cardIds.at(0));
+    QTRY_VERIFY2(cards->m_browseHistory->toPlainText().contains(QStringLiteral("Retired by Thoughts: its passage was removed from the note · ")),
+                 qPrintable(cards->m_browseHistory->toPlainText()));
+
+    // A restart tells nothing again.
+    {
+        Thoughts::CommentsOverview restarted(temporary.path());
+        restarted.m_reviewCardsWidget->setAutoRetireNoticesPath(shownPath);
+        QSignalSpy restartedRead(restarted.m_reviewCardsWidget, &Thoughts::ReviewCardsWidget::countsChanged);
+        QSignalSpy told(restarted.m_reviewCardsWidget, &Thoughts::ReviewCardsWidget::retiredByThoughts);
+        restarted.show();
+        QTRY_VERIFY(!restartedRead.isEmpty());
+        QCOMPARE(told.count(), 0);
+        QVERIFY(restarted.m_autoRetireNotice->isHidden());
+    }
+
+    // Restore: the user's restore of this Mac; the notice goes.
+    overview.m_autoRetireRestoreAction->trigger();
+    QTRY_VERIFY(notice->isHidden());
+    QTRY_VERIFY(!cardOf(cardIds.at(0)).schedule.retired);
+    QVERIFY(!Thoughts::ReviewAutoRetire::isAutomatic(cardOf(cardIds.at(0)).history.constLast()));
+    QTRY_COMPARE(cards->dueCardCount(), 6);
+
+    // Several: the first three questions, and Show.
+    for (int index = 1; index < 5; ++index) QVERIFY(!serverEvent(cardIds.at(index), QStringLiteral("retire"), now.addSecs(-600 + index)).isEmpty());
+    // Older than a week when first seen: never told.
+    QVERIFY(!serverEvent(cardIds.at(5), QStringLiteral("retire"), now.addDays(-8).addSecs(-1)).isEmpty());
+    QSignalSpy told(cards, &Thoughts::ReviewCardsWidget::retiredByThoughts);
+    overview.reloadReviewCards();
+    QTRY_VERIFY(notice->isVisible());
+    QCOMPARE(told.count(), 1);
+    QCOMPARE(overview.m_autoRetireNotices.size(), 4);
+    QVERIFY(cardOf(cardIds.at(5)).schedule.retired);
+    QCOMPARE(cards->dueCardCount(), 1);
+    QCOMPARE(notice->text(), QStringLiteral("Thoughts retired 4 cards whose passages are no longer in their notes: “Question 2?”, “Question 3?”, “Question 4?” and 1 more."));
+    QVERIFY(notice->actions().contains(overview.m_autoRetireShowAction));
+    QVERIFY(!notice->actions().contains(overview.m_autoRetireRestoreAction));
+    // A card restored elsewhere leaves the notice (Thoughts restores it when its passage is back).
+    QVERIFY(!serverEvent(cardIds.at(4), QStringLiteral("restore"), now.addSecs(-60)).isEmpty());
+    overview.reloadReviewCards();
+    QTRY_COMPARE(overview.m_autoRetireNotices.size(), 3);
+    QCOMPARE(notice->text(), QStringLiteral("Thoughts retired 3 cards whose passages are no longer in their notes: “Question 2?”, “Question 3?”, “Question 4?”."));
+    QCOMPARE(cards->dueCardCount(), 2);
+    cards->selectCard(cardIds.at(4));
+    QTRY_VERIFY(cards->selectedBrowseCard() && cards->selectedBrowseCard()->card.id() == cardIds.at(4));
+    QTRY_VERIFY2(cards->m_browseHistory->toPlainText().contains(QStringLiteral("Restored by Thoughts: its passage is back · ")), qPrintable(cards->m_browseHistory->toPlainText()));
+    cards->selectCard(cardIds.at(0));
+    QTRY_VERIFY(cards->selectedBrowseCard() && cards->selectedBrowseCard()->card.id() == cardIds.at(0));
+    QTRY_VERIFY(cards->m_browseHistory->toPlainText().contains(QStringLiteral("Restored to review · ")));
+    // Show: Browse cards with the retired cards.
+    overview.m_autoRetireShowAction->trigger();
+    QTRY_VERIFY(notice->isHidden());
+    QCOMPARE(overview.m_tabs->currentWidget(), overview.m_reviewPage);
+    QCOMPARE(overview.m_reviewPage->currentWidget(), cards);
+    QCOMPARE(cards->m_browseStateFilter->currentData().toString(), QStringLiteral("retired"));
+    QVERIFY(overview.m_autoRetireNotices.isEmpty());
+    QCOMPARE(Thoughts::autoRetireNoticeText({}), QString());
+    // Two: both named.
+    Thoughts::ReviewAutoRetire::Notice first, second;
+    first.question = QStringLiteral("What does GRPO\nnormalise?");
+    second.question = QStringLiteral("Why a group baseline?");
+    QCOMPARE(Thoughts::autoRetireNoticeText({first, second}),
+             QStringLiteral("Thoughts retired 2 cards whose passages are no longer in their notes: “What does GRPO normalise?”, “Why a group baseline?”."));
 }
 
 // A Sync that starts or ends changes the Sync state of every document at once.
@@ -1813,6 +1978,103 @@ void CommentsOverviewTest::testProjectPagesCountBuiltDocuments()
     QCOMPARE(projectRow->toolTip(5), QStringLiteral("Pages of the built PDFs; 1 document is not built yet."));
 }
 
+void CommentsOverviewTest::testLibraryListsSourcedDocumentsFirst()
+{
+    // In a Project, the documents with a source (LaTeX, Markdown) come before imported PDFs, each
+    // group alphabetical; unpublished ones after, sourced first too.
+    QTemporaryDir directory;
+    const QString root = directory.path();
+    const QString projectId = QStringLiteral("test-library-sources-first");
+    const QString folderId = QStringLiteral("10000000-0000-4000-8000-000000000001");
+    const QString path = Thoughts::ProjectConfiguration::path(root, projectId);
+    const QString folder = QDir(root).relativeFilePath(QFileInfo(path).path());
+    const QStringList ids{QStringLiteral("20000000-0000-4000-8000-000000000001"), QStringLiteral("20000000-0000-4000-8000-000000000002"),
+                          QStringLiteral("20000000-0000-4000-8000-000000000003"), QStringLiteral("20000000-0000-4000-8000-000000000004")};
+    QJsonArray declarations;
+    for (const QString &id : ids)
+        declarations.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("format"), QStringLiteral("pdf")},
+            {QStringLiteral("included"), id < ids.at(2)}, {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QString(id + QStringLiteral(".pdf"))}}}});
+    const QJsonObject manifest{{QStringLiteral("schema_version"), 5}, {QStringLiteral("kind"), QStringLiteral("thoughts-project")},
+        {QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")},
+        {QStringLiteral("default_folder_id"), folderId}, {QStringLiteral("source_folders"), QJsonArray{QJsonObject{
+            {QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), folder},
+            {QStringLiteral("document_id"), QStringLiteral("30000000-0000-4000-8000-000000000001")}}}},
+        {QStringLiteral("documents"), declarations}};
+    QVERIFY(Thoughts::ProjectConfiguration::save(path, manifest).isEmpty());
+    const auto entry = [&](int index, const QString &name, const QString &source, bool published = true) {
+        QJsonObject doc{{QStringLiteral("document_id"), ids.at(index)}, {QStringLiteral("id"), ids.at(index)}, {QStringLiteral("name"), name},
+                        {QStringLiteral("filename"), QString(name + QStringLiteral(".pdf"))}, {QStringLiteral("page_count"), 1}};
+        // As the server lists them: a note has its source file, an imported PDF is marked imported.
+        if (!source.isEmpty()) doc.insert(QStringLiteral("source_file"), source);
+        else doc.insert(QStringLiteral("imported"), true);
+        if (!published) doc.insert(QStringLiteral("published"), false);
+        return doc;
+    };
+    const QJsonObject project{{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")},
+        {QStringLiteral("documents"), QJsonArray{entry(0, QStringLiteral("Imported paper"), QString()), entry(1, QStringLiteral("My note"), QStringLiteral("docs-x/tex/source/note.tex"))}},
+        {QStringLiteral("unpublished_documents"), QJsonArray{entry(2, QStringLiteral("Old paper"), QString(), false), entry(3, QStringLiteral("Old note"), QStringLiteral("docs-x/tex/source/old.tex"), false)}}};
+    QVERIFY(writeFile(root + QStringLiteral("/.thoughts/library-projects.json"), QJsonDocument(QJsonObject{
+        {QStringLiteral("projects"), QJsonArray{project}}}).toJson()));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogPollTimer->stop();
+    overview.updateLibraryTree();
+    auto *tree = overview.m_libraryTree;
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    auto *documents = tree->topLevelItem(0)->child(0);
+    QStringList names;
+    for (int row = 0; row < documents->childCount(); ++row) names.append(documents->child(row)->text(0));
+    QCOMPARE(names, (QStringList{QStringLiteral("My note"), QStringLiteral("Imported paper"), QStringLiteral("Old note"), QStringLiteral("Old paper")}));
+}
+
+void CommentsOverviewTest::testLibrarySortsEachGroupByName()
+{
+    // Inside each group (sourced, then imported) the documents are in alphabetical order whatever
+    // the Project's order: case does not count, numbers count as numbers.
+    QTemporaryDir directory;
+    const QString root = directory.path();
+    const QString projectId = QStringLiteral("test-library-alphabetical");
+    int next = 0;
+    const auto entry = [&](const QString &name, bool sourced) {
+        const QString id = QStringLiteral("20000000-0000-4000-8000-%1").arg(++next, 12, 10, QLatin1Char('0'));
+        QJsonObject doc{{QStringLiteral("document_id"), id}, {QStringLiteral("id"), id}, {QStringLiteral("name"), name},
+                        {QStringLiteral("filename"), QString(name + QStringLiteral(".pdf"))}, {QStringLiteral("page_count"), 1}};
+        if (sourced) doc.insert(QStringLiteral("source_file"), QStringLiteral("docs-x/tex/source/%1.tex").arg(next));
+        else doc.insert(QStringLiteral("imported"), true);
+        return doc;
+    };
+    const QJsonArray documentEntries{entry(QStringLiteral("RL Notes"), true), entry(QStringLiteral("Zeta paper"), false),
+        entry(QStringLiteral("diffusion"), true), entry(QStringLiteral("page 10"), true), entry(QStringLiteral("alpha paper"), false),
+        entry(QStringLiteral("backward derivation"), true), entry(QStringLiteral("page 2"), true)};
+    // The Library shows a Project that has its configuration, as the one Sync writes.
+    const QString folderId = QStringLiteral("10000000-0000-4000-8000-000000000001");
+    const QString path = Thoughts::ProjectConfiguration::path(root, projectId);
+    QJsonArray declarations;
+    for (const auto &value : documentEntries) {
+        const QString id = value.toObject().value(QStringLiteral("id")).toString();
+        declarations.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("format"), QStringLiteral("pdf")},
+            {QStringLiteral("included"), true}, {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QString(id + QStringLiteral(".pdf"))}}}});
+    }
+    QVERIFY(Thoughts::ProjectConfiguration::save(path, QJsonObject{{QStringLiteral("schema_version"), 5}, {QStringLiteral("kind"), QStringLiteral("thoughts-project")},
+        {QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")}, {QStringLiteral("default_folder_id"), folderId},
+        {QStringLiteral("source_folders"), QJsonArray{QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QDir(root).relativeFilePath(QFileInfo(path).path())},
+            {QStringLiteral("document_id"), QStringLiteral("30000000-0000-4000-8000-000000000001")}}}},
+        {QStringLiteral("documents"), declarations}}).isEmpty());
+    const QJsonObject project{{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Example")},
+        {QStringLiteral("documents"), documentEntries}};
+    QVERIFY(writeFile(root + QStringLiteral("/.thoughts/library-projects.json"), QJsonDocument(QJsonObject{
+        {QStringLiteral("projects"), QJsonArray{project}}}).toJson()));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogPollTimer->stop();
+    overview.updateLibraryTree();
+    auto *tree = overview.m_libraryTree;
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    auto *documents = tree->topLevelItem(0)->child(0);
+    QStringList names;
+    for (int row = 0; row < documents->childCount(); ++row) names.append(documents->child(row)->text(0));
+    QCOMPARE(names, (QStringList{QStringLiteral("backward derivation"), QStringLiteral("diffusion"), QStringLiteral("page 2"),
+                                 QStringLiteral("page 10"), QStringLiteral("RL Notes"), QStringLiteral("alpha paper"), QStringLiteral("Zeta paper")}));
+}
+
 void CommentsOverviewTest::testLibraryMetadataColumns()
 {
     QTemporaryDir directory;
@@ -1989,6 +2251,68 @@ QAction *menuAction(QMenu *menu, const QString &text)
 }
 }
 
+void CommentsOverviewTest::testLibraryDatesShowContentChanges()
+{
+    // The Date column shows when a document's content last changed: its source file, or when an
+    // imported PDF came into the Library. A server rebuild of every PDF must not move the dates;
+    // the last build stays in the tooltip.
+    QTemporaryDir directory;
+    const QString root = directory.path();
+    QVERIFY(!writePageKindsProject(root).isEmpty());
+    const QDate today = QDate::currentDate();
+    const auto writeSource = [&](const QString &relative, const QDateTime &modified) {
+        const QString path = root + QLatin1Char('/') + relative;
+        if (!writeFile(path, QByteArrayLiteral("\\section{Notes}\n"))) return false;
+        QFile file(path);
+        return file.open(QIODevice::ReadWrite) && file.setFileTime(modified, QFileDevice::FileModificationTime);
+    };
+    const QDateTime lectureEdited(today.addDays(-40), QTime(10, 0));
+    const QDateTime draftEdited(today.addDays(-50), QTime(10, 0));
+    QVERIFY(writeSource(QStringLiteral("notes/lecture.tex"), lectureEdited));
+    QVERIFY(writeSource(QStringLiteral("notes/draft.tex"), draftEdited));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogPollTimer->stop();
+    Thoughts::TrackedCommentDocument lecture;
+    lecture.libraryFilename = QStringLiteral("kinds_lecture.pdf");
+    lecture.libraryBuiltAt = QDateTime(today.addDays(-1), QTime(12, 0));
+    lecture.libraryPublishedAt = lecture.libraryBuiltAt;
+    Thoughts::TrackedCommentDocument paper;
+    paper.libraryFilename = QStringLiteral("paper.pdf");
+    paper.libraryPublishedAt = QDateTime(today.addDays(-30), QTime(9, 0));
+    overview.m_documents = {lecture, paper};
+    overview.updateLibraryTree();
+    auto *tree = overview.m_libraryTree;
+    QTreeWidgetItem *lectureRow = nullptr, *paperRow = nullptr, *draftRow = nullptr;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        const QString id = (*it)->data(0, Qt::UserRole + 112).toString();
+        if (id == QLatin1String("notes/lecture.tex")) lectureRow = *it;
+        else if (id == QLatin1String("paper.pdf")) paperRow = *it;
+        else if (id == QLatin1String("notes/draft.tex")) draftRow = *it;
+    }
+    QVERIFY(lectureRow && paperRow && draftRow);
+    const QLocale locale(QLocale().name());
+    const auto shown = [&](const QDateTime &date) { return locale.toString(date.toLocalTime().date(), QStringLiteral("d MMM yyyy")); };
+    // The source's date, read in the background, replaces the build date.
+    QTRY_COMPARE(lectureRow->text(1), shown(lectureEdited));
+    QVERIFY(lectureRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QVERIFY(lectureRow->toolTip(1).contains(QStringLiteral("\nLast built: ")));
+    // An imported PDF changes when it is imported or replaced; no build made it.
+    QCOMPARE(paperRow->text(1), shown(paper.libraryPublishedAt));
+    QVERIFY(paperRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QVERIFY(!paperRow->toolTip(1).contains(QStringLiteral("Last built")));
+    // An unpublished document still shows when its source changed.
+    QCOMPARE(draftRow->text(1), shown(draftEdited));
+    // The project follows its newest document.
+    auto *projectRow = tree->topLevelItem(0);
+    QCOMPARE(projectRow->text(1), shown(paper.libraryPublishedAt));
+    QVERIFY(projectRow->toolTip(1).startsWith(QStringLiteral("Last changed: ")));
+    QCOMPARE(projectRow->data(1, Qt::UserRole + 100).toLongLong(), paper.libraryPublishedAt.toMSecsSinceEpoch());
+    // An edit to the source moves the date on the next refresh.
+    QVERIFY(writeSource(QStringLiteral("notes/lecture.tex"), QDateTime(today, QTime(0, 5))));
+    overview.updateLibraryTree();
+    QTRY_VERIFY(tree->topLevelItem(0)->text(1).startsWith(QStringLiteral("Today, ")));
+}
+
 void CommentsOverviewTest::testLibraryPagesByKindAndDueCards()
 {
     QTemporaryDir directory;
@@ -2146,9 +2470,22 @@ void CommentsOverviewTest::testLibraryHeaderColumnsMenu()
         QCOMPARE(libraryColumns(tree).first, (QStringList{QStringLiteral("Project"), QStringLiteral("Pages"), QStringLiteral("Date"),
             QStringLiteral("Size"), QStringLiteral("Files"), QStringLiteral("Review cards"), QStringLiteral("Due cards")}));
         QCOMPARE(tree->header()->sortIndicatorSection(), 0);
-        QCOMPARE(tree->header()->sectionResizeMode(0), QHeaderView::Stretch);
-        QCOMPARE(tree->header()->sectionResizeMode(9), QHeaderView::ResizeToContents);
+        // Every column can be resized (20 Nov 2026); the last shown one takes what is left.
+        for (int column = 0; column < tree->header()->count(); ++column) QCOMPARE(tree->header()->sectionResizeMode(column), QHeaderView::Interactive);
+        QVERIFY(tree->header()->stretchLastSection());
         QVERIFY(!tree->header()->isFirstSectionMovable());
+        // A width the user sets is saved and comes back on the next start; so does Project's.
+        const QByteArray beforeResize = saved();
+        tree->header()->resizeSection(1, 173);
+        tree->header()->resizeSection(0, 241);
+        QTRY_VERIFY(saved() != beforeResize);
+        {
+            Thoughts::CommentsOverview again(root);
+            again.m_catalogPollTimer->stop();
+            again.updateLibraryTree();
+            QCOMPARE(again.m_libraryTree->header()->sectionSize(1), 173);
+            QCOMPARE(again.m_libraryTree->header()->sectionSize(0), 241);
+        }
         // Restore default columns brings back the default order and columns and forgets the saved ones.
         withLibraryHeaderMenu(overview, [](QMenu *menu) {
             QVERIFY(menuAction(menu, QStringLiteral("Due cards"))->isChecked());
@@ -2541,6 +2878,76 @@ void CommentsOverviewTest::testEmptyLibraryProjectPersistence()
     QFile corrupt(store.path()); QVERIFY(corrupt.open(QIODevice::WriteOnly)); corrupt.write("broken"); corrupt.close();
     QVERIFY(!store.enqueue(QStringLiteral("create"), project).isEmpty());
     QVERIFY(corrupt.open(QIODevice::ReadOnly)); QCOMPARE(corrupt.readAll(), QByteArray("broken"));
+}
+
+void CommentsOverviewTest::testRefusedImportIsTakenBack()
+{
+    // 28 Nov 2026: a cut-off PDF the server refused stayed first in the queue and every later
+    // Sync failed on it, with no way to remove it in the app. Taking an import back drops it,
+    // moves the changes queued after it one revision back, and removes its local copy; Remove
+    // document on a PDF still waiting to be sent does the same.
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const auto pdf = [&temporary](const QString &name, const QString &text) {
+        const QString path = temporary.filePath(name);
+        QPdfWriter writer(path); QPainter painter(&writer); painter.drawText(100, 100, text);
+        return path;
+    };
+    const QString first = pdf(QStringLiteral("first.pdf"), QStringLiteral("First"));
+    const QString second = pdf(QStringLiteral("second.pdf"), QStringLiteral("Second"));
+    const QJsonObject project {{QStringLiteral("id"), QStringLiteral("new:reading")}, {QStringLiteral("name"), QStringLiteral("Reading")}, {QStringLiteral("revision"), 4}};
+    const QJsonObject other {{QStringLiteral("id"), QStringLiteral("new:other")}, {QStringLiteral("name"), QStringLiteral("Other")}, {QStringLiteral("revision"), 9}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray{project, other}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    QVERIFY(registerCatalogueProject(temporary.path(), other));
+    QVERIFY(store.importPdf(project, first, QStringLiteral("First paper")).isEmpty());
+    QVERIFY(store.enqueue(QStringLiteral("rename"), other, {{QStringLiteral("name"), QStringLiteral("Elsewhere")}}).isEmpty());
+    QVERIFY(store.importPdf(project, second, QStringLiteral("Second paper")).isEmpty());
+    QVERIFY(store.enqueue(QStringLiteral("rename"), project, {{QStringLiteral("name"), QStringLiteral("Papers")}}).isEmpty());
+    auto pending = store.pending();
+    QCOMPARE(pending.size(), 4);
+    const auto refused = pending[0].toObject(), waiting = pending[2].toObject();
+    QCOMPARE(refused.value(QStringLiteral("base_revision")).toInt(), 4);
+    QCOMPARE(waiting.value(QStringLiteral("base_revision")).toInt(), 5);
+    QCOMPARE(pending[3].toObject().value(QStringLiteral("base_revision")).toInt(), 6);
+    const QString refusedCopy = refused.value(QStringLiteral("local_path")).toString(), waitingCopy = waiting.value(QStringLiteral("local_path")).toString();
+    QVERIFY(QFileInfo::exists(refusedCopy) && QFileInfo::exists(waitingCopy));
+    const auto listed = [&temporary](const QString &documentId) {
+        QString error;
+        const auto manifest = Thoughts::ProjectConfiguration::read(Thoughts::ProjectConfiguration::path(temporary.path(), QStringLiteral("new:reading")), &error);
+        for (const auto &document : manifest.value(QStringLiteral("documents")).toArray())
+            if (document.toObject().value(QStringLiteral("document_id")).toString() == documentId) return true;
+        return false;
+    };
+    QVERIFY(listed(refused.value(QStringLiteral("document_id")).toString()));
+    QCOMPARE(store.pendingImport(refused.value(QStringLiteral("document_id")).toString()).value(QStringLiteral("operation_id")), refused.value(QStringLiteral("operation_id")));
+
+    QVERIFY(store.cancelImport(refused.value(QStringLiteral("operation_id")).toString()).isEmpty());
+    pending = store.pending();
+    QCOMPARE(pending.size(), 3);
+    // The other Project's change keeps its revision; this Project's changes follow on from 4 again.
+    QCOMPARE(pending[0].toObject().value(QStringLiteral("project_id")).toString(), QStringLiteral("new:other"));
+    QCOMPARE(pending[0].toObject().value(QStringLiteral("base_revision")).toInt(), 9);
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("base_revision")).toInt(), 4);
+    QCOMPARE(pending[2].toObject().value(QStringLiteral("base_revision")).toInt(), 5);
+    QVERIFY(!QFileInfo::exists(refusedCopy));
+    QVERIFY(QFileInfo::exists(waitingCopy));
+    QVERIFY(!listed(refused.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(listed(waiting.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(store.pendingImport(refused.value(QStringLiteral("document_id")).toString()).isEmpty());
+    QVERIFY(!store.cancelImport(refused.value(QStringLiteral("operation_id")).toString()).isEmpty());
+
+    // Remove document on the PDF still waiting to be sent takes its import back too.
+    // (The Library window names it by its filename, its row id there.)
+    QVERIFY(store.enqueue(QStringLiteral("remove_document"), project, {{QStringLiteral("document_id"), waiting.value(QStringLiteral("filename"))}}).isEmpty());
+    pending = store.pending();
+    QCOMPARE(pending.size(), 2);
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("action")).toString(), QStringLiteral("rename"));
+    QCOMPARE(pending[1].toObject().value(QStringLiteral("base_revision")).toInt(), 4);
+    QVERIFY(!QFileInfo::exists(waitingCopy));
+    QVERIFY(!listed(waiting.value(QStringLiteral("document_id")).toString()));
+    QVERIFY(QFileInfo::exists(first) && QFileInfo::exists(second));
 }
 
 void CommentsOverviewTest::testWebsiteImportPersistence()
@@ -3275,6 +3682,36 @@ void CommentsOverviewTest::testManageDefaultFolderDocuments()
     QCOMPARE(list->item(2)->checkState(), Qt::Checked);
 }
 
+// Add as Document… on a source file (25 Nov 2026: a new website.tex had no way to get a PDF): Manage
+// documents opens with that file ticked; a file that is not a complete document is not offered.
+void CommentsOverviewTest::testAddAsDocumentTicksTheFile()
+{
+    QTemporaryDir temporary;
+    using Thoughts::ProjectConfiguration;
+    const QString id = QStringLiteral("new:add-as-document");
+    const auto configuration = ProjectConfiguration::empty(temporary.path(), id, QStringLiteral("Notes"));
+    const QString path = ProjectConfiguration::path(temporary.path(), id);
+    QVERIFY(ProjectConfiguration::save(path, configuration).isEmpty());
+    const QString owner = QFileInfo(path).absolutePath().mid(QDir(temporary.path()).absolutePath().size() + 1);
+    QVERIFY(writeFile(temporary.filePath(owner + QStringLiteral("/notes.md")), "# Notes\n"));
+    QVERIFY(writeFile(temporary.filePath(owner + QStringLiteral("/Vendor/website.tex")), "\\documentclass{article}\n\\begin{document}Site\\end{document}\n"));
+    QVERIFY(writeFile(temporary.filePath(owner + QStringLiteral("/Vendor/part.tex")), "A part without a preamble.\n"));
+    Thoughts::DocumentManagementDialog dialog(temporary.path(), QJsonObject{{QStringLiteral("id"), id}});
+    auto *list = dialog.findChild<QListWidget *>();
+    QVERIFY(list);
+    QVERIFY(dialog.selectSource(temporary.filePath(owner + QStringLiteral("/Vendor/website.tex"))));
+    QCOMPARE(list->currentItem()->toolTip().section(QLatin1Char('\n'), 0, 0), owner + QStringLiteral("/Vendor/website.tex"));
+    QCOMPARE(list->currentItem()->checkState(), Qt::Checked);
+    QVERIFY(!dialog.selectSource(temporary.filePath(owner + QStringLiteral("/Vendor/part.tex"))));
+    dialog.findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Apply)->click();
+    QCOMPARE(dialog.result(), int(QDialog::Accepted));
+    bool declared = false;
+    for (const auto &value : ProjectConfiguration::read(path).value(QStringLiteral("documents")).toArray())
+        declared = declared || (value.toObject().value(QStringLiteral("source")).toObject().value(QStringLiteral("path")).toString() == QStringLiteral("Vendor/website.tex")
+                                && value.toObject().value(QStringLiteral("included")).toBool());
+    QVERIFY(declared);
+}
+
 void CommentsOverviewTest::testSingleProjectDocumentManagement()
 {
     QTemporaryDir temporary;
@@ -3407,7 +3844,7 @@ void CommentsOverviewTest::testLibrarySummarySaysLoadingUntilFirstLoad()
     QVERIFY(!summary->text().startsWith(QStringLiteral("0 entries")));
 }
 
-void CommentsOverviewTest::testProjectMenuCopiesProjectName()
+void CommentsOverviewTest::testProjectMenuHasNoCopyProjectName()
 {
     QTemporaryDir temporary;
     Thoughts::LibraryProjectStore store(temporary.path());
@@ -3423,21 +3860,130 @@ void CommentsOverviewTest::testProjectMenuCopiesProjectName()
     auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
     QVERIFY(tree);
     QTRY_COMPARE(tree->topLevelItemCount(), 1);
-    QGuiApplication::clipboard()->clear();
     QStringList labels;
     QTimer::singleShot(0, &overview, [&] {
         auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
         QVERIFY(menu);
         QTimer::singleShot(3000, menu, &QMenu::close);
         for (auto *action : menu->actions()) labels.append(action->text());
-        auto *copy = menu->findChild<QAction *>(QStringLiteral("libraryCopyProjectNameAction"));
-        QVERIFY(copy);
-        copy->trigger();
         menu->close();
     });
     overview.showLibraryItemContextMenu(tree->topLevelItem(0), tree, {}, true);
-    QVERIFY2(labels.indexOf(QStringLiteral("Copy project name")) == labels.indexOf(QStringLiteral("Rename…")) + 1, qPrintable(labels.join(QLatin1Char('|'))));
-    QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("Benchmark-Conf"));
+    // A Project's menu has Rename… but no Copy project name.
+    QVERIFY2(labels.contains(QStringLiteral("Rename…")) && !labels.contains(QStringLiteral("Copy project name")), qPrintable(labels.join(QLatin1Char('|'))));
+    // 25 Nov: its sources open in the editor from its first entry.
+    QCOMPARE(labels.value(0), QStringLiteral("Open in VS Code"));
+}
+
+// A Project's Review cards menu (review-card-kinds.md §2.3, §6.4): the kind its cards follow, as a
+// queued set_review_kind action, only when the catalogue has review_kind; Retire project cards…
+// names the count and retires only them.
+void CommentsOverviewTest::testProjectMenuChoosesReviewCardKind()
+{
+    QTemporaryDir temporary;
+    Thoughts::LibraryProjectStore store(temporary.path());
+    const QJsonObject doc{{QStringLiteral("id"), QStringLiteral("paper.pdf")}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+                          {QStringLiteral("document_id"), QStringLiteral("aaaaaaaa-0000-4000-8000-00000000000a")}, {QStringLiteral("name"), QStringLiteral("Paper")}};
+    QJsonObject project{{QStringLiteral("id"), QStringLiteral("new:reading")}, {QStringLiteral("name"), QStringLiteral("Reading")},
+                        {QStringLiteral("documents"), QJsonArray{doc}}, {QStringLiteral("revision"), 4}, {QStringLiteral("review_kind"), QStringLiteral("knowledge")}};
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray{project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    // Two cards on the Project's document, one of them made as a knowledge card.
+    for (const QString &cardId : {QStringLiteral("00000000-0000-4000-8000-0000000000e1"), QStringLiteral("00000000-0000-4000-8000-0000000000e2")}) {
+        QJsonObject card{{QStringLiteral("schema_version"), 3}, {QStringLiteral("card_type"), QStringLiteral("visual_region")}, {QStringLiteral("card_id"), cardId},
+                         {QStringLiteral("status"), QStringLiteral("approved")},
+                         {QStringLiteral("primary"), QJsonObject{{QStringLiteral("pdf_stem"), QStringLiteral("paper")}, {QStringLiteral("pdf_sha256"), QString(64, QLatin1Char('a'))},
+                                                                 {QStringLiteral("page"), 1}, {QStringLiteral("rect"), QJsonArray{0.1, 0.2, 0.5, 0.4}},
+                                                                 {QStringLiteral("question"), QStringLiteral("Question?")}, {QStringLiteral("document_id"), QStringLiteral("aaaaaaaa-0000-4000-8000-00000000000a")}}}};
+        if (cardId.endsWith(QLatin1Char('2'))) card.insert(QStringLiteral("review_kind"), QStringLiteral("knowledge"));
+        QVERIFY(writeFile(temporary.filePath(QStringLiteral("reviews/cards/%1.json").arg(cardId)), QJsonDocument(card).toJson()));
+    }
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    // The menu's Review cards entries: which kind is chosen, and whether there is a card to retire.
+    struct Shown {
+        bool present = false;
+        bool knowledge = false, project = false, retireEnabled = false;
+    };
+    const auto openMenu = [&](const char *trigger = nullptr) {
+        Shown shown;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            if (auto *cards = menu->findChild<QMenu *>(QStringLiteral("libraryProjectReviewCardsMenu"))) {
+                shown.present = true;
+                shown.knowledge = cards->findChild<QAction *>(QStringLiteral("libraryProjectKnowledgeCardsAction"))->isChecked();
+                shown.project = cards->findChild<QAction *>(QStringLiteral("libraryProjectProjectCardsAction"))->isChecked();
+                shown.retireEnabled = cards->findChild<QAction *>(QStringLiteral("libraryRetireProjectCardsAction"))->isEnabled();
+                menu->close();
+                if (trigger) cards->findChild<QAction *>(QString::fromLatin1(trigger))->trigger();
+                return;
+            }
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(tree->topLevelItem(0), tree, {}, true);
+        return shown;
+    };
+    Shown shown = openMenu();
+    QVERIFY(shown.present);
+    QVERIFY(shown.knowledge);
+    QVERIFY(!shown.project);
+    // Project cards: one set_review_kind action with the Project's revision; the manifest is not touched.
+    const QByteArray manifest = [&] {
+        QFile file(Thoughts::ProjectConfiguration::path(temporary.path(), QStringLiteral("new:reading")));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }();
+    QSignalSpy changed(&overview, &Thoughts::CommentsOverview::reviewCardsChangedLocally);
+    openMenu("libraryProjectProjectCardsAction");
+    QTRY_COMPARE(changed.count(), 1);
+    const QJsonArray pending = store.pending();
+    QCOMPARE(pending.size(), 1);
+    const QJsonObject action = pending.first().toObject();
+    QCOMPARE(action.value(QStringLiteral("action")).toString(), QStringLiteral("set_review_kind"));
+    QCOMPARE(action.value(QStringLiteral("review_kind")).toString(), QStringLiteral("project"));
+    QCOMPARE(action.value(QStringLiteral("project_id")).toString(), QStringLiteral("new:reading"));
+    QCOMPARE(action.value(QStringLiteral("base_revision")).toInt(), 4);
+    QVERIFY(QUuid(action.value(QStringLiteral("operation_id")).toString()).version() == QUuid::Random);
+    QFile after(Thoughts::ProjectConfiguration::path(temporary.path(), QStringLiteral("new:reading")));
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    QCOMPARE(after.readAll(), manifest);
+    // Shown at once; the card without a kind of its own is a project card now.
+    QTRY_VERIFY(openMenu().project);
+    const auto cards = Thoughts::ReviewStore(temporary.path()).cards();
+    QCOMPARE(std::count_if(cards.cbegin(), cards.cend(), [](const Thoughts::ReviewCard &card) { return card.isProjectCard(); }), 1);
+    overview.m_reviewCardsWidget->reload();
+    QTRY_COMPARE(overview.m_reviewCardsWidget->activeProjectCardCount(QStringLiteral("new:reading")), 1);
+    QVERIFY(openMenu().retireEnabled);
+
+    // Retire project cards…: the confirmation names the count; the knowledge card stays.
+    QString confirmation;
+    auto *poll = new QTimer(&overview);
+    poll->setInterval(10);
+    connect(poll, &QTimer::timeout, &overview, [&confirmation, poll] {
+        QWidget *modal = QApplication::activeModalWidget();
+        if (!modal || !modal->isVisible()) return;
+        poll->stop();
+        for (auto *label : modal->findChildren<QLabel *>()) confirmation += label->text();
+        for (auto *button : modal->findChildren<QPushButton *>())
+            if (button->text().remove(QLatin1Char('&')) == QLatin1String("Retire 1 card")) button->click();
+    });
+    poll->start();
+    openMenu("libraryRetireProjectCardsAction");
+    QTRY_COMPARE(changed.count(), 2);
+    QVERIFY2(confirmation.contains(QStringLiteral("Retire the project card of “Reading”?")), qPrintable(confirmation));
+    QVERIFY2(confirmation.contains(QStringLiteral("Knowledge cards are not touched.")), qPrintable(confirmation));
+    for (const auto &card : Thoughts::ReviewStore(temporary.path()).cards())
+        QCOMPARE(card.schedule.retired, card.id().endsWith(QLatin1Char('1')));
+
+    // An older server lists no review_kind: no choice at all.
+    project.remove(QStringLiteral("review_kind"));
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray{project}}}, action.value(QStringLiteral("operation_id")).toString()).isEmpty());
+    overview.updateLibraryTree();
+    QTRY_VERIFY(!openMenu().present);
 }
 
 void CommentsOverviewTest::testLibrarySearchDocumentHitsOpenTheirSearch()
@@ -3485,11 +4031,11 @@ void CommentsOverviewTest::testLibrarySearchFindsSourceLines()
     QVERIFY(QTest::qWaitForWindowExposed(&overview));
     auto *field = overview.findChild<Thoughts::LibrarySearchField *>(QStringLiteral("librarySearchField"));
     QVERIFY(field);
-    QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::Documents);
-    QVERIFY(field->placeholderText().contains(QStringLiteral("PDFs")));
-    const auto restore = qScopeGuard([field] { field->setScope(Thoughts::LibrarySearchScope::Documents); });
+    QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::SourceDocuments);
+    QVERIFY(field->placeholderText().contains(QStringLiteral("built from a source")));
+    const auto restore = qScopeGuard([field] { field->setScope(Thoughts::LibrarySearchScope::SourceDocuments); });
     field->setFocus();
-    QTest::keyClick(field, Qt::Key_2, Qt::ControlModifier);
+    QTest::keyClick(field, Qt::Key_4, Qt::ControlModifier);
     QCOMPARE(field->scope(), Thoughts::LibrarySearchScope::Sources);
     QVERIFY(field->placeholderText().contains(QStringLiteral("source files")));
     QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("sources"));
@@ -3513,10 +4059,89 @@ void CommentsOverviewTest::testLibrarySearchFindsSourceLines()
     QCOMPARE(opened.size(), 1);
     QCOMPARE(QFileInfo(opened.first().at(0).toString()).canonicalFilePath(), QFileInfo(root + QStringLiteral("/docs-paper/tex/benchmark.tex")).canonicalFilePath());
     QCOMPARE(opened.first().at(1).toInt(), 2);
-    // Documents alone does not show sources.
+    // Source documents alone does not show sources.
     QTest::keyClick(field, Qt::Key_1, Qt::ControlModifier);
-    QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("documents"));
+    QCOMPARE(KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("LibrarySearch")).readEntry("Scope", QString()), QStringLiteral("source-documents"));
     QVERIFY(!Thoughts::LibrarySearchIndex(overview.m_librarySearchIndexPath).search(QStringLiteral("quokka"), Thoughts::LibrarySearchScope::Documents).size());
+}
+
+void CommentsOverviewTest::testLibraryRemovesSeveralDocumentsAtOnce()
+{
+    // A Project whose sources moved lists many missing documents: the Project's menu removes
+    // the ticked ones (missing ones start ticked) after one confirmation, each queued one
+    // revision after the one before (a repeated base revision is refused by the server).
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QJsonArray documents;
+    for (const QString &name : {QStringLiteral("first"), QStringLiteral("second"), QStringLiteral("third")}) {
+        QVERIFY(writeFile(temporary.filePath(QStringLiteral("current_pdfs/%1.pdf").arg(name)), QByteArrayLiteral("%PDF-") + name.toUtf8()));
+        const QString filename = name + QStringLiteral(".pdf");
+        QJsonObject document {{QStringLiteral("id"), filename}, {QStringLiteral("filename"), filename},
+                              {QStringLiteral("name"), name}, {QStringLiteral("start_page"), 1}};
+        if (name != QLatin1String("second")) document.insert(QStringLiteral("source_file"), QStringLiteral("notes/%1-gone.tex").arg(name));
+        documents.append(document);
+    }
+    const QJsonObject project {{QStringLiteral("id"), QStringLiteral("new:course")}, {QStringLiteral("name"), QStringLiteral("Course")},
+                              {QStringLiteral("revision"), 4}, {QStringLiteral("documents"), documents}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    auto *root = tree->topLevelItem(0);
+    QSignalSpy changed(&overview, &Thoughts::CommentsOverview::projectAttachmentChangedLocally);
+    bool triggered = false;
+    QStringList listed;
+    QStringList ticked;
+    QTimer::singleShot(0, &overview, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        QTimer::singleShot(3000, menu, &QMenu::close);
+        auto *remove = menu->findChild<QAction *>(QStringLiteral("libraryRemoveDocumentsAction"));
+        QVERIFY(remove);
+        QCOMPARE(remove->text(), QStringLiteral("Remove missing documents…"));
+        QTimer *confirmation = new QTimer(&overview);
+        connect(confirmation, &QTimer::timeout, &overview, [&, confirmation] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog || dialog->objectName() != QLatin1String("removeDocumentsDialog")) return;
+            confirmation->stop();
+            QTimer::singleShot(3000, dialog, &QDialog::reject);
+            auto *list = dialog->findChild<QListWidget *>(QStringLiteral("removeDocumentsList"));
+            QVERIFY(list);
+            for (int i = 0; i < list->count(); ++i) {
+                listed.append(list->item(i)->text());
+                if (list->item(i)->checkState() == Qt::Checked) ticked.append(list->item(i)->data(Qt::UserRole).toString());
+            }
+            auto *buttons = dialog->findChild<QDialogButtonBox *>();
+            QVERIFY(buttons);
+            QCOMPARE(buttons->button(QDialogButtonBox::Ok)->text(), QStringLiteral("Remove 2 documents"));
+            buttons->button(QDialogButtonBox::Ok)->click();
+        });
+        confirmation->start(10);
+        triggered = true;
+        remove->trigger();
+        menu->close();
+    });
+    overview.showLibraryItemContextMenu(root, tree, tree->visualItemRect(root).center(), true);
+    QVERIFY(triggered);
+    QCOMPARE(listed, (QStringList {QStringLiteral("first (missing)"), QStringLiteral("second"), QStringLiteral("third (missing)")}));
+    QCOMPARE(ticked, (QStringList {QStringLiteral("first.pdf"), QStringLiteral("third.pdf")}));
+    const auto pending = store.pending();
+    QCOMPARE(pending.size(), 2);
+    for (int i = 0; i < 2; ++i) {
+        const auto operation = pending.at(i).toObject();
+        QCOMPARE(operation.value(QStringLiteral("action")).toString(), QStringLiteral("remove_document"));
+        QCOMPARE(operation.value(QStringLiteral("document_id")).toString(), ticked.at(i));
+        QCOMPARE(operation.value(QStringLiteral("base_revision")).toInt(), 4 + i);
+    }
+    QCOMPARE(changed.size(), 1);
+    // A third removal queued from the Project as it was first read still follows on.
+    QVERIFY(store.enqueue(QStringLiteral("remove_document"), project, {{QStringLiteral("document_id"), QStringLiteral("second.pdf")}}).isEmpty());
+    QCOMPARE(store.pending().at(2).toObject().value(QStringLiteral("base_revision")).toInt(), 6);
 }
 
 void CommentsOverviewTest::testLibraryMenuSurvivesRefresh_data()
@@ -4831,8 +5456,14 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     const QString local = QStringLiteral("docs-paper/tex/source/local.tex");
     const QString imported = QStringLiteral("third_party/2402.pdf");
     const QString anotherImport = QStringLiteral("third_party/517f.pdf");
+    // The sources share one modification date, which the Date column shows, so sorting by
+    // date leaves the catalogue order alone.
+    const QDateTime sourcesChanged(QDate::currentDate().addDays(-3), QTime(9, 0));
     for (const QString &source : {first, second, local}) {
         QVERIFY(writeFile(root + QLatin1Char('/') + source, QByteArrayLiteral("Source.\n")));
+        QFile file(root + QLatin1Char('/') + source);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(sourcesChanged, QFileDevice::FileModificationTime));
     }
     QVERIFY(writeFile(root + QStringLiteral("/docs-paper/.ThoughtIgnore"), QByteArrayLiteral(".git/\ntmp/\nbuild/\n")));
     QVERIFY(writeFile(root + QStringLiteral("/docs-paper/README.md"), QByteArrayLiteral("Project readme.\n")));
@@ -4859,9 +5490,12 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
             {QStringLiteral("filename"), QStringLiteral("paper.pdf")}}).toJson()));
     }
     const auto document = [&](const QString &id, bool isImport) {
-        return QJsonObject {{QStringLiteral("id"), id}, {QStringLiteral("name"), QFileInfo(id).completeBaseName()},
+        QJsonObject entry {{QStringLiteral("id"), id}, {QStringLiteral("name"), QFileInfo(id).completeBaseName()},
             {QStringLiteral("filename"), isImport ? QFileInfo(id).fileName() : QStringLiteral("paper.pdf")},
             {QStringLiteral("imported"), isImport}};
+        // As the Library listing names it for every document built from a source.
+        if (!isImport) entry.insert(QStringLiteral("source_file"), id);
+        return entry;
     };
     const QString projectId = savedProjectId ? QStringLiteral("new:linked-after-creation") : QStringLiteral("source:docs-paper");
     const QJsonObject project {{QStringLiteral("id"), projectId},
@@ -4926,7 +5560,9 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
             QVERIFY(details->text().contains(QStringLiteral("2402.pdf")));
         }
     }
-    const QStringList expected {first, second, imported, anotherImport, local};
+    // Documents with a source first (also one not built yet), then imported PDFs, each group in
+    // alphabetical order of its names (a_second, local, z_first; numbers as numbers: 517f before 2402).
+    const QStringList expected {second, local, first, anotherImport, imported};
     for (const int column : {0, 3}) {
         for (const Qt::SortOrder direction : {Qt::AscendingOrder, Qt::DescendingOrder}) {
             tree->sortItems(column, direction);
@@ -4938,7 +5574,8 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     QVERIFY(store.enqueue(QStringLiteral("order"), project, {{QStringLiteral("documents"), QJsonArray {anotherImport, second, imported, first, local}}}).isEmpty());
     QCOMPARE(store.pending().last().toObject().value(QStringLiteral("project_id")).toString(), projectId);
     overview.reload();
-    QTRY_COMPARE(order(), (QStringList {anotherImport, second, imported, first, local}));
+    // A new Project order changes the Project's PDF; the Library keeps its alphabetical groups.
+    QTRY_COMPARE(order(), expected);
     QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}, store.pending().last().toObject().value(QStringLiteral("operation_id")).toString()).isEmpty());
     // Keep a desktop reorder of the Project configuration visible before explicit Sync, with local additions.
     const QString configurationPath = Thoughts::ProjectConfiguration::path(root, projectId);
@@ -4951,13 +5588,20 @@ void CommentsOverviewTest::testSourceProjectCatalogueOrder()
     configuration.insert(QStringLiteral("documents"), reordered);
     QVERIFY(Thoughts::ProjectConfiguration::save(configurationPath, configuration).isEmpty());
     overview.reload();
-    QTRY_COMPARE(order(), (QStringList {imported, first, second, anotherImport, local}));
-    // Sorting by build date keeps the Documents group and the Project order.
+    QTRY_COMPARE(order(), expected);
+    // Sorting by date keeps the Documents group, and documents of one date keep their alphabetical
+    // order: the sources share theirs, while the imported PDFs have none here.
     QCOMPARE(tree->headerItem()->text(1), QStringLiteral("Date"));
+    const auto sourcesOnly = [](const QStringList &ids) {
+        QStringList result;
+        for (const QString &id : ids)
+            if (!id.startsWith(QLatin1String("third_party/"))) result.append(id);
+        return result;
+    };
     for (const Qt::SortOrder direction : {Qt::DescendingOrder, Qt::AscendingOrder}) {
         tree->sortItems(1, direction);
         QCOMPARE(tree->topLevelItem(0)->child(0)->text(0), QStringLiteral("Documents"));
-        QCOMPARE(order(), (QStringList {imported, first, second, anotherImport, local}));
+        QCOMPARE(sourcesOnly(order()), sourcesOnly(expected));
     }
 }
 
@@ -7147,8 +7791,8 @@ void CommentsOverviewTest::testProjectDocumentCommentNavigation()
         QMetaObject::invokeMethod(&overview, inComments ? "showDocumentsContextMenu" : "showLibraryContextMenu", Qt::DirectConnection, Q_ARG(QPoint, view->visualItemRect(selected).center()));
         return actions;
     };
-    // A source-linked document can move to another Project with its source.
-    const QStringList expected {QStringLiteral("Open PDF"), QStringLiteral("Rename…"), QStringLiteral("Remove…"), QStringLiteral("Move to project…")};
+    // A source-linked document can move to another Project with its source; its source opens in the editor.
+    const QStringList expected {QStringLiteral("Open PDF"), QStringLiteral("Edit Source in VS Code"), QStringLiteral("Rename…"), QStringLiteral("Remove…"), QStringLiteral("Move to project…")};
     QCOMPARE(componentMenu(true, QStringLiteral("Open PDF")), expected);
     QCOMPARE(opened.size(), 1); QCOMPARE(opened.first().at(0).toString(), pdfPath); QCOMPARE(opened.first().at(1).toInt(), 2);
     QCOMPARE(componentMenu(false, {}), expected);
@@ -7159,7 +7803,8 @@ void CommentsOverviewTest::testProjectDocumentCommentNavigation()
     QCOMPARE(renamedProject.size(), 0);
     QCOMPARE(changed.size(), 1);
     QCOMPARE(Thoughts::LibraryProjectStore(root).pending().last().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("rename_document"));
-    QCOMPARE(library->topLevelItem(0)->child(0)->child(1)->text(0), QStringLiteral("Renamed second"));
+    // The renamed document takes its alphabetical place in the Library (Empty, First, Renamed).
+    QCOMPARE(library->topLevelItem(0)->child(0)->child(2)->text(0), QStringLiteral("Renamed second"));
     // Deleting a document is offered on its verified component in the PDF outline.
     const QString configurationPath = Thoughts::ProjectConfiguration::path(root, libraryProject.value(QStringLiteral("id")).toString());
     const QByteArray beforeDelete = readFile(configurationPath);
@@ -7286,13 +7931,14 @@ void CommentsOverviewTest::testLibraryDocumentComponentsAndLocations()
     tree->topLevelItem(0)->setExpanded(true);
     auto *documents = tree->topLevelItem(0)->child(0);
     QCOMPARE(documents->text(0), QStringLiteral("Documents"));
-    QCOMPARE(documents->child(0)->text(0), QStringLiteral("Z first"));
-    QCOMPARE(documents->child(1)->text(0), QStringLiteral("A second"));
+    // In alphabetical order, whatever the Project's order.
+    QCOMPARE(documents->child(0)->text(0), QStringLiteral("A second"));
+    QCOMPARE(documents->child(1)->text(0), QStringLiteral("Z first"));
     tree->sortItems(3, Qt::DescendingOrder);
     QCOMPARE(tree->topLevelItem(0)->child(0)->text(0), QStringLiteral("Documents"));
-    QCOMPARE(documents->child(0)->text(0), QStringLiteral("Z first"));
+    QCOMPARE(documents->child(0)->text(0), QStringLiteral("A second"));
     QSignalSpy activated(&overview, &Thoughts::CommentsOverview::documentPageActivated);
-    QVERIFY(QMetaObject::invokeMethod(tree, "itemDoubleClicked", Qt::DirectConnection, Q_ARG(QTreeWidgetItem *, documents->child(1)), Q_ARG(int, 0)));
+    QVERIFY(QMetaObject::invokeMethod(tree, "itemDoubleClicked", Qt::DirectConnection, Q_ARG(QTreeWidgetItem *, documents->child(0)), Q_ARG(int, 0)));
     QCOMPARE(activated.size(), 1);
     QCOMPARE(activated.first().at(1).toInt(), 2);
     const QString screenshot = qEnvironmentVariable("THOUGHTS_LIBRARY_TEST_SCREENSHOT");
@@ -8669,13 +9315,23 @@ void CommentsOverviewTest::testServerDialogSavesAddress()
     qunsetenv("THOUGHTS_SERVER_URL");
 
     Thoughts::CommentsOverview overview(temporary.path());
+    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
     overview.showServerDetails();
     auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
+    // The address and the device token wait behind "Use a device token instead".
+    auto *useToken = dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"));
+    auto *tokenFields = dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenFields"));
+    QVERIFY(useToken && tokenFields);
+    QCOMPARE(useToken->text(), QStringLiteral("Use a device token instead"));
+    QVERIFY(tokenFields->isHidden());
+    useToken->click();
+    QVERIFY(!tokenFields->isHidden());
     auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
     auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
     auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
     QVERIFY(address && save && status);
+    QVERIFY(tokenFields->isAncestorOf(address));
     QCOMPARE(address->text(), previous);
     QVERIFY(!address->isReadOnly());
     QVERIFY(!save->isEnabled());
@@ -8693,7 +9349,10 @@ void CommentsOverviewTest::testServerDialogSavesAddress()
     QCOMPARE(Thoughts::ServerAddress::saved(), QStringLiteral("https://thoughts.example.org"));
     QCOMPARE(address->text(), QStringLiteral("https://thoughts.example.org"));
     QVERIFY(!save->isEnabled());
-    QCOMPARE(status->text(), QStringLiteral("Saved. Quit and reopen Thoughts to connect to https://thoughts.example.org."));
+    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://thoughts.example.org."));
+    // Connected at once, without quitting.
+    QCOMPARE(reconnected.size(), 1);
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://thoughts.example.org"));
     dialog->close();
     delete dialog;
 
@@ -8747,9 +9406,11 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
         storedToken = token;
         return true;
     });
+    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
     overview.showServerDetails();
     auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
+    dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"))->click();
     auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
     auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
     auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
@@ -8774,7 +9435,7 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
     address->clear();
     QTest::keyClicks(address, second);
     QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(status->text(), QStringLiteral("Saved. Quit and reopen Thoughts to connect to https://second.example.org."));
+    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://second.example.org."));
     QVERIFY(!tokenStatus->isHidden());
     QVERIFY(!tokenRow->isHidden());
     QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://first.example.org and is not sent to https://second.example.org. "
@@ -8795,7 +9456,9 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
     QCOMPARE(storedAccount, account);
     QCOMPARE(storedToken, QByteArray("token-two"));
     QVERIFY(tokenRow->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("Stored the device token of https://second.example.org. Quit and reopen Thoughts to connect."));
+    QCOMPARE(tokenStatus->text(), QStringLiteral("Stored the device token of https://second.example.org. Thoughts connects with it now."));
+    // Two saved addresses and the stored token: each connects at once.
+    QCOMPARE(reconnected.size(), 3);
     QVERIFY(token->text().isEmpty());
     QVERIFY(Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", second));
     QVERIFY(!Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", first));
@@ -8812,6 +9475,76 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
     QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://second.example.org and is not sent to https://third.example.org. "
                                                  "Give the token for this session in THOUGHTS_TOKEN."));
     QVERIFY(dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow"))->isHidden());
+    dialog->close();
+    delete dialog;
+}
+
+void CommentsOverviewTest::testServerDialogOffersSignIn()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString store = Thoughts::ServerAddress::storePath();
+    QFile::remove(store);
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const QByteArray previousServer = qgetenv("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([hadServer, previousServer, store] {
+        if (hadServer) {
+            qputenv("THOUGHTS_SERVER_URL", previousServer);
+        } else {
+            qunsetenv("THOUGHTS_SERVER_URL");
+        }
+        QFile::remove(store);
+    });
+    qunsetenv("THOUGHTS_SERVER_URL");
+    QVERIFY(Thoughts::ServerAddress::save(QStringLiteral("https://thoughts.example.org")));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    QHash<QString, QByteArray> secrets;
+    Thoughts::AppSignIn::Hooks hooks;
+    hooks.writeToken = [&secrets](const QString &account, const QByteArray &token, QString *) {
+        secrets.insert(account, token);
+        return true;
+    };
+    hooks.readToken = [&secrets](const QString &account, const QString &) {
+        return secrets.value(account);
+    };
+    hooks.removeToken = [&secrets](const QString &account, QString *) {
+        secrets.remove(account);
+        return true;
+    };
+    overview.setServerAccountHooks(hooks);
+    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
+    overview.showServerDetails();
+    auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
+    QVERIFY(dialog);
+    auto *state = dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountState"));
+    auto *signIn = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsServerAccountSignIn"));
+    QVERIFY(state && signIn);
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://thoughts.example.org"));
+    QCOMPARE(state->text(), QStringLiteral("Not signed in."));
+    QCOMPARE(signIn->text(), QStringLiteral("Sign In…"));
+
+    // Sign In… opens Sign In over the Server dialog, which would otherwise block it.
+    signIn->click();
+    auto *signInDialog = overview.findChild<Thoughts::SignInDialog *>(QStringLiteral("thoughtsSignInDialog"));
+    QVERIFY(signInDialog);
+    QCOMPARE(signInDialog->parentWidget(), dialog);
+    QVERIFY(signInDialog->isVisible());
+    QCOMPARE(signInDialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInServer"))->text(), QStringLiteral("https://thoughts.example.org"));
+
+    // A link while it is open fills the same dialog.
+    overview.showSignIn(Thoughts::AppSignIn::ConnectLink {QStringLiteral("https://other.example.org"), QStringLiteral("alex"), QStringLiteral("abc")});
+    QCOMPARE(overview.findChildren<Thoughts::SignInDialog *>().size(), 1);
+    QVERIFY(signInDialog->inviteMode());
+    QCOMPARE(signInDialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInServer"))->text(), QStringLiteral("https://other.example.org"));
+
+    // Signed in: the app connects at once and the Server dialog says so.
+    secrets.insert(Thoughts::Platform::desktopDeviceAccount(), "app-token");
+    Q_EMIT signInDialog->signedIn(QStringLiteral("https://thoughts.example.org"), QStringLiteral("alex"));
+    QCOMPARE(reconnected.size(), 1);
+    QCOMPARE(state->text(), QStringLiteral("Signed in."));
+    QCOMPARE(signIn->text(), QStringLiteral("Sign In to Another Server…"));
+    signInDialog->close();
     dialog->close();
     delete dialog;
 }
@@ -11018,6 +11751,47 @@ void CommentsOverviewTest::testShiftSelectsCommentRange()
     QTRY_VERIFY(details->isVisible());
 }
 
+void CommentsOverviewTest::testSmallWindowKeepsTheCommentListAndMovableDividers()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = temporary.path();
+    QVERIFY(writeFile(root + QStringLiteral("/comments/.layout/alpha.json"), QJsonDocument(layout(QStringLiteral("alpha"))).toJson()));
+    QVERIFY(writeFile(root + QStringLiteral("/current_pdfs/alpha.pdf"), QByteArrayLiteral("placeholder")));
+    QVERIFY(writeFile(root + QStringLiteral("/comments/alpha_comments.jsonl"),
+                      jsonLine(comment(QStringLiteral("first"), QStringLiteral("First comment"), 1, QStringLiteral("2026-07-30T08:00:00Z"), QStringLiteral("anchored")))));
+
+    Thoughts::CommentsOverview overview(root);
+    overview.resize(1000, 700);
+    overview.show();
+    QTRY_COMPARE(overview.commentCount(), 1);
+    auto *table = overview.findChild<QTreeView *>(QStringLiteral("commentsOverviewTable"));
+    auto *details = overview.findChild<QWidget *>(QStringLiteral("commentsOverviewDetails"));
+    auto *contentSplitter = overview.findChild<QSplitter *>(QStringLiteral("commentsOverviewContentSplitter"));
+    QVERIFY(table && details && contentSplitter);
+    const QModelIndex first = table->model()->index(0, 0);
+    QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, table->visualRect(first).intersected(table->viewport()->rect()).center());
+    QTRY_VERIFY(details->isVisible());
+    // The widest set of buttons the panel shows, for a proposal removed outside Thoughts
+    // (18 Nov: the list was squeezed to "Your comm" beside it, and no divider moved).
+    for (const char *name : {"commentsOverviewUndo", "commentsOverviewRedo", "commentsOverviewCopyProposal", "commentsOverviewDismissProposal", "commentsOverviewRestoreProposal"}) {
+        auto *button = overview.findChild<QPushButton *>(QString::fromLatin1(name));
+        QVERIFY2(button, name);
+        button->show();
+    }
+    QApplication::processEvents();
+    QTRY_VERIFY2(table->width() >= 260, qPrintable(QStringLiteral("Comment list %1 px wide").arg(table->width())));
+    // The divider between the list and the details moves both ways.
+    const int total = contentSplitter->sizes().value(0) + contentSplitter->sizes().value(1);
+    contentSplitter->setSizes({total - details->minimumSizeHint().width(), details->minimumSizeHint().width()});
+    QApplication::processEvents();
+    const int wide = table->width();
+    contentSplitter->setSizes({260, total - 260});
+    QApplication::processEvents();
+    QVERIFY2(wide > table->width() + 40, qPrintable(QStringLiteral("list %1 then %2 px").arg(wide).arg(table->width())));
+    QVERIFY(details->minimumSizeHint().width() < 420);
+}
+
 void CommentsOverviewTest::testStartupCombinesLibraryLoads()
 {
     QTemporaryDir temporary;
@@ -11027,7 +11801,7 @@ void CommentsOverviewTest::testStartupCombinesLibraryLoads()
     options.captureStacks = false;
     Thoughts::DeveloperLog log(options);
     Thoughts::CommentsOverview overview(temporary.path());
-    overview.m_catalogPollTimer->setInterval(25);
+    overview.m_catalogCheckDelayMs = 25;
     const QJsonObject note {{QStringLiteral("schema_version"), 1},
                             {QStringLiteral("comment_id"), QStringLiteral("startup-note")},
                             {QStringLiteral("thread_root_id"), QStringLiteral("startup-note")},
@@ -11112,6 +11886,496 @@ void CommentsOverviewTest::testCatalogueChangeDuringAFullReloadOfIt()
     QTRY_COMPARE(eventCount(QStringLiteral("library.reload.queued")), loads + 3);
     QCOMPARE(eventCount(QStringLiteral("library.reload.covered")), 1);
     QTRY_VERIFY(!overview.m_fullReloadRunning);
+}
+
+#ifdef Q_OS_MACOS
+// The APFS clone ID (getattrlist(2), ATTR_CMNEXT_CLONEID); empty where the volume has none.
+static QString fileCloneIdForTest(const QString &path)
+{
+    struct Reply {
+        quint32 length;
+        attribute_set_t returned;
+        quint64 cloneId;
+    } __attribute__((aligned(4), packed));
+    attrlist request {};
+    request.bitmapcount = ATTR_BIT_MAP_COUNT;
+    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    request.forkattr = ATTR_CMNEXT_CLONEID;
+    Reply reply {};
+    if (::getattrlist(QFile::encodeName(path).constData(), &request, &reply, sizeof(reply), FSOPT_ATTR_CMN_EXTENDED) != 0
+        || !(reply.returned.forkattr & ATTR_CMNEXT_CLONEID) || reply.cloneId == 0)
+        return {};
+    return QString::number(reply.cloneId);
+}
+#endif
+
+// A Library as Sync leaves it, in small: the index and generation manifest,
+// two documents built from a source with a live proposal, two imported PDFs
+// with comments, review resolutions and a layout.
+static bool writeLibraryFixture(const QString &root)
+{
+    const QStringList built {QStringLiteral("alpha.pdf"), QStringLiteral("beta.pdf")};
+    const QStringList imported {QStringLiteral("gamma.pdf"), QStringLiteral("delta.pdf")};
+    QJsonArray entries, publications;
+    for (const QString &filename : built + imported) {
+        const QByteArray bytes = QStringLiteral("%PDF-1.7 %1").arg(filename).toUtf8();
+        if (!writeFile(root + QStringLiteral("/current_pdfs/") + filename, bytes)) return false;
+        const QString digest = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        const bool source = built.contains(filename);
+        entries.append(QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("kind"), source ? QStringLiteral("source_linked") : QStringLiteral("unlinked")},
+                                    {QStringLiteral("pdf_sha256"), digest}, {QStringLiteral("project"), source ? QStringLiteral("docs-test") : QString()},
+                                    {QStringLiteral("display_name"), QFileInfo(filename).completeBaseName().toUpper()},
+                                    {QStringLiteral("published_at"), QStringLiteral("2026-11-01T10:00:00Z")}});
+        publications.append(QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("sha256"), digest}, {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("page_count"), 1}}}});
+    }
+    const QString sourceIndex(64, QLatin1Char('c'));
+    const QString revision(64, QLatin1Char('d'));
+    const QByteArray source = QByteArrayLiteral(
+        "\\section{Fixture}\nBefore \\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]"
+        "{fixture-proposal}{Use the current wording.}{old version}{new version} after.\n");
+    QByteArray resolutions = jsonLine(comment(QStringLiteral("resolved-elsewhere"), QStringLiteral("Resolved"), 1, QStringLiteral("2026-10-01T08:00:00Z"), QStringLiteral("anchored")));
+    return writeFile(root + QStringLiteral("/current_pdfs/.thoughts-library-index.json"), QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1},
+                         {QStringLiteral("library_revision"), revision}, {QStringLiteral("source_index_sha256"), sourceIndex}, {QStringLiteral("pdfs"), entries}}).toJson())
+        && writeFile(root + QStringLiteral("/current_pdfs/.thoughts-generation.json"), QJsonDocument(QJsonObject {{QStringLiteral("library_revision"), revision},
+                         {QStringLiteral("source_index_sha256"), sourceIndex}, {QStringLiteral("publications"), publications}}).toJson())
+        && writeFile(root + QStringLiteral("/docs-test/tex/source/main.tex"), source)
+        && writeFile(root + QStringLiteral("/docs-test/.ThoughtIgnore"), QByteArrayLiteral("build/\n*.log\n"))
+        && registerSourceProject(root, QStringLiteral("a2e1f9d4-3c55-4d8e-9a0b-6f1e2d3c4b5a"), QStringLiteral("Fixture"), {QStringLiteral("docs-test")})
+        && writeAgentEditProposalBundle(root, QStringLiteral("alpha.pdf"), QStringLiteral("fixture-proposal"), QStringLiteral("old version"), QStringLiteral("new version"), true)
+        && writeReviewCommentBundle(root, QStringLiteral("beta.pdf"), QJsonArray())
+        && writeFile(root + QStringLiteral("/comments/gamma_comments.jsonl"), jsonLine(comment(QStringLiteral("gamma-1"), QStringLiteral("First note"), 1, QStringLiteral("2026-10-02T08:00:00Z"), QStringLiteral("anchored"))))
+        && writeFile(root + QStringLiteral("/comments/delta_comments.jsonl"), jsonLine(comment(QStringLiteral("delta-1"), QStringLiteral("Other note"), 1, QStringLiteral("2026-10-02T09:00:00Z"), QStringLiteral("anchored"))))
+        && writeFile(root + QStringLiteral("/comments/review_resolutions.jsonl"), resolutions)
+        && writeFile(root + QStringLiteral("/comments/.layout/delta.json"), QJsonDocument(layout(QStringLiteral("delta"))).toJson());
+}
+
+static const Thoughts::TrackedComment *findComment(const QList<Thoughts::TrackedCommentDocument> &documents, const QString &id)
+{
+    for (const auto &document : documents)
+        for (const auto &comment : document.comments)
+            if (comment.id == id) return &comment;
+    return nullptr;
+}
+
+// The Library re-read every file of every document on each load: the Library
+// index once per PDF, each sidecar with the shared review resolutions, each
+// source pointer, project settings and sources (19 Nov: 3 to 21 s per load on a
+// computer that scans every file opened). A second load with nothing changed
+// now opens none of them, returns the same documents, and a changed file is
+// read again.
+void CommentsOverviewTest::testUnchangedLibraryIsNotReadAgain()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = temporary.path();
+    Thoughts::DeveloperLog::Options options;
+    options.directory = temporary.filePath(QStringLiteral("logs"));
+    options.captureStacks = false;
+    Thoughts::DeveloperLog log(options);
+    QVERIFY(writeLibraryFixture(root));
+
+    bool valid = false;
+    const auto first = Thoughts::loadTrackedCommentDocuments(root, {}, &valid, {}, true);
+    QVERIFY(valid);
+    QCOMPARE(first.size(), 4);
+    QVERIFY(findComment(first, QStringLiteral("fixture-proposal")));
+    QVERIFY(findComment(first, QStringLiteral("gamma-1")));
+    QVERIFY(findComment(first, QStringLiteral("delta-1")));
+
+    // A file the Library does not read changes nothing.
+    QVERIFY(writeFile(root + QStringLiteral("/docs-test/notes.log"), QByteArrayLiteral("unrelated\n")));
+    for (bool discovery : {true, false}) {
+        const Thoughts::FileReadCounts before = Thoughts::fileReadCounts();
+        const auto again = Thoughts::loadTrackedCommentDocuments(root, {}, &valid, {}, discovery);
+        const Thoughts::FileReadCounts reads = Thoughts::fileReadCounts() - before;
+        QVERIFY(valid);
+        QVERIFY(again == first);
+        QCOMPARE(reads.reads, 0);
+        QCOMPARE(reads.pdfHashes, 0);
+        QVERIFY(reads.hits > 0);
+    }
+    // The developer log tells: the last load read nothing, per stage and in all.
+    QJsonObject finished;
+    QJsonArray stages;
+    for (const QJsonValue &value : Thoughts::DeveloperLog::performanceEvents()) {
+        const QJsonObject event = value.toObject();
+        if (event.value(QStringLiteral("event")) == QLatin1String("library.load.finished")) finished = event.value(QStringLiteral("data")).toObject();
+        if (event.value(QStringLiteral("event")) == QLatin1String("library.load.stage")
+            && event.value(QStringLiteral("data")).toObject().value(QStringLiteral("load_id")) == finished.value(QStringLiteral("load_id")))
+            stages.append(event.value(QStringLiteral("data")));
+    }
+    QVERIFY(finished.contains(QStringLiteral("files_read")));
+    QCOMPARE(finished.value(QStringLiteral("files_read")).toInteger(), 0);
+    QVERIFY(finished.value(QStringLiteral("cache_hits")).toInteger() > 0);
+
+    // An edit in place to the same size, one atomic replacement and a new
+    // proposal: read again, and only they.
+    QJsonObject edited = comment(QStringLiteral("gamma-1"), QStringLiteral("Final note"), 1, QStringLiteral("2026-10-02T08:00:00Z"), QStringLiteral("anchored"));
+    QVERIFY(writeFile(root + QStringLiteral("/comments/gamma_comments.jsonl"), jsonLine(edited)));
+    QSaveFile layoutFile(root + QStringLiteral("/comments/.layout/delta.json"));
+    QVERIFY(layoutFile.open(QIODevice::WriteOnly));
+    layoutFile.write(QJsonDocument(QJsonObject {{QStringLiteral("version"), 1}, {QStringLiteral("sources"), QJsonArray()}}).toJson());
+    QVERIFY(layoutFile.commit());
+    const QString source = root + QStringLiteral("/docs-test/tex/source/main.tex");
+    QVERIFY(writeFile(source, readFile(source) + QByteArrayLiteral(
+        "\\agentProposedEdit[created=2026-10-11T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{fixture-second}{Second.}{this}{that}\n")));
+    const Thoughts::FileReadCounts before = Thoughts::fileReadCounts();
+    const auto changed = Thoughts::loadTrackedCommentDocuments(root, {}, &valid, {}, true);
+    const Thoughts::FileReadCounts reads = Thoughts::fileReadCounts() - before;
+    QVERIFY(reads.reads > 0);
+    QCOMPARE(reads.pdfHashes, 0);
+    QVERIFY(findComment(changed, QStringLiteral("gamma-1")));
+    QCOMPARE(findComment(changed, QStringLiteral("gamma-1"))->contents, QStringLiteral("Final note"));
+    QVERIFY(findComment(changed, QStringLiteral("fixture-second")));
+    const auto delta = std::find_if(changed.cbegin(), changed.cend(), [](const auto &document) { return document.stem == QLatin1String("delta"); });
+    QVERIFY(delta != changed.cend());
+    // The layout without sources is no longer valid (readLayout()).
+    QVERIFY(delta->state != Thoughts::TrackedCommentDocument::SourceLinked);
+    // The same as a reader without anything kept would see.
+    Thoughts::clearFileIdentityCaches();
+    QVERIFY(Thoughts::loadTrackedCommentDocuments(root, {}, &valid, {}, true) == changed);
+}
+
+// Each Library generation clones the PDFs it keeps from the one before, so all
+// of them had a new inode after every Sync and were read whole again to check
+// their SHA-256 (49 MB per load on 19 Nov). A pure clone of a checked PDF keeps
+// its digest; a clone changed afterwards is checked again.
+void CommentsOverviewTest::testClonedLibraryPdfKeepsItsDigest()
+{
+#ifndef Q_OS_MACOS
+    QSKIP("APFS clones");
+#else
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = temporary.path();
+    const QString first = root + QStringLiteral("/.thoughts-library-stage-") + QString(64, QLatin1Char('1'));
+    const QString second = root + QStringLiteral("/.thoughts-library-stage-") + QString(64, QLatin1Char('2'));
+    QVERIFY(QDir().mkpath(first));
+    QVERIFY(QFile::link(first, root + QStringLiteral("/current_pdfs")));
+    const QByteArray pdf = QByteArray("%PDF-1.7 ") + QByteArray(64 * 1024, 'p');
+    const QString pdfSha256 = QString::fromLatin1(QCryptographicHash::hash(pdf, QCryptographicHash::Sha256).toHex());
+    QVERIFY(writeFile(first + QStringLiteral("/paper.pdf"), pdf));
+    const QByteArray index = QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("pdfs"), QJsonArray {QJsonObject {
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("kind"), QStringLiteral("source_linked")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+        {QStringLiteral("project"), QStringLiteral("docs-test")}}}}}).toJson();
+    QVERIFY(writeFile(first + QStringLiteral("/.thoughts-library-index.json"), index));
+    // The source artifact that describes this exact PDF: one segment.
+    const QJsonObject artifact {{QStringLiteral("schema_version"), 1}, {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("sources"), QJsonArray()},
+        {QStringLiteral("agent_proposals"), QJsonArray()}, {QStringLiteral("proposal_objects"), QJsonArray()},
+        {QStringLiteral("pdf"), QJsonObject {{QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfSha256}, {QStringLiteral("page_count"), 1},
+            {QStringLiteral("segments"), QJsonArray {QJsonObject {{QStringLiteral("source_id"), QStringLiteral("docs-test/tex/source/main.tex")}, {QStringLiteral("start_page"), 1}, {QStringLiteral("page_count"), 1}}}}}}};
+    const QByteArray artifactBytes = QJsonDocument(artifact).toJson(QJsonDocument::Compact);
+    const QString artifactSha256 = QString::fromLatin1(QCryptographicHash::hash(artifactBytes, QCryptographicHash::Sha256).toHex());
+    const QString bundle = root + QStringLiteral("/.runtime/target/source-bundle");
+    QVERIFY(writeFile(bundle + QStringLiteral("/objects/") + artifactSha256, artifactBytes));
+    QVERIFY(writeFile(bundle + QStringLiteral("/documents/paper.pdf.json"), QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1},
+        {QStringLiteral("artifact_sha256"), artifactSha256}, {QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfSha256}}).toJson()));
+    QVERIFY(QFile::setPermissions(first + QStringLiteral("/paper.pdf"), QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+
+    const auto load = [&root](qint64 *hashed) {
+        const Thoughts::FileReadCounts before = Thoughts::fileReadCounts();
+        const auto documents = Thoughts::loadTrackedCommentDocuments(root);
+        *hashed = (Thoughts::fileReadCounts() - before).pdfHashes;
+        return documents;
+    };
+    qint64 hashed = 0;
+    const auto checked = load(&hashed);
+    QCOMPARE(checked.size(), 1);
+    QCOMPARE(checked.constFirst().librarySegments.size(), 1);
+    QCOMPARE(hashed, 1);
+
+    // The next generation: a clone of the PDF, made read-only, then activated.
+    QVERIFY(QDir().mkpath(second));
+    QVERIFY(Thoughts::Platform::cloneOrLinkFile(first + QStringLiteral("/paper.pdf"), second + QStringLiteral("/paper.pdf")));
+    QVERIFY(writeFile(second + QStringLiteral("/.thoughts-library-index.json"), index));
+    QVERIFY(QFile::setPermissions(second + QStringLiteral("/paper.pdf"), QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+    if (fileCloneIdForTest(second + QStringLiteral("/paper.pdf")).isEmpty()) QSKIP("The temporary volume does not report clone IDs.");
+    QVERIFY(QFile::remove(root + QStringLiteral("/current_pdfs")));
+    QVERIFY(QFile::link(second, root + QStringLiteral("/current_pdfs")));
+    QVERIFY(load(&hashed) == checked);
+    QCOMPARE(hashed, 0);
+    QVERIFY(load(&hashed) == checked);
+    QCOMPARE(hashed, 0);
+
+    // The clone written in place, same size, its modification time put back:
+    // not the checked bytes any more.
+    const QString clone = second + QStringLiteral("/paper.pdf");
+    QVERIFY(QFile::setPermissions(clone, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    struct stat before {};
+    QCOMPARE(::stat(QFile::encodeName(clone).constData(), &before), 0);
+    QByteArray changed = pdf;
+    changed[20] = 'q';
+    QVERIFY(writeFile(clone, changed));
+    const struct timespec times[2] = {before.st_atimespec, before.st_mtimespec};
+    QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(clone).constData(), times, 0), 0);
+    const auto rechecked = load(&hashed);
+    QCOMPARE(hashed, 1);
+    QCOMPARE(rechecked.size(), 1);
+    QVERIFY(rechecked.constFirst().librarySegments.isEmpty());
+#endif
+}
+
+// Each load observed its sources and so created and removed a lock file in
+// comments/.history, which asked for another change check after every load;
+// the check also ran during loads and Syncs, every 2 to 5 s at times (19 Nov).
+// Only a file the check compares asks for one.
+void CommentsOverviewTest::testCatalogueCheckIgnoresFilesItDoesNotCompare()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = QDir::cleanPath(temporary.path());
+    Thoughts::DeveloperLog::Options options;
+    options.directory = temporary.filePath(QStringLiteral("logs"));
+    options.captureStacks = false;
+    Thoughts::DeveloperLog log(options);
+    const auto eventCount = [](const QString &name) {
+        int count = 0;
+        for (const QJsonValue &value : Thoughts::DeveloperLog::performanceEvents()) {
+            if (value.toObject().value(QStringLiteral("event")).toString() == name) ++count;
+        }
+        return count;
+    };
+    QVERIFY(writeFile(root + QStringLiteral("/current_pdfs/paper.pdf"), QByteArrayLiteral("%PDF-paper")));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogCheckSpacingMs = 0;
+    overview.show();
+    const auto settled = [&overview] {
+        return !overview.m_fullReloadRunning && !overview.m_reloadTimer->isActive() && !overview.m_catalogSignatureCheckRunning
+            && !overview.m_catalogPollTimer->isActive() && !overview.m_catalogSignature.isEmpty() && !overview.m_catalogCheckRequested;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(settled(), 10000);
+    for (const QString &relative : {QStringLiteral("comments/.history/proposal_observation.lock"), QStringLiteral("comments/.history/agent-requests.json"),
+                                    QStringLiteral("comments/.conflicts/paper/1.json"), QStringLiteral(".thoughts/document-identities.json"),
+                                    QStringLiteral(".thoughts/library-source-inventory.json"), QStringLiteral(".thoughts/project-imports/x/receipt.json"),
+                                    QStringLiteral(".runtime/current-annotations.sqlite-wal")}) {
+        overview.handleDocsPathsChanged({root + QLatin1Char('/') + relative});
+        QVERIFY2(!overview.m_catalogCheckRequested, qPrintable(relative));
+    }
+    for (const QString &relative : QStringList {QStringLiteral("comments/paper_comments.jsonl"), QStringLiteral("comments/review_resolutions.jsonl"),
+                                    QStringLiteral("comments/.layout/paper.json"), QStringLiteral("current_pdfs/paper.pdf"), QStringLiteral("current_pdfs"),
+                                    QStringLiteral(".thoughts-library-stage-") + QString(64, QLatin1Char('a')) + QStringLiteral("/paper.pdf"),
+                                    QStringLiteral(".thoughts/library-projects.json"), QStringLiteral(".thoughts/projects/") + QString(64, QLatin1Char('b')) + QStringLiteral("/default/thoughts-project.json")}) {
+        overview.handleDocsPathsChanged({root + QLatin1Char('/') + relative});
+        QVERIFY2(overview.m_catalogCheckRequested, qPrintable(relative));
+        QTRY_VERIFY(settled());
+    }
+
+    // Another program's comment reaches the Library through the change stream.
+    const int changes = eventCount(QStringLiteral("library.catalog_changed"));
+    QVERIFY(writeFile(root + QStringLiteral("/comments/paper_comments.jsonl"),
+                      jsonLine(comment(QStringLiteral("paper-1"), QStringLiteral("From elsewhere"), 1, QStringLiteral("2026-10-02T08:00:00Z"), QStringLiteral("anchored")))));
+    QTRY_VERIFY_WITH_TIMEOUT(eventCount(QStringLiteral("library.catalog_changed")) > changes, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(overview.commentCount(), 1, 10000);
+}
+
+// A check asked for during a full reload runs after it, and finds nothing
+// to read again when the reload already read the change (a Sync's files):
+// after each Sync the Library loaded a second time.
+void CommentsOverviewTest::testCatalogueCheckWaitsForTheFullReload()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = QDir::cleanPath(temporary.path());
+    Thoughts::DeveloperLog::Options options;
+    options.directory = temporary.filePath(QStringLiteral("logs"));
+    options.captureStacks = false;
+    Thoughts::DeveloperLog log(options);
+    const auto eventCount = [](const QString &name) {
+        int count = 0;
+        for (const QJsonValue &value : Thoughts::DeveloperLog::performanceEvents()) {
+            if (value.toObject().value(QStringLiteral("event")).toString() == name) ++count;
+        }
+        return count;
+    };
+    QVERIFY(writeFile(root + QStringLiteral("/current_pdfs/paper.pdf"), QByteArrayLiteral("%PDF-paper")));
+    Thoughts::CommentsOverview overview(root);
+    overview.m_catalogCheckSpacingMs = 0;
+    overview.show();
+    const auto settled = [&overview] {
+        return !overview.m_fullReloadRunning && !overview.m_reloadTimer->isActive() && !overview.m_catalogSignatureCheckRunning
+            && !overview.m_catalogPollTimer->isActive() && !overview.m_catalogSignature.isEmpty() && !overview.m_catalogCheckRequested;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(settled(), 10000);
+
+    // No check while a full reload runs.
+    const int checks = eventCount(QStringLiteral("library.catalog_poll.started"));
+    overview.m_fullReloadRunning = true;
+    overview.requestCatalogCheck(false, QStringLiteral("test"));
+    QTest::qWait(3 * Thoughts::CommentsOverview::CatalogCheckDelayMs);
+    QCOMPARE(eventCount(QStringLiteral("library.catalog_poll.started")), checks);
+    QVERIFY(overview.m_catalogCheckRequested);
+    overview.finishFullReload(overview.m_documents, true, std::nullopt, overview.m_catalogSignature);
+    QTRY_COMPARE(eventCount(QStringLiteral("library.catalog_poll.started")), checks + 1);
+    QTRY_VERIFY(settled());
+
+    // A Sync's files, read by the reload at its end: the check that follows reloads nothing.
+    overview.syncStarted(QDateTime::currentDateTimeUtc());
+    QVERIFY(writeFile(root + QStringLiteral("/comments/paper_comments.jsonl"),
+                      jsonLine(comment(QStringLiteral("paper-1"), QStringLiteral("Synced"), 1, QStringLiteral("2026-10-02T08:00:00Z"), QStringLiteral("anchored")))));
+    overview.handleDocsPathsChanged({root + QStringLiteral("/comments/paper_comments.jsonl")});
+    QTest::qWait(3 * Thoughts::CommentsOverview::CatalogCheckDelayMs);
+    // Not during the Sync either.
+    QCOMPARE(eventCount(QStringLiteral("library.catalog_poll.started")), checks + 1);
+    const int loads = eventCount(QStringLiteral("library.reload.queued"));
+    overview.syncFinished(true, QString());
+    QTRY_VERIFY_WITH_TIMEOUT(settled(), 10000);
+    QTest::qWait(3 * Thoughts::CommentsOverview::CatalogCheckDelayMs);
+    QVERIFY(settled());
+    QCOMPARE(overview.commentCount(), 1);
+    QVERIFY(eventCount(QStringLiteral("library.catalog_poll.started")) > checks + 1);
+    QCOMPARE(eventCount(QStringLiteral("library.reload.queued")), loads + 1);
+    QCOMPARE(eventCount(QStringLiteral("library.catalog_changed")), 0);
+}
+
+// Opt-in (THOUGHTS_LIBRARY_LOAD_BENCHMARK=1): a Library shaped like a large
+// one (280 PDFs, 183 of them built from 35 source folders of 12 sources, 40
+// sidecars, 1000 review resolutions), loaded cold, again unchanged, after a new
+// Library generation, and checked for changes. It prints each step's time; run
+// under a file-open tracer to count the files each step opens: before each
+// step it tries to open a missing marker file, .benchmark-<step>.
+void CommentsOverviewTest::benchmarkLibraryShapedLoad()
+{
+    if (qEnvironmentVariableIsEmpty("THOUGHTS_LIBRARY_LOAD_BENCHMARK")) QSKIP("Set THOUGHTS_LIBRARY_LOAD_BENCHMARK=1 to run.");
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString root = temporary.path();
+    const QString firstStage = root + QStringLiteral("/.thoughts-library-stage-") + QString(64, QLatin1Char('1'));
+    QVERIFY(QDir().mkpath(firstStage));
+    QVERIFY(QFile::link(firstStage, root + QStringLiteral("/current_pdfs")));
+    constexpr int Folders = 35;
+    for (int folder = 0; folder < Folders; ++folder) {
+        const QString name = QStringLiteral("docs-bench%1").arg(folder, 2, 10, QLatin1Char('0'));
+        QVERIFY(writeFile(root + QLatin1Char('/') + name + QStringLiteral("/.ThoughtIgnore"), QByteArrayLiteral("build/\n*.log\n")));
+        for (int source = 0; source < 12; ++source) {
+            QByteArray text = QStringLiteral("\\section{Part %1 of %2}\n").arg(source).arg(name).toUtf8() + QByteArray(2048, 'x') + '\n';
+            if (source == 0 && folder % 4 == 0) {
+                text += QStringLiteral("\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]"
+                                       "{bench-%1}{Use the current wording.}{old version}{new version}\n").arg(folder).toUtf8();
+            }
+            const QString path = source == 0 ? QStringLiteral("/tex/source/main.tex") : QStringLiteral("/tex/fragments/part%1.tex").arg(source);
+            QVERIFY(writeFile(root + QLatin1Char('/') + name + path, text));
+        }
+        QVERIFY(registerSourceProject(root, QStringLiteral("00000000-0000-4000-8000-%1").arg(folder, 12, 10, QLatin1Char('0')), name, {name}));
+    }
+    QJsonArray entries, publications;
+    const QString revision(64, QLatin1Char('d'));
+    const QString sourceIndex(64, QLatin1Char('c'));
+    const QString bundle = root + QStringLiteral("/.runtime/target/source-bundle");
+    QByteArray resolutions;
+    for (int index = 0; index < 1000; ++index) {
+        resolutions += jsonLine(comment(QStringLiteral("resolution-%1").arg(index), QStringLiteral("Resolved elsewhere"), 1, QStringLiteral("2026-10-01T08:00:00Z"), QStringLiteral("anchored")));
+    }
+    QVERIFY(writeFile(root + QStringLiteral("/comments/review_resolutions.jsonl"), resolutions));
+    for (int index = 0; index < 280; ++index) {
+        const QString filename = QStringLiteral("bench-%1.pdf").arg(index, 3, 10, QLatin1Char('0'));
+        const QByteArray bytes = QByteArrayLiteral("%PDF-1.7 ") + QByteArray(32 * 1024, char('a' + index % 26)) + QByteArray::number(index);
+        QVERIFY(writeFile(firstStage + QLatin1Char('/') + filename, bytes));
+        const QString digest = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        const bool built = index < 183;
+        const QString folder = QStringLiteral("docs-bench%1").arg(index % Folders, 2, 10, QLatin1Char('0'));
+        entries.append(QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("kind"), built ? QStringLiteral("source_linked") : QStringLiteral("unlinked")},
+                                    {QStringLiteral("pdf_sha256"), digest}, {QStringLiteral("project"), built ? folder : QString()},
+                                    {QStringLiteral("display_name"), QStringLiteral("Document %1").arg(index)}, {QStringLiteral("published_at"), QStringLiteral("2026-11-01T10:00:00Z")}});
+        publications.append(QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("sha256"), digest}, {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("page_count"), 1}}}});
+        if (built) {
+            const QJsonObject artifact {{QStringLiteral("schema_version"), 1}, {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
+                {QStringLiteral("filename"), filename}, {QStringLiteral("agent_proposals"), QJsonArray()}, {QStringLiteral("proposal_objects"), QJsonArray()},
+                {QStringLiteral("sources"), QJsonArray {QJsonObject {{QStringLiteral("path"), QString(folder + QStringLiteral("/tex/source/main.tex"))}},
+                                                        QJsonObject {{QStringLiteral("path"), QString(folder + QStringLiteral("/tex/fragments/part1.tex"))}}}},
+                {QStringLiteral("pdf"), QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("pdf_sha256"), digest}, {QStringLiteral("page_count"), 1},
+                    {QStringLiteral("segments"), QJsonArray {QJsonObject {{QStringLiteral("source_id"), QString(folder + QStringLiteral("/tex/source/main.tex"))}, {QStringLiteral("start_page"), 1}, {QStringLiteral("page_count"), 1}}}}}}};
+            const QByteArray artifactBytes = QJsonDocument(artifact).toJson(QJsonDocument::Compact);
+            const QString artifactSha256 = QString::fromLatin1(QCryptographicHash::hash(artifactBytes, QCryptographicHash::Sha256).toHex());
+            QVERIFY(writeFile(bundle + QStringLiteral("/objects/") + artifactSha256, artifactBytes));
+            QVERIFY(writeFile(bundle + QStringLiteral("/documents/") + filename + QStringLiteral(".json"), QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1},
+                {QStringLiteral("artifact_sha256"), artifactSha256}, {QStringLiteral("filename"), filename}, {QStringLiteral("pdf_sha256"), digest}}).toJson()));
+        }
+        if (index % 7 == 0) {
+            const QString stem = QFileInfo(filename).completeBaseName();
+            QByteArray sidecar;
+            for (int note = 0; note < 3; ++note) {
+                sidecar += jsonLine(comment(QStringLiteral("%1-%2").arg(stem).arg(note), QStringLiteral("Comment %1").arg(note), 1, QStringLiteral("2026-10-02T08:00:00Z"), QStringLiteral("anchored")));
+            }
+            QVERIFY(writeFile(root + QStringLiteral("/comments/") + stem + QStringLiteral("_comments.jsonl"), sidecar));
+        }
+        if (index % 15 == 0) {
+            QVERIFY(writeFile(root + QStringLiteral("/comments/.layout/") + QFileInfo(filename).completeBaseName() + QStringLiteral(".json"), QJsonDocument(layout(QFileInfo(filename).completeBaseName())).toJson()));
+        }
+    }
+    const QByteArray index = QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("library_revision"), revision},
+                                                         {QStringLiteral("source_index_sha256"), sourceIndex}, {QStringLiteral("pdfs"), entries}}).toJson();
+    const QByteArray generation = QJsonDocument(QJsonObject {{QStringLiteral("library_revision"), revision}, {QStringLiteral("source_index_sha256"), sourceIndex},
+                                                              {QStringLiteral("publications"), publications}}).toJson();
+    QVERIFY(writeFile(firstStage + QStringLiteral("/.thoughts-library-index.json"), index));
+    QVERIFY(writeFile(firstStage + QStringLiteral("/.thoughts-generation.json"), generation));
+
+    const auto step = [&root](const QString &name, const std::function<int()> &work) {
+        QFile marker(root + QStringLiteral("/.benchmark-") + name);
+        Q_UNUSED(marker.open(QIODevice::ReadOnly))
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const int count = work();
+        qInfo().noquote() << QStringLiteral("benchmark %1: %2 ms, %3").arg(name).arg(elapsed.elapsed()).arg(count);
+    };
+    bool valid = false;
+    const auto load = [&](bool discovery) { return int(Thoughts::loadTrackedCommentDocuments(root, {}, &valid, {}, discovery).size()); };
+    step(QStringLiteral("cold"), [&] { return load(true); });
+    step(QStringLiteral("unchanged"), [&] { return load(true); });
+    step(QStringLiteral("unchanged-again"), [&] { return load(false); });
+    // A new Library generation, as Sync activates one: every PDF cloned, the metadata rewritten.
+    const QString secondStage = root + QStringLiteral("/.thoughts-library-stage-") + QString(64, QLatin1Char('2'));
+    QVERIFY(QDir().mkpath(secondStage));
+    for (const QString &filename : QDir(firstStage).entryList({QStringLiteral("*.pdf")}, QDir::Files)) {
+        QVERIFY(Thoughts::Platform::cloneOrLinkFile(firstStage + QLatin1Char('/') + filename, secondStage + QLatin1Char('/') + filename));
+        QVERIFY(QFile::setPermissions(secondStage + QLatin1Char('/') + filename, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+    }
+    QVERIFY(writeFile(secondStage + QStringLiteral("/.thoughts-library-index.json"), index));
+    QVERIFY(writeFile(secondStage + QStringLiteral("/.thoughts-generation.json"), generation));
+    QVERIFY(QFile::remove(root + QStringLiteral("/current_pdfs")));
+    QVERIFY(QFile::link(secondStage, root + QStringLiteral("/current_pdfs")));
+    step(QStringLiteral("new-generation"), [&] { return load(true); });
+    step(QStringLiteral("after-generation"), [&] { return load(true); });
+
+    Thoughts::CommentsOverview overview(root);
+    const auto settled = [&overview] {
+        return !overview.m_fullReloadRunning && !overview.m_catalogSignatureCheckRunning && !overview.m_catalogPollTimer->isActive()
+            && !overview.m_catalogSignature.isEmpty();
+    };
+    // The window's first showing, and a reload of it (as each Sync ends with), with everything else it reads.
+    step(QStringLiteral("window-shown"), [&] {
+        overview.show();
+        QTest::qWait(10);
+        for (QElapsedTimer waited; !settled() && (!waited.isValid() || waited.elapsed() < 60000);) {
+            if (!waited.isValid()) waited.start();
+            QTest::qWait(5);
+        }
+        return 0;
+    });
+    QTest::qWait(2500);
+    QTRY_VERIFY_WITH_TIMEOUT(settled(), 60000);
+    step(QStringLiteral("window-reload"), [&] {
+        overview.requestReload();
+        QTest::qWait(10);
+        for (QElapsedTimer waited; !settled() && (!waited.isValid() || waited.elapsed() < 60000);) {
+            if (!waited.isValid()) waited.start();
+            QTest::qWait(5);
+        }
+        return 0;
+    });
+    QTest::qWait(2500);
+    QTRY_VERIFY_WITH_TIMEOUT(settled(), 60000);
+    step(QStringLiteral("change-check"), [&] {
+        overview.requestCatalogCheck(false);
+        QTest::qWait(10);
+        for (QElapsedTimer waited; !settled() || overview.m_catalogPollTimer->isActive();) {
+            if (!waited.isValid()) waited.start();
+            if (waited.elapsed() > 60000) break;
+            QTest::qWait(5);
+        }
+        return 1;
+    });
+    step(QStringLiteral("end"), [] { return 0; });
 }
 
 void CommentsOverviewTest::testSourceEditReloadsOnlyItsDocuments()
@@ -13256,6 +14520,103 @@ void CommentsOverviewTest::testHistoryInvalidationIsPerDocument()
     QCOMPARE(undoRequested.constLast().at(0).toString(), alphaPath);
 }
 
+// The web pages of a project's folders are listed in the Library ("Web pages (N)"), a live page
+// apart from an embedded one; a double click opens one beside a PDF of its folder.
+void CommentsOverviewTest::testLibraryWebPages()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    QVERIFY(writeFile(temporary.filePath(folder + QStringLiteral("/tex/support/html/results.html")),
+                      "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(folder + QStringLiteral("/tex/support/html/report.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("https://reports.example.org/weekly")), QStringLiteral("Weekly report"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    constexpr int orderRole = Qt::UserRole + 108;
+    constexpr int typeRole = Qt::UserRole + 114;
+    constexpr int pageRole = Qt::UserRole + 163;
+    const auto group = [&]() -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; i < root->childCount(); ++i)
+            if (root->child(i)->data(0, identityRole).toString() == projectId + QStringLiteral("/web-pages")) return root->child(i);
+        return nullptr;
+    };
+    QTRY_VERIFY(group());
+    QCOMPARE(group()->text(0), QStringLiteral("Web pages (2)"));
+    // After Documents, Sources and the agent conversations.
+    QCOMPARE(group()->data(0, orderRole).toInt(), 3);
+    // In alphabetical order of their titles, not of their file names (report.html, results.html).
+    QCOMPARE(group()->child(0)->text(0), QStringLiteral("Results table"));
+    QCOMPARE(group()->child(1)->text(0), QStringLiteral("Weekly report"));
+    QHash<QString, QTreeWidgetItem *> rows;
+    for (int i = 0; i < group()->childCount(); ++i) rows.insert(group()->child(i)->text(0), group()->child(i));
+    QVERIFY2(rows.contains(QStringLiteral("Results table")) && rows.contains(QStringLiteral("Weekly report")), qPrintable(rows.keys().join(QStringLiteral(", "))));
+    QTreeWidgetItem *embedded = rows.value(QStringLiteral("Results table"));
+    QTreeWidgetItem *live = rows.value(QStringLiteral("Weekly report"));
+    QCOMPARE(embedded->data(0, typeRole).toString(), QStringLiteral("Web page"));
+    QCOMPARE(live->data(0, typeRole).toString(), QStringLiteral("Live web page"));
+    QCOMPARE(embedded->data(0, pageRole).toString(), folder + QStringLiteral("/tex/support/html/results.html"));
+    QVERIFY(live->toolTip(0).contains(QStringLiteral("https://reports.example.org/weekly")));
+    QVERIFY(embedded->icon(0).cacheKey() != live->icon(0).cacheKey());
+    // The folder has no PDF yet: the row says so and a double click opens nothing.
+    QVERIFY2(embedded->toolTip(0).contains(QStringLiteral("has none yet")), qPrintable(embedded->toolTip(0)));
+    QSignalSpy opened(&overview, &Thoughts::CommentsOverview::htmlPageActivated);
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 0);
+    // With a PDF of the folder: the page and that PDF.
+    const QString pdf = temporary.filePath(QStringLiteral("current_pdfs/pages.pdf"));
+    embedded->setData(0, Qt::UserRole, pdf);
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 1);
+    QCOMPARE(opened.first().at(0).toString(), pdf);
+    QCOMPARE(opened.first().at(1).toString(), folder + QStringLiteral("/tex/support/html/results.html"));
+
+    // 9 Dec 2026 (docs-template): a folder's PDFs carry the pages of their own builds, and the
+    // first one carried 2 of the folder's 7 pages, so the others failed to open. A double click
+    // opens the page beside a PDF that carries it.
+    constexpr int pdfsRole = Qt::UserRole + 167;
+    const QString page = folder + QStringLiteral("/tex/support/html/results.html");
+    const QString other = temporary.filePath(QStringLiteral("current_pdfs/pages-appendix.pdf"));
+    const QDir bundle(temporary.filePath(QStringLiteral(".runtime/target/source-bundle")));
+    QVERIFY(bundle.mkpath(QStringLiteral("objects")) && bundle.mkpath(QStringLiteral("documents")));
+    const auto digest = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
+    const QByteArray html = "<!doctype html><title>Results table</title><p>Every run.</p>";
+    QVERIFY(writeFile(pdf, "%PDF-pages"));
+    QVERIFY(writeFile(other, "%PDF-appendix"));
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("objects/") + digest(html)), html));
+    const QJsonObject built {{QStringLiteral("filename"), QStringLiteral("pages-appendix.pdf")}, {QStringLiteral("pdf_sha256"), digest("%PDF-appendix")}};
+    const QJsonObject resource {{QStringLiteral("kind"), QStringLiteral("html_attachment")}, {QStringLiteral("path"), page},
+                                {QStringLiteral("sha256"), digest(html)}, {QStringLiteral("object"), digest(html)}, {QStringLiteral("bytes"), html.size()}};
+    const QByteArray manifest = QJsonDocument(QJsonObject {{QStringLiteral("pdf"), built}, {QStringLiteral("resources"), QJsonArray {resource}}}).toJson();
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("objects/") + digest(manifest)), manifest));
+    QJsonObject pointer = built;
+    pointer.insert(QStringLiteral("artifact_sha256"), digest(manifest));
+    QVERIFY(writeFile(bundle.filePath(QStringLiteral("documents/pages-appendix.pdf.json")), QJsonDocument(pointer).toJson()));
+    embedded->setData(0, pdfsRole, QStringList {pdf, other});
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 2);
+    QCOMPARE(opened.last().at(0).toString(), other);
+    QCOMPARE(opened.last().at(1).toString(), page);
+    // A page no PDF carries (written on this computer, not built yet): beside the first, as before.
+    embedded->setData(0, pageRole, QString(folder + QStringLiteral("/tex/support/html/new.html")));
+    Q_EMIT tree->itemDoubleClicked(embedded, 0);
+    QCOMPARE(opened.size(), 3);
+    QCOMPARE(opened.last().at(0).toString(), pdf);
+}
+
 void CommentsOverviewTest::testLibraryAgentConversations()
 {
     QTemporaryDir temporary;
@@ -13366,6 +14727,59 @@ void CommentsOverviewTest::testLibraryAgentConversations()
     QCOMPARE(group()->childCount(), 1);
     QCOMPARE(group()->child(0)->text(0), QStringLiteral("No agent conversations yet"));
     QVERIFY(!(group()->child(0)->flags() & Qt::ItemIsSelectable));
+}
+
+void CommentsOverviewTest::testMentalModelOwnWords()
+{
+    // The user's own words: the Library note mental-model-manual.md, made next to mental-model.md
+    // when there is none yet; without the Library note, a file next to the page. Refresh never
+    // writes it (build.py only reads it).
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString docs = temporary.filePath(QStringLiteral("docs"));
+    const QString folder = QStringLiteral(".thoughts/projects/p1/default");
+    QVERIFY(QDir().mkpath(QDir(docs).filePath(folder)));
+    const auto list = [&docs](const QStringList &files) {
+        QJsonArray entries;
+        for (const QString &file : files) entries.append(QJsonObject{{QStringLiteral("id"), file}, {QStringLiteral("name"), QFileInfo(file).fileName()}});
+        QJsonObject library{{QStringLiteral("projects"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("process")},
+                                                                                {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("files"), entries}}}}}}}};
+        QFile file(QDir(docs).filePath(QStringLiteral(".thoughts/library-projects.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(QJsonDocument(library).toJson());
+    };
+    Thoughts::MentalModelView view;
+    view.setDocsRoot(docs);
+    // No Library notes: next to the page, in the application's own folder.
+    list({});
+    QCOMPARE(view.ownWordsPath(), QDir(QFileInfo(Thoughts::MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md")));
+    // The generated note is in the Library: the user's own words go next to it, made on first use.
+    QFile generated(QDir(docs).filePath(folder + QStringLiteral("/mental-model.md")));
+    QVERIFY(generated.open(QIODevice::WriteOnly));
+    generated.write("<!-- Generated by Thoughts -->\n\n# Mental Model\n");
+    generated.close();
+    list({folder + QStringLiteral("/mental-model.md")});
+    const QString expected = QDir(docs).filePath(folder + QStringLiteral("/mental-model-manual.md"));
+    QCOMPARE(view.ownWordsPath(), expected);
+    QVERIFY(!QFileInfo::exists(expected));
+    QCOMPARE(view.ownWordsPath(true), expected);
+    QFile made(expected);
+    QVERIFY(made.open(QIODevice::ReadOnly));
+    const QString text = QString::fromUtf8(made.readAll());
+    QVERIFY2(text.startsWith(QStringLiteral("# Mental Model: in my own words")), qPrintable(text));
+    // Its explanation is a comment, which the page leaves out, and it is never marked generated.
+    QVERIFY(text.contains(QStringLiteral("<!--")) && !text.contains(QStringLiteral("Generated by")));
+    made.close();
+    // Once the Library lists it, wherever it is, that one.
+    QVERIFY(QDir().mkpath(QDir(docs).filePath(QStringLiteral("docs-notes"))));
+    QFile moved(QDir(docs).filePath(QStringLiteral("docs-notes/mental-model-manual.md")));
+    QVERIFY(moved.open(QIODevice::WriteOnly));
+    moved.write("# Mine\n\nI think in pictures.\n");
+    moved.close();
+    list({folder + QStringLiteral("/mental-model.md"), QStringLiteral("docs-notes/mental-model-manual.md")});
+    QCOMPARE(view.ownWordsPath(true), QDir(docs).filePath(QStringLiteral("docs-notes/mental-model-manual.md")));
+    auto *button = view.findChild<QPushButton *>(QStringLiteral("mentalModelOwnWords"));
+    QVERIFY(button && button->text().contains(QStringLiteral("Your Words")));
 }
 
 QTEST_MAIN(CommentsOverviewTest)

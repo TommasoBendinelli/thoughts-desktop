@@ -164,15 +164,28 @@ QString CommentCodexLauncher::resolveCodexHome() const
 
 QString CommentCodexLauncher::resolveCodexExecutable() const
 {
+    return findCodexExecutable(m_options.codexExecutable);
+}
+
+QString CommentCodexLauncher::findCodexExecutable(const QString &preferred)
+{
     QStringList candidates;
-    if (!m_options.codexExecutable.isEmpty()) {
-        candidates.append(m_options.codexExecutable);
+    if (!preferred.isEmpty()) {
+        candidates.append(preferred);
     }
 #ifdef Q_OS_WIN
     // npm installs a codex.cmd shim; the standalone release is codex.exe.
     candidates.append({
         QDir(qEnvironmentVariable("APPDATA")).filePath(QStringLiteral("npm/codex.cmd")),
         QDir::home().filePath(QStringLiteral(".local/bin/codex.exe")),
+    });
+#endif
+#ifdef Q_OS_MACOS
+    // The Codex app's own command line, which the app keeps up to date: an npm install left behind
+    // may not know the model the app's configuration names (2 Dec 2026).
+    candidates.append({
+        QStringLiteral("/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        QDir::home().filePath(QStringLiteral("Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")),
     });
 #endif
     candidates.append({
