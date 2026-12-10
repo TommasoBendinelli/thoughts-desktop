@@ -956,7 +956,13 @@ void SessionStarterTest::antigravityNotOpenIsExplained()
 {
     const QDir root(m_dir->path());
     SessionStarter::Options settings = options();
+#ifdef Q_OS_WIN
+    // Windows tells an executable by its extension, so the fake codex script is not one there.
+    // The stand-in is never run, and this test's own program is an executable file.
+    settings.antigravityServer = QCoreApplication::applicationFilePath();
+#else
     settings.antigravityServer = m_codex;  // an executable stands for the language server; no hub file: not open
+#endif
     settings.antigravityDataFolder = root.filePath(QStringLiteral("antigravity"));
     settings.computerId = QStringLiteral("0b5c9a1e-here");
     Fixture fixture = start(settings);
