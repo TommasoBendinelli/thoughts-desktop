@@ -99,6 +99,7 @@
 #include <KSharedConfig>
 
 #include <algorithm>
+#include <filesystem>
 #include <numeric>
 #include <time.h>
 #ifdef Q_OS_WIN
@@ -5010,16 +5011,34 @@ void CommentsOverviewTest::testMoveSourceDocumentStaysInItsTwoFolders()
         QVERIFY2(boundPath(root, folder, path).isEmpty(), qPrintable(folder + QStringLiteral(" | ") + path));
     }
 
-    // By where it leads: links out of the folder are refused, wherever they sit.
-    QVERIFY(QFile::link(outside + QStringLiteral("/assets"), root + QStringLiteral("/docs-b/tex/assets")));
-    QVERIFY(QFile::link(outside + QStringLiteral("/secret.pdf"), root + QStringLiteral("/docs-a/tex/assets/linked.pdf")));
-    QVERIFY(QFile::link(outside + QStringLiteral("/nothing-here"), root + QStringLiteral("/docs-a/tex/assets/dangling.pdf")));
-    QVERIFY(QFile::link(root + QStringLiteral("/docs-c"), root + QStringLiteral("/docs-link")));
-    QVERIFY(QFile::link(outside, root + QStringLiteral("/docs-out")));
-    QVERIFY(QFile::link(root + QStringLiteral("/docs-a/tex/assets"), root + QStringLiteral("/docs-a/tex/pictures")));
+    // By where it leads: links out of the folder are refused, wherever they sit. QFile::link makes a .lnk
+    // shortcut on Windows, an ordinary file the file system never follows: there a folder link is a junction,
+    // as Thoughts makes it and any user can, and a file link a symbolic link, which needs Developer Mode.
+    const auto makeLink = [](const QString &target, const QString &linkPath, bool folder) {
+#ifdef Q_OS_WIN
+        if (folder) {
+            return Thoughts::Platform::replaceDirectoryLink(linkPath, target);
+        }
+        std::error_code error;
+        std::filesystem::create_symlink(std::filesystem::path(target.toStdWString()), std::filesystem::path(linkPath.toStdWString()), error);
+        return !error;
+#else
+        Q_UNUSED(folder)
+        return QFile::link(target, linkPath);
+#endif
+    };
+    QVERIFY(makeLink(outside + QStringLiteral("/assets"), root + QStringLiteral("/docs-b/tex/assets"), true));
+    const bool fileLinks = makeLink(outside + QStringLiteral("/secret.pdf"), root + QStringLiteral("/docs-a/tex/assets/linked.pdf"), false)
+        && makeLink(outside + QStringLiteral("/nothing-here"), root + QStringLiteral("/docs-a/tex/assets/dangling.pdf"), false);
+#ifndef Q_OS_WIN
+    QVERIFY(fileLinks);
+#endif
+    QVERIFY(makeLink(root + QStringLiteral("/docs-c"), root + QStringLiteral("/docs-link"), true));
+    QVERIFY(makeLink(outside, root + QStringLiteral("/docs-out"), true));
+    QVERIFY(makeLink(root + QStringLiteral("/docs-a/tex/assets"), root + QStringLiteral("/docs-a/tex/pictures"), true));
     QVERIFY(boundPath(root, QStringLiteral("docs-b"), QStringLiteral("docs-b/tex/assets/fig.pdf")).isEmpty());
-    QVERIFY(boundPath(root, QStringLiteral("docs-a"), QStringLiteral("docs-a/tex/assets/linked.pdf")).isEmpty());
-    QVERIFY(boundPath(root, QStringLiteral("docs-a"), QStringLiteral("docs-a/tex/assets/dangling.pdf")).isEmpty());
+    QVERIFY(!fileLinks || boundPath(root, QStringLiteral("docs-a"), QStringLiteral("docs-a/tex/assets/linked.pdf")).isEmpty());
+    QVERIFY(!fileLinks || boundPath(root, QStringLiteral("docs-a"), QStringLiteral("docs-a/tex/assets/dangling.pdf")).isEmpty());
     QVERIFY(boundPath(root, QStringLiteral("docs-link"), QStringLiteral("docs-link/tex/assets/private.pdf")).isEmpty());
     QVERIFY(boundPath(root, QStringLiteral("docs-out"), QStringLiteral("docs-out/secret.pdf")).isEmpty());
     // A link that stays inside the folder is the folder's own business.
@@ -5034,6 +5053,9 @@ void CommentsOverviewTest::testMoveSourceDocumentStaysInItsTwoFolders()
     // A plan that reads another project's file, or one outside the Library, copies nothing.
     for (const QString &from : {QStringLiteral("docs-c/tex/assets/private.pdf"), QStringLiteral("docs-a/tex/assets/linked.pdf"), QStringLiteral("../outside/secret.pdf"),
                                 QStringLiteral(".thoughts/state.json")}) {
+        if (!fileLinks && from.endsWith(QLatin1String("/linked.pdf"))) {
+            continue; // Windows without Developer Mode: no file link was made.
+        }
         QJsonObject staged = operation(from, QStringLiteral("docs-b/tex/copied.pdf"));
         QVERIFY2(stageTransfers(root, staged).contains(QStringLiteral("outside its two project folders")), qPrintable(from));
         QVERIFY(!QFileInfo::exists(root + QStringLiteral("/docs-b/tex/copied.pdf")));
