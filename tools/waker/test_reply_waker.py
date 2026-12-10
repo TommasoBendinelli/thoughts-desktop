@@ -1321,6 +1321,8 @@ def test_a_claude_the_app_replaced_is_found_again(home, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     claude = Claude(make_config(home, claude="auto"), None, threading.Event())
     assert claude.binary == str(old) and claude.version == "2.1.331"
+    # A real Claude has all a wake uses (10 Dec: one without resume_slots failed every resume).
+    assert claude.resume_slots.acquire(blocking=False) and claude.stop is not None
     new = bundle("2.1.334", "0a42002829ef")
     shutil.rmtree(bundles / "2.1.331")
     assert claude.current_binary() == str(new) and claude.version == "2.1.334"

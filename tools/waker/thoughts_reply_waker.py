@@ -1846,7 +1846,6 @@ class Claude:
                     self.binary = found
                     self.version = claude_version(found, self.config)
             return self.binary
-        self.resume_slots = threading.BoundedSemaphore(max(1, int(config["max_resumes"] or 1)))
 
     def run(self, argv: list[str], message: str, cwd: Path | str, timeout: float) -> Run:
         started = time.time()
