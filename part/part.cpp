@@ -4619,7 +4619,15 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     const QFileInfo savedFile(saveUrl.toLocalFile());
     const QString currentCanonicalPath = currentFile.canonicalFilePath().isEmpty() ? currentFile.absoluteFilePath() : currentFile.canonicalFilePath();
     const QString savedCanonicalPath = savedFile.canonicalFilePath().isEmpty() ? savedFile.absoluteFilePath() : savedFile.canonicalFilePath();
-    const bool savedSameLocalPdf = !isDocumentArchive && savedWithNativeChanges && !m_documentOpenWithPassword && saveUrl.isLocalFile() && url().isLocalFile() && savedFile.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 &&
+#ifdef Q_OS_WIN
+    // Windows cannot rename over a file Poppler holds open, so the copy above (KIO's file worker uses
+    // CopyFileExW) rewrote the open file in place. The live document would then read bytes it did not parse,
+    // and Poppler refuses every later save of it (errFileChangedSinceOpen): reopen the saved file instead.
+    constexpr bool liveDocumentOutlivesReplacement = false;
+#else
+    constexpr bool liveDocumentOutlivesReplacement = true;
+#endif
+    const bool savedSameLocalPdf = liveDocumentOutlivesReplacement && !isDocumentArchive && savedWithNativeChanges && !m_documentOpenWithPassword && saveUrl.isLocalFile() && url().isLocalFile() && savedFile.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 &&
         currentCanonicalPath == savedCanonicalPath;
 
     // Poppler already contains the successfully saved annotations and forms in

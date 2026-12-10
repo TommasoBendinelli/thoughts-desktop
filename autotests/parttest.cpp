@@ -904,6 +904,7 @@ private Q_SLOTS:
     void testAgentProposalMarkerSkipsLaTeXCopies();
     void testAnnotationSidebarUsesSourceCommentProjection();
     void testAnnotationSidebarSelectionHighlight();
+    void testCommentGroupingMapsHighlightedRowAtReset();
     void testPdfAnnotationClickBackspaceDeletes();
     void testReviewMaskPresentation();
     void testMultiPageReviewMaskPresentation();
@@ -14278,13 +14279,29 @@ void PartTest::testSameFileSaveIgnoresOwnWatcherEvents()
     observer.documentChangedCount = 0;
     observer.urlChangedCount = 0;
 
-    auto *annotation = new Okular::TextAnnotation();
-    annotation->setTextType(Okular::TextAnnotation::Linked);
-    annotation->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.2, 0.2));
-    annotation->setContents(QStringLiteral("watcher regression"));
+#ifdef Q_OS_WIN
+    // Windows rewrites the open file in place, so a same-file save reopens it (silent swap): the pages
+    // stay, the annotation objects are rebuilt from the saved PDF.
+    constexpr bool keepsLiveDocument = false;
+#else
+    constexpr bool keepsLiveDocument = true;
+#endif
+    auto *textAnnotation = new Okular::TextAnnotation();
+    textAnnotation->setTextType(Okular::TextAnnotation::Linked);
+    textAnnotation->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.2, 0.2));
+    textAnnotation->setContents(QStringLiteral("watcher regression"));
+    Okular::Annotation *annotation = textAnnotation;
     part.m_document->addPageAnnotation(0, annotation);
     const Okular::Page *const pageBeforeSave = part.m_document->page(0);
     const QString annotationName = annotation->uniqueName();
+    const auto checkAnnotationKept = [&] {
+        if (keepsLiveDocument) {
+            QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+        } else {
+            annotation = part.m_document->page(0)->annotation(annotationName);
+            QVERIFY(annotation);
+        }
+    };
 
     // Simulate an already queued dirty notification from before save.
     part.m_dirtyHandler->start(750);
@@ -14292,24 +14309,26 @@ void PartTest::testSameFileSaveIgnoresOwnWatcherEvents()
 
     QVERIFY(part.saveAs(QUrl::fromLocalFile(pdfPath)));
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 1);
     QCOMPARE(part.m_document->page(0), pageBeforeSave);
-    QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+    checkAnnotationKept();
+    if (QTest::currentTestFailed()) return;
     QVERIFY(part.m_document->isHistoryClean());
     QCOMPARE(part.m_document->documentInfo().get(Okular::DocumentInfo::DocumentSize), KFormat().formatByteSize(QFileInfo(pdfPath).size()));
     QVERIFY(!part.m_dirtyHandler->isActive());
     QVERIFY(part.m_ignoreDirtySignalsForCurrentRevision);
     QTest::qWait(900);
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 1);
 
     const QString revisedContents = QStringLiteral("watcher regression revised");
     part.m_document->editPageAnnotationContents(0, annotation, revisedContents, revisedContents.size(), annotation->contents().size(), annotation->contents().size());
     QVERIFY(part.saveAs(QUrl::fromLocalFile(pdfPath)));
     QCOMPARE(observer.documentChangedCount, 0);
-    QCOMPARE(observer.urlChangedCount, 0);
+    QCOMPARE(observer.urlChangedCount, keepsLiveDocument ? 0 : 2);
     QCOMPARE(part.m_document->page(0), pageBeforeSave);
-    QCOMPARE(part.m_document->page(0)->annotation(annotationName), annotation);
+    checkAnnotationKept();
+    if (QTest::currentTestFailed()) return;
     QCOMPARE(annotation->contents(), revisedContents);
     const QString persistedPdfPath = QDir(temporaryDirectory.path()).filePath(QStringLiteral("persisted.pdf"));
     QVERIFY(QFile::copy(pdfPath, persistedPdfPath));
@@ -32518,6 +32537,63 @@ void PartTest::testAnnotationSidebarKeyboardNavigation()
     QTRY_COMPARE(annotationView->model()->rowCount(), 0);
     QTRY_COMPARE(annotationWindows().size(), 0);
     QVERIFY(!annotationView->currentIndex().isValid());
+}
+
+void PartTest::testCommentGroupingMapsHighlightedRowAtReset()
+{
+    // Group by page and Group by author announce their reset before they switch: the highlighted row,
+    // read then (Reviews::saveTreeState), maps through the grouping still shown. It used to map through
+    // the other grouping's list, empty or left from before the list was last read again, which reads a
+    // freed filter mapping and can crash.
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    Reviews *reviews = part.m_reviewsWidget;
+    auto *view = reviews->findChild<QTreeView *>();
+    QVERIFY(view);
+    auto *annotation = new Okular::TextAnnotation();
+    annotation->setTextType(Okular::TextAnnotation::Linked);
+    annotation->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.2, 0.2));
+    annotation->setContents(QStringLiteral("grouping regression"));
+    part.m_document->addPageAnnotation(0, annotation);
+    QString id;
+    const std::function<void(const QModelIndex &)> findComment = [&](const QModelIndex &parent) {
+        for (int row = 0; id.isEmpty() && row < reviews->m_model->rowCount(parent); ++row) {
+            const QModelIndex index = reviews->m_model->index(row, 0, parent);
+            if (index.data(AnnotationModel::ItemTypeRole).toInt() == AnnotationModel::Comment) id = index.data(AnnotationModel::ItemIdRole).toString();
+            findComment(index);
+        }
+    };
+    QTRY_VERIFY((findComment({}), !id.isEmpty()));
+
+    const bool byAuthor = Okular::Settings::groupByAuthor();
+    const bool byPage = Okular::Settings::groupByPage();
+    const auto restoreGrouping = qScopeGuard([&] {
+        reviews->slotAuthorEnabled(byAuthor);
+        reviews->slotPageEnabled(byPage);
+    });
+    QStringList mappedAtReset;
+    connect(reviews->m_authorProxy, &QAbstractItemModel::modelAboutToBeReset, &part, [&] {
+        mappedAtReset.append(reviews->annotationModelIndex(view->currentIndex()).data(AnnotationModel::ItemIdRole).toString());
+    });
+    for (const bool page : {true, false, true, false, true}) {
+        QVERIFY(reviews->selectItem(AnnotationModel::Comment, id, true));
+        reviews->slotPageEnabled(page);
+        // The list read again meanwhile (a save that reopened the PDF, its proposals arriving).
+        reviews->m_model->setAgentProposals({});
+    }
+    for (const bool author : {true, false, true, false}) {
+        QVERIFY(reviews->selectItem(AnnotationModel::Comment, id, true));
+        reviews->slotAuthorEnabled(author);
+        reviews->m_model->setAgentProposals({});
+    }
+    QVERIFY(mappedAtReset.size() >= 8);
+    for (const QString &mapped : std::as_const(mappedAtReset)) {
+        QCOMPARE(mapped, id);
+    }
+    // The rebuilds kept the comment highlighted (Reviews::restoreTreeState).
+    QCOMPARE(reviews->annotationModelIndex(view->currentIndex()).data(AnnotationModel::ItemIdRole).toString(), id);
 }
 
 void PartTest::testAnnotationSidebarSelectionHighlight()
