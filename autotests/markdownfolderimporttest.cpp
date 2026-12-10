@@ -27,7 +27,15 @@
 namespace {
 // Fixture repositories are written with libgit2 itself: the tests need no git program.
 struct LibGit2 {
-    LibGit2() { git_libgit2_init(); }
+    LibGit2()
+    {
+        git_libgit2_init();
+        // The fixtures expect the bytes as committed: no configuration of this machine may convert them on
+        // checkout (Git for Windows' system gitconfig sets core.autocrlf=true, which checked out CRLF).
+        for (const git_config_level_t level : {GIT_CONFIG_LEVEL_PROGRAMDATA, GIT_CONFIG_LEVEL_SYSTEM, GIT_CONFIG_LEVEL_XDG, GIT_CONFIG_LEVEL_GLOBAL}) {
+            git_libgit2_opts(GIT_OPT_SET_SEARCH_PATH, level, "");
+        }
+    }
     ~LibGit2() { git_libgit2_shutdown(); }
 };
 

@@ -855,9 +855,10 @@ void MainShellTest::init()
     settings.sync();
 
     // Clean docdatas
-    const QList<QUrl> urls = {QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file1.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/tocreload.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/contents.epub"))};
+    // KDESRCDIR is "C:/..." on Windows, where "file://C:/..." reads C: as a host and the docdata stays.
+    const QList<QUrl> urls = {QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/tocreload.pdf")),
+                              QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/contents.epub"))};
 
     for (const QUrl &url : urls) {
         QFileInfo fileReadTest(url.toLocalFile());
@@ -958,6 +959,9 @@ void MainShellTest::testShell()
     // main.cpp), with or without tabs or -unique: no second process keeps running.
     if (!externalProcessPath.isEmpty() && !useTabs && !unique) {
         QSKIP("On Windows a second launch hands its files to the running Thoughts and exits");
+    }
+    if (expectPrintDialog || externalProcessExpectPrintDialog) {
+        QSKIP("On Windows QPrintDialog is the native PrintDlgEx dialog: no Qt widget to find, and offscreen no owner window");
     }
 #endif
 
@@ -3363,6 +3367,15 @@ void MainShellTest::testClosingAnnotatedTabClearsSidebarModel()
     QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
 }
 
+// Configure Toolbars saves the layout to the local shell.rc before KXMLGUI reads it again, and a tab switch can
+// make KXMLGUI read it again (Part::slotNewConfig -> KXMLGUIFactory::refreshActionProperties, when restoring the
+// window state closes and reopens the sidebar). A layout set only in memory then went back to the bundled one:
+// the toolbar tests below passed in the full run only because an earlier test left the sidebar closed.
+static bool saveToolbarLayout(Shell *shell, const QDomDocument &document)
+{
+    return KXMLGUIFactory::saveConfigFile(document, shell->localXMLFile());
+}
+
 void MainShellTest::testTrackedCommentActivatesExistingTab()
 {
     const QUrl firstUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
@@ -3456,8 +3469,14 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     const int manageIndex = fileMenu->actions().indexOf(renderAction);
     QVERIFY(fileSyncIndex >= 0);
     QVERIFY(fileSyncIndex < overviewIndex);
+#ifdef Q_OS_MACOS
     QVERIFY(overviewIndex < logsIndex);
     QVERIFY(logsIndex < manageIndex);
+#else
+    // Elsewhere File lists the window's own Logs… (thoughts_logs), so Shell::removeMenuDuplicates takes the part's out.
+    QCOMPARE(logsIndex, -1);
+    QVERIFY(fileMenu->actions().contains(shell->actionCollection()->action(QStringLiteral("thoughts_logs"))));
+#endif
     QAction *mouseModeAction = firstPart->actionCollection()->action(QStringLiteral("mouse_selecttools"));
     QAction *areaSelectionAction = firstPart->actionCollection()->action(QStringLiteral("mouse_select"));
     QAction *textSelectionAction = firstPart->actionCollection()->action(QStringLiteral("mouse_textselect"));
@@ -3526,6 +3545,8 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
         actionElement.setAttribute(QStringLiteral("name"), name);
         mainToolBarElement.appendChild(actionElement);
     }
+    const auto removeSavedLayout = qScopeGuard([savedLayout = shell->localXMLFile()] { QFile::remove(savedLayout); });
+    QVERIFY(saveToolbarLayout(shell, customizedToolbar));
     shell->setDOMDocument(customizedToolbar);
     shell->materializeMainToolBar();
     QVERIFY(mainToolBar->widgetForAction(overviewProxy));
@@ -4010,6 +4031,8 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     appendAction(QStringLiteral("comments_overview"));
     appendAction(QStringLiteral("render_linked_pdf"));
 
+    const auto removeSavedLayout = qScopeGuard([savedLayout = shell->localXMLFile()] { QFile::remove(savedLayout); });
+    QVERIFY(saveToolbarLayout(shell, customizedToolbar));
     shell->setDOMDocument(customizedToolbar);
     shell->materializeMainToolBar();
 
@@ -4097,6 +4120,7 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     QDomElement statusElement = statusToolbar.createElement(QStringLiteral("Action"));
     statusElement.setAttribute(QStringLiteral("name"), QStringLiteral("pdf_library_status"));
     statusMainToolBar.insertBefore(statusElement, statusMainToolBar.firstChild());
+    QVERIFY(saveToolbarLayout(shell, statusToolbar));
     shell->setDOMDocument(statusToolbar);
     shell->materializeMainToolBar();
 
@@ -4146,6 +4170,7 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
         }
         node = next;
     }
+    QVERIFY(saveToolbarLayout(shell, emptyToolbar));
     shell->setDOMDocument(emptyToolbar);
     shell->materializeMainToolBar();
     QCOMPARE(mainToolBar->actions().size(), 0);
@@ -7409,7 +7434,8 @@ void MainShellTest::testBuildSourceDiffDialog()
         QCOMPARE(tree->currentItem()->data(0, Qt::UserRole).toJsonObject().value(QStringLiteral("line")).toInt(), 257);
         bool enabled = false;
         for (auto *button : dialog->findChildren<QPushButton *>()) {
-            if (button->text() == QStringLiteral("Open diff in VS Code")) enabled = button->isEnabled();
+            // KXmlGui's KCheckAccelerators may already have given the label a mnemonic ("&Open diff...").
+            if (KLocalizedString::removeAcceleratorMarker(button->text()) == QStringLiteral("Open diff in VS Code")) enabled = button->isEnabled();
         }
         QVERIFY(enabled);
         if (qEnvironmentVariableIsSet("THOUGHTS_DIFF_TEST_SCREENSHOT")) dialog->grab().save(qEnvironmentVariable("THOUGHTS_DIFF_TEST_SCREENSHOT"));
@@ -7480,7 +7506,12 @@ void MainShellTest::testClosingShellWhileMergeEditorWaitsIsSilent()
     auto *process = new QProcess(shell);
     bool reported = false;
     connect(process, &QProcess::errorOccurred, shell, [&reported](QProcess::ProcessError) { reported = true; });
+#ifdef Q_OS_WIN
+    // No /bin/sleep on Windows; ping waits about a second between its 31 echoes.
+    process->start(QStringLiteral("ping"), {QStringLiteral("-n"), QStringLiteral("31"), QStringLiteral("127.0.0.1")});
+#else
     process->start(QStringLiteral("/bin/sleep"), {QStringLiteral("30")});
+#endif
     QVERIFY(process->waitForStarted());
     delete shell;
     QVERIFY(!reported);
@@ -18237,7 +18268,7 @@ void MainShellTest::testReviewNamesThePagesOfAMultiPageAnswer()
         auto *buttons = dialog->findChild<QDialogButtonBox *>();
         const auto actions = buttons->buttons();
         const bool previewHidden = std::none_of(actions.cbegin(), actions.cend(), [&](QAbstractButton *button) {
-            return button->text() == QStringLiteral("Preview Region") && button->isVisibleTo(dialog);
+            return KLocalizedString::removeAcceleratorMarker(button->text()) == QStringLiteral("Preview Region") && button->isVisibleTo(dialog);
         });
         dialog->findChild<QPlainTextEdit *>()->setPlainText(QStringLiteral("Spread over which pages?"));
         buttons->button(QDialogButtonBox::Ok)->click();
