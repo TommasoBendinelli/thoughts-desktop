@@ -431,6 +431,10 @@ public:
         // The server answered that its list is the one it sent last time (304 to
         // If-None-Match): `notes` is empty and the caller keeps what it has.
         bool notModified = false;
+        // A failed request's HTTP status (0 without an answer) and QNetworkReply::NetworkError,
+        // for the developer log.
+        int httpStatus = 0;
+        int networkError = 0;
     };
 
     // @p cacheRoot keeps downloaded pictures by their sha256 (they never change).
