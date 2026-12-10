@@ -7862,7 +7862,9 @@ void CommentsOverviewTest::testProjectDocumentCommentNavigation()
     QCOMPARE(readFile(secondPath), sourceText);
 
     // Replacing a PDF without a matching source map must not reuse old page ranges.
-    // Local sources would still be listed as unbuilt documents, so remove them.
+    // Local sources would still be listed as unbuilt documents, so remove them. The failed deletion above
+    // started a reload that reads these sources, and Windows cannot delete a file another thread has open.
+    QTRY_VERIFY(!overview.m_fullReloadRunning);
     for (const QString &stem : {QStringLiteral("first"), QStringLiteral("second"), QStringLiteral("empty")})
         QVERIFY(QFile::remove(root + QStringLiteral("/docs-paper/tex/source/") + stem + QStringLiteral(".tex")));
     QVERIFY(writeFile(pdfPath, QByteArrayLiteral("a different publication")));
