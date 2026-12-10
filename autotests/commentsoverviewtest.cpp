@@ -635,6 +635,7 @@ private Q_SLOTS:
     void testLibraryMenuSurvivesRefresh_data();
     void testLibraryMenuSurvivesRefresh();
     void testLibraryRemovesSeveralDocumentsAtOnce();
+    void testLibraryRemoveDocumentsTicksNothingInSharedProject();
     void testLibraryDocumentDoubleClickWithoutPage();
     void testLibrarySearchFindsSourceLines();
     void testLibrarySearchDocumentHitsOpenTheirSearch();
@@ -4142,6 +4143,84 @@ void CommentsOverviewTest::testLibraryRemovesSeveralDocumentsAtOnce()
     // A third removal queued from the Project as it was first read still follows on.
     QVERIFY(store.enqueue(QStringLiteral("remove_document"), project, {{QStringLiteral("document_id"), QStringLiteral("second.pdf")}}).isEmpty());
     QCOMPARE(store.pending().at(2).toObject().value(QStringLiteral("base_revision")).toInt(), 6);
+}
+
+void CommentsOverviewTest::testLibraryRemoveDocumentsTicksNothingInSharedProject()
+{
+    // In a Project shared with someone, a document built on the other person's computer has no
+    // sources on this one and looks missing. Removing it removes it for everyone, so the menu
+    // does not call it missing and nothing starts ticked.
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QJsonArray documents;
+    for (const QString &name : {QStringLiteral("mine"), QStringLiteral("theirs")}) {
+        QVERIFY(writeFile(temporary.filePath(QStringLiteral("current_pdfs/%1.pdf").arg(name)), QByteArrayLiteral("%PDF-") + name.toUtf8()));
+        const QString filename = name + QStringLiteral(".pdf");
+        QJsonObject document {{QStringLiteral("id"), filename}, {QStringLiteral("filename"), filename},
+                              {QStringLiteral("name"), name}, {QStringLiteral("start_page"), 1}};
+        if (name == QLatin1String("theirs")) document.insert(QStringLiteral("source_file"), QStringLiteral("notes/theirs.tex"));
+        documents.append(document);
+    }
+    const QJsonObject project {{QStringLiteral("id"), QStringLiteral("new:shared")}, {QStringLiteral("name"), QStringLiteral("Shared")},
+                              {QStringLiteral("revision"), 2}, {QStringLiteral("documents"), documents}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.m_projectLinks = Thoughts::ProjectShares::linkStates(QJsonObject {{QStringLiteral("links"), QJsonArray {QJsonObject {
+        {QStringLiteral("link_id"), QStringLiteral("link-1")}, {QStringLiteral("project_id"), QStringLiteral("new:shared")},
+        {QStringLiteral("role"), QStringLiteral("member")}, {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("peer_username"), QStringLiteral("owner")}, {QStringLiteral("created_at"), QStringLiteral("2026-11-26T07:29:34Z")}}}}});
+    QVERIFY(overview.m_projectLinks.value(QStringLiteral("new:shared")).live());
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    auto *root = tree->topLevelItem(0);
+    bool triggered = false;
+    QString menuText;
+    QString buttonText;
+    bool buttonEnabled = true;
+    QStringList listed;
+    QStringList ticked;
+    QTimer::singleShot(0, &overview, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        QTimer::singleShot(3000, menu, &QMenu::close);
+        auto *remove = menu->findChild<QAction *>(QStringLiteral("libraryRemoveDocumentsAction"));
+        QVERIFY(remove);
+        menuText = remove->text();
+        QTimer *look = new QTimer(&overview);
+        connect(look, &QTimer::timeout, &overview, [&, look] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog || dialog->objectName() != QLatin1String("removeDocumentsDialog")) return;
+            look->stop();
+            auto *list = dialog->findChild<QListWidget *>(QStringLiteral("removeDocumentsList"));
+            QVERIFY(list);
+            for (int i = 0; i < list->count(); ++i) {
+                listed.append(list->item(i)->text());
+                if (list->item(i)->checkState() == Qt::Checked) ticked.append(list->item(i)->data(Qt::UserRole).toString());
+            }
+            auto *buttons = dialog->findChild<QDialogButtonBox *>();
+            QVERIFY(buttons);
+            buttonText = buttons->button(QDialogButtonBox::Ok)->text();
+            buttonEnabled = buttons->button(QDialogButtonBox::Ok)->isEnabled();
+            dialog->reject();
+        });
+        look->start(10);
+        triggered = true;
+        remove->trigger();
+        menu->close();
+    });
+    overview.showLibraryItemContextMenu(root, tree, tree->visualItemRect(root).center(), true);
+    QVERIFY(triggered);
+    QCOMPARE(menuText, QStringLiteral("Remove documents…"));
+    QCOMPARE(listed, (QStringList {QStringLiteral("mine"), QStringLiteral("theirs")}));
+    QVERIFY(ticked.isEmpty());
+    QCOMPARE(buttonText, QStringLiteral("Remove 0 documents"));
+    QVERIFY(!buttonEnabled);
+    QVERIFY(store.pending().isEmpty());
 }
 
 void CommentsOverviewTest::testLibraryMenuSurvivesRefresh_data()
