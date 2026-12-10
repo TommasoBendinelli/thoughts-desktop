@@ -718,6 +718,7 @@ private Q_SLOTS:
     void testNewerLibraryVersionKeepsShownVersion();
     void testOpeningShowsNewestLibraryVersion();
     void testOutsidePdfReloadsNewVersionAtOnce();
+    void testOnlyLibraryPdfsKeepTheirFileOpen();
     void testNewerVersionBarStaysDuringSync();
     void testKeptVersionListsCardsOfTheNewestVersion();
     void testCanceledReload();
@@ -14049,6 +14050,30 @@ void PartTest::testOutsidePdfReloadsNewVersionAtOnce()
     QVERIFY(!part.keepsEarlierVersion());
     QVERIFY(part.m_newerVersionMessage->isHidden());
     QCOMPARE(part.shownFilePath(), pdf);
+}
+
+// On Windows a PDF from outside the Library is read into memory, so another program (git pull, a
+// download) can replace it while it is shown. A Library PDF stays open from its generation's file:
+// that open file keeps Library cleanup from deleting the version on screen.
+void PartTest::testOnlyLibraryPdfsKeepTheirFileOpen()
+{
+    const QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const QString outside = QDir(folder.path()).filePath(QStringLiteral("outside"));
+    const QString generation = QDir(folder.path()).filePath(QStringLiteral(".thoughts-library-stage-") + QString(64, QLatin1Char('a')));
+    for (const QString &directory : {outside, generation}) {
+        QVERIFY(QDir().mkpath(directory));
+        const QString pdf = QDir(directory).filePath(QStringLiteral("paper.pdf"));
+        QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), pdf));
+        Part part(nullptr, QVariantList());
+        QVERIFY(openDocument(&part, pdf));
+        QCOMPARE(part.pages(), 2u);
+#ifdef Q_OS_WIN
+        QCOMPARE(Thoughts::Platform::directoryHasFilesInUse(directory), directory == generation);
+#else
+        QVERIFY(!Thoughts::Platform::directoryHasFilesInUse(directory));
+#endif
+    }
 }
 
 // The bar stays while Syncs run (the Mac syncs by itself, often). Show Newest Version during a
