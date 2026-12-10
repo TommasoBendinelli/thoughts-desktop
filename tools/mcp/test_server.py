@@ -455,8 +455,10 @@ class FakeApp(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """Answers thoughtsctl's sync and status commands like the app's command socket."""
     daemon_threads = True
 
-    def __init__(self, path, fail=False, busy_first=False, build_failed=False, build_failed_as_failed_sync=False):
+    def __init__(self, path, fail=False, busy_first=False, build_failed=False, build_failed_as_failed_sync=False, current=None):
         self.syncs, self.fail, self.busy_first, self.lock = [], fail, busy_first, threading.Lock()
+        # sources-current: None answers as an app from before the question (an unknown command).
+        self.current, self.asked_current = current, 0
         self.build_failed = build_failed or build_failed_as_failed_sync
         self.build_failed_as_failed_sync = build_failed_as_failed_sync
         self.decisions = []
@@ -482,6 +484,11 @@ class FakeApp(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if request['command'] == 'open-agent-notes':
                 self.todos.append(request)
                 return dict(schema_version=1, accepted=True, terminal=True, state='opened')
+            if request['command'] == 'sources-current':
+                self.asked_current += 1
+                if self.current is None:
+                    return dict(schema_version=1, accepted=False, error_code='invalid_request', message='Unknown Thoughts command.')
+                return dict(schema_version=1, accepted=True, current=self.current, reason='current' if self.current else 'remote_changes')
             if request['command'] == 'sync':
                 if self.busy_first:
                     self.busy_first = False
@@ -606,6 +613,29 @@ class ProposalSyncTest(unittest.TestCase):
         result = json.loads(done.stdout)
         self.assertEqual((result['state'], result['warning_code']), ('succeeded', 'pdf_build_failed'), result)
         self.assertIn('latex_error', result['warning'])
+
+    def test_current_sources_are_written_without_the_sync_before(self):
+        # 10 Dec 2026: proposal calls waited 9-102 s (median 18 s) for the Sync before, even when
+        # the app had already pulled every change the server held.
+        app = self.library(current=True)
+        first = self.propose('Added.\n')
+        self.assertEqual(first['state'], 'proposal_created', first)
+        self.assertEqual(first['sync_before'], 'skipped_current')
+        self.assertEqual(first['sync_after'], 'scheduled')
+        self.assertIn('Added.', self.source.read_text())
+        self.assertEqual((app.asked_current, len(app.syncs)), (1, 0), 'no Sync before writing')
+        # The delivery Sync after the proposal still runs.
+        deadline = time.monotonic() + 40
+        while not app.syncs and time.monotonic() < deadline:
+            time.sleep(0.5)
+        self.assertEqual(len(app.syncs), 1)
+
+    def test_sources_not_current_run_the_sync_before(self):
+        app = self.library(current=False)
+        first = self.propose('Added.\n')
+        self.assertEqual(first['state'], 'proposal_created', first)
+        self.assertEqual(first['sync_before'], 'op-1')
+        self.assertEqual(app.asked_current, 1)
 
     def test_failed_sync_before_writes_nothing(self):
         app = self.library(fail=True)

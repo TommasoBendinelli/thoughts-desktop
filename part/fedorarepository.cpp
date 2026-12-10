@@ -8151,6 +8151,25 @@ void FedoraRepository::checkRemoteWork(std::function<void(bool pending, const QS
     evaluateRemoteWork(true, std::move(done));
 }
 
+void FedoraRepository::checkSourcesCurrent(std::function<void(bool current, const QString &reason)> done)
+{
+    if (m_syncCoordinator.running()) {
+        done(false, QStringLiteral("sync_running"));
+        return;
+    }
+    // A build running on the server changes its Library revision, not the sources: as for the
+    // periodic check, it does not count as work to pull.
+    evaluateRemoteWork(true, [this, done = std::move(done)](bool pending, const QString &stateKey) {
+        if (m_syncCoordinator.running()) {
+            done(false, QStringLiteral("sync_running"));
+        } else if (stateKey.isEmpty()) {
+            done(false, QStringLiteral("unknown"));
+        } else {
+            done(!pending, pending ? QStringLiteral("remote_changes") : QStringLiteral("current"));
+        }
+    });
+}
+
 void FedoraRepository::evaluateRemoteWork(bool whileBuildsPending, std::function<void(bool pending, const QString &stateKey)> done)
 {
     if (!m_client || !m_outbox || m_syncCoordinator.running()) {

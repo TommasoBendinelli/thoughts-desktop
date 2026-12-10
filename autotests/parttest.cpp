@@ -8240,6 +8240,24 @@ void PartTest::testUnchangedGlobalSyncChecksRenderBeforeFinishing()
         QCOMPARE(key, QStringLiteral("4/%1/7").arg(revision));
         QCOMPARE(syncRequests().size(), before + 1);
         QCOMPARE(syncRequests().constLast().target, QByteArrayLiteral("/v2/sync/state"));
+        // thoughtsctl sources-current asks the same: an agent's proposal is written at once while
+        // nothing is left to pull, and after a Sync otherwise.
+        bool currentDone = false;
+        bool sourcesCurrent = false;
+        QString reason;
+        const auto askCurrent = [&] {
+            currentDone = false;
+            repository->checkSourcesCurrent([&](bool c, const QString &r) {
+                currentDone = true;
+                sourcesCurrent = c;
+                reason = r;
+            });
+        };
+        askCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(currentDone, 3000);
+        QVERIFY(sourcesCurrent);
+        QCOMPARE(reason, QStringLiteral("current"));
+        QCOMPARE(syncRequests().size(), before + 2);
         QJsonObject advanced = current;
         advanced.insert(QStringLiteral("latest_server_sequence"), 5);
         server.setHandler([&](const ScriptedHttpRequest &) { return jsonResponse(advanced); });
@@ -8247,6 +8265,10 @@ void PartTest::testUnchangedGlobalSyncChecksRenderBeforeFinishing()
         QTRY_VERIFY_WITH_TIMEOUT(done, 3000);
         QVERIFY(pending);
         QCOMPARE(key, QStringLiteral("5/%1/7").arg(revision));
+        askCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(currentDone, 3000);
+        QVERIFY(!sourcesCurrent);
+        QCOMPARE(reason, QStringLiteral("remote_changes"));
         advanced = current;
         advanced.insert(QStringLiteral("library_revision"), QString(64, QLatin1Char('e')));
         ask();

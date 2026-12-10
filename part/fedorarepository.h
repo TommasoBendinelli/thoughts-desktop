@@ -298,6 +298,11 @@ public:
     // PDF build, records from another device), from one GET /v2/sync/state; changes nothing locally.
     // @p done gets that answer and a key naming the server state it was computed for.
     OKULARPART_EXPORT void checkRemoteWork(std::function<void(bool pending, const QString &stateKey)> done);
+    // Whether this computer's sources are current: no Sync is running and the server holds nothing
+    // it has not pulled (the same answer as checkRemoteWork, which decides when the app syncs). An
+    // agent's proposal command writes at once when they are and runs a Sync first otherwise.
+    // @p reason: "current", "sync_running", "remote_changes" or "unknown" (no server answer).
+    OKULARPART_EXPORT void checkSourcesCurrent(std::function<void(bool current, const QString &reason)> done);
     // The PDF builds a Sync left running on the server: each {id, target, documents}. A Sync of
     // the whole Library no longer waits for them; while Thoughts runs, one long poll follows the
     // first of them and remoteWorkFound announces the Sync that fetches the new PDFs.

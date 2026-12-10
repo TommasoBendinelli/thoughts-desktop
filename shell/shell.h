@@ -224,6 +224,8 @@ private Q_SLOTS:
     // A part's fedoraRemoteWorkFound: a PDF build that a Sync left running on the
     // server has ended. Every part of every window says so; one Sync starts.
     void remoteWorkAnnounced(bool pending, const QString &stateKey);
+    // The gateway part's answer to checkFedoraSourcesCurrent (checkSourcesCurrent).
+    void sourcesCurrentChecked(const QString &requestId, bool current, const QString &reason);
     void fileOpen();
     void openFromUrl();
 
@@ -479,6 +481,8 @@ private:
     void sendQuestionToSession(const QPointer<KParts::ReadWritePart> &part, const Thoughts::AgentNotes::Recipient &session, const QJsonObject &request);
     // Pictures asked of page tabs' Parts (requestHtmlAttachmentPicture), by request id.
     QHash<QString, std::function<void(const QImage &)>> m_htmlPagePictureRequests;
+    // checkSourcesCurrent's waiting answers, by request id.
+    QHash<QString, std::function<void(const QJsonObject &)>> m_sourcesCurrentRequests;
     // File > Send to Last Agent (⌘⇧A): to the session sent to last; none yet: the sessions to pick
     // from, in a menu over the reader.
     void sendTabToLastSession(int tab);
@@ -637,6 +641,10 @@ private:
     bool openPdfVersion(const QString &pdfPath, const QString &title, int page, const QVariantList &regions, bool current, QString *error);
     void clearReviewMasks();
     QJsonObject handleSyncCommandRequest(const QJsonObject &request);
+    // thoughtsctl sources-current: whether this computer's sources are current, so that an agent's
+    // proposal is written at once instead of after a Sync. Answers later, at the latest after
+    // SourcesCurrentTimeoutMs; anything but a fresh "nothing to pull" from the server is false.
+    void checkSourcesCurrent(std::function<void(const QJsonObject &answer)> answer);
     QJsonObject startSyncCommand(const QString &target);
     QJsonObject deleteCommentCommand(const QJsonObject &request);
     // thoughtsctl resolve-source-conflict: the resolver's queued resolution, without its dialogs.

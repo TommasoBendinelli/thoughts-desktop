@@ -179,7 +179,7 @@ Reusing the ID with different arguments is rejected.
 Creation and revision success mean **saved locally as a pending proposal**.
 Removal success means **withdrawn locally with the original text restored**.
 None of these operations accepts a proposal.
-If the Sync before writing changes the source, the request fails as stale; reread the source and send a new request.
+A proposal is written at once when the running app already has every change the server holds (`sync_before: "skipped_current"`); otherwise a Sync runs first. If that Sync changes the source, the request fails as stale; reread the source and send a new request.
 
 The Thoughts documents root is `$THOUGHTS_HOME`, defaulting to `~/Thoughts/docs` (`%USERPROFILE%\Thoughts\docs` on Windows); the app and the CLI read the same variable. It is a trusted process-level setting for an alternate workspace or isolated tests, not a tool argument.
 
@@ -207,7 +207,7 @@ The agent-note tests use a fake Thoughts server on 127.0.0.1, a temporary notes 
 It exercises real MCP initialization, discovery, tool calls and resource reads against a temporary command stub, including strict page validation, filenames containing shell syntax, asynchronous Sync status and application errors.
 It does not open the real app or perform synchronization.
 Set `THOUGHTS_TEST_CLI` to the built or installed helper to additionally exercise real MCP creation/revision/removal in a temporary documentation root, including exact original preservation, retries, stale reads, and malformed proposals.
-The same variable enables the proposal Sync tests, which run `thoughtsctl` against a fake app socket in a private HOME: one Sync before and one after a burst, waiting out a busy app, and no write when the first Sync fails.
+The same variable enables the proposal Sync tests, which run `thoughtsctl` against a fake app socket in a private HOME: one Sync before and one after a burst, waiting out a busy app, no write when the first Sync fails, and no Sync before when the app says its sources are current.
 Run `proposalauthoringtest` for the C++ mutation and parser tests.
 The shell regression `testOpenDocumentCommand` verifies real PDF navigation, tab reuse, page bounds and invalid document inputs with isolated application settings.
 

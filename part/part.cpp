@@ -9188,6 +9188,20 @@ void Part::checkFedoraRemoteWork()
     });
 }
 
+void Part::checkFedoraSourcesCurrent(const QString &requestId)
+{
+    if (!m_fedoraRepository) {
+        Q_EMIT fedoraSourcesCurrentChecked(requestId, false, QStringLiteral("unknown"));
+        return;
+    }
+    QPointer<Part> self(this);
+    m_fedoraRepository->checkSourcesCurrent([self, requestId](bool current, const QString &reason) {
+        if (self) {
+            Q_EMIT self->fedoraSourcesCurrentChecked(requestId, current, reason);
+        }
+    });
+}
+
 bool Part::publishAcceptedFedoraSources(const QStringList &paths, const QString &traceId)
 {
     return m_fedoraRepository && m_fedoraRepository->publishAcceptedSources(paths, traceId);

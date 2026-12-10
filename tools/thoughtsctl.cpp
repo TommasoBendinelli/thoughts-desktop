@@ -233,7 +233,16 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
     }
     QJsonObject before;
     QString syncError;
-    if (QDateTime::currentMSecsSinceEpoch() - readProposalSyncState().value(QStringLiteral("last_success_ms")).toInteger() >= recentSyncMs) {
+    // The Sync before writing brings changes from other devices. When the running app already has
+    // every change the server holds (it pulls each one as soon as the server announces it), that
+    // Sync would bring nothing, and the proposal is written at once. Any other answer, or an app
+    // that is closed or does not know the question, runs the Sync as before.
+    const bool syncDue = QDateTime::currentMSecsSinceEpoch() - readProposalSyncState().value(QStringLiteral("last_success_ms")).toInteger() >= recentSyncMs;
+    QString ignored;
+    const bool current = syncDue
+        && sendRequest({{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("sources-current")}}, false, &ignored)
+               .value(QStringLiteral("current")).toBool();
+    if (syncDue && !current) {
         before = requestFullSync(true, timeoutSeconds, &syncError);
         if (before.value(QStringLiteral("accepted")).toBool() && !before.value(QStringLiteral("terminal")).toBool()) {
             before = waitForTerminal(before, timeoutSeconds, &syncError);
@@ -252,6 +261,7 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
         *error = QStringLiteral("The proposal command returned no result.");
         return {};
     }
+    if (current && result.value(QStringLiteral("accepted")).toBool()) result.insert(QStringLiteral("sync_before"), QStringLiteral("skipped_current"));
     if (!result.value(QStringLiteral("accepted")).toBool()) {
         return result;
     }

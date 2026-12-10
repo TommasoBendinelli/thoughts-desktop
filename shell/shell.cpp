@@ -244,6 +244,9 @@ static constexpr int SyncLogsRefreshRows = 30;
 // when the server holds the question until its state changes).
 static constexpr int StateAfterFailedSyncDelayMs = 1000;
 static QPointer<Thoughts::SyncStateWatch> s_remoteWorkWatch;
+// How long thoughtsctl sources-current waits for the server's answer (one GET /v2/sync/state);
+// without one, the proposal command runs its Sync first, as before.
+static constexpr int SourcesCurrentTimeoutMs = 5000;
 // An ended build's Sync that could not start while the journal was rewritten is
 // tried again this much later.
 static constexpr int AnnouncedWorkRetryMs = 2000;
@@ -963,6 +966,21 @@ private:
 
         const QJsonDocument document = QJsonDocument::fromJson(input.left(newline));
         QJsonObject response;
+        if (document.isObject() && document.object().value(QStringLiteral("command")).toString() == QLatin1String("sources-current")) {
+            // Answered once the server has; the connection stays open until then.
+            socket->setProperty("thoughts_command_input", QByteArray());
+            Shell *shell = commandShell();
+            if (!shell) {
+                finishSocket(socket, Thoughts::syncCommandError(QStringLiteral("app_unavailable"), QStringLiteral("No Thoughts window is available for synchronization.")));
+                return;
+            }
+            socket->setProperty("thoughts_command_finished", true);
+            const QPointer<QLocalSocket> guard(socket);
+            shell->checkSourcesCurrent([guard](const QJsonObject &answer) {
+                if (guard) finishSocket(guard, answer);
+            });
+            return;
+        }
         if (!document.isObject()) {
             response = Thoughts::syncCommandError(QStringLiteral("invalid_request"), QStringLiteral("Command request must be a JSON object."));
         } else if (Shell *shell = commandShell()) {
@@ -3832,6 +3850,39 @@ void Shell::sendHtmlPageTabToSession(int tab, const Thoughts::AgentNotes::Recipi
         m_htmlPagePictureRequests.remove(requestId);
         tell(false, i18n("Not sent to %1: the page is not shown yet.", label));
     }
+}
+
+void Shell::checkSourcesCurrent(std::function<void(const QJsonObject &answer)> answer)
+{
+    const auto reply = [](bool current, const QString &reason) {
+        return QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true},
+                            {QStringLiteral("current"), current}, {QStringLiteral("reason"), reason}};
+    };
+    // A Sync that runs may be pulling; the proposal command then waits for it, as before.
+    if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation()) {
+        answer(reply(false, QStringLiteral("sync_running")));
+        return;
+    }
+    KParts::ReadWritePart *part = fedoraGatewayPart();
+    if (!part) {
+        answer(reply(false, QStringLiteral("unknown")));
+        return;
+    }
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_sourcesCurrentRequests.insert(requestId, [answer, reply](const QJsonObject &checked) {
+        answer(reply(checked.value(QStringLiteral("current")).toBool(), checked.value(QStringLiteral("reason")).toString()));
+    });
+    connect(part, SIGNAL(fedoraSourcesCurrentChecked(QString,bool,QString)), this, SLOT(sourcesCurrentChecked(QString,bool,QString)), // clazy:exclude=old-style-connect
+            Qt::UniqueConnection);
+    QTimer::singleShot(SourcesCurrentTimeoutMs, this, [this, requestId] { sourcesCurrentChecked(requestId, false, QStringLiteral("unknown")); });
+    // An app from before this check has no such method: no answer comes, and the timeout says false.
+    QMetaObject::invokeMethod(part, "checkFedoraSourcesCurrent", Qt::QueuedConnection, Q_ARG(QString, requestId));
+}
+
+void Shell::sourcesCurrentChecked(const QString &requestId, bool current, const QString &reason)
+{
+    const auto done = m_sourcesCurrentRequests.take(requestId);
+    if (done) done(QJsonObject {{QStringLiteral("current"), current}, {QStringLiteral("reason"), reason}});
 }
 
 void Shell::htmlAttachmentPictureReady(const QString &requestId, const QImage &picture)

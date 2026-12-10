@@ -8401,8 +8401,31 @@ void MainShellTest::testSyncCommandServiceSurvivesMultipleWindows()
     QVERIFY(response.object().value(QStringLiteral("accepted")).toBool());
     QCOMPARE(response.object().value(QStringLiteral("operation_id")).toString(), operationId);
     QCOMPARE(response.object().value(QStringLiteral("state")).toString(), QStringLiteral("syncing"));
+    // thoughtsctl sources-current, on its own connection as thoughtsctl sends it: not current
+    // while a Sync runs (the proposal command then waits for that Sync).
+    const auto askSourcesCurrent = [] {
+        QLocalSocket asking;
+        asking.connectToServer(Thoughts::syncCommandSocketPath());
+        if (!asking.waitForConnected(2000)) return QJsonObject();
+        asking.write(QByteArrayLiteral("{\"schema_version\":1,\"command\":\"sources-current\"}\n"));
+        asking.flush();
+        QElapsedTimer waited;
+        waited.start();
+        while (!asking.canReadLine() && waited.elapsed() < 8000) QTest::qWait(20);
+        return QJsonDocument::fromJson(asking.readLine()).object();
+    };
+    QJsonObject sourcesCurrent = askSourcesCurrent();
+    QVERIFY(sourcesCurrent.value(QStringLiteral("accepted")).toBool());
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("current")).toBool(true), false);
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("reason")).toString(), QStringLiteral("sync_running"));
 
     QVERIFY(emitManualSyncState(Okular::FedoraRepository::ManualSyncState::Succeeded));
+    // After it, the gateway part answers later (here without a server: not known, so not current).
+    sourcesCurrent = askSourcesCurrent();
+    QVERIFY(sourcesCurrent.value(QStringLiteral("accepted")).toBool());
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("current")).toBool(true), false);
+    QVERIFY2(QStringList({QStringLiteral("unknown"), QStringLiteral("remote_changes")}).contains(sourcesCurrent.value(QStringLiteral("reason")).toString()),
+             QJsonDocument(sourcesCurrent).toJson(QJsonDocument::Compact).constData());
     state.finish();
     state.prepare(QStringLiteral("SELECT status, phase FROM sync_runs WHERE id = ?"));
     state.addBindValue(operationId);

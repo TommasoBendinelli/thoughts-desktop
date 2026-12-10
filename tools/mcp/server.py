@@ -157,8 +157,8 @@ def cli_path() -> str:
 SUBPROCESS_OPTIONS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 
-# A proposal call waits for the Sync before it, which usually takes under a
-# minute but can take several. Keep this below the client's tool_timeout_sec.
+# A proposal call may wait for the Sync before it (when Thoughts lacks a change the
+# server holds), which usually takes under a minute but can take several. Keep this below the client's tool_timeout_sec.
 PROPOSAL_SYNC_SECONDS = 480
 
 
@@ -499,8 +499,10 @@ async def create_proposal(
     link that reopens this conversation when Thoughts can find one (a Claude Code Remote
     Control session or a Codex thread).
     Returns the captured original, proposed text, proposal ID and new source hash.
-    Runs a Sync first unless a proposal Sync succeeded in the last minute; writes nothing
-    if that Sync leaves the sources unsynchronized (sync_before_failed). A failed PDF build
+    Writes at once when Thoughts already has every change the server holds
+    (sync_before="skipped_current") or a proposal Sync succeeded in the last minute;
+    otherwise runs a Sync first and writes nothing if that Sync leaves the sources
+    unsynchronized (sync_before_failed). A failed PDF build
     does not block it: warnings lists it (code pdf_build_failed, the build error in message),
     so a proposal can fix the build. Afterwards one Sync delivers it about 10 seconds after the last
     proposal (sync_after="scheduled"). Never accepts the proposal.

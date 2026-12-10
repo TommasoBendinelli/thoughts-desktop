@@ -283,6 +283,9 @@ public:
     // Asks the server whether it holds work this computer has not pulled; answers with
     // fedoraRemoteWorkChecked.
     Q_INVOKABLE void checkFedoraRemoteWork();
+    // Whether this computer's sources are current (FedoraRepository::checkSourcesCurrent); answers
+    // with fedoraSourcesCurrentChecked for @p requestId.
+    Q_INVOKABLE void checkFedoraSourcesCurrent(const QString &requestId);
     // The app signed in or out, or stored a token by hand: this part's requests and the
     // repository's read the address and tokens again (FedoraRepository::reloadServerConnection).
     // The part is a plugin with its own copy of ServerAddress, so the app asks it here.
@@ -576,6 +579,8 @@ Q_SIGNALS:
     void fedoraBuildSourceDiffReady(const QString &buildId, const QJsonObject &diff, const QString &error);
     // The answer to checkFedoraRemoteWork.
     void fedoraRemoteWorkChecked(bool pending, const QString &stateKey);
+    // The answer to checkFedoraSourcesCurrent.
+    void fedoraSourcesCurrentChecked(const QString &requestId, bool current, const QString &reason);
     // The same kind of answer, given without having been asked: a PDF build that a Sync left
     // running on the server has ended and the server holds a PDF this computer lacks. Kept apart
     // from the answers, so that whoever asked can tell its own answer from this news.
