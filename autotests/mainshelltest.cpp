@@ -4410,7 +4410,7 @@ void MainShellTest::testOpenReadingOverlayLink()
         {QStringLiteral("deleted"), false}};
     const QUrl link(QStringLiteral("thoughts://open/document?document_id=%1&overlay=%2").arg(documentId, overlayId));
     // Synced to this computer: in the repository's state, as Sync leaves it.
-    const QString stateRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server"));
+    const QString stateRoot = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server"));
     QVERIFY(QDir().mkpath(stateRoot));
     QFile::remove(QDir(stateRoot).filePath(QStringLiteral("current-annotation-index.json")));
     QFile stateFile(QDir(stateRoot).filePath(QStringLiteral("repository.json")));
@@ -4529,7 +4529,7 @@ void MainShellTest::testAskAboutReadingOverlayMark()
         {QStringLiteral("origin_id"), QStringLiteral("example-connector")},
         {QStringLiteral("deleted"), false}};
     // Synced to this computer: in the repository's state, as Sync leaves it.
-    const QString stateRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server"));
+    const QString stateRoot = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server"));
     QVERIFY(QDir().mkpath(stateRoot));
     QFile::remove(QDir(stateRoot).filePath(QStringLiteral("current-annotation-index.json")));
     QFile stateFile(QDir(stateRoot).filePath(QStringLiteral("repository.json")));
@@ -6370,7 +6370,7 @@ void MainShellTest::testBuildTerminalLauncher()
     QVERIFY(launchedProgram.isEmpty());
 
     const QString directBuildId = QStringLiteral("test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const QString directRuntime = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(directBuildId));
+    const QString directRuntime = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(directBuildId));
     launchedProgram.clear();
     running = false;
     // Any HTTPS server address reaches the viewer, not only Tailscale names.
@@ -6397,9 +6397,9 @@ void MainShellTest::testBuildTerminalLauncher()
     QVERIFY2(error.contains(QStringLiteral("was issued for https://old.example.org and is not sent to https://new.example.org")), qPrintable(error));
     QVERIFY(!launcher.open(runDirectory, watcher, QStringLiteral("https://new.example.org/prefix"), &error));
     QVERIFY(launchedProgram.isEmpty());
-    QVERIFY(!QFileInfo::exists(QDir(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(rejectedBuildId))).filePath(QStringLiteral("build-output.command"))));
+    QVERIFY(!QFileInfo::exists(QDir(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(rejectedBuildId))).filePath(QStringLiteral("build-output.command"))));
     tokenIssuedFor.clear();
-    QDir(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(rejectedBuildId))).removeRecursively();
+    QDir(QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/build-output/%1").arg(rejectedBuildId))).removeRecursively();
 
     running = false;
     launchedProgram.clear();
@@ -6419,7 +6419,7 @@ void MainShellTest::testBuildTerminalLauncher()
 
 void MainShellTest::testActiveBuildActionOpensOutputWithoutResubmitting()
 {
-    const QString stateRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server"));
+    const QString stateRoot = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server"));
     const QString runId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QString runDirectory = QDir(stateRoot).filePath(QStringLiteral("build-runs/%1").arg(runId));
     QVERIFY(QDir().mkpath(runDirectory));
@@ -7429,7 +7429,7 @@ void MainShellTest::testSavedMergeCanBeSubmittedWithoutEditor()
     QVERIFY(shell->isValid());
     const auto deleteShell = qScopeGuard([shell] { delete shell; });
     const QString conflictId = QStringLiteral("saved-merge-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    const QString workspace = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-conflicts/%1").arg(conflictId));
+    const QString workspace = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-conflicts/%1").arg(conflictId));
     const auto cleanup = qScopeGuard([&workspace] { QDir(workspace).removeRecursively(); });
     const QString resolved = QDir(workspace).filePath(QStringLiteral("desktop-merge/Resolved.tex"));
     const QVariantMap bundle {{QStringLiteral("id"), conflictId}, {QStringLiteral("path"), QStringLiteral("docs-demo/tex/source/main.tex")},
@@ -7542,7 +7542,7 @@ void MainShellTest::testSourceConflictStaysOfferedAfterLaterSyncs()
     Shell::lastSuccessfulGlobalSyncAt();
     QSqlDatabase database = syncJournalDatabase();
     QVERIFY(database.isOpen());
-    const QString statePath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-publication.json"));
+    const QString statePath = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-publication.json"));
     QVERIFY(QDir().mkpath(QFileInfo(statePath).absolutePath()));
     QFile existingState(statePath);
     const QByteArray originalState = existingState.open(QIODevice::ReadOnly) ? existingState.readAll() : QByteArray();
@@ -7619,7 +7619,7 @@ void MainShellTest::testSourceFilesNeedingMergeListsEachFileAndWhy()
     auto *shell = new Shell;
     QVERIFY(shell->isValid());
     const auto deleteShell = qScopeGuard([shell] { delete shell; });
-    const QString statePath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/source-publication.json"));
+    const QString statePath = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-publication.json"));
     QVERIFY(QDir().mkpath(QFileInfo(statePath).absolutePath()));
     QFile existingState(statePath);
     const QByteArray originalState = existingState.open(QIODevice::ReadOnly) ? existingState.readAll() : QByteArray();
@@ -9951,7 +9951,7 @@ void MainShellTest::testEditableSourceConflictUsesNormalGitMarkers()
 
 void MainShellTest::testOverviewIgnoresLegacyBuildAllState()
 {
-    const QString path = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server/overview-sync-operation.json"));
+    const QString path = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/overview-sync-operation.json"));
     QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
     const auto removeLegacyState = qScopeGuard([&path] { QFile::remove(path); });
     const QJsonObject obsoleteBuild {
