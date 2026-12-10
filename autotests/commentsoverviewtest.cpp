@@ -1334,7 +1334,7 @@ void CommentsOverviewTest::testSyncStateChangeUpdatesDocumentRowsInPlace()
     QCOMPARE(rowOf(tree, QStringLiteral("paper-1")), linked);
     QVERIFY(linked->toolTip(0).contains(QStringLiteral("Sync: Syncing…")));
     QVERIFY(pdfOnly->toolTip(0).contains(QStringLiteral("Sync: Syncing…")));
-    QVERIFY(pdfOnly->toolTip(0).contains(QStringLiteral("Source layout: not linked")));
+    QVERIFY(pdfOnly->toolTip(0).contains(QStringLiteral("A PDF you added")));
     QVERIFY(rowOf(otherTree, QStringLiteral("paper-1"))->toolTip(0).contains(QStringLiteral("Sync: Syncing…")));
 
     // One document fails; the others are up to date. Pending changes alone change no row.
@@ -6050,7 +6050,7 @@ void CommentsOverviewTest::testPdfOnlyCommentOriginPage()
         QVERIFY(metadata);
         QTRY_VERIFY(metadata->text().startsWith(QStringLiteral("Project: ")));
         QVERIFY(metadata->text().contains(QStringLiteral("\nDocument: alpha · Page 207")));
-        QVERIFY(metadata->text().endsWith(QStringLiteral("\nLinking status: Unlinked PDF")));
+        QVERIFY(metadata->text().endsWith(QStringLiteral("\nLinking status: On the PDF")));
     }
     QVERIFY(writeFile(path, QByteArrayLiteral("changed PDF")));
     checkPages(0);
