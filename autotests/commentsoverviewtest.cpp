@@ -8927,7 +8927,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     }
     QVERIFY(syncButton->geometry().left() < reviewCardsButton->geometry().left());
     QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards"));
-    QVERIFY(syncButton->toolTip().contains(QStringLiteral("only PDFs whose build inputs changed")));
+    QVERIFY(syncButton->toolTip().contains(QStringLiteral("Send your changes to the server")));
 
     // Cmd+S does what the button does, and nothing while the button is disabled.
     auto *syncShortcut = overview.findChild<QShortcut *>(QStringLiteral("commentsOverviewSyncShortcut"));
@@ -9068,8 +9068,12 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     QVERIFY(fedoraStorage->toolTip().contains(QLocale().toString(75484020736LL)));
     QCOMPARE(fedoraStorageProgress->value(), int((49907572736LL * 1000) / 75484020736LL));
     QVERIFY(fedoraDetailsButton->isEnabled());
-    QVERIFY(pdfSyncStatus->toolTip().contains(QStringLiteral("2026-08-18T08:00:00.000Z")));
-    QVERIFY(pdfSyncStatus->toolTip().contains(QStringLiteral("2026-08-17T08:00:00.000Z")));
+    // The tooltip gives both times in local time, as the clock shows them.
+    const auto shown = [](const char *utc) {
+        return QLocale().toString(QDateTime::fromString(QString::fromLatin1(utc), Qt::ISODate).toLocalTime(), QLocale::ShortFormat);
+    };
+    QVERIFY2(pdfSyncStatus->toolTip().contains(QStringLiteral("Last checked with the server: ") + shown("2026-08-18T08:00:00Z")), qPrintable(pdfSyncStatus->toolTip()));
+    QVERIFY2(pdfSyncStatus->toolTip().contains(QStringLiteral("Last PDF built on the server: ") + shown("2026-08-17T08:00:00Z")), qPrintable(pdfSyncStatus->toolTip()));
     const QString recentBuild = QDateTime::currentDateTimeUtc().addSecs(-2 * 60 * 60).toString(Qt::ISODateWithMs);
     overview.setPdfSyncState(QJsonObject {{QStringLiteral("status"), QStringLiteral("changed")},
                                           {QStringLiteral("last_successful_build_at"), recentBuild}});
