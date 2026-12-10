@@ -31963,6 +31963,10 @@ void PartTest::testAnnotationRelatedPanel()
     part.m_document->addPageAnnotation(0, annotation);
     QTRY_VERIFY_WITH_TIMEOUT(!part.isModified(), 2000);
     QTRY_COMPARE_WITH_TIMEOUT(DocsCommentSynchronizer::visibleSidecarComments(docsRoot.path(), QStringLiteral("related"), nullptr, nullptr).size(), 1, 3000);
+    // The refresh below is called directly, so it skips the wait Part keeps for a comment still on
+    // its way to the sidecar. That write's result, arriving after the refresh, would put the older
+    // record back, and the next refresh would replace the annotation and close its window.
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_docsCommentMutationStore->hasPending(docsRoot.path(), QStringLiteral("related")), 3000);
     part.m_document->clearHistory();
 
     const QJsonObject london {
