@@ -612,6 +612,7 @@ private Q_SLOTS:
     void testLibraryOpensProposalsAndCommentsQuickly();
     void testLinkedPdfRenderTargetAndTerminalScript();
     void testBuildTerminalLauncher();
+    void testBuildTerminalLauncherOnWindows();
     void testActiveBuildActionOpensOutputWithoutResubmitting();
     void testPdfBuildStatusWidgetStates();
     void testReadingToolbarStaysStillDuringSync();
@@ -6305,6 +6306,9 @@ void MainShellTest::testLinkedPdfRenderTargetAndTerminalScript()
 
 void MainShellTest::testBuildTerminalLauncher()
 {
+#ifdef Q_OS_WIN
+    QSKIP("Terminal.app tabs are macOS behaviour; testBuildTerminalLauncherOnWindows covers the PowerShell launch.");
+#endif
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
     const QString runDirectory = temporary.path();
@@ -6417,8 +6421,63 @@ void MainShellTest::testBuildTerminalLauncher()
     QVERIFY(logScriptText.contains(logPath));
 }
 
+void MainShellTest::testBuildTerminalLauncherOnWindows()
+{
+#ifndef Q_OS_WIN
+    QSKIP("Windows only: testBuildTerminalLauncher covers Terminal.app.");
+#else
+    // A server build's output opens in a PowerShell window running the viewer (29 Nov 2026: the two
+    // tests above expect Terminal.app and failed on Windows without testing this).
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString runDirectory = temporary.path();
+    QFile request(QDir(runDirectory).filePath(QStringLiteral("request.json")));
+    QVERIFY(request.open(QIODevice::WriteOnly));
+    request.write("{}\n");
+    request.close();
+    // On Windows a program is executable by its extension.
+    const QString watcher = QDir(runDirectory).filePath(QStringLiteral("thoughts-watch-build.exe"));
+    QFile watcherFile(watcher);
+    QVERIFY(watcherFile.open(QIODevice::WriteOnly));
+    watcherFile.close();
+
+    QString launchedProgram;
+    QStringList launchedArguments;
+    Thoughts::BuildTerminalLauncher::Options options;
+    options.startDetached = [&](const QString &program, const QStringList &arguments) {
+        launchedProgram = program;
+        launchedArguments = arguments;
+        return true;
+    };
+    options.processRunning = [](const QString &) { return false; };
+    options.tokenMayBeSentTo = [](const QString &serverUrl, QString *issuedFor) {
+        *issuedFor = Thoughts::ServerAddress::origin(serverUrl);
+        return true;
+    };
+    Thoughts::BuildTerminalLauncher launcher(options);
+
+    QString error;
+    QVERIFY2(launcher.open(runDirectory, watcher, QStringLiteral("https://server.example.ts.net"), &error), qPrintable(error));
+    QCOMPARE(launchedProgram, QStringLiteral("powershell.exe"));
+    const QString scriptPath = QDir(runDirectory).filePath(QStringLiteral("build-output.ps1"));
+    QCOMPARE(launchedArguments, QStringList({QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+                                             QStringLiteral("-NoExit"), QStringLiteral("-File"), QDir::toNativeSeparators(scriptPath)}));
+    QFile script(scriptPath);
+    QVERIFY(script.open(QIODevice::ReadOnly));
+    const QByteArray scriptBytes = script.readAll();
+    // Windows PowerShell reads a script without a byte-order mark as ANSI.
+    QVERIFY(scriptBytes.startsWith(QByteArrayLiteral("\xEF\xBB\xBF")));
+    const QString scriptText = QString::fromUtf8(scriptBytes);
+    QVERIFY2(scriptText.contains(QStringLiteral("$RunDirectory = '%1'").arg(runDirectory)), scriptBytes.constData());
+    QVERIFY2(scriptText.contains(watcher), scriptBytes.constData());
+#endif
+}
+
 void MainShellTest::testActiveBuildActionOpensOutputWithoutResubmitting()
 {
+#ifdef Q_OS_WIN
+    QSKIP("Terminal.app tabs are macOS behaviour; testBuildTerminalLauncherOnWindows covers the PowerShell launch.");
+#endif
     const QString stateRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("thoughts-server"));
     const QString runId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QString runDirectory = QDir(stateRoot).filePath(QStringLiteral("build-runs/%1").arg(runId));
