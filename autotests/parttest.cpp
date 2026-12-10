@@ -632,6 +632,7 @@ private Q_SLOTS:
     void testRefusedImportLetsTheRestOfTheQueueSync();
     void testSyncCoordinatorLifecycleResetsTransientState();
     void testManualSyncResumesAfterSourceArtifactRefresh();
+    void testLibraryActivationWaitsForProjectReadingDownload();
     void testManualSyncRetriesAfterBackgroundLibraryActivity();
     void testManualRenderCheckRoutesCurrentScopes();
     void testManualRenderCheckClearsRestoredTransientStatus();
@@ -6773,6 +6774,79 @@ void PartTest::testManualSyncResumesAfterSourceArtifactRefresh()
     repository->m_syncCoordinator.state = originalState;
     repository->m_syncCoordinator.phase = originalPhase;
     repository->m_agentProposalBundlePulling = originalBundlePulling;
+}
+
+void PartTest::testLibraryActivationWaitsForProjectReadingDownload()
+{
+    // Removing an imported PDF from a Project changes only the Project's reading: no PDF and no source index
+    // to project, so activation began while the source-bundle download still carried the new reading, and
+    // Sync failed with "A required project reading manifest is missing or corrupt." (29 Nov 2026).
+    const QTemporaryDir docsRoot;
+    const QTemporaryDir stateRoot;
+    QVERIFY(docsRoot.isValid());
+    QVERIFY(stateRoot.isValid());
+    Part part(nullptr, QVariantList());
+    QVERIFY(part.m_fedoraRepository);
+    FedoraRepository *repository = part.m_fedoraRepository;
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    const bool originalBundlePulling = repository->m_agentProposalBundlePulling;
+    const bool installClient = !repository->m_client;
+    if (installClient) {
+        // projectNextPdf() resumes only with a client; nothing here reaches it.
+        repository->m_client = std::make_unique<Thoughts::SyncClient>(QUrl(QStringLiteral("http://127.0.0.1:9")), QByteArrayLiteral("test-token"), repository);
+    }
+    const auto restore = qScopeGuard([&] {
+        repository->m_agentProposalBundlePulling = originalBundlePulling;
+        repository->m_libraryActivationAwaitsSourceBundle = false;
+        if (installClient) {
+            repository->m_client.reset();
+        }
+        repository->m_docsRoot = originalDocsRoot;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_docsRoot = docsRoot.path();
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+
+    const QString revision(64, QLatin1Char('a'));
+    const QString staging = QDir(docsRoot.path()).filePath(QStringLiteral(".thoughts-library-stage-") + revision);
+    QVERIFY(QDir().mkpath(staging));
+    const QJsonObject reading {{QStringLiteral("filename"), QStringLiteral("project_%1.thoughts-project").arg(QString(24, QLatin1Char('b')))},
+                               {QStringLiteral("sha256"), QString(64, QLatin1Char('c'))},
+                               {QStringLiteral("size_bytes"), 10},
+                               {QStringLiteral("project_id"), QStringLiteral("reading")},
+                               {QStringLiteral("page_count"), 1}};
+    const QJsonObject generation {{QStringLiteral("library_revision"), revision},
+                                  {QStringLiteral("staging_path"), staging},
+                                  {QStringLiteral("library"), QJsonObject {{QStringLiteral("project_readings"), QJsonArray {reading}}}}};
+    QJsonObject state = repository->readRepositoryState();
+    state.insert(QStringLiteral("pending_library_generation"), generation);
+    state.insert(QStringLiteral("pending_pdf_projections"), QJsonArray());
+    QVERIFY(repository->writeRepositoryState(state));
+
+    QSignalSpy willActivate(repository, SIGNAL(libraryGenerationWillActivate()));
+    QSignalSpy activated(repository, SIGNAL(libraryGenerationActivated(QStringList, bool)));
+
+    // The source-bundle download is still running: the activation waits and journals nothing.
+    repository->m_agentProposalBundlePulling = true;
+    QVERIFY(QMetaObject::invokeMethod(repository, "startPendingLibraryActivation", Qt::DirectConnection));
+    QCOMPARE(willActivate.count(), 0);
+    QVERIFY(!repository->m_libraryActivating);
+    QVERIFY(repository->m_libraryActivationAwaitsSourceBundle);
+    QVERIFY(!repository->readRepositoryState().value(QStringLiteral("pending_library_generation")).toObject().value(QStringLiteral("activation_started")).toBool());
+    QTest::qWait(200);
+    QCOMPARE(willActivate.count(), 0);
+
+    // The download ends: the activation that waited starts. (It then fails here, since this test serves no
+    // reading; what matters is that it starts only now.)
+    repository->m_agentProposalBundlePulling = false;
+    QVERIFY(QMetaObject::invokeMethod(repository, "wakeManualSyncAfterBackgroundActivity", Qt::DirectConnection));
+    QVERIFY(!repository->m_libraryActivationAwaitsSourceBundle);
+    QTRY_COMPARE(willActivate.count(), 1);
+    QTRY_COMPARE(activated.count(), 1);
+    QTRY_VERIFY(!repository->m_libraryActivating);
 }
 
 void PartTest::testManualSyncRetriesAfterBackgroundLibraryActivity()
