@@ -121,6 +121,7 @@ struct Wake {
     QString role;
     QString machine;
     QString title;  // the session's; empty when the server has none
+    QString conversationId;  // the session's id; empty for a new session
     QString sessionState;  // idle, busy (running a task) or closed
     QString label;  // an owner's topic
     QDateTime fallbackAt;  // UTC; invalid when the server gave none
@@ -172,6 +173,7 @@ QString answerByCapability();
 struct AnswerLine {
     enum class Mark {
         Listening,  // an agent is listening and answers a reply
+        Working,  // the session that answers runs a task right now (its waker says "busy")
         Woken,  // a reply waker wakes the session that answers a reply (or messages it while it runs)
         Offline,  // the machine of the session that answers is offline; the study session answers later instead
         Waiting,  // the chosen agent is not listening; the Thoughts reply agent answers after a while
@@ -189,7 +191,13 @@ struct AnswerLine {
 // without "Change". @p reachable: the last request about who listens reached the server.
 // An agent that listens is named as before. Otherwise, when a reply waker would wake the session
 // that answers, the line names it (Wake::text); without a wake the line is as before.
-std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable);
+// @p working: the session that answers (answeringConversation) runs a task right now; the line
+// then says so ("<name> is working") instead of listening or being woken, unless its machine is
+// offline.
+std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable, bool working = false);
+// The sessions that live reply wakers report at work (state "busy": a turn runs, or a dialog
+// waits), by id, lowercase. A waker reports its sessions every 30 s or so.
+QSet<QString> busySessions(const QJsonObject &wakersAnswer);
 
 // One entry of the list "Change" opens.
 struct AnswerChoice {
@@ -255,6 +263,8 @@ struct Note {
     QString senderLabel() const;
     // origin.conversation_url when it is an https link, else empty.
     QUrl conversationUrl() const;
+    // origin.conversation_id, lowercase; empty when the sender named none.
+    QString conversationId() const;
 
     static std::optional<Note> fromJson(const QJsonObject &json);
 };
@@ -349,6 +359,10 @@ struct ContinuedConversation {
 // a topic owner or another conversation answers; nobody listening, so another agent may take it).
 // Before the server says who listens (or when it cannot tell), the note's own conversation.
 std::optional<ContinuedConversation> continuedConversation(const Note &note, const std::optional<ListeningAnswer> &answer);
+// The conversation that answers a reply to @p note, lowercase: the listening agent (the user's
+// choice first), else the session a reply waker wakes, else the note's own conversation; empty
+// when none is known (a responder without a session, a connector agent).
+QString answeringConversation(const Note &note, const std::optional<ListeningAnswer> &answer);
 
 // The notes of a GET /v1/agent-notes answer ({"notes": [...]}), in the server's order
 // (newest first). Records without note_id are skipped; anything else unreadable is an error.
@@ -591,6 +605,15 @@ public:
     void checkListening(const QString &noteId);
     // The same, unless the server answered about this note less than @p maximumAgeMs ago.
     void checkListeningIfOlder(const QString &noteId, int maximumAgeMs);
+    // Whether the session with this conversation id runs a task right now, as reply wakers last
+    // reported it (GET /v1/agent-notes/wakers); false before any answer and for an empty id.
+    bool isWorking(const QString &conversationId) const;
+    // Asks the reply wakers' sessions (a view on screen asks every few seconds), unless the server
+    // answered less than @p maximumAgeMs ago or a request is on its way; workingChanged follows a
+    // change.
+    void checkWorkingIfOlder(int maximumAgeMs);
+    // Records the sessions at work, lowercase ids (tests). Emits workingChanged when they changed.
+    void setBusySessions(const QSet<QString> &sessions);
     // Records an answer (tests). Emits listeningChanged when it changed.
     void setAnswer(const QString &noteId, const ListeningAnswer &answer);
     // Records what the server said when it took a reply: whether an agent listens and which, and
@@ -709,6 +732,8 @@ Q_SIGNALS:
     void listeningChanged(const QString &noteId);
     // Whether "Change" is offered, can be used now, or a choice is on its way changed.
     void answerOptionsChanged();
+    // The sessions at work changed (isWorking).
+    void workingChanged();
     void foregroundChanged(bool foreground);
     // The choice of what the agent may use changed (in any view).
     void replySourcesChanged();
@@ -779,6 +804,9 @@ private:
     bool m_capabilitiesAsked = false;  // a request in flight
     QDateTime m_capabilitiesAnsweredAt;
     bool m_serverReachable = true;
+    QSet<QString> m_busySessions;  // lowercase conversation ids
+    QDateTime m_busyAnsweredAt;
+    bool m_busyAsked = false;  // a request in flight
 };
 
 // Human labels shared by the window and notifications.

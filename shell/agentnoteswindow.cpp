@@ -11,6 +11,8 @@
 
 #include <KLocalizedString>
 
+#include <cmath>
+
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
@@ -71,7 +73,30 @@ QColor secondaryText(const QPalette &palette)
     return color;
 }
 
-// Title, then "time · sender · replies", then the start of the message; a dot when unread.
+// The dot of a session at work: green, as a "live" light.
+QColor workingColor(const QPalette &palette)
+{
+    return palette.color(QPalette::Window).lightnessF() < 0.5 ? QColor(0x30, 0xd1, 0x58) : QColor(0x1f, 0xa8, 0x45);
+}
+
+QPixmap workingDot(const QPalette &palette, qreal opacity, qreal devicePixelRatio)
+{
+    const int side = 16;
+    QPixmap pixmap(QSize(side, side) * devicePixelRatio);
+    pixmap.setDevicePixelRatio(devicePixelRatio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    QColor color = workingColor(palette);
+    color.setAlphaF(opacity);
+    painter.setBrush(color);
+    painter.drawEllipse(QRectF(4, 4, 8, 8));
+    return pixmap;
+}
+
+// Title, then "time · sender · replies", then the start of the message; a dot when unread, a
+// pulsing green one on the meta line when the session that sent it is at work.
 class NoteItemDelegate final : public QStyledItemDelegate
 {
 public:
@@ -109,6 +134,22 @@ public:
             const QRectF dot(option.rect.left() + 8, area.top() + (metrics.height() - side) / 2.0, side, side);
             painter->setPen(Qt::NoPen);
             painter->setBrush(selected ? palette.color(QPalette::HighlightedText) : palette.color(QPalette::Highlight));
+            painter->drawEllipse(dot);
+        }
+        if (index.data(AgentNotesView::WorkingRole).toBool()) {
+            const int side = 8;
+            const QFontMetrics metrics(option.font);
+            const QFont boldFont = [&option] {
+                QFont font = option.font;
+                font.setWeight(QFont::Bold);
+                return font;
+            }();
+            const int metaTop = area.top() + QFontMetrics(unread ? boldFont : option.font).height() + metrics.leading();
+            const QRectF dot(option.rect.left() + 8, metaTop + (metrics.height() - side) / 2.0, side, side);
+            QColor color = selected ? palette.color(QPalette::HighlightedText) : workingColor(palette);
+            color.setAlphaF(widget ? widget->property("agentWorkingPulse").toReal() : 1.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(color);
             painter->drawEllipse(dot);
         }
         QFont titleFont = option.font;
@@ -649,6 +690,31 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         connect(m_center, &AgentNotes::Center::foregroundChanged, this, [refreshAnswer](bool foreground) {
             if (foreground) refreshAnswer();
         });
+        m_workingTimer = new QTimer(this);
+        m_workingTimer->setObjectName(QStringLiteral("agentNoteWorkingTimer"));
+        m_workingTimer->setInterval(WorkingRefreshMs);
+        const auto refreshWorking = [this] {
+            if (m_center && m_center->isForeground() && readsNow()) m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+        };
+        connect(m_workingTimer, &QTimer::timeout, this, refreshWorking);
+        connect(m_center, &AgentNotes::Center::foregroundChanged, this, [this, refreshWorking](bool foreground) {
+            if (foreground) refreshWorking();
+            updatePulse();
+        });
+        connect(m_center, &AgentNotes::Center::workingChanged, this, [this] {
+            updateWorkingRows();
+            updateAnswerLine();
+        });
+        m_pulseTimer = new QTimer(this);
+        m_pulseTimer->setObjectName(QStringLiteral("agentNoteWorkingPulse"));
+        m_pulseTimer->setInterval(100);
+        connect(m_pulseTimer, &QTimer::timeout, this, [this] {
+            m_pulsePhase = (m_pulsePhase + 1) % 12;
+            m_list->setProperty("agentWorkingPulse", pulseOpacity());
+            m_list->viewport()->update();
+            if (m_answerMark && m_answerMark->property("mark").toString() == QLatin1String("working"))
+                m_answerMark->setPixmap(workingDot(palette(), pulseOpacity(), devicePixelRatioF()));
+        });
         connect(m_center, &AgentNotes::Center::seenChanged, this, [this] {
             updateUnreadMarks();
             updateStatus();
@@ -980,6 +1046,12 @@ void AgentNotesView::showEvent(QShowEvent *event)
     // Back on screen: who listens may have changed meanwhile.
     const QString answered = answerNoteId();
     if (!answered.isEmpty() && m_center) m_center->checkListeningIfOlder(answered, ListeningRefreshMs - 5000);
+    // Which sessions are at work: asked now and every few seconds while on screen.
+    if (m_workingTimer) {
+        m_workingTimer->start();
+        if (m_center->isForeground()) m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+    }
+    updatePulse();
     QTimer::singleShot(0, this, &AgentNotesView::fitImages);
 }
 
@@ -987,6 +1059,10 @@ void AgentNotesView::hideEvent(QHideEvent *event)
 {
     QWidget::hideEvent(event);
     if (m_center && !isVisible()) m_center->setWatching(this, false);
+    if (!isVisible()) {
+        if (m_workingTimer) m_workingTimer->stop();
+        updatePulse();
+    }
 }
 
 bool AgentNotesView::eventFilter(QObject *watched, QEvent *event)
@@ -1079,9 +1155,11 @@ void AgentNotesView::rebuildList()
             else if (!note.isPhonePage()) meta.append(i18n("not answered yet"));
             item->setData(MetaRole, meta.join(QStringLiteral(" · ")));
             item->setData(PreviewRole, firstLine(!note.message.isEmpty() ? note.message : note.reviewQuestion));
+            item->setData(ConversationRole, note.isPhonePage() ? QString() : note.conversationId());
             item->setToolTip(note.title);
         }
     }
+    updateWorkingRows();
     rebuildFilterMenu();
     if (sidebar && m_list->count() > 0) m_listStack->setCurrentWidget(m_list);
     QListWidgetItem *select = nullptr;
@@ -1267,6 +1345,40 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     if (!sameNote) m_scroll->verticalScrollBar()->setValue(0);
 }
 
+void AgentNotesView::updateWorkingRows()
+{
+    if (!m_center) return;
+    // One dot per session: on its newest note (the list runs newest first).
+    QSet<QString> marked;
+    for (int row = 0; row < m_list->count(); ++row) {
+        QListWidgetItem *item = m_list->item(row);
+        const QString conversation = item->data(ConversationRole).toString();
+        const bool working = !conversation.isEmpty() && !marked.contains(conversation) && m_center->isWorking(conversation);
+        if (working) marked.insert(conversation);
+        if (item->data(WorkingRole).toBool() != working) item->setData(WorkingRole, working);
+    }
+    updatePulse();
+}
+
+void AgentNotesView::updatePulse()
+{
+    if (!m_pulseTimer) return;
+    bool any = m_answerLine && m_answerLine->isVisibleTo(this) && m_answerMark->property("mark").toString() == QLatin1String("working");
+    for (int row = 0; !any && row < m_list->count(); ++row) any = m_list->item(row)->data(WorkingRole).toBool();
+    if (any && readsNow() && m_center && m_center->isForeground()) {
+        if (!m_pulseTimer->isActive()) m_pulseTimer->start();
+    } else {
+        m_pulseTimer->stop();
+        m_pulsePhase = 0;
+    }
+    m_list->setProperty("agentWorkingPulse", pulseOpacity());
+}
+
+qreal AgentNotesView::pulseOpacity() const
+{
+    return 0.35 + 0.65 * (0.5 + 0.5 * std::cos(m_pulsePhase * 2.0 * 3.14159265358979323846 / 12.0));
+}
+
 QString AgentNotesView::answerNoteId() const
 {
     const QString id = shownNoteId();
@@ -1312,9 +1424,15 @@ void AgentNotesView::updateAnswerLine()
     if (m_sourcesBox) updateSourcesChoice();
     if (!m_answerLine) return;
     const QString id = answerNoteId();
-    const auto line = id.isEmpty() ? std::nullopt : AgentNotes::answerLine(m_center->answer(id), m_center->canChangeAnswerer(), m_center->serverReachable());
+    const auto shownNote = id.isEmpty() ? std::nullopt : m_center->note(id);
+    const bool working = shownNote && m_center->isWorking(AgentNotes::answeringConversation(*shownNote, m_center->answer(id)));
+    const auto line = id.isEmpty() ? std::nullopt : AgentNotes::answerLine(m_center->answer(id), m_center->canChangeAnswerer(), m_center->serverReachable(), working);
     m_answerLine->setVisible(line.has_value());
-    if (!line) return;
+    if (!line) {
+        m_answerMark->setProperty("mark", QString());
+        updatePulse();
+        return;
+    }
     const QPalette base = palette();
     const bool dark = base.color(QPalette::Window).lightnessF() < 0.5;
     // The warning look the bar over the reply field had: nobody will act on a reply.
@@ -1344,6 +1462,8 @@ void AgentNotesView::updateAnswerLine()
                                      : i18n("A reply is kept with the note, but no agent acts on it until one listens."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Waiting) {
         m_answerText->setToolTip(i18n("You chose this agent to answer your reply. While it does not listen, the Thoughts reply agent answers after 10 minutes."));
+    } else if (line->mark == AgentNotes::AnswerLine::Mark::Working) {
+        m_answerText->setToolTip(i18n("This session is running a task right now, perhaps on your reply. Its machine reports it every 30 seconds or so; the dot goes when the task is done."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Woken) {
         m_answerText->setToolTip(i18n("A reply waker wakes this session with your reply, or gives it your reply when its current task is done."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Offline) {
@@ -1361,13 +1481,17 @@ void AgentNotesView::updateAnswerLine()
     } else {
         icon = QIcon::fromTheme(QStringLiteral("dialog-warning"), style()->standardIcon(QStyle::SP_MessageBoxWarning));
     }
-    m_answerMark->setPixmap(icon.pixmap(QSize(16, 16), devicePixelRatioF()));
+    m_answerMark->setPixmap(line->mark == Mark::Working ? workingDot(palette(), pulseOpacity(), devicePixelRatioF()) : icon.pixmap(QSize(16, 16), devicePixelRatioF()));
     QString mark;
     QString markName;
     switch (line->mark) {
     case Mark::Listening:
         mark = QStringLiteral("listening");
         markName = i18nc("@info the state of the agent that answers", "Listening");
+        break;
+    case Mark::Working:
+        mark = QStringLiteral("working");
+        markName = i18nc("@info the state of the agent that answers", "Working");
         break;
     case Mark::Woken:
         mark = QStringLiteral("woken");
@@ -1389,6 +1513,7 @@ void AgentNotesView::updateAnswerLine()
     m_answerMark->setProperty("mark", mark);
     m_answerMark->setAccessibleName(markName);
     m_answerMark->setToolTip(markName);
+    updatePulse();
 
     const bool choosing = m_center->isChoosingAnswerer(id);
     m_answerChange->setVisible(line->changeOffered);

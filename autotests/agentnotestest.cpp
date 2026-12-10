@@ -565,6 +565,8 @@ private Q_SLOTS:
     void centerAsksWhoListensOncePerMinute();
     void viewLetsTheUserChooseWhoAnswers();
     void answerLineSaysWhoWillBeWoken();
+    void answerLineSaysAnAgentIsWorking();
+    void viewShowsAnAgentAtWork();
     void viewSaysWhoWillBeWoken();
     void replyPhotoIsShownWithTheReply();
 
@@ -3748,6 +3750,138 @@ void AgentNotesTest::viewSaysWhoWillBeWoken()
     QVERIFY(waitFor([&] { return text->text() == QStringLiteral("Thoughts reply agent is listening"); }));
     QVERIFY(center.sentStatus(QStringLiteral("n1")).isEmpty());
     QVERIFY(!status->isVisible());
+}
+
+// A dot while the agent on the other side works: a session runs a task while its reply waker
+// reports it "busy".
+void AgentNotesTest::answerLineSaysAnAgentIsWorking()
+{
+    // Only live wakers count; ids in any case are one session.
+    const QJsonObject wakers{{QStringLiteral("wakers"),
+                              QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("mac")},
+                                                     {QStringLiteral("live"), true},
+                                                     {QStringLiteral("sessions"),
+                                                      QJsonArray{QJsonObject{{QStringLiteral("session_id"), ConversationA.toUpper()}, {QStringLiteral("state"), QStringLiteral("busy")}},
+                                                                 QJsonObject{{QStringLiteral("session_id"), ConversationB}, {QStringLiteral("state"), QStringLiteral("idle")}}}}},
+                                         QJsonObject{{QStringLiteral("machine"), QStringLiteral("example-server")},
+                                                     {QStringLiteral("live"), false},
+                                                     {QStringLiteral("sessions"), QJsonArray{QJsonObject{{QStringLiteral("session_id"), TopicOwner}, {QStringLiteral("state"), QStringLiteral("busy")}}}}}}}};
+    QCOMPARE(busySessions(wakers), (QSet<QString>{ConversationA}));
+    QVERIFY(busySessions({}).isEmpty());
+
+    const QString woken = QStringLiteral("will_be_woken");
+    const auto withWake = [](const QString &state, const QJsonObject &wake, const QJsonArray &listeners = {}) {
+        QJsonObject json{{QStringLiteral("state"), state}, {QStringLiteral("listeners"), listeners}};
+        if (!wake.isEmpty()) json.insert(QStringLiteral("wake"), wake);
+        return ListeningAnswer::fromJson(json);
+    };
+    const QJsonArray sender{agentRecord(QStringLiteral("sender"), QStringLiteral("example-laptop"), ConversationA)};
+    // The agent that listens is at work.
+    auto line = answerLine(withWake(QStringLiteral("listening"), {}, sender), true, true, true);
+    QVERIFY(line);
+    QCOMPARE(line->mark, AnswerLine::Mark::Working);
+    QCOMPARE(line->text, QStringLiteral("The agent that sent it is working"));
+    QVERIFY(!line->warning && !line->muted);
+    QVERIFY(line->changeOffered);
+    QCOMPARE(answerLine(withWake(QStringLiteral("listening"), {}), true, true, true)->text, QStringLiteral("An agent is working"));
+    // The session a waker wakes is at work: named by its title.
+    line = answerLine(withWake(QStringLiteral("not_listening"), wakeRecord(woken, QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft"), QStringLiteral("busy"))), true, true, true);
+    QCOMPARE(line->mark, AnswerLine::Mark::Working);
+    QCOMPARE(line->text, QStringLiteral("Chapter draft is working"));
+    // Not at work: as before.
+    QCOMPARE(answerLine(withWake(QStringLiteral("listening"), {}, sender), true, true, false)->text, QStringLiteral("The agent that sent it is listening"));
+    // An offline machine, a new session to start, or nobody to answer: never "working".
+    QCOMPARE(answerLine(withWake(QStringLiteral("not_listening"), wakeRecord(QStringLiteral("waker_offline"), QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft"))), true, true, true)->mark,
+             AnswerLine::Mark::Offline);
+    QJsonObject fresh = wakeRecord(woken, QStringLiteral("responder"), QStringLiteral("example-server"), {}, {});
+    fresh.insert(QStringLiteral("conversation_id"), QJsonValue());
+    fresh.insert(QStringLiteral("new_session"), true);
+    QCOMPARE(answerLine(withWake(QStringLiteral("not_listening"), fresh), true, true, true)->mark, AnswerLine::Mark::Woken);
+    QCOMPARE(answerLine(withWake(QStringLiteral("not_listening"), {}), true, true, true)->mark, AnswerLine::Mark::Nobody);
+
+    // Whose work counts: the agent that listens, else the session a waker wakes, else the note's own.
+    QJsonObject record = noteRecord(QStringLiteral("n1"), 1, QDateTime::currentDateTimeUtc(), QStringLiteral("Chapter"));
+    record.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("claude")}, {QStringLiteral("conversation_id"), ConversationB.toUpper()}});
+    const Note own = note(record);
+    QCOMPARE(own.conversationId(), ConversationB);
+    QCOMPARE(answeringConversation(own, std::nullopt), ConversationB);
+    QCOMPARE(answeringConversation(own, withWake(QStringLiteral("listening"), {}, sender)), ConversationA);
+    QCOMPARE(answeringConversation(own, withWake(QStringLiteral("not_listening"), wakeRecord(woken, QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft")))), ConversationA);
+    QCOMPARE(answeringConversation(own, withWake(QStringLiteral("listening"), {})), ConversationB);
+    // The Thoughts reply agent answers (no session of its own): nobody's work is shown.
+    QVERIFY(answeringConversation(own, withWake(QStringLiteral("listening"), {}, QJsonArray{replyAgentRecord()})).isEmpty());
+}
+
+void AgentNotesTest::viewShowsAnAgentAtWork()
+{
+    FakeServer server;
+    const QByteArray picture = png(QSize(200, 500), QColor(30, 90, 200));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const auto fromConversation = [&](const QString &id, qint64 sequence, int age, const QString &conversation) {
+        QJsonObject record = noteRecord(id, sequence, now.addSecs(-age), QStringLiteral("Note %1").arg(id), picture);
+        record.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("claude")}, {QStringLiteral("conversation_id"), conversation}});
+        server.files.insert(QStringLiteral("/v1/agent-notes/%1/image").arg(id), picture);
+        return record;
+    };
+    // Two notes of the session at work (one dot, on its newest), one of another session.
+    const QJsonObject newest = fromConversation(QStringLiteral("n1"), 9, 60, ConversationA);
+    const QJsonObject older = fromConversation(QStringLiteral("n2"), 8, 120, ConversationA);
+    const QJsonObject other = fromConversation(QStringLiteral("n3"), 7, 180, ConversationB);
+    server.notes = {newest, older, other};
+    server.listening.insert(QStringLiteral("n1"), QStringLiteral("listening"));
+    const auto wakersWith = [](const QString &state) {
+        return QJsonObject{{QStringLiteral("wakers"),
+                            QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("mac")},
+                                                   {QStringLiteral("live"), true},
+                                                   {QStringLiteral("sessions"),
+                                                    QJsonArray{QJsonObject{{QStringLiteral("session_id"), ConversationA}, {QStringLiteral("state"), state}},
+                                                               QJsonObject{{QStringLiteral("session_id"), ConversationB}, {QStringLiteral("state"), QStringLiteral("idle")}}}}}}}};
+    };
+    server.wakers = wakersWith(QStringLiteral("busy"));
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    center.apply({note(newest), note(older), note(other)});
+
+    AgentNotesWindow window(&center, {}, {}, {});
+    window.resize(1200, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.showNote(QStringLiteral("n1"));
+    auto *text = window.findChild<QLabel *>(QStringLiteral("agentNoteAnswerText"));
+    auto *mark = window.findChild<QLabel *>(QStringLiteral("agentNoteAnswerMark"));
+    auto *list = window.findChild<QListWidget *>(QStringLiteral("agentNotesList"));
+    auto *pulse = window.findChild<QTimer *>(QStringLiteral("agentNoteWorkingPulse"));
+    QVERIFY(text && mark && list && pulse);
+    QVERIFY(waitFor([&] { return text->text() == QStringLiteral("An agent is working"); }));
+    QVERIFY(server.requests.contains(QStringLiteral("GET /v1/agent-notes/wakers")));
+    QCOMPARE(mark->property("mark").toString(), QStringLiteral("working"));
+    QCOMPARE(mark->accessibleName(), QStringLiteral("Working"));
+    const auto working = [&](const QString &id) {
+        for (int row = 0; row < list->count(); ++row) {
+            if (list->item(row)->data(AgentNotesView::NoteIdRole).toString() == id) return list->item(row)->data(AgentNotesView::WorkingRole).toBool();
+        }
+        return false;
+    };
+    QVERIFY(working(QStringLiteral("n1")));
+    QVERIFY(!working(QStringLiteral("n2")));
+    QVERIFY(!working(QStringLiteral("n3")));
+    QVERIFY(pulse->isActive());
+
+    // The task ends: the next answer takes the dots away.
+    server.wakers = wakersWith(QStringLiteral("idle"));
+    center.checkWorkingIfOlder(0);
+    QVERIFY(waitFor([&] { return text->text() == QStringLiteral("An agent is listening"); }));
+    QCOMPARE(mark->property("mark").toString(), QStringLiteral("listening"));
+    QVERIFY(!working(QStringLiteral("n1")));
+    QVERIFY(!pulse->isActive());
+
+    // A server that lists no wakers: nobody is shown at work.
+    center.setBusySessions({ConversationA});
+    QVERIFY(waitFor([&] { return working(QStringLiteral("n1")); }));
+    server.wakersSupported = false;
+    center.checkWorkingIfOlder(0);
+    QVERIFY(waitFor([&] { return !working(QStringLiteral("n1")); }));
 }
 
 void AgentNotesTest::viewLetsTheUserChooseWhoAnswers()

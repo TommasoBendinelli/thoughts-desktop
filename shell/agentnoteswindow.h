@@ -172,10 +172,12 @@ public:
     static void composeNote(AgentNotes::Center *center, const std::optional<PageCapture> &capture, QWidget *parent);
     void deleteNote(const QString &noteId);
 
-    enum Roles { NoteIdRole = Qt::UserRole + 1, UnreadRole, MetaRole, PreviewRole };
+    enum Roles { NoteIdRole = Qt::UserRole + 1, UnreadRole, MetaRole, PreviewRole, ConversationRole, WorkingRole };
 
     // How often a view asks who listens for replies to the note it shows.
     static constexpr int ListeningRefreshMs = 60 * 1000;
+    // How often a view on screen asks which sessions are at work (their wakers report every 30 s).
+    static constexpr int WorkingRefreshMs = 10 * 1000;
     // How long the line says that a choice was not saved.
     static constexpr int AnswerFailureShownMs = 12 * 1000;
 
@@ -209,6 +211,12 @@ private:
     // "Change" (AgentNotes::answerLine). No line for a page the user sent, nor while the server
     // has not said or cannot tell.
     void updateAnswerLine();
+    // Marks the newest listed note of each session at work (WorkingRole), then updatePulse().
+    void updateWorkingRows();
+    // Runs the dots' animation while any working dot is on screen, else stops it.
+    void updatePulse();
+    // How strong a working dot is drawn now (0.35 to 1, a pulse of 1.2 s).
+    qreal pulseOpacity() const;
     // The Sources choice, or in its place the conversation the reply continues.
     void updateSourcesChoice();
     // The window's notes list beside the open note (Split), hidden or shown; @p remember saves it.
@@ -295,6 +303,11 @@ private:
     QString m_answerFailureNoteId;
     // Asks every minute who listens, while an agent's note is on screen and Thoughts is in front.
     QTimer *m_listeningTimer = nullptr;
+    // Asks which sessions are at work, every 10 s while the view is on screen and Thoughts in front.
+    QTimer *m_workingTimer = nullptr;
+    // Animates the dots of the sessions at work (the line's mark, the list's rows) while any shows.
+    QTimer *m_pulseTimer = nullptr;
+    int m_pulsePhase = 0;
     QPlainTextEdit *m_replyField = nullptr;
     QLabel *m_replyStatus = nullptr;
     QPushButton *m_sendReply = nullptr;

@@ -262,6 +262,7 @@ std::optional<Wake> Wake::fromJson(const QJsonObject &json)
     wake.machine = json.value(QLatin1String("machine")).toString();
     if (wake.machine.trimmed().isEmpty()) return std::nullopt;
     wake.title = json.value(QLatin1String("title")).toString().trimmed().left(120);
+    wake.conversationId = json.value(QLatin1String("conversation_id")).toString().trimmed().toLower();
     wake.sessionState = json.value(QLatin1String("session_state")).toString();
     wake.label = agentLabel(json);
     wake.fallbackAt = parseTime(json.value(QLatin1String("fallback_at")));
@@ -321,7 +322,7 @@ QString answerByCapability()
     return QStringLiteral("agent_note_answer_by_v1");
 }
 
-std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable)
+std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable, bool working)
 {
     if (!answer || (answer->state == Listening::Unknown && !answer->wake)) return std::nullopt;
     AnswerLine line;
@@ -329,7 +330,15 @@ std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answe
     line.changeEnabled = canChange && reachable;
     // With a choice the server says "listening" exactly while the chosen agent is live.
     const std::optional<Agent> &named = answer->answerBy ? answer->answerBy : answer->coverer;
-    if (namesTheListener(answer->state, named, answer->wake)) {
+    const bool listener = namesTheListener(answer->state, named, answer->wake);
+    // The session that answers runs a task: what the user waits for may be under way.
+    if (working && (listener || (answer->wake && answer->wake->willBeWoken() && !answer->wake->newSession))) {
+        line.mark = AnswerLine::Mark::Working;
+        const QString name = listener ? (named ? named->name() : i18n("An agent")) : answer->wake->name();
+        line.text = i18nc("@info an agent's or a session's name", "%1 is working", name);
+        return line;
+    }
+    if (listener) {
         line.mark = AnswerLine::Mark::Listening;
         line.text = named ? i18nc("@info an agent's name", "%1 is listening", named->name()) : i18n("An agent is listening");
     } else if (answer->wake) {
@@ -440,6 +449,11 @@ QString Note::senderLabel() const
     return agent;
 }
 
+QString Note::conversationId() const
+{
+    return origin.value(QLatin1String("conversation_id")).toString().trimmed().toLower();
+}
+
 QUrl Note::conversationUrl() const
 {
     const QUrl url(origin.value(QLatin1String("conversation_url")).toString(), QUrl::StrictMode);
@@ -475,6 +489,22 @@ QString Recipient::choiceText() const
     if (state == QLatin1String("busy")) return i18nc("@item session · working now", "%1 · busy", label());
     if (state == QLatin1String("closed")) return i18nc("@item session · not running", "%1 · closed", label());
     return label();
+}
+
+QSet<QString> busySessions(const QJsonObject &wakersAnswer)
+{
+    QSet<QString> busy;
+    for (const QJsonValue &waker : wakersAnswer.value(QLatin1String("wakers")).toArray()) {
+        const QJsonObject record = waker.toObject();
+        // A waker that stopped beating says nothing about now.
+        if (!record.value(QLatin1String("live")).toBool()) continue;
+        for (const QJsonValue &value : record.value(QLatin1String("sessions")).toArray()) {
+            const QJsonObject session = value.toObject();
+            const QString id = session.value(QLatin1String("session_id")).toString().trimmed().toLower();
+            if (!id.isEmpty() && session.value(QLatin1String("state")).toString() == QLatin1String("busy")) busy.insert(id);
+        }
+    }
+    return busy;
 }
 
 QList<Recipient> recipients(const QJsonObject &wakersAnswer)
@@ -610,6 +640,18 @@ SessionMenu sessionMenu(const QList<Recipient> &sessions, const QHash<QString, P
         if (!shown.contains(index)) menu.more.append(sessions.at(index));
     }
     return menu;
+}
+
+QString answeringConversation(const Note &note, const std::optional<ListeningAnswer> &answer)
+{
+    if (answer) {
+        const std::optional<Agent> &named = answer->answerBy ? answer->answerBy : answer->coverer;
+        if (namesTheListener(answer->state, named, answer->wake) && named && !named->conversationId.isEmpty()) return named->conversationId.trimmed().toLower();
+        if (answer->wake && !answer->wake->conversationId.isEmpty()) return answer->wake->conversationId;
+        // Someone else answers (a responder, a topic's owner, the user's choice): not the note's own session.
+        if (answer->answerBy || (named && named->role != SenderRole)) return {};
+    }
+    return note.conversationId();
 }
 
 std::optional<ContinuedConversation> continuedConversation(const Note &note, const std::optional<ListeningAnswer> &answer)
@@ -1760,6 +1802,30 @@ void Center::checkListeningIfOlder(const QString &noteId, int maximumAgeMs)
 {
     const QDateTime answered = m_answeredAt.value(noteId);
     if (!answered.isValid() || answered.msecsTo(m_clock()) >= maximumAgeMs) checkListening(noteId);
+}
+
+bool Center::isWorking(const QString &conversationId) const
+{
+    return !conversationId.isEmpty() && m_busySessions.contains(conversationId.trimmed().toLower());
+}
+
+void Center::checkWorkingIfOlder(int maximumAgeMs)
+{
+    if (m_busyAsked || (m_busyAnsweredAt.isValid() && m_busyAnsweredAt.msecsTo(m_clock()) < maximumAgeMs)) return;
+    m_busyAsked = true;
+    m_client->wakers(this, [this](const std::optional<QJsonObject> &answer, const QString &) {
+        m_busyAsked = false;
+        m_busyAnsweredAt = m_clock();
+        // Without an answer nobody is known to work: no dot rather than a stale one.
+        setBusySessions(answer ? busySessions(*answer) : QSet<QString>());
+    });
+}
+
+void Center::setBusySessions(const QSet<QString> &sessions)
+{
+    if (sessions == m_busySessions) return;
+    m_busySessions = sessions;
+    Q_EMIT workingChanged();
 }
 
 void Center::setAnswer(const QString &noteId, const ListeningAnswer &answer)
