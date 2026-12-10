@@ -1,4 +1,5 @@
 #include "part/repositoryprojectionstore.h"
+#include "../part/dlgagents.h"
 #include "../part/thoughtsplatform.h"
 #include "part/verifiedartifactcache.h"
 /*
@@ -575,6 +576,7 @@ private Q_SLOTS:
     void init();
 
     void testAgentPromptsSettingsPage();
+    void testAgentsSettingsPage();
     void testPhoneSessionsSetting();
     void testClaudeCodeOnThisComputer();
     void testReadAloudSettingsPage();
@@ -1080,6 +1082,10 @@ void PartTest::testPhoneSessionsSetting()
 void PartTest::testClaudeCodeOnThisComputer()
 {
     using namespace Thoughts;
+    // This computer's own Claude Code settings must not count (on a Mac they make answering the default).
+    QTemporaryDir claudeConfig;
+    qputenv("CLAUDE_CONFIG_DIR", claudeConfig.path().toUtf8());
+    const auto unsetClaudeConfig = qScopeGuard([] { qunsetenv("CLAUDE_CONFIG_DIR"); });
     AgentSessions::setRegisteredTools(QString());
     KConfigGroup(KSharedConfig::openConfig(), AgentSessions::configGroup()).deleteEntry(AgentSessions::answerHereKey());
     Okular::Part part(nullptr, {});
@@ -1138,6 +1144,61 @@ void PartTest::testClaudeCodeOnThisComputer()
     dialog->button(QDialogButtonBox::Ok)->click();
     QVERIFY(AgentSessions::answerHere());
     QVERIFY(!KConfigGroup(KSharedConfig::openConfig(), AgentSessions::configGroup()).hasKey(AgentSessions::answerHereKey()));
+    QTRY_VERIFY(!dialog);
+}
+
+// Settings > Agents: every computer's reply waker, whether it runs and which agents it reaches;
+// Okular's Performance and Editor pages and the document backends' pages are gone.
+void PartTest::testAgentsSettingsPage()
+{
+    const QJsonObject answer = QJsonDocument::fromJson(R"({"wakers": [
+        {"machine": "server", "live": true, "claude_version": "2.1.337", "fallback": {"session_id": "f", "title": "Agent Study"},
+         "sessions": [{"kind": "remote_control", "state": "idle", "wakeable": true}, {"kind": "terminal", "state": "closed", "wakeable": true},
+                      {"kind": "remote_control", "state": "closed", "wakeable": false}]},
+        {"machine": "old-laptop", "live": false, "last_seen_at": "2026-12-01T09:30:00Z", "sessions": []},
+        {"machine": "mac", "live": true, "claude_version": "2.1.334",
+         "sessions": [{"kind": "desktop", "state": "busy", "wakeable": true}, {"kind": "desktop", "state": "idle", "wakeable": true},
+                      {"kind": "desktop", "state": "closed", "wakeable": true}, {"kind": "codex", "state": "idle", "wakeable": true},
+                      {"kind": "antigravity", "state": "closed", "wakeable": false}, {"kind": "antigravity", "state": "closed", "wakeable": false}]}
+    ]})").object();
+    const QList<DlgAgents::Waker> rows = DlgAgents::wakers(answer, QStringLiteral("mac"));
+    QCOMPARE(rows.size(), 3);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    // This computer's first (the app runs its waker), then the running ones.
+    QCOMPARE(rows.at(0).machine, QStringLiteral("mac"));
+    QVERIFY(rows.at(0).here);
+    QCOMPARE(rows.at(1).machine, QStringLiteral("server"));
+#else
+    QCOMPARE(rows.at(0).machine, QStringLiteral("mac"));
+    QVERIFY(!rows.at(0).here);
+#endif
+    const DlgAgents::Waker &mac = rows.at(0);
+    QVERIFY(mac.live);
+    QCOMPARE(mac.status, QStringLiteral("Running · Claude Code 2.1.334"));
+    QCOMPARE(mac.agents, (QStringList {QStringLiteral("Claude Code: 2 open (1 working), 1 closed it can start again"), QStringLiteral("Codex: 1 open"),
+                                       QStringLiteral("Antigravity: app not running (2 chats)")}));
+    QVERIFY(mac.fallback.isEmpty());
+    const DlgAgents::Waker &server = rows.at(1);
+    QCOMPARE(server.agents, QStringList {QStringLiteral("Claude Code: 1 open, 1 closed it can start again")});
+    QCOMPARE(server.fallback, QStringLiteral("Answers what no other agent takes: Agent Study"));
+    const DlgAgents::Waker &old = rows.at(2);
+    QCOMPARE(old.machine, QStringLiteral("old-laptop"));
+    QVERIFY(!old.live);
+    QVERIFY(old.status.startsWith(QStringLiteral("Not running since ")));
+    QVERIFY(old.agents.isEmpty());
+
+    Okular::Part part(nullptr, {});
+    QPointer<KConfigDialog> dialog = part.realSlotPreferences();
+    QVERIFY(dialog);
+    QVERIFY(dialog->findChild<QLabel *>(QStringLiteral("replyWakers")));
+    QVERIFY(dialog->findChild<QLabel *>(QStringLiteral("agentsThisComputerState")));
+    // Okular's pages that configure nothing Thoughts shows any more.
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_MemoryLevel")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_ExternalEditor")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_ChooseGenerators")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("kcfg_EnhanceThinLines")));
+    QVERIFY(dialog->findChild<QWidget *>(QStringLiteral("kcfg_ViewContinuous")));
+    dialog->close();
     QTRY_VERIFY(!dialog);
 }
 

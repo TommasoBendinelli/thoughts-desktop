@@ -3108,9 +3108,9 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
             connect(Thoughts::SessionStarter::instance(), &Thoughts::SessionStarter::sessionStarted, Thoughts::AgentSessionList::instance(),
                     &Thoughts::AgentSessionList::sessionStarted);
         }
-#ifdef Q_OS_WIN
-        // Windows has no reply waker of its own: the app runs it for this computer's Claude Code
-        // sessions (Mac and Linux keep the one the person installed).
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        // The app runs the reply waker for this computer's agent sessions (a Linux computer keeps
+        // the one the person installed). On the Mac it takes over from one installed by hand.
         if (!QStandardPaths::isTestModeEnabled()) Thoughts::WakerSupervisor::instance()->start();
 #endif
 

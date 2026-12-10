@@ -187,6 +187,11 @@ if(APPLE)
     # run from a temporary copy once Thoughts has quit.
     target_sources(thoughts PRIVATE ../tools/macos/install-update.sh)
     set_source_files_properties(../tools/macos/install-update.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    # The reply waker, which the app runs for this Mac's agent sessions (wakersupervisor.cpp) with a
+    # Python of the Mac's own, and the sign-in it reads (claudecode.h, bundledTools).
+    target_sources(thoughts PRIVATE ../tools/waker/thoughts_reply_waker.py ../tools/mcp/agent_notes.py)
+    set_source_files_properties(../tools/waker/thoughts_reply_waker.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/tools/waker)
+    set_source_files_properties(../tools/mcp/agent_notes.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/tools/mcp)
     # Keep macOS privacy permissions associated with the same app across builds:
     # sign with the persistent local identity of tools/macos/setup-signing.py.
     # On by default where that identity exists; signing then fails rather than

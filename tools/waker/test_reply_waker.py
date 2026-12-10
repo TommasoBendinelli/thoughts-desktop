@@ -5,7 +5,9 @@
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
+import signal
 import threading
 import signal
 import types
@@ -41,6 +43,8 @@ STUDY = "44444444-4444-4444-8444-444444444444"  # a project session on this mach
 OWNER = "55555555-5555-4555-8555-555555555555"  # a topic owner's session
 DESK = "66666666-6666-4666-8666-666666666666"  # the fallback session
 ENDED = "77777777-7777-4777-8777-777777777777"  # a Remote Control session that has ended
+AGY = "88888888-8888-4888-8888-888888888888"  # an Antigravity conversation
+CDX = "99999999-9999-4999-8999-999999999999"  # a Codex chat
 DEVICE = "laptop-device"
 
 
@@ -147,6 +151,13 @@ def make_config(home, **values):
         "confirm_seconds": 3,
         "busy_wait_seconds": 5,
         "claude_json": str(home / "claude.json"),
+        # Only the fake ~/.claude: this machine's own managed settings must not change the tests.
+        "bypass_policy_files": [str(home / "claude" / "remote-settings.json"), str(home / "claude" / "settings.json")],
+        # Only the fake Antigravity: this machine's own app must not change the tests.
+        "antigravity_dir": str(home / "antigravity"),
+        "antigravity_language_server": str(home / "language_server"),
+        "codex_home": str(home / "codex"),
+        "codex_cli": str(home / "codex-cli"),
     }
     base.update(values)
     (home / "waker").mkdir(exist_ok=True)
@@ -537,6 +548,34 @@ def test_a_closed_session_idle_for_hours_is_trimmed_then_resumed_in_its_folder(h
     assert entry["trimmed"] is True and entry["trim_cost_usd"] == 0.12 and entry["cost_usd"] == 0.12
 
 
+@pytest.mark.parametrize("settings_file", ["remote-settings.json", "settings.json"])
+def test_a_bypass_session_is_resumed_in_auto_where_the_machine_turns_bypass_off(home, settings_file):
+    # An organization's settings (or the user's) can disable bypassPermissions; claude would then not run the
+    # session in its own mode, so it is woken in auto.
+    (home / "claude" / settings_file).write_text(
+        json.dumps({"permissions": {"disableBypassPermissionsMode": "disable"}})
+    )
+    waker = make_waker(home)
+    transcript(home, STUDY, mode="bypassPermissions")
+    waker.claude = FakeClaude(waker.config, waker.sessions)
+    status, detail = waker.wake(reply_row(), json.loads(reply_row()["payload"]), Decision("deliver", STUDY, "x"), {})
+    assert status == "done" and "(auto mode)" in detail
+    for run in waker.claude.runs:
+        assert run["argv"][run["argv"].index("--permission-mode") + 1] == "auto"
+
+
+def test_other_modes_and_unreadable_settings_leave_the_session_mode_alone(home):
+    (home / "claude" / "remote-settings.json").write_text("{not json")
+    (home / "claude" / "settings.json").write_text(json.dumps({"permissions": {"defaultMode": "plan"}}))
+    waker = make_waker(home)
+    assert waker.sessions.wake_mode("bypassPermissions") == "bypassPermissions"
+    (home / "claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"disableBypassPermissionsMode": "disable"}})
+    )
+    assert waker.sessions.wake_mode("bypassPermissions") == "auto"
+    assert waker.sessions.wake_mode("acceptEdits") == "acceptEdits" and waker.sessions.wake_mode(None) is None
+
+
 def test_a_recently_active_closed_session_is_resumed_without_trimming(home):
     waker = make_waker(home, resume_extra_args=["--strict-mcp-config"])
     transcript(home, STUDY, age_hours=0.5)
@@ -545,6 +584,7 @@ def test_a_recently_active_closed_session_is_resumed_without_trimming(home):
     assert len(waker.claude.runs) == 1 and waker.claude.runs[0]["argv"][-1] == "--strict-mcp-config"
     # A resumed session is told to end its turn once it answered, never to keep a watcher running.
     assert waker.claude.runs[0]["message"].endswith(waker_module.RESUMED_ONLY_TO_ANSWER)
+    assert "do not start a reply watcher" in waker.claude.runs[0]["message"]
 
 
 def test_a_resumed_session_that_cannot_use_its_thoughts_tools_is_handed_over(home):
@@ -1239,6 +1279,60 @@ def test_the_fallback_does_not_watch_copy_for_agent_text_another_waker_delivered
     assert waker.decide(plain_row).action == "watch"
 
 
+def test_the_fallback_watches_copy_for_agent_text_until_its_delivery_cannot_fail(home):
+    # 10 Dec: the Mac waker claimed a page, its delivery failed (claude was gone) and it handed the page over, but the
+    # fallback had already taken the claim for a delivery: the page was lost, with no notice.
+    thoughts = FakeThoughts()
+    transcript(home, DESK)
+    waker = make_waker(home, thoughts, fallback_session_id=DESK)
+    thoughts.handlings[PAGE] = {**claimed(minutes_ago=1), "item_id": PAGE, "note_id": PAGE}
+    decision = waker.decide(copy_row())
+    assert decision.action == "watch" and decision.seconds == 60 and "cannot fail" in decision.why
+    # A resume can take up to resume_timeout_seconds: still watched, less often.
+    thoughts.handlings[PAGE] = {**claimed(minutes_ago=20), "item_id": PAGE, "note_id": PAGE}
+    decision = waker.decide(copy_row())
+    assert decision.action == "watch" and decision.seconds == 300
+    # The delivery failed and the page was handed over: decided again, and the owner is told.
+    thoughts.handlings[PAGE] = {"claim": None, "wake_target": target(machine="server"), "covered_by": []}
+    thoughts.claims[PAGE] = [(409, {"error_code": "agent_note_covered", "retry_after": 600})]
+    assert waker.decide(copy_row()).action == "wait"
+    decision = waker.decide(copy_row())
+    assert decision.action == "tell" and "could not be woken" in decision.why
+    # A waker that is not the fallback leaves another waker's claim alone, as before.
+    thoughts.handlings[PAGE] = {**claimed(minutes_ago=1), "item_id": PAGE, "note_id": PAGE}
+    assert make_waker(home, thoughts).decide(copy_row()).action == "skip"
+
+
+def test_a_claude_the_app_replaced_is_found_again(home, monkeypatch):
+    # 10 Dec: the Claude app moved its bundled claude from 2.1.331 to 2.1.334 and deleted the old one; the Mac waker,
+    # running since 8 Dec, kept the old path and every wake failed with "No such file or directory".
+    import shutil
+
+    bundles = home / "Library" / "Application Support" / "Claude" / "claude-code"
+
+    def bundle(version, build):
+        path = bundles / version / build / "claude.app" / "Contents" / "MacOS" / "claude"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"#!/bin/sh\necho '{version} (Claude Code)'\n")
+        path.chmod(0o755)
+        return path
+
+    old = bundle("2.1.331", "5cdc5c10ac5c")
+    monkeypatch.setenv("HOME", str(home))
+    claude = Claude(make_config(home, claude="auto"), None, threading.Event())
+    assert claude.binary == str(old) and claude.version == "2.1.331"
+    new = bundle("2.1.334", "0a42002829ef")
+    shutil.rmtree(bundles / "2.1.331")
+    assert claude.current_binary() == str(new) and claude.version == "2.1.334"
+    # One that is still there is kept, even when a newer one arrives (it is found again once it is gone).
+    bundle("2.1.335", "1b2c3d4e5f60")
+    assert claude.current_binary() == str(new)
+    # The Thoughts app names the Claude app's claude in the config: once that is gone, this machine's is searched for.
+    named = Claude(make_config(home, claude=str(new)), None, threading.Event())
+    shutil.rmtree(bundles / "2.1.334")
+    assert named.current_binary().endswith("2.1.335/1b2c3d4e5f60/claude.app/Contents/MacOS/claude") and named.version == "2.1.335"
+
+
 # --- a new session from the phone (origin.start_session) ---------------------------------------------------
 
 
@@ -1754,3 +1848,219 @@ def test_a_new_session_for_one_computer_is_left_to_that_computers_app(home):
         waker = make_waker(home, thoughts, start_sessions=starts)
         decision = waker.decide(event)
         assert decision.action == "skip" and not any(call[0] == "claim" for call in thoughts.calls)
+
+
+# --- Antigravity -----------------------------------------------------------------------------------------------
+
+
+def antigravity_app(home, conversation_id=AGY, title="Lens notes", running=True):
+    """A fake Antigravity: a conversation file with one step, its summary, the running app's hub file, and a language
+    server whose agentapi send-message appends the message to the conversation as a step (as the app does)."""
+    root = home / "antigravity"
+    (root / "conversations").mkdir(parents=True, exist_ok=True)
+    (root / "daemon").mkdir(exist_ok=True)
+    with sqlite3.connect(root / "conversations" / f"{conversation_id}.db") as db:
+        db.execute("create table if not exists steps (idx integer primary key, step_type integer, step_payload blob)")
+        db.execute("insert into steps (step_type, step_payload) values (14, ?)", (b"the first question",))
+    with sqlite3.connect(root / "conversation_summaries.db") as db:
+        db.execute(
+            "create table if not exists conversation_summaries (conversation_id text primary key, title text, "
+            "step_count integer, status text, workspace_uris text, last_modified_time datetime, "
+            "parent_conversation_id text not null default '', nesting_depth integer not null default 0, "
+            "killed numeric not null default false)"
+        )
+        changed = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
+        db.execute(
+            "insert or replace into conversation_summaries (conversation_id, title, step_count, status, workspace_uris, "
+            "last_modified_time) values (?, ?, 1, 'CASCADE_RUN_STATUS_IDLE', ?, ?)",
+            (conversation_id, title, json.dumps([f"file://{home}/work"]), changed),
+        )
+        # A subagent's conversation is not one of the owner's chats.
+        db.execute(
+            "insert or replace into conversation_summaries (conversation_id, title, step_count, status, workspace_uris, "
+            "last_modified_time, parent_conversation_id, nesting_depth) values ('bbbbbbbb-0000-4000-8000-000000000001', "
+            "'Browser subagent', 1, 'CASCADE_RUN_STATUS_IDLE', '[]', ?, ?, 1)",
+            (changed, conversation_id),
+        )
+    hub = root / "daemon" / "hub_4242.json"
+    if running:
+        hub.write_text(json.dumps({"pid": os.getpid(), "httpPort": 4242, "csrfToken": "test-csrf"}))
+    elif hub.exists():
+        hub.unlink()
+    server = home / "language_server"
+    server.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sqlite3, sys\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(home / 'agentapi.log')!r}, 'a') as log:\n"
+        "    log.write(json.dumps([args, os.environ.get('ANTIGRAVITY_LS_ADDRESS'),"
+        " os.environ.get('ANTIGRAVITY_CSRF_TOKEN')]) + '\\n')\n"
+        f"with sqlite3.connect(os.path.join({str(root / 'conversations')!r}, args[2] + '.db')) as db:\n"
+        "    db.execute('insert into steps (step_type, step_payload) values (101, ?)', (args[3].encode(),))\n"
+        "print(json.dumps({'response': {'sendMessage': {'recipientId': args[2], 'content': args[3]}}}))\n"
+    )
+    server.chmod(0o755)
+    return root
+
+
+def agentapi_calls(home):
+    path = home / "agentapi.log"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_an_antigravity_conversation_that_sent_a_note_is_registered_while_the_app_runs(home):
+    thoughts = FakeThoughts()
+    thoughts.notes_list = [{"sender_device_id": DEVICE, "origin": {"conversation_id": AGY}}]
+    waker = make_waker(home, thoughts)
+    antigravity_app(home)
+    waker.refresh_conversations()
+    [record] = waker.registration()["sessions"]
+    assert record["session_id"] == AGY and record["kind"] == "antigravity" and record["title"] == "Lens notes"
+    assert record["wakeable"] is True and record["state"] == "idle" and record["folder"] == str(home / "work")
+    antigravity_app(home, running=False)
+    [record] = waker.registration()["sessions"]
+    assert record["wakeable"] is False and record["state"] == "closed"
+    assert waker.sessions.info(AGY).why_not == "Antigravity is not running"
+
+
+def test_a_reply_is_posted_into_the_antigravity_conversation_that_sent_the_note(home):
+    thoughts = FakeThoughts()
+    waker = make_waker(home, thoughts)
+    antigravity_app(home)
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", AGY, "It is yours: you sent the note."))
+    assert waker.state.event(row["id"])["status"] == "awaiting_answer"
+    [(args, address, token)] = agentapi_calls(home)
+    assert args[:3] == ["agentapi", "send-message", AGY] and (address, token) == ("127.0.0.1:4242", "test-csrf")
+    assert f"reply {REPLY}]" in args[3] and f'get_note_reply(note_id="{NOTE}")' in args[3]
+    assert f"your conversation id is {AGY}" in args[3]
+    [entry] = [json.loads(line) for line in waker.config.wakes_log.read_text().splitlines()]
+    assert entry["method"] == "antigravity" and entry["status"] == "done" and entry["offset"] == 1
+    assert "Lens notes" in entry["detail"]
+    # Steps after the posted pointer's own: the conversation took it up.
+    assert waker.sessions.antigravity.steps(AGY) == 2
+
+
+def test_a_pointer_an_earlier_attempt_posted_is_not_posted_again(home):
+    waker = make_waker(home)
+    antigravity_app(home)
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    info = waker.sessions.info(AGY)
+    text = pointer("reply", json.loads(row["payload"]), AGY, "laptop", "x")
+    nonce = waker_module.pointer_tag("reply", json.loads(row["payload"]), "laptop")
+    assert waker.post_antigravity(info, text, nonce, {"event": row["id"]})[0] == "done"
+    status, detail = waker.post_antigravity(info, text, nonce, {"event": row["id"]})
+    assert status == "done" and "earlier attempt" in detail and len(agentapi_calls(home)) == 1
+
+
+def test_an_antigravity_conversation_is_not_posted_to_while_the_app_is_closed(home):
+    thoughts = FakeThoughts()
+    waker = make_waker(home, thoughts, max_attempts=1)
+    antigravity_app(home, running=False)
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", AGY, "x"))
+    assert agentapi_calls(home) == [] and thoughts.calls[-1][:3] == ("handover", REPLY, "laptop")
+
+
+# --- Codex -----------------------------------------------------------------------------------------------------
+
+
+def codex_app(home, take_queued=False):
+    """A fake Codex: state_5.sqlite with one app chat (and an exec run, a subagent's, an archived and an old one), its
+    rollout, and a command line whose queue records the message (and, as an open chat in the app would, writes it to
+    the rollout when take_queued) and whose exec resume appends the prompt and an answer to the rollout."""
+    root = home / "codex"
+    (root / "sessions").mkdir(parents=True, exist_ok=True)
+    rollout = root / "sessions" / f"rollout-{CDX}.jsonl"
+    rollout.write_text(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}}) + "\n")
+    os.utime(rollout, (time.time() - 3600, time.time() - 3600))
+    now = int(time.time() * 1000)
+    with sqlite3.connect(root / "state_5.sqlite") as db:
+        db.execute("create table threads (id text primary key, rollout_path text, cwd text, name text, title text, source text, "
+                   "archived integer, updated_at_ms integer, attached_thread_parent_id text)")
+        rows = [(CDX, str(rollout), str(home / "work"), "", "Lens questions\nmore", "vscode", 0, now, None),
+                ("aaaaaaaa-0000-4000-8000-000000000001", "", "", "", "Reply READY", "exec", 0, now, None),
+                ("aaaaaaaa-0000-4000-8000-000000000002", "", "", "", "Guardian review", '{"subagent":{"other":"guardian"}}', 0, now, None),
+                ("aaaaaaaa-0000-4000-8000-000000000003", "", "", "", "Old", "vscode", 1, now, None),
+                ("aaaaaaaa-0000-4000-8000-000000000004", "", "", "", "Older", "vscode", 0, now - 40 * 86400 * 1000, None)]
+        db.executemany("insert into threads values (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    cli = home / "codex-cli"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "text = sys.stdin.read() if args[:2] == ['exec', 'resume'] else args[args.index('--message') + 1]\n"
+        f"with open({str(home / 'codex.log')!r}, 'a') as log:\n"
+        "    log.write(json.dumps([args[:3], text, os.getcwd()]) + '\\n')\n"
+        f"take = {take_queued!r} or args[:2] == ['exec', 'resume']\n"
+        "if take:\n"
+        f"    with open({str(rollout)!r}, 'a') as rollout:\n"
+        "        rollout.write(json.dumps({'payload': {'type': 'message', 'role': 'user', 'content': [{'text': text}]}}) + '\\n')\n"
+        "        rollout.write(json.dumps({'payload': {'type': 'message', 'role': 'assistant', 'content': [{'text': 'Sent a note.'}]}}) + '\\n')\n"
+        "print('ok')\n"
+    )
+    cli.chmod(0o755)
+    return rollout
+
+
+def codex_calls(home):
+    path = home / "codex.log"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_recent_antigravity_and_codex_chats_are_registered(home):
+    waker = make_waker(home)
+    antigravity_app(home)
+    codex_app(home)
+    records = {record["session_id"]: record for record in waker.registration()["sessions"]}
+    assert set(records) == {AGY, CDX}  # not the exec run, the subagent's, the archived or the old chat
+    assert records[CDX]["kind"] == "codex" and records[CDX]["title"] == "Lens questions"
+    assert records[CDX]["wakeable"] is True and records[CDX]["folder"] == str(home / "work")
+    assert records[AGY]["kind"] == "antigravity"
+    # Where Codex's command line is missing (a server with only its history), its chats are not listed.
+    (home / "codex-cli").unlink()
+    assert {record["session_id"] for record in waker.registration()["sessions"]} == {AGY}
+
+
+def test_a_closed_codex_chat_gets_the_pointer_queued_then_resumed(home):
+    thoughts = FakeThoughts()
+    waker = make_waker(home, thoughts, codex_queue_wait_seconds=1)
+    codex_app(home)
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", CDX, "It is yours: you sent the note."))
+    assert waker.state.event(row["id"])["status"] == "awaiting_answer"
+    queue, resume = codex_calls(home)
+    assert queue[0] == ["queue", "--thread", CDX] and f"reply {REPLY}]" in queue[1]
+    assert resume[0] == ["exec", "resume", "--skip-git-repo-check"] and resume[1] == queue[1]
+    assert resume[2] == os.path.realpath(home / "work")
+    [entry] = [json.loads(line) for line in waker.config.wakes_log.read_text().splitlines()]
+    assert entry["method"] == "codex" and entry["status"] == "done" and entry["confirmed"] == "resumed"
+
+
+def test_a_codex_chat_open_in_the_app_takes_the_queued_pointer(home):
+    waker = make_waker(home, codex_queue_wait_seconds=10)
+    codex_app(home, take_queued=True)
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", CDX, "x"))
+    assert [call[0][0] for call in codex_calls(home)] == ["queue"]
+    [entry] = [json.loads(line) for line in waker.config.wakes_log.read_text().splitlines()]
+    assert entry["status"] == "done" and entry["confirmed"] == "taken in the Codex app"
+
+
+def test_a_working_codex_chat_is_not_resumed_and_the_pointer_is_queued_once(home):
+    waker = make_waker(home, codex_queue_wait_seconds=1)
+    rollout = codex_app(home)
+    os.utime(rollout, None)  # written just now: a turn runs in the app
+    row = reply_row()
+    waker.state.add_event({"id": row["id"], "kind": "reply", "payload": json.loads(row["payload"])})
+    info = waker.sessions.info(CDX)
+    text = pointer("reply", json.loads(row["payload"]), CDX, "laptop", "x")
+    nonce = waker_module.pointer_tag("reply", json.loads(row["payload"]), "laptop")
+    assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
+    assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
+    assert [call[0][0] for call in codex_calls(home)] == ["queue"]

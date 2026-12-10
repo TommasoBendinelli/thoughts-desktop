@@ -6,7 +6,6 @@
 
 #include "dlggeneral.h"
 
-#include <KAuthorized>
 #include <KColorButton>
 #include <KLocalization>
 #include <KLocalizedString>
@@ -138,15 +137,6 @@ DlgGeneral::DlgGeneral(QWidget *parent, Okular::EmbedMode embedMode)
         layout->addRow(QString(), reopen);
     }
 
-#if !OKULAR_FORCE_DRM
-    if (KAuthorized::authorize(QStringLiteral("skip_drm"))) {
-        // Checkbox: Obey DRM
-        QCheckBox *obeyDrm = new QCheckBox(this);
-        obeyDrm->setText(i18nc("@option:check Config dialog, general page", "Obey DRM limitations"));
-        obeyDrm->setObjectName(QStringLiteral("kcfg_ObeyDRM"));
-        layout->addRow(programFeaturesLabel(), obeyDrm);
-    }
-#endif
 
     if (embedMode != Okular::ViewerWidgetMode) {
         // Checkbox: watch file for changes
@@ -156,11 +146,6 @@ DlgGeneral::DlgGeneral(QWidget *parent, Okular::EmbedMode embedMode)
         layout->addRow(programFeaturesLabel(), watchFile);
     }
 
-    // Checkbox: show backend selection dialog
-    QCheckBox *showBackendSelectionDialog = new QCheckBox(this);
-    showBackendSelectionDialog->setText(i18nc("@option:check Config dialog, general page", "Show backend selection dialog"));
-    showBackendSelectionDialog->setObjectName(QStringLiteral("kcfg_ChooseGenerators"));
-    layout->addRow(programFeaturesLabel(), showBackendSelectionDialog);
 
     if (embedMode != Okular::ViewerWidgetMode) { // TODO Makes sense?
         // Checkbox: RTL document layout
@@ -170,25 +155,11 @@ DlgGeneral::DlgGeneral(QWidget *parent, Okular::EmbedMode embedMode)
         layout->addRow(programFeaturesLabel(), useRtl);
     }
 
-    QCheckBox *useFileInfoForContinuousMode = new QCheckBox(this);
-    useFileInfoForContinuousMode->setText(i18nc("@option:check Config dialog, general page", "Use file information to determine whether to open in continuous mode by default"));
-    useFileInfoForContinuousMode->setObjectName(QStringLiteral("kcfg_UseFileInfoForViewContinuous"));
-    layout->addRow(programFeaturesLabel(), useFileInfoForContinuousMode);
-
     QCheckBox *openInContinuousModeByDefault = new QCheckBox(this);
     openInContinuousModeByDefault->setObjectName(QStringLiteral("kcfg_ViewContinuous"));
     layout->addRow(programFeaturesLabel(), openInContinuousModeByDefault);
 
-    auto setOpenInContinuousModeByDefaultText = [useFileInfoForContinuousMode, openInContinuousModeByDefault]() {
-        if (useFileInfoForContinuousMode->isChecked()) {
-            openInContinuousModeByDefault->setText(i18nc("@option:check Config dialog, general page", "For files without file information, open in continuous mode by default"));
-        } else {
-            openInContinuousModeByDefault->setText(i18nc("@option:check Config dialog, general page", "Open in continuous mode by default"));
-        }
-    };
-
-    setOpenInContinuousModeByDefaultText();
-    connect(useFileInfoForContinuousMode, &QCheckBox::toggled, this, setOpenInContinuousModeByDefaultText);
+    openInContinuousModeByDefault->setText(i18nc("@option:check Config dialog, general page", "Open in continuous mode by default"));
 
     QCheckBox *continueFromLastViewedPage = new QCheckBox(this);
     continueFromLastViewedPage->setText(i18nc("@option:check Config dialog, general page", "Continue from last viewed page"));

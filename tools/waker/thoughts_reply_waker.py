@@ -3,11 +3,12 @@
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
 """thoughts-reply-waker: wake the Claude Code session that should answer the owner's reply, on its own machine.
 
-One waker runs on each machine (on a Linux server as a systemd user service, on a Mac as a LaunchAgent; the same
-code). On Windows the Thoughts desktop app runs this copy itself (tools/waker, shell/wakersupervisor.cpp) with the
-Python it installs: the device token comes from Windows Credential Manager through the Thoughts tools (agent_notes),
-and the app stops it by closing its standard input (stop_on_stdin_eof). This copy is vendored from the Thoughts
-connectors' reply-agent/thoughts_reply_waker.py (43acadb) with the Windows parts added (see "this computer" below).
+One waker runs on each machine (the same code everywhere). On Windows and on the Mac the Thoughts desktop app runs this
+copy itself (tools/waker, shell/wakersupervisor.cpp): on Windows with the Python it installs, on the Mac with a Python 3
+of the Mac's own (ClaudeCode::systemPython). The device token comes from the Keychain or Windows Credential Manager
+through the Thoughts tools (agent_notes), and the app stops it by closing its standard input (stop_on_stdin_eof). On a
+Linux server it runs as a systemd user service. The Thoughts connectors' reply-agent/thoughts_reply_waker.py is the same
+file.
 
 Events (from every agent and every machine):
   reply    the owner's reply to an agent note
@@ -44,12 +45,19 @@ with a wake_target marked new_session: the waker starts a new background session
 (standin_fallback_id), claims the item for it and delivers it; while that session can be woken, it is the fallback.
 When nobody can take an item (the fallback session itself failed or did not answer, claude cannot sign in), the
 waker tells the owner once with a short agent note (origin.kind "waker_notice").
+
+Memory: the waker itself needs about 50 MB. Resumed sessions run one at a time (max_resumes). On Linux every claude
+process it starts runs in a transient systemd scope of its own (run_scopes): a reply's run is capped (run_memory_max)
+and ends with everything it left behind; background sessions (the phone's new study sessions, the stand-in) run in a
+scope that a restart of the waker leaves alone, and each is stopped after background_idle_stop_minutes idle (claude
+stop keeps the conversation; the next item resumes it). Elsewhere a run's process group ends with it.
 Every outcome is a line in logs/wakes.jsonl.
 
 The pointer only points (note id, reply id): the woken session reads the owner's words itself with its Thoughts tool
 (get_note_reply / get_note), the trusted path, and that tool hands it the answering rules. A live session is never
 resumed headlessly (its answer would become a branch the live process never sees), and a server Remote Control
-session that has ended is not revived: it is registered as not wakeable, so its replies go to the fallback session.
+session that has ended is not revived: it is registered as not wakeable, so its replies go to the fallback session
+(or, when that is the one gone, to the new study session started in its place).
 
 While a computer is asleep its waker does not beat; the server keeps that computer's sessions' items from the
 fallback for fallback_after_hours (8), then the fallback session answers them.
@@ -238,6 +246,8 @@ VERSION = "1"
 # The exit code of `run` when another waker runs in the same home.
 ALREADY_RUNNING = 3
 HOME = Path(os.environ.get("REPLY_WAKER_HOME", Path.home() / "thoughts-reply-waker")).expanduser()
+# datetime.UTC is Python 3.11's; the Mac's own Python can be 3.9 (the Command Line Tools').
+UTC = dt.timezone.utc
 WAKERS_CAPABILITY = "agent_note_wakers_v1"
 PHONE_PAGE = "phone_page"
 WAKER_NOTICE = "waker_notice"
@@ -274,6 +284,10 @@ DEFAULTS = {
     # null: CLAUDE_CONFIG_DIR, else ~/.claude (and ~/.claude.json beside it).
     "claude_dir": None,
     "claude_json": None,
+    # Settings files that can turn bypassPermissions off on this machine (permissions.disableBypassPermissionsMode
+    # "disable"). Empty (None): the organization's remote settings and the user's settings in claude_dir, and the
+    # machine's managed settings.
+    "bypass_policy_files": None,
     "desktop_sessions_dir": (
         "%APPDATA%/Claude/claude-code-sessions" if WINDOWS else "~/Library/Application Support/Claude/claude-code-sessions"
     ),
@@ -334,6 +348,8 @@ DEFAULTS = {
     # New sessions the owner starts from the phone (a page with origin.start_session): started by this waker when
     # start_sessions is true (null: the fallback's waker), in start_session_folder (Claude Code must trust it: run
     # claude there once and accept), as background sessions (claude --bg), with this permission mode and model.
+    # With start_session_remote_control they also get Remote Control under their name, so they are listed in the
+    # Claude app of this machine's claude.ai account.
     # auto, as Remote Control gives the sessions the owner starts from the Claude app: nobody is there to answer
     # permission prompts, and the classifier still checks each action.
     "start_sessions": None,
@@ -341,7 +357,23 @@ DEFAULTS = {
     "start_session_permission_mode": "auto",
     "start_session_model": None,
     "start_session_name": "Study session",
+    "start_session_remote_control": True,
     "start_timeout_seconds": 90,
+    # Antigravity (Google's agent app) on this machine: its conversations that sent notes are woken by posting the
+    # pointer into the running app with its agentapi, which starts a turn there. Nothing happens where the folder
+    # does not exist.
+    "antigravity_dir": "~/.gemini/antigravity",
+    "antigravity_language_server": "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+    "antigravity_timeout_seconds": 60,
+    # Codex (OpenAI's agent app) on this machine: a message to one of its chats is queued (an open chat takes it in
+    # the app); a chat that did not take it is resumed with the app's own command line, which runs the turn.
+    "codex_home": "~/.codex",
+    "codex_cli": "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "codex_queue_wait_seconds": 45,
+    "codex_timeout_seconds": 900,
+    # Recent chats of those apps are listed too (Send to Agent), not only the ones that sent notes.
+    "app_chats_days": 14,
+    "app_chats_max": 15,
     # While claude cannot sign in on this machine, items wait and are tried again this often.
     "auth_retry_minutes": 10,
     "heartbeat_seconds": 30,
@@ -382,15 +414,15 @@ def expand(value) -> Path | None:
 
 
 def utc_now() -> dt.datetime:
-    return dt.datetime.now(dt.UTC)
+    return dt.datetime.now(UTC)
 
 
 def iso(value: float | dt.datetime | None) -> str | None:
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        value = dt.datetime.fromtimestamp(value, dt.UTC)
-    return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+        value = dt.datetime.fromtimestamp(value, UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def parse_time(value) -> dt.datetime | None:
@@ -400,7 +432,7 @@ def parse_time(value) -> dt.datetime | None:
         parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @dataclass
@@ -488,7 +520,7 @@ class Config:
                 return ZoneInfo(name)
             except (KeyError, ValueError, OSError):
                 log.warning("local_zone %r is unknown here; using this computer's time zone", name)
-        return dt.datetime.now().astimezone().tzinfo or dt.UTC
+        return dt.datetime.now().astimezone().tzinfo or UTC
 
 
 # --- the Thoughts server ------------------------------------------------------------------------------
@@ -672,9 +704,12 @@ class SessionInfo:
     archived: bool = False
     wakeable: bool = False
     why_not: str | None = None
+    app_state: str | None = None  # idle | busy for a conversation another app holds (Antigravity)
 
     @property
     def state(self) -> str:
+        if self.app_state:
+            return self.app_state
         return "closed" if self.live is None else self.live.status
 
     def record(self) -> dict:
@@ -844,6 +879,224 @@ def transcript_facts(path: Path, max_bytes: int = 8 * 1024 * 1024) -> dict:
         chunk *= 4
 
 
+class Antigravity:
+    """Antigravity's conversations on this machine. Each is conversations/<id>.db (its steps); conversation_summaries.db
+    has its title, step count and run status; daemon/hub_<port>.json says where the running app listens. A message
+    posted with the app's agentapi (language_server agentapi send-message) starts a turn in that conversation."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.root = config.path("antigravity_dir")
+
+    def available(self) -> bool:
+        return self.root is not None and (self.root / "conversations").is_dir()
+
+    def database(self, conversation_id: str) -> Path | None:
+        if not self.available() or not UUID_TEXT.match(conversation_id or ""):
+            return None
+        path = self.root / "conversations" / f"{conversation_id}.db"
+        return path if path.is_file() else None
+
+    def query(self, path: Path, sql: str, args: tuple = ()) -> list[tuple]:
+        """Rows of a read-only query on one of the app's SQLite files (written by the app while we read)."""
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as db:
+                return db.execute(sql, args).fetchall()
+        except sqlite3.Error as error:
+            log.debug("antigravity %s: %s", path.name, error)
+            return []
+
+    def summary(self, conversation_id: str) -> dict:
+        """title, step_count, status (CASCADE_RUN_STATUS_IDLE, ...), workspace and last_modified of a conversation."""
+        path = self.root / "conversation_summaries.db" if self.root else None
+        if path is None or not path.is_file():
+            return {}
+        rows = self.query(
+            path,
+            "select title, step_count, status, workspace_uris, last_modified_time from conversation_summaries "
+            "where conversation_id = ?",
+            (conversation_id,),
+        )
+        if not rows:
+            return {}
+        title, steps, status, workspaces, modified = rows[0]
+        folder = None
+        with contextlib.suppress(ValueError, TypeError):
+            uris = json.loads(workspaces or "[]")
+            if uris and str(uris[0]).startswith("file://"):
+                folder = urllib.parse.unquote(str(uris[0])[len("file://"):])
+        changed = parse_time(str(modified).replace(" ", "T")) if modified else None
+        return {"title": title or None, "step_count": steps, "status": status or "", "folder": folder,
+                "last_modified": changed.timestamp() if changed else None}
+
+    def recent(self, days: float, limit: int) -> list[str]:
+        """The conversations the owner had in the last @p days (no subagent's), newest first."""
+        path = self.root / "conversation_summaries.db" if self.root else None
+        if path is None or not path.is_file() or limit <= 0:
+            return []
+        since = (utc_now() - dt.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        rows = self.query(
+            path,
+            "select conversation_id from conversation_summaries where last_modified_time >= ? and parent_conversation_id = '' "
+            "and nesting_depth = 0 and not killed order by last_modified_time desc limit ?",
+            (since, limit),
+        )
+        return [row[0] for row in rows if isinstance(row[0], str)]
+
+    def steps(self, conversation_id: str) -> int | None:
+        path = self.database(conversation_id)
+        rows = self.query(path, "select count(*) from steps") if path else []
+        return int(rows[0][0]) if rows else None
+
+    def holds(self, conversation_id: str, needle: str) -> bool:
+        """Whether a step of the conversation holds the text (the pointer the waker posted)."""
+        path = self.database(conversation_id)
+        if path is None:
+            return False
+        rows = self.query(path, "select 1 from steps where instr(step_payload, ?) > 0 limit 1", (needle.encode(),))
+        return bool(rows)
+
+    def service(self) -> dict | None:
+        """{address, token} of the running app (its newest hub file whose process runs), or None."""
+        if not self.available():
+            return None
+        found = []
+        for path in (self.root / "daemon").glob("hub_*.json"):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if pid_alive(entry.get("pid")) and entry.get("httpPort") and entry.get("csrfToken"):
+                found.append((path.stat().st_mtime, entry))
+        if not found:
+            return None
+        entry = max(found, key=lambda item: item[0])[1]
+        return {"address": f"127.0.0.1:{int(entry['httpPort'])}", "token": str(entry["csrfToken"])}
+
+    def send(self, conversation_id: str, text: str) -> tuple[bool, str]:
+        """Posts text into the conversation: (posted, detail)."""
+        service = self.service()
+        if service is None:
+            return False, "Antigravity is not running"
+        binary = expand(self.config["antigravity_language_server"])
+        if binary is None or not binary.is_file():
+            return False, f"Antigravity's language server is not at {binary}"
+        env = {**os.environ, "ANTIGRAVITY_LS_ADDRESS": service["address"], "ANTIGRAVITY_CSRF_TOKEN": service["token"]}
+        try:
+            run = subprocess.run(
+                [str(binary), "agentapi", "send-message", conversation_id, text],
+                capture_output=True,
+                text=True,
+                timeout=float(self.config["antigravity_timeout_seconds"]),
+                env=env,
+                **text_options(),
+                **no_window(),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, f"agentapi: {error}"
+        try:
+            answer = json.loads(run.stdout or "{}")
+        except ValueError:
+            answer = {}
+        if run.returncode == 0 and isinstance(answer.get("response"), dict) and "sendMessage" in answer["response"]:
+            return True, "posted"
+        problem = answer.get("error") if isinstance(answer, dict) else None
+        return False, f"agentapi: {problem or (run.stderr or run.stdout or '').strip()[:200] or run.returncode}"
+
+
+class Codex:
+    """Codex's chats on this machine: state_5.sqlite's threads (title, folder, source, rollout file). A message is
+    queued for a chat (codex queue; a chat open in the app takes it), and a chat that did not take it is resumed
+    with the app's command line (codex exec resume), which runs the turn and also delivers what was queued."""
+
+    APP_SOURCES = ("vscode", "cli")
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.root = config.path("codex_home")
+
+    def available(self) -> bool:
+        return self.root is not None and (self.root / "state_5.sqlite").is_file()
+
+    def cli(self) -> Path | None:
+        path = expand(self.config["codex_cli"])
+        return path if path is not None and path.is_file() else None
+
+    def query(self, sql: str, args: tuple = ()) -> list[tuple]:
+        if not self.available():
+            return []
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{self.root / 'state_5.sqlite'}?mode=ro", uri=True, timeout=5)) as db:
+                return db.execute(sql, args).fetchall()
+        except sqlite3.Error as error:
+            log.debug("codex state: %s", error)
+            return []
+
+    def thread(self, thread_id: str) -> dict | None:
+        if not UUID_TEXT.match(thread_id or ""):
+            return None
+        rows = self.query(
+            "select rollout_path, cwd, coalesce(nullif(name, ''), nullif(title, '')), source, archived, updated_at_ms "
+            "from threads where id = ?",
+            (thread_id,),
+        )
+        if not rows:
+            return None
+        rollout, cwd, title, source, archived, updated = rows[0]
+        return {"rollout": Path(rollout) if rollout else None, "cwd": cwd or None, "title": (title or "").splitlines()[0][:200] if title else None,
+                "source": source, "archived": bool(archived), "updated": (updated or 0) / 1000 or None}
+
+    def recent(self, days: float, limit: int) -> list[str]:
+        """The owner's chats (the app's or the terminal's, no subagent's) of the last @p days, newest first."""
+        if limit <= 0:
+            return []
+        since = int((time.time() - days * 86400) * 1000)
+        marks = ", ".join("?" for _ in self.APP_SOURCES)
+        rows = self.query(
+            f"select id from threads where not archived and source in ({marks}) and coalesce(attached_thread_parent_id, '') = '' "
+            # Chats Codex makes for itself are titled with a tag (<realtime_delegation>).
+            "and coalesce(nullif(name, ''), title, '') not like '<%' and updated_at_ms >= ? order by updated_at_ms desc limit ?",
+            (*self.APP_SOURCES, since, limit),
+        )
+        return [row[0] for row in rows if isinstance(row[0], str)]
+
+    @staticmethod
+    def tail(rollout: Path | None, offset: int) -> str:
+        if rollout is None or not rollout.is_file():
+            return ""
+        with rollout.open("rb") as handle:
+            handle.seek(max(0, offset))
+            return handle.read(16 * 1024 * 1024).decode("utf-8", errors="replace")
+
+    def holds(self, rollout: Path | None, needle: str, offset: int) -> bool:
+        return needle in self.tail(rollout, offset)
+
+    def answered_after(self, rollout: Path | None, offset: int) -> bool:
+        text = self.tail(rollout, offset)
+        return '"role":"assistant"' in text or '"type":"agent_message"' in text
+
+    def run(self, arguments: list[str], text: str | None, cwd: str | None, timeout: float) -> tuple[bool, str]:
+        cli = self.cli()
+        if cli is None:
+            return False, f"Codex's command line is not at {self.config['codex_cli']}"
+        folder = cwd if cwd and Path(cwd).is_dir() else str(Path.home())
+        try:
+            run = subprocess.run([str(cli), *arguments], input=text if text is not None else "", capture_output=True, text=True,
+                                 timeout=timeout, cwd=folder, **text_options(), **no_window())
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, f"codex: {error}"
+        if run.returncode == 0:
+            return True, (run.stdout or "").strip()[-300:]
+        return False, f"codex {arguments[0]}: {((run.stderr or run.stdout or '').strip() or str(run.returncode))[-300:]}"
+
+    def queue(self, thread_id: str, text: str) -> tuple[bool, str]:
+        return self.run(["queue", "--thread", thread_id, "--message", text], None, None, 60)
+
+    def resume(self, thread_id: str, text: str, cwd: str | None) -> tuple[bool, str]:
+        return self.run(["exec", "resume", "--skip-git-repo-check", thread_id, "-"], text, cwd,
+                        float(self.config["codex_timeout_seconds"]))
+
+
 class Sessions:
     """What this waker knows about the sessions of its machine: the registry, transcripts, the Claude app's store, and
     what it saw itself (the kind of a session that has ended)."""
@@ -859,6 +1112,8 @@ class Sessions:
         self._desktop: dict[str, tuple[float, dict]] = {}
         self._trust: tuple[float, set[str]] | None = None
         self.cache_lock = threading.Lock()
+        self.antigravity = Antigravity(config)
+        self.codex = Codex(config)
 
     def facts(self, transcript: Path) -> dict:
         """transcript_facts, read again only when the transcript changed."""
@@ -942,7 +1197,7 @@ class Sessions:
         cwd = (running.cwd if running else None) or app.get("cwd") or (remembered or {}).get("cwd")
         transcript = find_transcript(self.projects_dir, session_id, cwd)
         if running is None and transcript is None:
-            return None
+            return self.antigravity_info(session_id) or self.codex_info(session_id)
         facts = self.facts(transcript) if transcript is not None else {}
         cwd = cwd or facts.get("cwd")
         kind = running.kind if running else (remembered or {}).get("kind") or ("desktop" if app else "unknown")
@@ -961,13 +1216,74 @@ class Sessions:
             live=running,
             transcript=transcript,
             last_active=last_active,
-            permission_mode=app.get("permissionMode") or facts.get("permission_mode"),
+            permission_mode=self.wake_mode(app.get("permissionMode") or facts.get("permission_mode")),
             model=app.get("model") or facts.get("model"),
             effort=app.get("effort") or facts.get("effort"),
             archived=bool(app.get("isArchived")),
         )
         info.wakeable, info.why_not = self.wakeable(info)
         return info
+
+    def antigravity_info(self, session_id: str) -> SessionInfo | None:
+        """An Antigravity conversation of this machine (kind antigravity), or None. It can be woken while the app
+        runs; its transcript is its conversation file."""
+        database = self.antigravity.database(session_id)
+        if database is None:
+            return None
+        summary = self.antigravity.summary(session_id)
+        try:
+            changed = max(path.stat().st_mtime for path in database.parent.glob(f"{session_id}.db*"))
+        except (OSError, ValueError):
+            changed = None
+        info = SessionInfo(
+            session_id=session_id,
+            title=summary.get("title") or f"Antigravity conversation {session_id[:8]}",
+            folder=summary.get("folder"),
+            kind="antigravity",
+            live=None,
+            transcript=database,
+            last_active=max(filter(None, (changed, summary.get("last_modified"))), default=None),
+        )
+        if not self.allowed(session_id):
+            info.why_not = "excluded by the waker's configuration"
+        elif self.antigravity.service() is None:
+            info.why_not = "Antigravity is not running"
+        else:
+            info.wakeable = True
+            info.app_state = "idle" if summary.get("status", "").endswith("_IDLE") else "busy" if summary else "idle"
+        return info
+
+    def codex_info(self, session_id: str) -> SessionInfo | None:
+        """A Codex chat of this machine (kind codex), or None. Its transcript is its rollout file."""
+        thread = self.codex.thread(session_id)
+        if thread is None:
+            return None
+        info = SessionInfo(
+            session_id=session_id,
+            title=thread["title"] or f"Codex conversation {session_id[:8]}",
+            folder=thread["cwd"],
+            kind="codex",
+            live=None,
+            transcript=thread["rollout"],
+            last_active=thread["updated"],
+        )
+        if not self.allowed(session_id):
+            info.why_not = "excluded by the waker's configuration"
+        elif thread["archived"]:
+            info.why_not = "archived in Codex"
+        elif self.codex.cli() is None:
+            info.why_not = "Codex's command line is not installed here"
+        else:
+            info.wakeable = True
+            info.app_state = "idle"
+        return info
+
+    def recent_app_chats(self) -> list[str]:
+        """The owner's recent Antigravity and Codex chats, to be listed as well as the ones that sent notes."""
+        days, limit = float(self.config["app_chats_days"]), int(self.config["app_chats_max"])
+        # Only chats this machine can reach: Codex's history without the app's command line is not.
+        codex = self.codex.recent(days, limit) if self.codex.cli() is not None else []
+        return self.antigravity.recent(days, limit) + codex
 
     def wakeable(self, info: SessionInfo) -> tuple[bool, str | None]:
         if not self.allowed(info.session_id):
@@ -992,6 +1308,38 @@ class Sessions:
                 f"{info.permission_mode or 'default'} mode",
             )
         return True, None
+
+    def wake_mode(self, mode: str | None) -> str | None:
+        """The mode a closed session is resumed in: its own, except bypassPermissions where this machine turns it
+        off (e.g. an organization that disables it): claude would not run it, so the session is resumed in auto,
+        the closest mode left, which needs no folder trust either."""
+        if mode == "bypassPermissions" and self.bypass_disabled():
+            return "auto"
+        return mode
+
+    def bypass_policy_files(self) -> list[Path]:
+        configured = self.config.get("bypass_policy_files")
+        if configured is not None:
+            return [path for path in (expand(value) for value in configured) if path is not None]
+        claude_dir = self.config.claude_dir
+        return [
+            claude_dir / "remote-settings.json",
+            claude_dir / "settings.json",
+            Path("/etc/claude-code/managed-settings.json"),
+            Path("/Library/Application Support/ClaudeCode/managed-settings.json"),
+        ]
+
+    def bypass_disabled(self) -> bool:
+        """Whether a settings file of this machine sets permissions.disableBypassPermissionsMode to "disable"."""
+        for path in self.bypass_policy_files():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            permissions = data.get("permissions") if isinstance(data, dict) else None
+            if isinstance(permissions, dict) and permissions.get("disableBypassPermissionsMode") == "disable":
+                return True
+        return False
 
     def trusted(self, folder: str) -> bool:
         """Whether Claude Code trusts the folder or a folder above it (~/.claude.json, projects[...] with
@@ -1209,7 +1557,7 @@ def capture_time(name: str) -> dt.datetime | None:
     if not match:
         return None
     try:
-        return dt.datetime.strptime(match.group(2) + match.group(3), "%Y%m%d%H%M%S").replace(tzinfo=dt.UTC)
+        return dt.datetime.strptime(match.group(2) + match.group(3), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -1385,9 +1733,10 @@ def version_key(text: str) -> tuple:
     return tuple(int(part) if part.isdigit() else 0 for part in re.split(r"[.-]", text))
 
 
-def find_claude(config: Config) -> str:
+def find_claude(config: Config, search: bool = False) -> str:
+    """The claude config names, else (and with search) the one this machine has."""
     configured = config["claude"]
-    if configured and configured != "auto":
+    if configured and configured != "auto" and not search:
         return str(expand(configured))
     if WINDOWS:
         # The native installer's, then PATH (claude.exe, or npm's claude.cmd), then npm's own folder.
@@ -1472,6 +1821,8 @@ class Run:
 
 
 class Claude:
+    binary_lock = threading.Lock()  # current_binary finds claude again once at a time
+
     def __init__(self, config: Config, sessions: Sessions, stop: threading.Event):
         self.config = config
         self.sessions = sessions
@@ -1480,10 +1831,27 @@ class Claude:
         self.version = claude_version(self.binary, config)
         self.resume_slots = threading.BoundedSemaphore(max(1, int(config["max_resumes"] or 1)))
 
+    def current_binary(self) -> str:
+        """The claude to run. The Claude app replaces its bundled claude when it updates and deletes the old one, so
+        one found at start can be gone: then it is found again (10 Dec 2026: every wake on the Mac failed for a day
+        with "No such file or directory" for claude-code/2.1.331, after the app moved to 2.1.334)."""
+        with Claude.binary_lock:
+            if os.sep in self.binary and not Path(self.binary).exists():
+                found = find_claude(self.config)
+                if os.sep in found and not Path(found).exists():
+                    # The one config names went with an update too (the Thoughts app names the Claude app's own).
+                    found = find_claude(self.config, search=True)
+                if found != self.binary:
+                    log.warning("claude: %s is gone; using %s", self.binary, found)
+                    self.binary = found
+                    self.version = claude_version(found, self.config)
+            return self.binary
+        self.resume_slots = threading.BoundedSemaphore(max(1, int(config["max_resumes"] or 1)))
+
     def run(self, argv: list[str], message: str, cwd: Path | str, timeout: float) -> Run:
         started = time.time()
         child = subprocess.Popen(
-            scoped(self.config, [self.binary, *argv], "wake", self.config["run_memory_max"]),
+            scoped(self.config, [self.current_binary(), *argv], "wake", self.config["run_memory_max"]),
             cwd=str(cwd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1571,7 +1939,9 @@ BACKGROUNDED = re.compile(r"backgrounded\s*·\s*([0-9a-f]{6,})")
 def start_background(claude: "Claude", name: str, folder: Path, prompt: str) -> Started:
     """A new background session (claude --bg) in folder with prompt; its id from claude agents --json."""
     config = claude.config
-    argv = [claude.binary, "--bg", "-n", name, *permission_args(config["start_session_permission_mode"])]
+    argv = [claude.current_binary(), "--bg", "-n", name, *permission_args(config["start_session_permission_mode"])]
+    if config["start_session_remote_control"]:
+        argv += ["--remote-control", name]
     if config["start_session_model"]:
         argv += ["--model", str(config["start_session_model"])]
     argv.append(prompt)
@@ -1590,7 +1960,7 @@ def start_background(claude: "Claude", name: str, folder: Path, prompt: str) -> 
     session_id = ""
     for _ in range(10):
         with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError):
-            listed = subprocess.run([claude.binary, "agents", "--json"], capture_output=True, text=True, timeout=30,
+            listed = subprocess.run([claude.current_binary(), "agents", "--json"], capture_output=True, text=True, timeout=30,
                                     env=claude_env(config), stdin=subprocess.DEVNULL, **text_options(), **no_window())
             for row in json.loads(listed.stdout or "[]"):
                 if isinstance(row, dict) and (row.get("id") == short_id or str(row.get("sessionId", "")).startswith(short_id)):
@@ -1642,7 +2012,7 @@ def scoped(config: Config, argv: list[str], kind: str, memory_max: str | None, k
 def stop_session(claude: "Claude", short_id: str) -> bool:
     """Stops a background session (claude stop): its conversation is kept, and it can be resumed."""
     try:
-        done = subprocess.run([claude.binary, "stop", short_id], capture_output=True, text=True, timeout=60,
+        done = subprocess.run([claude.current_binary(), "stop", short_id], capture_output=True, text=True, timeout=60,
                               env=claude_env(claude.config), stdin=subprocess.DEVNULL, **text_options(), **no_window())
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1653,7 +2023,7 @@ def stop_background(claude: "Claude", short_id: str) -> None:
     """Stops and removes a background session this waker started (claude stop, claude rm)."""
     for verb in ("stop", "rm"):
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run([claude.binary, verb, short_id], capture_output=True, text=True, timeout=30,
+            subprocess.run([claude.current_binary(), verb, short_id], capture_output=True, text=True, timeout=30,
                            env=claude_env(claude.config), stdin=subprocess.DEVNULL, **text_options(), **no_window())
 
 
@@ -1990,6 +2360,7 @@ class Waker:
         owners, and the sessions seen live in the last 30 days."""
         ids = list(live)
         ids += sorted(self.note_conversations) + sorted(self.owner_conversations)
+        ids += self.sessions.recent_app_chats()
         ids += self.state.remembered_since(30 * 86400)
         fallback = self.fallback_id(live)
         ids[:0] = [session_id for session_id in (fallback, self.state.get("standin_fallback_id")) if session_id]
@@ -2103,9 +2474,13 @@ class Waker:
                 with self.state.transaction() as db:
                     for reply in feed.get("replies") or []:
                         event = reply_event(reply)
-                        photo = reply.get("photo") if isinstance(reply.get("photo"), dict) else None
-                        if photo and photo.get("capture"):
-                            self.state.record_reply_capture(photo["capture"], reply["reply_id"])
+                        # Every photo of the reply (its photos list, agent_note_reply_photo_lists_v1, or its one
+                        # photo): the reply's agent answers those captures.
+                        photos = [p for p in reply.get("photos") or [] if isinstance(p, dict)] or (
+                            [reply["photo"]] if isinstance(reply.get("photo"), dict) else [])
+                        for photo in photos:
+                            if photo.get("capture"):
+                                self.state.record_reply_capture(photo["capture"], reply["reply_id"])
                         if too_old(reply.get("created_at"), self.config["max_event_age_hours"]):
                             self.state.add_event(event, status="stale", db=db)
                         elif self.state.add_event(event, db=db):
@@ -2284,6 +2659,20 @@ class Waker:
             if woken_claim and payload.get("copy_for_agent"):
                 # Copy for agent's text is context pasted into its conversation, answered in that chat: no note
                 # answers it, so its delivery is the end (23 Nov: 8 false "Unanswered page" notices in one day).
+                # But a claim is not a delivery: the waker that claimed it hands it over when its delivery fails,
+                # and then it is decided again. The fallback watches the claim until no delivery can still fail
+                # (10 Dec: a page the Mac waker claimed, whose every delivery failed, was taken as delivered and lost).
+                claimed = parse_time(taken.get("claimed_at"))
+                age = (utc_now() - claimed).total_seconds() if claimed else float("inf")
+                attempt = float(self.config["attempt_seconds"])
+                window = max(attempt, float(self.config["resume_timeout_seconds"])) + float(self.config["handover_grace_minutes"]) * 60
+                if self.config.is_fallback and age < window:
+                    return Decision(
+                        "watch",
+                        why=f"Copy for agent text claimed for {taken.get('conversation_id')} on {taken.get('device_id')}; "
+                        "watched until its delivery cannot fail any more",
+                        seconds=60 if age < attempt + 60 else 300,
+                    )
                 return Decision(
                     "skip",
                     why=f"Copy for agent text delivered to {taken.get('conversation_id')} on {taken.get('device_id')}",
@@ -2468,7 +2857,9 @@ class Waker:
             self.track_background(started)
         title = "Study session started"
         message = (f"“{name}” started on {self.config.machine} at {now:%H:%M}. It works from your prompt and answers "
-                   f"with notes. On {self.config.machine}: claude attach {started.short_id}")
+                   f"with notes. On {self.config.machine}: claude attach {started.short_id}"
+                   + ("; also in the Claude app's Remote Control list" if self.config["start_session_remote_control"]
+                      else ""))
         body = {
             "note_id": str(uuid.uuid4()),
             "title": title,
@@ -2797,7 +3188,13 @@ class Waker:
             return
         info = self.sessions.info(session_id) if session_id else None
         offset = int(delivered.get("offset") or 0)
-        took_up = bool(info) and taken_up(info.transcript, offset, [item, payload.get("note_id")])
+        if info is not None and info.kind == "antigravity":
+            # Its file is SQLite, not a transcript: taken up when steps followed the posted pointer's own.
+            took_up = (self.sessions.antigravity.steps(session_id) or 0) > offset + 1
+        elif info is not None and info.kind == "codex":
+            took_up = self.sessions.codex.answered_after(info.transcript, offset)
+        else:
+            took_up = bool(info) and taken_up(info.transcript, offset, [item, payload.get("note_id")])
         waited = time.time() - float(delivered.get("at") or time.time())
         span = ago(waited).replace(" ago", "")
         fallback = bool(delivered.get("fallback"))
@@ -2909,9 +3306,95 @@ class Waker:
         extra = capture_lines(payload, self.config) if event["kind"] == "capture" else None
         text = pointer(event["kind"], payload, session_id, self.config.machine, decision.why, extra)
         nonce = pointer_tag(event["kind"], payload, self.config.machine)
+        if info.kind == "antigravity":
+            return self.post_antigravity(info, text, nonce, entry)
+        if info.kind == "codex":
+            return self.post_codex(info, text, nonce, entry)
         if info.live is not None:
             return self.message(info, text, nonce, entry)
         return self.resume(info, text, nonce, entry)
+
+    def post_codex(self, info: SessionInfo, text: str, nonce: str, entry: dict) -> tuple[str, str]:
+        """One attempt: queue the pointer for the Codex chat; a chat open in the app takes it there. One that did not
+        take it within codex_queue_wait_seconds is resumed with the pointer, unless it is working right now. Never
+        resumed beside a running turn, which the app writes to the same rollout."""
+        entry["method"] = "codex"
+        app = self.sessions.codex
+        if not info.wakeable:
+            return "retry", info.why_not or "not wakeable"
+        rollout = info.transcript
+        key = f"offset:{entry.get('event')}:{info.session_id}" if entry.get("event") else None
+        first = self.state.get(key) if key else None
+        if first is not None and app.holds(rollout, nonce, int(first)):
+            entry.update({"confirmed": "in the chat", "offset": int(first)})
+            return "done", f"in Codex's {json.dumps(info.title)} (by an earlier attempt)"
+        try:
+            before = rollout.stat().st_size if rollout else 0
+        except OSError:
+            before = 0
+        if first is None and key:
+            self.state.put(key, before)
+        offset = int(first) if first is not None else before
+        entry["offset"] = offset
+
+        def working() -> bool:
+            with contextlib.suppress(OSError):
+                return rollout is not None and time.time() - rollout.stat().st_mtime < 60
+            return False
+
+        # Queued once per item: an attempt tried again (the chat was working) does not queue it twice.
+        queued_key = f"queued:{entry.get('event')}:{info.session_id}" if entry.get("event") else None
+        if queued_key and self.state.get(queued_key):
+            queued = True
+        else:
+            queued, detail = app.queue(info.session_id, text)
+            if queued and queued_key:
+                self.state.put(queued_key, True)
+            elif not queued:
+                log.warning("codex queue for %s: %s", info.session_id, detail)
+        entry["queued"] = queued
+        until = time.time() + (float(self.config["codex_queue_wait_seconds"]) if queued else 0)
+        while time.time() < until:
+            if app.holds(rollout, nonce, offset):
+                entry["confirmed"] = "taken in the Codex app"
+                return "done", f"queued for Codex's {json.dumps(info.title)}, which took it"
+            if self.stop.wait(3):
+                return "interrupted", "the waker stopped while the message waited in Codex's queue"
+        if working():
+            return "retry", "the Codex chat is working; the message waits in its queue"
+        resumed, detail = app.resume(info.session_id, text, info.folder)
+        if not resumed:
+            return "retry", detail
+        if app.holds(rollout, nonce, offset) or app.answered_after(rollout, offset):
+            entry["confirmed"] = "resumed"
+            return "done", f"resumed Codex's {json.dumps(info.title)} in {info.folder}"
+        return "retry", "resumed, but the message did not show in the Codex chat"
+
+    def post_antigravity(self, info: SessionInfo, text: str, nonce: str, entry: dict) -> tuple[str, str]:
+        """One attempt: post the pointer into the Antigravity conversation (a turn starts there, or follows the one
+        running) and see it among its steps. A pointer an earlier attempt posted is not posted again."""
+        entry["method"] = "antigravity"
+        app = self.sessions.antigravity
+        if not info.wakeable:
+            return "retry", info.why_not or "not wakeable"
+        key = f"offset:{entry.get('event')}:{info.session_id}" if entry.get("event") else None
+        first = self.state.get(key) if key else None
+        if first is not None and app.holds(info.session_id, nonce):
+            entry.update({"confirmed": "in the conversation", "offset": int(first)})
+            return "done", f"posted into Antigravity's {json.dumps(info.title)} (by an earlier attempt)"
+        before = app.steps(info.session_id) or 0
+        if first is None and key:
+            self.state.put(key, before)
+        entry["offset"] = int(first) if first is not None else before
+        posted, detail = app.send(info.session_id, text)
+        if not posted:
+            return "retry", detail
+        confirm_until = time.time() + float(self.config["confirm_seconds"])
+        while not app.holds(info.session_id, nonce):
+            if time.time() >= confirm_until or self.stop.wait(2):
+                return "retry", "posted, but it did not show in the Antigravity conversation in time"
+        entry["confirmed"] = "in the conversation"
+        return "done", f"posted into Antigravity's {json.dumps(info.title)}"
 
     def message(self, info: SessionInfo, text: str, nonce: str, entry: dict) -> tuple[str, str]:
         """One attempt, at most attempt_seconds: wait a little while the session is busy, send the pointer once, and

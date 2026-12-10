@@ -677,12 +677,11 @@ if(BUILD_DESKTOP)
     part/preferencesdialog.cpp
     part/dlgaccessibility.cpp
     part/dlgagentprompts.cpp
+    part/dlgagents.cpp
     part/dlgreadaloud.cpp
     part/dlgdebug.cpp
-    part/dlgeditor.cpp
     part/dlggeneral.cpp
     part/dlgannotations.cpp
-    part/dlgperformance.cpp
     part/dlgpresentation.cpp
     part/editannottooldialog.cpp
     part/editdrawingtooldialog.cpp

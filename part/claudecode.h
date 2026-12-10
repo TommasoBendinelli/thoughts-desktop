@@ -45,7 +45,9 @@ std::optional<bool> loggedIn(const QByteArray &authStatusJson);
 //   {"python": "python-1a2b3c4d5e6f/python.exe", "pythonw": "python-1a2b3c4d5e6f/pythonw.exe",
 //    "mcp_server": "tools/mcp/server.py", "waker": "tools/waker/thoughts_reply_waker.py",
 //    "python_version": "3.13.9"}
-// The Windows installer has them; the macOS app does not (its people install the tools themselves).
+// The Windows installer has them. The macOS app brings only the waker and its sign-in, in
+// Contents/Resources/tools (waker/thoughts_reply_waker.py, mcp/agent_notes.py; no agent-tools.json),
+// run with a Python of the Mac's own (systemPython()); its people install the tools themselves.
 struct BundledTools {
     QString root;  // the installation folder
     QString python;  // the console Python Claude Code starts the tools with
@@ -65,6 +67,16 @@ struct BundledTools {
 // This installation's (programFolder: the folder of thoughts.exe; empty: the running program's, or
 // the installation folder THOUGHTS_AGENT_TOOLS names, for a build run from its build folder).
 BundledTools bundledTools(const QString &programFolder = {});
+
+// A Python 3 of this Mac's own for the reply waker (the macOS app brings none; the waker needs only
+// its standard library): THOUGHTS_PYTHON when set, else the first of the Thoughts tools' virtual
+// environment (~/Library/Application Support/Thoughts/mcp-venv), Homebrew's, python.org's, the
+// Command Line Tools' and Xcode's. Never /usr/bin/python3, which asks to install the Command Line
+// Tools where they are missing. Empty when there is none (and on other systems without THOUGHTS_PYTHON).
+QString systemPython();
+// Whether Claude Code has the Thoughts tools under their name (serverName(), in the mcpServers of
+// ~/.claude.json, or of CLAUDE_CONFIG_DIR/.claude.json), however they were installed. Read once per file.
+bool thoughtsToolsRegistered();
 
 // The tools' name in Claude Code.
 QString serverName();

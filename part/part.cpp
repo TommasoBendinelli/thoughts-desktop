@@ -4763,7 +4763,6 @@ KConfigDialog *Part::realSlotPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -4787,7 +4786,6 @@ void Part::slotAccessibilityPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -4800,7 +4798,6 @@ void Part::slotAnnotationPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 

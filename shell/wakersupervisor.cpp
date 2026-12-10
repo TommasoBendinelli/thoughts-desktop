@@ -16,6 +16,12 @@
 #include <QSaveFile>
 #include <QTimer>
 
+#include <utility>
+
+#ifdef Q_OS_MACOS
+#include <unistd.h>
+#endif
+
 namespace Thoughts::Wakers
 {
 
@@ -86,8 +92,18 @@ WakerSupervisor *WakerSupervisor::instance()
 }
 
 WakerSupervisor::WakerSupervisor(QObject *parent)
-    : WakerSupervisor(Options(), parent)
+    : WakerSupervisor(appOptions(), parent)
 {
+}
+
+WakerSupervisor::Options WakerSupervisor::appOptions()
+{
+    Options options;
+#ifdef Q_OS_MACOS
+    options.installedLaunchAgent = QDir::home().filePath(QStringLiteral("Library/LaunchAgents/local.thoughts.reply-waker.plist"));
+    options.installedHome = QDir::home().filePath(QStringLiteral("thoughts-reply-waker"));
+#endif
+    return options;
 }
 
 WakerSupervisor::WakerSupervisor(Options options, QObject *parent)
@@ -182,6 +198,9 @@ void WakerSupervisor::check()
         return;
     }
     if (m_clock.elapsed() < m_notBefore) return;
+    // A waker installed by hand stops first (once); check() comes again when it has.
+    if (!m_tookOver) takeOverInstalledWaker();
+    if (!m_tookOver) return;
     launch();
 }
 
@@ -194,7 +213,8 @@ void WakerSupervisor::launch()
         m_problem = QStringLiteral("cannot make %1").arg(QDir::toNativeSeparators(folder.absolutePath()));
         return;
     }
-    const QString machine = Wakers::machineName(m_options.machine.isEmpty() ? Platform::computerName() : m_options.machine);
+    const QString kept = AgentSessions::wakerMachine();
+    const QString machine = Wakers::machineName(!m_options.machine.isEmpty() ? m_options.machine : !kept.isEmpty() ? kept : Platform::computerName());
     QSaveFile config(folder.filePath(QStringLiteral("config.json")));
     const QByteArray json = QJsonDocument(Wakers::configFor(installed, claudePath, machine)).toJson();
     if (!config.open(QIODevice::WriteOnly) || config.write(json) != json.size() || !config.commit()) {
@@ -280,6 +300,74 @@ void WakerSupervisor::stopProcess()
         process->deleteLater();
     }
     m_stopping = false;
+}
+
+void WakerSupervisor::takeOverInstalledWaker()
+{
+    if (m_takingOver) return;
+    const QString plist = m_options.installedLaunchAgent;
+    if (plist.isEmpty() || !QFileInfo(plist).isFile()) {
+        finishTakeOver(false);
+        return;
+    }
+    const QString label = QFileInfo(plist).completeBaseName();
+    if (m_options.stopLaunchAgent) {
+        m_options.stopLaunchAgent(label);
+        finishTakeOver(true);
+        return;
+    }
+#ifdef Q_OS_MACOS
+    // launchctl waits until launchd has stopped the job's processes (the waker finishes what it
+    // does, up to launchd's 20 s): not on the app's thread.
+    m_takingOver = true;
+    auto *launchctl = new QProcess(this);
+    const auto done = [this, launchctl] {
+        if (!m_takingOver) return;
+        m_takingOver = false;
+        launchctl->deleteLater();
+        finishTakeOver(true);
+        if (m_timer->isActive()) check();
+    };
+    connect(launchctl, &QProcess::finished, this, done);
+    connect(launchctl, &QProcess::errorOccurred, this, [done](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) done();
+    });
+    launchctl->start(QStringLiteral("/bin/launchctl"), {QStringLiteral("bootout"), QStringLiteral("gui/%1/%2").arg(getuid()).arg(label)});
+#else
+    finishTakeOver(true);
+#endif
+}
+
+void WakerSupervisor::finishTakeOver(bool stopped)
+{
+    m_tookOver = true;
+    const QString plist = m_options.installedLaunchAgent;
+    bool setAside = false;
+    if (stopped) {
+        const QString aside = plist + QStringLiteral(".replaced-by-thoughts");
+        QFile::remove(aside);
+        setAside = QFile::rename(plist, aside);
+        DeveloperLog::record(QStringLiteral("waker.took_over"), {{QStringLiteral("launch_agent"), QFileInfo(plist).completeBaseName()}, {QStringLiteral("set_aside"), setAside}});
+    }
+    const QString old = m_options.installedHome;
+    if (old.isEmpty() || !QFileInfo(QDir(old).filePath(QStringLiteral("state.db"))).isFile()) return;
+    // Its computer name, so its sessions stay registered where they were.
+    QFile config(QDir(old).filePath(QStringLiteral("config.json")));
+    if (AgentSessions::wakerMachine().isEmpty() && config.open(QIODevice::ReadOnly)) {
+        const QString machine = QJsonDocument::fromJson(config.readAll()).object().value(QLatin1String("machine")).toString();
+        if (!machine.isEmpty()) AgentSessions::setWakerMachine(machine);
+    }
+    // Its state, once, only from a waker that no longer runs (the database with its write-ahead
+    // log, as it left them): where it stopped reading replies and pages, the items under way.
+    const QDir home(this->home());
+    if (QFileInfo::exists(home.filePath(QStringLiteral("state.db")))) return;
+    if (!plist.isEmpty() && QFileInfo::exists(plist)) return;  // its LaunchAgent is still there: it may still run
+    if (!QDir().mkpath(home.absolutePath())) return;
+    for (const QString &name : {QStringLiteral("state.db"), QStringLiteral("state.db-wal"), QStringLiteral("state.db-shm")}) {
+        const QString source = QDir(old).filePath(name);
+        if (QFileInfo(source).isFile()) QFile::copy(source, home.filePath(name));
+    }
+    DeveloperLog::record(QStringLiteral("waker.state_carried_over"), {{QStringLiteral("from"), QDir::toNativeSeparators(old)}});
 }
 
 void WakerSupervisor::registerAgainIfMoved()
