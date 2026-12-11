@@ -580,7 +580,6 @@ private:
     void selectTextBox(const QString &feedbackId);
     // Opens the editor of the box @p feedbackId, or of a new box at @p eventPos when it is empty.
     bool editTextBox(const QString &feedbackId, const QPoint &eventPos = QPoint());
-    void addTextBoxAt(const QPoint &eventPos);
     // Keeps what was typed: a new box, the next revision, or the box deleted when it was emptied.
     // The box that is there afterwards, or empty.
     QString finishTextBoxEditor();

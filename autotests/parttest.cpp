@@ -800,6 +800,7 @@ private Q_SLOTS:
     void testPdfLinkAnchorDocumentScope();
     void testNormalizeLegacyCrossPageComments();
     void testAddPopupNoteWithoutTextSelection();
+    void testPageMenuOpensAnAgentNote();
     void testCopyTextWithoutLineBreaksMultiline();
     void testRemoveLineBreaks_data();
     void testRemoveLineBreaks();
@@ -20596,6 +20597,66 @@ void PartTest::testNormalizeLegacyCrossPageComments()
     QCOMPARE(reopened.m_document->page(1)->annotations().size(), 1);
     QCOMPARE(reopened.m_document->page(0)->annotations().constFirst()->uniqueName(), QStringLiteral("legacy-root"));
     QCOMPARE(reopened.m_document->page(1)->annotations().constFirst()->uniqueName(), Thoughts::makeCommentFragmentId(QStringLiteral("legacy-root"), 1));
+}
+
+// The menu of a right-click on the page: "Open an Agent Note with this page" in place of Add Feedback
+// (user, 11 Dec 2026), asking for New Note with the clicked page and nothing highlighted.
+void PartTest::testPageMenuOpensAnAgentNote()
+{
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+    const QPoint clickPos(width * 0.4, height * 0.052);
+    QVERIFY(!part.m_document->page(0)->textSelection());
+
+    PageView *view = part.m_pageView;
+    QSignalSpy asked(&part, &Okular::Part::requestAgentNoteFromPage);
+    bool chosen = false;
+    QTimer menuWatcher;
+    menuWatcher.setInterval(50);
+    QObject::connect(&menuWatcher, &QTimer::timeout, view, [view, &chosen, &menuWatcher]() {
+        QMenu *menu = view->findChild<QMenu *>(QStringLiteral("PopupMenu"));
+        if (!menu || !menu->isVisible()) {
+            return;
+        }
+        menuWatcher.stop();
+        // A failed check returns early; the modal menu must still close.
+        auto closeMenu = qScopeGuard([menu] { menu->close(); });
+        const QList<QAction *> actions = menu->actions();
+        QVERIFY(actions.size() >= 2);
+        QCOMPARE(actions.at(0)->objectName(), QStringLiteral("AddPopupNote"));
+        QCOMPARE(actions.at(1)->objectName(), QStringLiteral("AgentNoteFromPage"));
+        QCOMPARE(actions.at(1)->text(), QStringLiteral("Open an Agent Note with this page"));
+        QVERIFY(actions.at(1)->isEnabled());
+        for (const QAction *action : actions) {
+            QVERIFY(action->objectName() != QLatin1String("AddFeedbackTextBox"));
+            QVERIFY(action->text() != QLatin1String("Add Feedback"));
+        }
+        closeMenu.dismiss();
+        chosen = true;
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(actions.at(1)).center());
+    });
+    menuWatcher.start();
+
+    QTest::mouseClick(view->viewport(), Qt::RightButton, Qt::NoModifier, clickPos, 100);
+    QTRY_VERIFY(chosen);
+    QTRY_COMPARE(asked.size(), 1);
+    QCOMPARE(asked.constFirst().at(0).toInt(), 1);
+    QVERIFY(asked.constFirst().at(1).toList().isEmpty());
+    // Nothing was put on the page.
+    QCOMPARE(part.m_document->page(0)->annotations().size(), 0);
 }
 
 void PartTest::testAddPopupNoteWithoutTextSelection()

@@ -4600,25 +4600,6 @@ void PageView::slotSetMouseTextBox()
     viewport()->update();
 }
 
-void PageView::addTextBoxAt(const QPoint &eventPos)
-{
-    // "Add Feedback" in the menu of a click on the page: a text box there, with the Text tool on.
-    if (!drawingsVisible() || hiddenAnswerArea().contains(QPointF(eventPos))) return;
-    if (d->mouseMode != Okular::Settings::EnumMouseMode::TextBox) {
-        if (d->mouseMode != Okular::Settings::EnumMouseMode::Draw) d->modeBeforeDrawing = d->mouseMode;
-        selectionClear();
-        textSelectionClear();
-        d->mouseMode = Okular::Settings::EnumMouseMode::TextBox;
-        d->aMouseTextBox->setChecked(true);
-        updateCursor();
-        if (d->annotator) {
-            d->annotator->detachAnnotation();
-        }
-    }
-    editTextBox(QString(), eventPos);
-    viewport()->update();
-}
-
 QString PageView::textBoxRefusal() const
 {
     return i18n("Text boxes are kept with Library documents, and this PDF is not one.");
@@ -8506,20 +8487,18 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                 addAnnotationActionsForPoint(annotPopup, item, eventPos, &menu);
 
                 QAction *addPopupNoteAction = nullptr;
-                QAction *addFeedbackAction = nullptr;
+                QAction *agentNoteAction = nullptr;
                 QAction *addSectionCardAction = nullptr;
                 QRectF sectionHeading;
                 if (!menu) {
                     menu = new QMenu(this);
-                    // A comment stays on every version of the PDF; feedback (here a text box at the
-                    // click) belongs to the version it was given on.
                     addPopupNoteAction = menu->addAction(QIcon::fromTheme(QStringLiteral("comment")), i18n("Add Comment"));
                     addPopupNoteAction->setObjectName(QStringLiteral("AddPopupNote"));
                     addPopupNoteAction->setEnabled(d->document->isAllowed(Okular::AllowNotes));
-                    if (drawingsVisible() && !hiddenAnswerArea().contains(QPointF(eventPos))) {
-                        addFeedbackAction = menu->addAction(QIcon::fromTheme(QStringLiteral("draw-text")), i18n("Add Feedback"));
-                        addFeedbackAction->setObjectName(QStringLiteral("AddFeedbackTextBox"));
-                    }
+                    // In place of Add Feedback (11 Dec 2026): the clicked page as a new agent note, as the
+                    // selection menu offers it.
+                    agentNoteAction = menu->addAction(i18n("Open an Agent Note with this page"));
+                    agentNoteAction->setObjectName(QStringLiteral("AgentNoteFromPage"));
                     // A section heading of a Library PDF: a card that hides the whole section.
                     const QUrl documentUrl = d->document->currentDocument();
                     const QFileInfo documentInfo(documentUrl.toLocalFile());
@@ -8543,8 +8522,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                     const QAction *choice = menu->exec(e->globalPosition().toPoint());
                     if (choice == addPopupNoteAction) {
                         addPopupNote(item, eventPos);
-                    } else if (choice && choice == addFeedbackAction) {
-                        addTextBoxAt(eventPos);
+                    } else if (choice && choice == agentNoteAction) {
+                        Q_EMIT agentNoteFromPageRequested(item->pageNumber() + 1, {});
                     } else if (choice && choice == addSectionCardAction) {
                         Q_EMIT sectionReviewCardRequested(QFileInfo(d->document->currentDocument().toLocalFile()).absoluteFilePath(), item->pageNumber() + 1,
                                                           {sectionHeading.left(), sectionHeading.top(), sectionHeading.right(), sectionHeading.bottom()});
