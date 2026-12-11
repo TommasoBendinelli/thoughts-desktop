@@ -79,6 +79,8 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QTemporaryDir>
+#include <QTcpSocket>
+#include <QTcpServer>
 #include <QTemporaryFile>
 #include "../part/sourcedocumentmove.h"
 #include <QUuid>
@@ -574,6 +576,9 @@ class CommentsOverviewTest : public QObject
 private Q_SLOTS:
     void initTestCase();
     void init();
+    // First: it waits on sockets, and later tests leave so many file descriptors open (about 1,250 by
+    // the Library tests, 11 Dec 2026) that the event loop's poll() fails on their numbers.
+    void testLibraryLivePagesSayWhetherTheyAnswer();
     void testProjectAttachmentManifestMutation();
     void testMentalModelOwnWords();
     void testEmptyLibraryProjectPersistence();
@@ -14566,7 +14571,7 @@ void CommentsOverviewTest::testLibraryWebPages()
     QVERIFY2(rows.contains(QStringLiteral("Results table")) && rows.contains(QStringLiteral("Weekly report")), qPrintable(rows.keys().join(QStringLiteral(", "))));
     QTreeWidgetItem *embedded = rows.value(QStringLiteral("Results table"));
     QTreeWidgetItem *live = rows.value(QStringLiteral("Weekly report"));
-    QCOMPARE(embedded->data(0, typeRole).toString(), QStringLiteral("Web page"));
+    QCOMPARE(embedded->data(0, typeRole).toString(), QStringLiteral("Saved web page"));
     QCOMPARE(live->data(0, typeRole).toString(), QStringLiteral("Live web page"));
     QCOMPARE(embedded->data(0, pageRole).toString(), folder + QStringLiteral("/tex/support/html/results.html"));
     QVERIFY(live->toolTip(0).contains(QStringLiteral("https://reports.example.org/weekly")));
@@ -14615,6 +14620,106 @@ void CommentsOverviewTest::testLibraryWebPages()
     Q_EMIT tree->itemDoubleClicked(embedded, 0);
     QCOMPARE(opened.size(), 3);
     QCOMPARE(opened.last().at(0).toString(), pdf);
+}
+
+// 11 Dec 2026: a saved copy and a live page look different in the Library. A saved copy has a sheet
+// and "saved copy" after its title; a live page a globe whose dot says whether its site answers
+// (green) or not (grey), and "live" or "live · not answering" after its title.
+void CommentsOverviewTest::testLibraryLivePagesSayWhetherTheyAnswer()
+{
+    QTcpServer site;
+    QVERIFY(site.listen(QHostAddress::LocalHost));
+    QStringList asked;
+    connect(&site, &QTcpServer::newConnection, &site, [&site, &asked] {
+        while (QTcpSocket *socket = site.nextPendingConnection()) {
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, &asked] {
+                const QByteArray request = socket->readAll();
+                asked.append(QString::fromLatin1(request.left(request.indexOf(' '))));
+                // 404: any HTTP answer says the site is there.
+                socket->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket->disconnectFromHost();
+            });
+        }
+    });
+    quint16 closedPort = 0;
+    {
+        QTcpServer closed;
+        QVERIFY(closed.listen(QHostAddress::LocalHost));
+        closedPort = closed.serverPort();
+    }
+
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:%1/curves#latest").arg(site.serverPort())), QStringLiteral("Training curves"))));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("environments.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:%1/environments/").arg(closedPort)), QStringLiteral("Environments"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    constexpr int typeRole = Qt::UserRole + 114;
+    constexpr int noteRole = Qt::UserRole + 169;
+    constexpr int noteColorRole = Qt::UserRole + 170;
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; i < root->childCount(); ++i) {
+            if (root->child(i)->data(0, identityRole).toString() != projectId + QStringLiteral("/web-pages")) continue;
+            for (int j = 0; j < root->child(i)->childCount(); ++j)
+                if (root->child(i)->child(j)->text(0) == title) return root->child(i)->child(j);
+        }
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Results table")) && row(QStringLiteral("Training curves")) && row(QStringLiteral("Environments")));
+
+    QTreeWidgetItem *saved = row(QStringLiteral("Results table"));
+    QCOMPARE(saved->data(0, typeRole).toString(), QStringLiteral("Saved web page"));
+    QCOMPARE(saved->data(0, noteRole).toString(), QStringLiteral("saved copy"));
+    QVERIFY2(saved->toolTip(0).contains(QStringLiteral("A saved copy")) || saved->toolTip(0).contains(QStringLiteral("has none yet")), qPrintable(saved->toolTip(0)));
+
+    // The site answers (even with a 404): a green dot and "live" in green.
+    QTRY_VERIFY2_WITH_TIMEOUT(row(QStringLiteral("Training curves"))->toolTip(0).contains(QStringLiteral("The site answered at")),
+                              qPrintable(row(QStringLiteral("Training curves"))->toolTip(0)), 5000);
+    QCOMPARE(row(QStringLiteral("Training curves"))->data(0, noteRole).toString(), QStringLiteral("live"));
+    QVERIFY(row(QStringLiteral("Training curves"))->data(0, noteColorRole).value<QColor>().isValid());
+    // Asked once, with HEAD, without the page's fragment.
+    QCOMPARE(asked, QStringList {QStringLiteral("HEAD")});
+
+    // Nothing listens: a grey dot and "live · not answering".
+    QTRY_VERIFY2_WITH_TIMEOUT(row(QStringLiteral("Environments"))->toolTip(0).contains(QStringLiteral("did not answer")),
+                              qPrintable(row(QStringLiteral("Environments"))->toolTip(0)), 5000);
+    QCOMPARE(row(QStringLiteral("Environments"))->data(0, noteRole).toString(), QStringLiteral("live · not answering"));
+    QVERIFY(!row(QStringLiteral("Environments"))->data(0, noteColorRole).value<QColor>().isValid());
+    QCOMPARE(row(QStringLiteral("Environments"))->data(0, typeRole).toString(), QStringLiteral("Live web page"));
+
+    // Three different symbols: the sheet, the globe with a green dot, the globe with a grey one.
+    const QImage sheet = saved->icon(0).pixmap(24, 24).toImage();
+    const QImage green = row(QStringLiteral("Training curves"))->icon(0).pixmap(24, 24).toImage();
+    const QImage grey = row(QStringLiteral("Environments"))->icon(0).pixmap(24, 24).toImage();
+    QVERIFY(sheet != green && sheet != grey && green != grey);
+
+    // The rows paint, the word after the title included.
+    tree->expandAll();
+    QVERIFY(!tree->viewport()->grab().isNull());
+
+    // A rebuilt Library asks again only after a minute.
+    overview.showSummary();
+    QTest::qWait(300);
+    QCOMPARE(asked.size(), 1);
 }
 
 void CommentsOverviewTest::testLibraryAgentConversations()

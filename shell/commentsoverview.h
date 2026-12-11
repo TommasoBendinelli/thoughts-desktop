@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QHash>
+#include <QUrl>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -629,6 +630,22 @@ private:
     QElapsedTimer m_projectLinksAsked;
     bool m_projectLinksPending = false;
     QNetworkAccessManager *m_projectLinksNetwork = nullptr;
+    // Live web pages in the Library (11 Dec 2026): whether each site answered when last asked, by
+    // address without its fragment. The rows' dots and "live · not answering" come from here.
+    enum class LivePageState { Unknown, Answering, NotAnswering };
+    struct LivePageCheck {
+        LivePageState state = LivePageState::Unknown;
+        QString problem;
+        qint64 checkedAtMs = 0;
+        bool asking = false;
+    };
+    static constexpr int LivePageAnswerMs = 2500;
+    static constexpr qint64 LivePageRecheckMs = 60 * 1000;
+    static QString livePageKey(const QUrl &address);
+    void checkLivePage(const QUrl &address);
+    void showLivePageState(QTreeWidgetItem *row);
+    QHash<QString, LivePageCheck> m_livePageChecks;
+    QNetworkAccessManager *m_livePageNetwork = nullptr;
     QTimer *m_libraryTreeTimer = nullptr;
     bool m_libraryTreeDirty = false;
     QStringList m_libraryTreeReasons;

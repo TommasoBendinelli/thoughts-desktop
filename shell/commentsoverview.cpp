@@ -77,6 +77,11 @@
 #include <QTimeZone>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#if QT_CONFIG(ssl)
+#include <QSslError>
+#endif
 
 #include "../part/docscommentsynchronizer.h"
 #include "../part/proposalhistory.h"
@@ -150,6 +155,8 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QUrl>
+
+#include <memory>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -393,6 +400,11 @@ constexpr int LibraryBuiltStampRole = Qt::UserRole + 165;
 constexpr int LibraryImportedDateRole = Qt::UserRole + 166;
 // A web page row: every PDF of its folder, to open it beside one that carries the page.
 constexpr int LibraryHtmlPagePdfsRole = Qt::UserRole + 167;
+// A live web page row: the address its stub names, asked whether it answers (Qt::UserRole + 168).
+constexpr int LibraryLivePageAddressRole = Qt::UserRole + 168;
+// A short grey word after a row's title ("saved copy", "live"), and its colour when it is not grey.
+constexpr int LibraryTrailingNoteRole = Qt::UserRole + 169;
+constexpr int LibraryTrailingNoteColorRole = Qt::UserRole + 170;
 enum LibraryDateTooltip { PlainDateTooltip = 0, BuiltDateTooltip = 1, ModifiedDateTooltip = 2, ChangedDateTooltip = 3 };
 
 QString libraryDateTooltip(qint64 stamp, int kind, qint64 builtStamp = -1)
@@ -450,7 +462,16 @@ protected:
     }
 };
 
-enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, LivePage, Shared, SharingEnded };
+enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, SavedPage, LivePage, LivePageAnswering,
+                           LivePageSilent, Shared, SharingEnded };
+
+// The green of a live page that answers: legible on a light and on a dark Library.
+QColor livePageAnsweringColor(const QPalette &palette, bool text)
+{
+    const bool dark = palette.color(QPalette::Base).lightness() < 128;
+    if (text) return dark ? QColor(110, 205, 130) : QColor(26, 127, 55);
+    return dark ? QColor(70, 190, 100) : QColor(40, 167, 69);
+}
 
 // Small palette-aware outlines stay legible even when the platform PDF icon is tiny.
 QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
@@ -505,17 +526,46 @@ QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
             icon.addPixmap(pixmap);
             continue;
         }
-        if (symbol == LibrarySymbol::WebPage || symbol == LibrarySymbol::LivePage) {
-            // A globe; a live page (a site shown as it is now) has a dot in the accent colour.
+        if (symbol == LibrarySymbol::SavedPage) {
+            // A saved copy of a web page (11 Dec 2026): a sheet with a folded corner, a globe at its
+            // corner where a live page has its dot. It opens without the network.
+            QPainterPath sheet;
+            sheet.moveTo(4, 2.5); sheet.lineTo(12, 2.5); sheet.lineTo(16.5, 7); sheet.lineTo(16.5, 10.5);
+            sheet.moveTo(10, 21.5); sheet.lineTo(4, 21.5); sheet.lineTo(4, 2.5);
+            painter.drawPath(sheet);
+            painter.drawPolyline(QPolygonF({QPointF(12, 2.5), QPointF(12, 7), QPointF(16.5, 7)}));
+            painter.drawEllipse(QPointF(16, 16), 5.5, 5.5);
+            painter.setPen(QPen(ink, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawEllipse(QPointF(16, 16), 2.2, 5.5);
+            painter.drawLine(QPointF(10.5, 16), QPointF(21.5, 16));
+            painter.end();
+            icon.addPixmap(pixmap);
+            continue;
+        }
+        if (symbol == LibrarySymbol::WebPage || symbol == LibrarySymbol::LivePage || symbol == LibrarySymbol::LivePageAnswering
+            || symbol == LibrarySymbol::LivePageSilent) {
+            // A globe. A live page (the site as it is now) has a dot: green while the site answers,
+            // grey when it does not, an empty ring until it was asked (11 Dec 2026).
             painter.drawEllipse(QPointF(12, 12), 8.5, 8.5);
             painter.drawEllipse(QPointF(12, 12), 3.6, 8.5);
             painter.drawLine(QPointF(3.5, 12), QPointF(20.5, 12));
             painter.drawLine(QPointF(5.2, 7.5), QPointF(18.8, 7.5));
             painter.drawLine(QPointF(5.2, 16.5), QPointF(18.8, 16.5));
-            if (symbol == LibrarySymbol::LivePage) {
-                painter.setPen(QPen(palette.color(QPalette::Base), 1.5));
-                painter.setBrush(palette.color(QPalette::Highlight));
-                painter.drawEllipse(QPointF(18.5, 18.5), 4, 4);
+            if (symbol != LibrarySymbol::WebPage) {
+                const QColor base = palette.color(QPalette::Base);
+                const QColor grey((ink.red() + base.red()) / 2, (ink.green() + base.green()) / 2, (ink.blue() + base.blue()) / 2);
+                painter.setPen(QPen(base, 2));
+                painter.setBrush(base);
+                painter.drawEllipse(QPointF(18.5, 18.5), 4.6, 4.6);
+                if (symbol == LibrarySymbol::LivePage) {
+                    painter.setPen(QPen(grey, 1.4));
+                    painter.setBrush(Qt::NoBrush);
+                    painter.drawEllipse(QPointF(18.5, 18.5), 3.2, 3.2);
+                } else {
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(symbol == LibrarySymbol::LivePageAnswering ? livePageAnsweringColor(palette, false) : grey);
+                    painter.drawEllipse(QPointF(18.5, 18.5), 3.9, 3.9);
+                }
             }
             painter.end();
             icon.addPixmap(pixmap);
@@ -659,6 +709,11 @@ public:
                                                               (selectionBase.blue() * 7 + accent.blue()) / 8));
         softened.palette.setColor(QPalette::HighlightedText, option.palette.color(QPalette::Text));
         const QStringList lines = index.data().toString().split(QLatin1Char('\n'));
+        const QString note = index.column() == 0 ? index.data(LibraryTrailingNoteRole).toString() : QString();
+        if (lines.size() < 2 && !note.isEmpty()) {
+            paintWithTrailingNote(painter, softened, index, note);
+            return;
+        }
         if (index.column() != 0 || lines.size() < 2) {
             QStyledItemDelegate::paint(painter, softened, index);
             return;
@@ -690,6 +745,46 @@ public:
             top += lineHeight;
             painter->drawText(QRect(textRect.left(), top, textRect.width(), lineHeight), Qt::AlignVCenter,
                               QFontMetrics(detailFont).elidedText(lines.at(i), Qt::ElideMiddle, textRect.width()));
+        }
+        painter->restore();
+    }
+
+private:
+    // The title, then a short word in a smaller grey ("saved copy", "live"): the title is shortened
+    // first, the word goes when there is no room for it.
+    void paintWithTrailingNote(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index, const QString &note) const
+    {
+        QStyleOptionViewItem styled(option);
+        initStyleOption(&styled, index);
+        QStyle *style = styled.widget ? styled.widget->style() : QApplication::style();
+        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &styled, styled.widget).adjusted(2, 0, -3, 0);
+        const QString title = styled.text;
+        styled.text.clear();
+        style->drawControl(QStyle::CE_ItemViewItem, &styled, painter, styled.widget);
+        painter->save();
+        const bool selected = styled.state.testFlag(QStyle::State_Selected);
+        const QColor text = styled.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
+        QFont noteFont = styled.font;
+        noteFont.setPointSizeF(qMax(9.0, noteFont.pointSizeF() - 1.0));
+        const QFontMetrics titleMetrics(styled.font);
+        const QFontMetrics noteMetrics(noteFont);
+        constexpr int gap = 8;
+        const int noteWidth = noteMetrics.horizontalAdvance(note);
+        const bool noteFits = titleMetrics.horizontalAdvance(title.left(1)) + gap + noteWidth <= textRect.width();
+        const QString shown = titleMetrics.elidedText(title, Qt::ElideRight, noteFits ? textRect.width() - gap - noteWidth : textRect.width());
+        painter->setPen(text);
+        painter->setFont(styled.font);
+        painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, shown);
+        if (noteFits) {
+            QColor noteColor = index.data(LibraryTrailingNoteColorRole).value<QColor>();
+            if (!noteColor.isValid()) {
+                const QColor base = styled.palette.color(QPalette::Base);
+                noteColor = QColor((text.red() * 3 + base.red() * 2) / 5, (text.green() * 3 + base.green() * 2) / 5, (text.blue() * 3 + base.blue() * 2) / 5);
+            }
+            painter->setFont(noteFont);
+            painter->setPen(noteColor);
+            const int left = textRect.left() + titleMetrics.horizontalAdvance(shown) + gap;
+            painter->drawText(QRect(left, textRect.top(), textRect.right() - left + 1, textRect.height()), Qt::AlignVCenter | Qt::AlignLeft, note);
         }
         painter->restore();
     }
@@ -5336,6 +5431,9 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
 CommentsOverview::~CommentsOverview()
 {
     m_shuttingDown = true;
+    // Live-page questions still out: gone now, while the rows and answers they would update exist.
+    delete m_livePageNetwork;
+    m_livePageNetwork = nullptr;
     if (m_persistencePool) {
         m_persistencePool->waitForDone();
     }
@@ -13302,6 +13400,86 @@ void CommentsOverview::updateCommentSummary()
     }
 }
 
+QString CommentsOverview::livePageKey(const QUrl &address)
+{
+    return address.adjusted(QUrl::RemoveFragment).toString();
+}
+
+// A live page's row: the globe with a dot (green: the site answered, grey: it did not, a ring until
+// it was asked), "live" after the title, and what the last answer was in the tooltip.
+void CommentsOverview::showLivePageState(QTreeWidgetItem *row)
+{
+    const QUrl address(row->data(0, LibraryLivePageAddressRole).toString());
+    if (!address.isValid()) return;
+    const LivePageCheck check = m_livePageChecks.value(livePageKey(address));
+    const LibrarySymbol symbol = check.state == LivePageState::Answering ? LibrarySymbol::LivePageAnswering
+        : check.state == LivePageState::NotAnswering                    ? LibrarySymbol::LivePageSilent
+                                                                        : LibrarySymbol::LivePage;
+    row->setIcon(0, librarySymbol(symbol, palette()));
+    const QString live = i18nc("a live web page, after its title in the Library", "live");
+    row->setData(0, LibraryTrailingNoteRole,
+                 check.state == LivePageState::NotAnswering ? i18nc("a live web page whose site did not answer, after its title in the Library", "live · not answering") : live);
+    row->setData(0, LibraryTrailingNoteColorRole, check.state == LivePageState::Answering ? QVariant(livePageAnsweringColor(palette(), true)) : QVariant());
+    QString tip = i18n("%1\nA live page: the site as it is now.", address.toDisplayString());
+    const QString at = QLocale().toString(QDateTime::fromMSecsSinceEpoch(check.checkedAtMs).time(), QLocale::ShortFormat);
+    if (check.state == LivePageState::Answering) tip += QLatin1Char('\n') + i18n("The site answered at %1.", at);
+    else if (check.state == LivePageState::NotAnswering)
+        tip += QLatin1Char('\n') + (check.problem.isEmpty() ? i18n("The site did not answer at %1.", at) : i18n("The site did not answer at %1: %2", at, check.problem));
+    else tip += QLatin1Char('\n') + i18n("Asking whether the site answers…");
+    // The folder has no PDF yet: that sentence stays first.
+    const QString current = row->toolTip(0);
+    if (current.contains(QLatin1Char('\n')) && !current.section(QLatin1Char('\n'), 1, 1).startsWith(i18n("A live page: the site as it is now.")))
+        tip = current.section(QLatin1Char('\n'), 0, 1) + QLatin1Char('\n') + tip.section(QLatin1Char('\n'), 2);
+    row->setToolTip(0, tip);
+}
+
+// Asks a live page's site whether it answers: a HEAD request, at most LivePageAnswerMs, at most once
+// per LivePageRecheckMs. Any HTTP answer counts (even 404 or 401): the server is there. A TLS
+// problem counts too: the server answered, and the reader says what is wrong with it.
+void CommentsOverview::checkLivePage(const QUrl &address)
+{
+    if (address.scheme() != QLatin1String("http") && address.scheme() != QLatin1String("https")) return;
+    const QString key = livePageKey(address);
+    LivePageCheck &check = m_livePageChecks[key];
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (check.asking || (check.checkedAtMs > 0 && now - check.checkedAtMs < LivePageRecheckMs)) return;
+    check.asking = true;
+    if (!m_livePageNetwork) m_livePageNetwork = new QNetworkAccessManager(this);
+    QNetworkRequest request(address.adjusted(QUrl::RemoveFragment));
+    request.setTransferTimeout(LivePageAnswerMs);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    QNetworkReply *reply = m_livePageNetwork->head(request);
+    auto settled = std::make_shared<bool>(false);
+    const auto settle = [this, key, reply, settled](bool answered, const QString &problem) {
+        if (*settled) return;
+        *settled = true;
+        LivePageCheck &done = m_livePageChecks[key];
+        done.asking = false;
+        done.state = answered ? LivePageState::Answering : LivePageState::NotAnswering;
+        done.problem = answered ? QString() : problem;
+        done.checkedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (!reply->isFinished()) reply->abort();
+        reply->deleteLater();
+        if (m_shuttingDown || !m_libraryTree) return;
+        for (QTreeWidgetItemIterator it(m_libraryTree); *it; ++it)
+            if (const QString row = (*it)->data(0, LibraryLivePageAddressRole).toString(); !row.isEmpty() && livePageKey(QUrl(row)) == key) showLivePageState(*it);
+    };
+    connect(reply, &QNetworkReply::metaDataChanged, this, [reply, settle] {
+        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) settle(true, QString());
+    });
+#if QT_CONFIG(ssl)
+    connect(reply, &QNetworkReply::sslErrors, this, [settle](const QList<QSslError> &) { settle(true, QString()); });
+#endif
+    connect(reply, &QNetworkReply::finished, this, [reply, settle] {
+        const bool answered = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid();
+        settle(answered, reply->error() == QNetworkReply::OperationCanceledError || reply->error() == QNetworkReply::TimeoutError
+                             ? i18n("no answer within %1 seconds", LivePageAnswerMs / 1000.0)
+                             : reply->errorString());
+    });
+}
+
 void CommentsOverview::refreshProjectLinks()
 {
     if (m_projectLinksPending || (m_projectLinksAsked.isValid() && m_projectLinksAsked.elapsed() < 60 * 1000)) {
@@ -13539,7 +13717,7 @@ void CommentsOverview::updateLibraryTree()
         // The web pages of the project's folders (<folder>/tex/support/html/*.html, embedded pages
         // and live pages), each opened in a tab beside a PDF of its folder, as a link in it opens it.
         const QIcon webPageIcon = librarySymbol(LibrarySymbol::WebPage, palette());
-        const QIcon livePageIcon = librarySymbol(LibrarySymbol::LivePage, palette());
+        const QIcon savedPageIcon = librarySymbol(LibrarySymbol::SavedPage, palette());
         // Names inside a group sort as people read them: "math500" after "livecodebench", "RL Notes"
         // among the r's, "page 2" before "page 10".
         QCollator libraryNameCollator;
@@ -13550,6 +13728,7 @@ void CommentsOverview::updateLibraryTree()
                 QString path, title, detail, pdf;
                 QStringList pdfs; // every published PDF of the folder, pdf first
                 QFileInfo file;
+                QUrl address; // a live page's site
                 bool live = false;
             };
             QList<Page> pages;
@@ -13583,6 +13762,7 @@ void CommentsOverview::updateLibraryTree()
                     page.title = Thoughts::LivePage::title(head).simplified();
                     if (page.title.isEmpty()) page.title = page.live ? address.host() : file.completeBaseName();
                     page.detail = page.live ? address.toDisplayString() : page.path;
+                    page.address = address;
                     pages.append(page);
                 }
             }
@@ -13600,17 +13780,24 @@ void CommentsOverview::updateLibraryTree()
             for (const Page &page : std::as_const(pages)) {
                 auto *row = add(group, page.title, id + QStringLiteral("/web-page/") + page.path, page.file.size(), QString());
                 total += page.file.size();
-                row->setIcon(0, page.live ? livePageIcon : webPageIcon);
+                row->setIcon(0, savedPageIcon);
                 row->setData(0, LibraryOrderRole, order++);
                 row->setData(0, LibraryHtmlPageRole, page.path);
                 row->setData(0, Qt::UserRole, page.pdf);
                 row->setData(0, LibraryHtmlPagePdfsRole, page.pdfs);
-                row->setData(0, LibraryTypeRole, page.live ? i18n("Live web page") : i18n("Web page"));
+                row->setData(0, LibraryTypeRole, page.live ? i18n("Live web page") : i18n("Saved web page"));
                 row->setData(0, LibraryDetailRole, page.detail);
                 row->setData(0, LibraryRecordedDateRole, page.file.lastModified());
                 row->setToolTip(0, page.pdf.isEmpty() ? i18n("%1\nIt opens beside a PDF of its folder, and this folder has none yet.", page.detail)
-                                                      : page.live ? i18n("%1\nA live page: the site as it is now.", page.detail) : page.detail);
+                                                      : page.live ? i18n("%1\nA live page: the site as it is now.", page.detail)
+                                                                  : i18n("%1\nA saved copy: it opens without the network.", page.detail));
+                row->setData(0, LibraryTrailingNoteRole, i18nc("a saved copy of a web page, after its title in the Library", "saved copy"));
                 if (page.pdf.isEmpty()) row->setForeground(0, palette().color(QPalette::Disabled, QPalette::Text));
+                if (page.live) {
+                    row->setData(0, LibraryLivePageAddressRole, page.address.toString());
+                    showLivePageState(row);
+                    checkLivePage(page.address);
+                }
             }
             setSize(group, total);
         };
