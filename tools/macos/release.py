@@ -52,9 +52,11 @@ def git(*args):
 
 
 def releases(repository):
-    out = subprocess.run(["gh", "release", "list", "-R", repository, "--limit", "200", "--json", "tagName"],
+    # Page by page from the REST API: GitHub answers "gh release list --limit 200" with 504 Gateway
+    # Timeout once the repository has this many releases and assets (11 Dec 2026, 126 releases).
+    out = subprocess.run(["gh", "api", "--paginate", f"repos/{repository}/releases?per_page=100", "--jq", ".[].tag_name"],
                          check=True, capture_output=True, text=True).stdout
-    return [r["tagName"] for r in json.loads(out)]
+    return [line for line in out.splitlines() if line]
 
 
 def next_version(tags):
