@@ -43,6 +43,7 @@
 #include <QStringDecoder>
 #include <QClipboard>
 #include "websiteimportdialog.h"
+#include "addlivepagedialog.h"
 #include "signindialog.h"
 #include "projectsharedialog.h"
 #include "agentproposalparser.h"
@@ -5348,16 +5349,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
             return;
         }
         if (const QString page = item->data(0, LibraryHtmlPageRole).toString(); !page.isEmpty()) {
-            // Beside a PDF of the folder whose build carries the page, else the first (a page this
-            // computer wrote opens beside any of them).
-            QString pdf = item->data(0, Qt::UserRole).toString();
-            for (const QString &candidate : item->data(0, LibraryHtmlPagePdfsRole).toStringList()) {
-                if (Thoughts::resolveHtmlAttachment(page, candidate, nullptr).isValid()) {
-                    pdf = candidate;
-                    break;
-                }
-            }
-            if (!pdf.isEmpty()) Q_EMIT htmlPageActivated(pdf, page);
+            openLibraryWebPage(page, item->data(0, Qt::UserRole).toString(), item->data(0, LibraryHtmlPagePdfsRole).toStringList());
             return;
         }
         const QString sourcePath = item->data(0, Qt::UserRole + 1).toString();
@@ -9605,6 +9597,53 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
         menu.exec(view->viewport()->mapToGlobal(position));
         return;
     }
+    // The Project a row belongs to, as the catalogue lists it.
+    const auto projectOf = [this](QTreeWidgetItem *row) {
+        auto *root = row;
+        while (root && root->parent()) root = root->parent();
+        QJsonObject project = root ? root->data(0, Qt::UserRole + 140).value<QJsonObject>() : QJsonObject();
+        if (project.isEmpty() && root) {
+            const QString identity = root->data(0, LibraryIdentityRole).toString();
+            for (const auto &value : LibraryProjectStore(m_docsRoot).projects(false)) {
+                if (value.toObject().value(QStringLiteral("id")).toString() == identity) return value.toObject();
+            }
+        }
+        return project;
+    };
+    // Add Live Page… for a Project: a web address as a page of its own folder.
+    const auto addLivePageAction = [this](QMenu &menu, const QJsonObject &project, const QString &folder) {
+        auto *add = menu.addAction(QIcon::fromTheme(QStringLiteral("internet-web-browser")), i18n("Add Live Page…"));
+        add->setObjectName(QStringLiteral("libraryAddLivePageAction"));
+        add->setEnabled(!project.isEmpty());
+        add->setToolTip(i18n("Add a web page that opens live, as the site is now"));
+        connect(add, &QAction::triggered, this, [this, project, folder] { addLivePage(project, folder); });
+    };
+    // A Project's Web pages group and its pages have menus of their own (until 2026.12.11.2 they had
+    // the Project PDF's Open PDF and Information…).
+    const QString webPage = item ? item->data(0, LibraryHtmlPageRole).toString() : QString();
+    if (item && (!webPage.isEmpty() || item->data(0, LibraryIdentityRole).toString().endsWith(QLatin1String("/web-pages")))) {
+        const QJsonObject project = projectOf(item);
+        QMenu menu(view);
+        if (!webPage.isEmpty()) {
+            // The row can be deleted by a refresh while the menu is open: its data, not the row.
+            const QString pdf = item->data(0, Qt::UserRole).toString();
+            const QStringList pdfs = item->data(0, LibraryHtmlPagePdfsRole).toStringList();
+            auto *open = menu.addAction(QIcon::fromTheme(QStringLiteral("document-open")), i18n("Open"));
+            open->setObjectName(QStringLiteral("libraryOpenWebPageAction"));
+            open->setEnabled(!pdf.isEmpty());
+            connect(open, &QAction::triggered, this, [this, webPage, pdf, pdfs] { openLibraryWebPage(webPage, pdf, pdfs); });
+            const QString address = item->data(0, LibraryLivePageAddressRole).toString();
+            if (!address.isEmpty()) {
+                auto *copy = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Address"));
+                copy->setObjectName(QStringLiteral("libraryCopyLivePageAddressAction"));
+                connect(copy, &QAction::triggered, this, [address] { QApplication::clipboard()->setText(QUrl(address).toString()); });
+            }
+            menu.addSeparator();
+        }
+        addLivePageAction(menu, project, Thoughts::htmlSourceFolder(webPage));
+        menu.exec(view->viewport()->mapToGlobal(position));
+        return;
+    }
     const QString sourcePath = item ? item->data(0, Qt::UserRole + 1).toString() : QString();
     // A row marked for a failed PDF build offers the failure's details first.
     const auto addBuildFailureAction = [this, item](QMenu &menu) {
@@ -10043,6 +10082,8 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 const auto folders = project.value(QStringLiteral("source_folders")).toArray();
                 if (folders.size() == 1) addHtmlImport(menu, folders.first().toObject().value(QStringLiteral("project")).toString(), root->data(0, LibraryFilenameRole).toString());
             }
+            // Also here: a Project without pages has no Web pages group to offer it.
+            if (item == root) addLivePageAction(menu, project, {});
             if (item == root) {
                 auto *exportPdf = menu.addAction(i18n("Export combined PDF…"));
                 exportPdf->setEnabled(!project.value(QStringLiteral("reading_revision")).toString().isEmpty());
@@ -13405,6 +13446,112 @@ QString CommentsOverview::livePageKey(const QUrl &address)
     return address.adjusted(QUrl::RemoveFragment).toString();
 }
 
+QStringList CommentsOverview::webPageFolderPdfs(const QJsonObject &project, const QString &folder) const
+{
+    QJsonArray entries = project.value(QStringLiteral("documents")).toArray();
+    for (const auto &entry : project.value(QStringLiteral("unpublished_documents")).toArray()) entries.append(entry);
+    QStringList pdfs;
+    for (const auto &value : std::as_const(entries)) {
+        const QJsonObject doc = value.toObject();
+        if (!doc.value(QStringLiteral("published")).toBool(true) || !doc.value(QStringLiteral("source_file")).toString().startsWith(folder + QLatin1Char('/'))) continue;
+        QString path = doc.value(QStringLiteral("local_path")).toString();
+        if (path.isEmpty() && !doc.value(QStringLiteral("filename")).toString().isEmpty())
+            path = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + doc.value(QStringLiteral("filename")).toString());
+        if (!path.isEmpty() && !pdfs.contains(path) && QFileInfo::exists(path)) pdfs.append(path);
+    }
+    return pdfs;
+}
+
+void CommentsOverview::openLibraryWebPage(const QString &page, const QString &pdf, const QStringList &pdfs)
+{
+    // Beside a PDF of the folder whose build carries the page, else the first (a page this
+    // computer wrote opens beside any of them).
+    QString beside = pdf;
+    for (const QString &candidate : pdfs) {
+        if (Thoughts::resolveHtmlAttachment(page, candidate, nullptr).isValid()) {
+            beside = candidate;
+            break;
+        }
+    }
+    if (!beside.isEmpty()) Q_EMIT htmlPageActivated(beside, page);
+}
+
+// 11 Dec 2026: the user adds a live page from the Library; until
+// then only agents could. The stub goes into the folder as a snapshot
+// does, and Sync publishes it as a new page of the folder's list (html-pages.md §4).
+void CommentsOverview::addLivePage(const QJsonObject &project, const QString &preferredFolder)
+{
+    const QString projectName = project.value(QStringLiteral("name")).toString();
+    QStringList paths;
+    for (const auto &entry : project.value(QStringLiteral("project_configuration")).toObject().value(QStringLiteral("source_folders")).toArray()) {
+        const QString folder = entry.toObject().value(QStringLiteral("path")).toString();
+        if (folder.isEmpty() || paths.contains(folder) || Thoughts::htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder
+            || !QFileInfo(QDir(m_docsRoot).filePath(folder)).isDir())
+            continue;
+        paths.append(folder);
+    }
+    if (paths.isEmpty()) {
+        KMessageBox::information(this, i18n("%1 has no source folder on this computer yet. Sync the Library, then try again.", projectName), i18n("Add Live Page"));
+        return;
+    }
+    // The folder offered first: the one asked for, else one whose pages can open (it has a PDF), the
+    // one with the most pages among those.
+    QString chosen = paths.contains(preferredFolder) ? preferredFolder : QString();
+    if (chosen.isEmpty()) {
+        qsizetype best = -1;
+        for (const QString &folder : std::as_const(paths)) {
+            const qsizetype pages = QDir(QDir(m_docsRoot).filePath(folder + QStringLiteral("/tex/support/html"))).entryList({QStringLiteral("*.html")}, QDir::Files).size();
+            const qsizetype score = (webPageFolderPdfs(project, folder).isEmpty() ? 0 : 100000) + pages;
+            if (score > best) {
+                best = score;
+                chosen = folder;
+            }
+        }
+    }
+    QList<Thoughts::AddLivePageDialog::Folder> folders;
+    const QJsonArray sources = project.value(QStringLiteral("sources")).toArray();
+    for (const QString &folder : std::as_const(paths)) {
+        QString label;
+        for (const auto &value : sources)
+            if (value.toObject().value(QStringLiteral("id")).toString() == folder) label = value.toObject().value(QStringLiteral("name")).toString();
+        if (label.isEmpty()) label = Thoughts::SourceOwner::isConnectedFolder(folder) ? folder : i18n("Project folder");
+        folders.append({folder, label});
+    }
+    Thoughts::AddLivePageDialog dialog(projectName, m_docsRoot, folders, chosen, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const Thoughts::LivePage::AddedLivePage added = Thoughts::LivePage::addLivePage(m_docsRoot, dialog.folder(), paths, dialog.address(), dialog.name());
+    if (!added.error.isEmpty()) {
+        KMessageBox::error(this, i18n("The live page could not be added: %1", added.error), i18n("Add Live Page"));
+        return;
+    }
+    const QString page = added.existing.isEmpty() ? added.path : added.existing;
+    // The dialog said so already when it knew of the page.
+    if (!added.existing.isEmpty() && dialog.existingPage() != added.existing)
+        KMessageBox::information(this, i18n("%1 already has a live page for this address. It opens instead.", projectName), i18n("Add Live Page"));
+    if (added.existing.isEmpty()) {
+        // In the Web pages group at once; Sync sends it to the server.
+        updateLibraryTree();
+        const QString identity = project.value(QStringLiteral("id")).toString() + QStringLiteral("/web-page/") + page;
+        for (QTreeWidgetItemIterator it(m_libraryTree); *it; ++it) {
+            if ((*it)->data(0, LibraryIdentityRole).toString() != identity) continue;
+            for (auto *parent = (*it)->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+            m_libraryTree->setCurrentItem(*it);
+            m_libraryTree->scrollToItem(*it);
+            break;
+        }
+        Q_EMIT syncRequested();
+    }
+    const QStringList pdfs = webPageFolderPdfs(project, Thoughts::htmlSourceFolder(page));
+    if (pdfs.isEmpty()) {
+        KMessageBox::information(this,
+                                 added.existing.isEmpty() ? i18n("The live page was added. It opens beside a PDF of its folder, and the folder has none yet.")
+                                                          : i18n("The page opens beside a PDF of its folder, and the folder has none yet."),
+                                 i18n("Add Live Page"));
+        return;
+    }
+    openLibraryWebPage(page, pdfs.first(), pdfs);
+}
+
 // A live page's row: the globe with a dot (green: the site answered, grey: it did not, a ring until
 // it was asked), "live" after the title, and what the last answer was in the tooltip.
 void CommentsOverview::showLivePageState(QTreeWidgetItem *row)
@@ -13723,7 +13870,7 @@ void CommentsOverview::updateLibraryTree()
         QCollator libraryNameCollator;
         libraryNameCollator.setCaseSensitivity(Qt::CaseInsensitive);
         libraryNameCollator.setNumericMode(true);
-        const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id, const QJsonArray &documentEntries) {
+        const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id) {
             struct Page {
                 QString path, title, detail, pdf;
                 QStringList pdfs; // every published PDF of the folder, pdf first
@@ -13738,15 +13885,7 @@ void CommentsOverview::updateLibraryTree()
                 // A published PDF of the folder carries its pages (protocol/html-pages.md). Each PDF
                 // carries the pages its last build had, so a double click looks for one that has the
                 // page (9 Dec 2026: the first PDF of docs-template carried 2 of its 7 pages).
-                QStringList pdfs;
-                for (const auto &value : documentEntries) {
-                    const QJsonObject doc = value.toObject();
-                    if (!doc.value(QStringLiteral("published")).toBool(true) || !doc.value(QStringLiteral("source_file")).toString().startsWith(folder + QLatin1Char('/'))) continue;
-                    QString path = doc.value(QStringLiteral("local_path")).toString();
-                    if (path.isEmpty() && !doc.value(QStringLiteral("filename")).toString().isEmpty())
-                        path = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + doc.value(QStringLiteral("filename")).toString());
-                    if (!path.isEmpty() && !pdfs.contains(path) && QFileInfo::exists(path)) pdfs.append(path);
-                }
+                const QStringList pdfs = webPageFolderPdfs(project, folder);
                 const QString pdf = pdfs.value(0);
                 const QDir html(QDir(m_docsRoot).filePath(folder + QStringLiteral("/tex/support/html")));
                 for (const QFileInfo &file : html.entryInfoList({QStringLiteral("*.html")}, QDir::Files, QDir::Name)) {
@@ -13967,7 +14106,7 @@ void CommentsOverview::updateLibraryTree()
             setSize(documents, project.value(QStringLiteral("pdf_size_bytes")).toInteger(bytes)); setSize(root, project.value(QStringLiteral("pdf_size_bytes")).toInteger(bytes));
             populateSources(root, project, id);
             populateConversations(root, id);
-            populateWebPages(root, project, id, allEntries);
+            populateWebPages(root, project, id);
         }
         for (auto it = roots.cbegin(); it != roots.cend(); ++it) if (!visible.contains(it.key())) { topLevel.removeOne(it.value()); delete it.value(); }
         const QString summary = !store.error().isEmpty() ? store.error()

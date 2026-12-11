@@ -4,6 +4,7 @@
 // tools/e2e/run-document-pipeline-e2e.py starts the server and runs this with
 // a private HOME; without THOUGHTS_E2E_SERVER every test is skipped.
 // The functions run in order and build on each other's Library.
+#include "../core/htmllivepage.h"
 #include "../part/desktopsyncstore.h"
 #include "../part/fedorarepository.h"
 #include "../part/libraryprojectstore.h"
@@ -233,6 +234,7 @@ private Q_SLOTS:
     void testInitialProjectsBuild();
     void testNewMarkdownDocument();
     void testNewLatexDocument();
+    void testNewLivePage();
     void testAnchorRemovedComment();
     void testProposalDecisions();
     void testNestedLatexEntryPoint();
@@ -1295,6 +1297,56 @@ void DocumentPipelineE2ETest::testRestoreRemovedDocument()
     QVERIFY2(edited.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(edited.message));
     QVERIFY(library().value(m_latexTarget).size() == 64 && library().value(m_latexTarget) != restored);
     VERIFY_SETTLED(QStringLiteral("edit restored LaTeX document"));
+}
+
+// 11 Dec 2026, the Library's Add Live Page…: the stub goes into the folder's tex/support/html as a
+// snapshot does, and Sync sends it as a new page of the folder's list (html-pages.md §4: no
+// base_sha256), which the server keeps and writes back as tex/support/thoughts_html_attachments.txt.
+// The Sync is one for the folder's PDF, whose build reads the page: before the publisher counted the
+// PDF's folder among the folders whose pages it sends, the page went up only as that build's input.
+void DocumentPipelineE2ETest::testNewLivePage()
+{
+    const QString folder = QStringLiteral("docs-alpha");
+    const QString address = QStringLiteral("https://reports.example.org/weekly?run=3#latest");
+    const auto added = Thoughts::LivePage::addLivePage(m_docs, folder, {folder}, address, QStringLiteral("Weekly report"));
+    QVERIFY2(added.error.isEmpty() && !added.path.isEmpty(), qPrintable(added.error));
+    QCOMPARE(added.path, folder + QStringLiteral("/tex/support/html/weekly-report.html"));
+    const QByteArray stub = readFile(QDir(m_docs).filePath(added.path));
+    QCOMPARE(Thoughts::LivePage::stubAddress(stub).toString(QUrl::FullyEncoded), address);
+
+    const auto serverPages = [this] {
+        QNetworkAccessManager network;
+        network.setProxy(QNetworkProxy::NoProxy);
+        QNetworkRequest request(m_server.resolved(QUrl(QStringLiteral("/v1/html-pages"))));
+        request.setRawHeader("Authorization", "Bearer " + qgetenv("THOUGHTS_SOURCE_TOKEN"));
+        QNetworkReply *reply = network.get(request);
+        QEventLoop loop;
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        loop.exec();
+        QHash<QString, QString> pages;
+        for (const QJsonValue &value : QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("pages")).toArray())
+            pages.insert(value.toObject().value(QStringLiteral("path")).toString(), value.toObject().value(QStringLiteral("sha256")).toString());
+        reply->deleteLater();
+        return pages;
+    };
+    QVERIFY(!serverPages().contains(added.path));
+
+    const Outcome outcome = sync(QStringLiteral("new live page"));
+    QVERIFY2(outcome.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(outcome.message));
+    // On the server's page list, with the stub's bytes.
+    const QHash<QString, QString> pages = serverPages();
+    QVERIFY2(pages.value(added.path) == sha256(stub), qPrintable(QStringList(pages.keys()).join(QLatin1Char(','))));
+    // The folder's list, which only the server writes, came back with it.
+    const QString list = QDir(m_docs).filePath(folder + QStringLiteral("/tex/support/thoughts_html_attachments.txt"));
+    QVERIFY(syncUntil(QStringLiteral("new live page listed"), [&] {
+        for (const QJsonValue &value : readJson(list).value(QStringLiteral("attachments")).toArray())
+            if (value.toObject().value(QStringLiteral("path")).toString() == added.path) return value.toObject().value(QStringLiteral("sha256")).toString() == sha256(stub);
+        return false;
+    }));
+    // The page is unchanged here, and the same address again is that page.
+    QCOMPARE(readFile(QDir(m_docs).filePath(added.path)), stub);
+    QCOMPARE(Thoughts::LivePage::addLivePage(m_docs, folder, {folder}, QStringLiteral("https://reports.example.org/weekly?run=3"), QString()).existing, added.path);
+    VERIFY_SETTLED(QStringLiteral("new live page"));
 }
 
 void DocumentPipelineE2ETest::testAnchorRemovedComment()

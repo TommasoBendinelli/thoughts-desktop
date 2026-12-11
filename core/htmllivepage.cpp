@@ -3,14 +3,17 @@
 #include "../part/thoughtsplatform.h"
 
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QStringDecoder>
 
@@ -597,5 +600,111 @@ bool writeLibraryPage(const QString &docsRoot, const QString &path, const QByteA
         return fail(QStringLiteral("Could not write %1: %2").arg(path, save.errorString()));
     if (error) error->clear();
     return true;
+}
+
+QString sameAddressKey(const QUrl &address)
+{
+    QUrl url = validAddress(address.toString(QUrl::FullyEncoded));
+    if (!url.isValid()) return {};
+    url = url.adjusted(QUrl::RemoveFragment);
+    url.setScheme(url.scheme().toLower());
+    url.setHost(url.host(QUrl::FullyEncoded).toLower());
+    const int fallback = url.scheme() == QLatin1String("https") ? 443 : 80;
+    if (url.port() == fallback) url.setPort(-1);
+    if (url.path().isEmpty()) url.setPath(QStringLiteral("/"));
+    return url.toString(QUrl::FullyEncoded);
+}
+
+QString defaultName(const QUrl &address)
+{
+    const QUrl url = validAddress(address.toString(QUrl::FullyEncoded));
+    if (!url.isValid()) return {};
+    QString name = url.host();
+    const int fallback = url.scheme().toLower() == QLatin1String("https") ? 443 : 80;
+    if (url.port(fallback) != fallback) name += QLatin1Char(':') + QString::number(url.port());
+    QString path = url.path(QUrl::PrettyDecoded);
+    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
+    return QString(name + path).left(200);
+}
+
+QString findLivePage(const QString &docsRoot, const QStringList &folders, const QUrl &address)
+{
+    const QString wanted = sameAddressKey(address);
+    if (wanted.isEmpty() || docsRoot.isEmpty()) return {};
+    for (const QString &folder : folders) {
+        if (folder.isEmpty() || htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder) continue;
+        const QDir html(QDir(docsRoot).filePath(folder + QStringLiteral("/tex/support/html")));
+        for (const QFileInfo &file : html.entryInfoList({QStringLiteral("*.html")}, QDir::Files, QDir::Name)) {
+            const QUrl live = stubAddressOfFile(file.absoluteFilePath());
+            if (live.isValid() && sameAddressKey(live) == wanted) return folder + QStringLiteral("/tex/support/html/") + file.fileName();
+        }
+    }
+    return {};
+}
+
+QString newPagePath(const QString &docsRoot, const QString &folder, const QString &name, const QUrl &address)
+{
+    if (folder.isEmpty() || htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder) return {};
+    // ASCII letters and digits of the name (accents dropped), its words joined by "-".
+    const auto slugOf = [](const QString &text) {
+        QString slug;
+        for (const QChar c : text.normalized(QString::NormalizationForm_KD)) {
+            if (c.unicode() < 128 && c.isLetterOrNumber()) slug += c.toLower();
+            else if (c.category() != QChar::Mark_NonSpacing && !slug.isEmpty() && !slug.endsWith(QLatin1Char('-'))) slug += QLatin1Char('-');
+        }
+        slug.truncate(60);
+        while (slug.endsWith(QLatin1Char('-'))) slug.chop(1);
+        return slug;
+    };
+    QString slug = slugOf(name);
+    if (slug.isEmpty()) slug = slugOf(address.host());
+    if (slug.isEmpty()) slug = QStringLiteral("live-page");
+    // Names taken, case aside (the Mac's and Windows' file systems ignore it): the folder's files and
+    // the pages of its list.
+    QSet<QString> taken;
+    const QString pages = folder + QStringLiteral("/tex/support/html/");
+    const QDir html(QDir(docsRoot).filePath(pages));
+    for (const QString &file : html.entryList(QDir::Files | QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) taken.insert(file.toLower());
+    QFile list(QDir(docsRoot).filePath(folder + QStringLiteral("/tex/support/thoughts_html_attachments.txt")));
+    if (list.size() <= 16 * 1024 * 1024 && list.open(QIODevice::ReadOnly)) {
+        const QJsonObject value = QJsonDocument::fromJson(list.readAll()).object();
+        for (const QJsonValue &entry : value.value(QStringLiteral("attachments")).toArray()) {
+            const QString path = entry.toObject().value(QStringLiteral("path")).toString();
+            if (path.startsWith(pages)) taken.insert(path.mid(pages.size()).toLower());
+        }
+    }
+    for (int number = 1; number < 10000; ++number) {
+        const QString file = slug + (number == 1 ? QString() : QStringLiteral("-%1").arg(number)) + QStringLiteral(".html");
+        if (!taken.contains(file.toLower())) return pages + file;
+    }
+    return {};
+}
+
+AddedLivePage addLivePage(const QString &docsRoot, const QString &folder, const QStringList &projectFolders, const QString &addressText, const QString &name)
+{
+    AddedLivePage added;
+    const QUrl address = validAddress(addressText, &added.error);
+    if (!address.isValid()) return added;
+    QStringList folders = projectFolders;
+    if (!folders.contains(folder)) folders.prepend(folder);
+    added.existing = findLivePage(docsRoot, folders, address);
+    if (!added.existing.isEmpty()) return added;
+    const QString title = name.simplified().isEmpty() ? defaultName(address) : name.simplified();
+    const QByteArray stub = stubHtml(address, title);
+    if (stub.isEmpty()) {
+        added.error = QStringLiteral("The address is too long for a live page.");
+        return added;
+    }
+    const QString path = newPagePath(docsRoot, folder, title, address);
+    if (path.isEmpty()) {
+        added.error = QStringLiteral("%1 is not a source folder of the Project.").arg(folder);
+        return added;
+    }
+    if (!writeLibraryPage(docsRoot, path, stub, &added.error)) return added;
+    // Opened from here until the folder's PDFs carry it (Sync publishes it, they rebuild).
+    QString kept;
+    if (!rememberWrite(path, stub, &kept)) qWarning().noquote() << "Live page:" << kept;
+    added.path = path;
+    return added;
 }
 }

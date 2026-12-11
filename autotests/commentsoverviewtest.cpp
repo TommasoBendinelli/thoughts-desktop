@@ -8,6 +8,7 @@
 #include "../shell/commentsoverview.h"
 #include "../part/agentconversations.h"
 #include "../core/htmllivepage.h"
+#include "../shell/addlivepagedialog.h"
 #include "../part/commentmissingstate.h"
 #include "../shell/reviewoverview.h"
 #include "../shell/rowbrowsertree.h"
@@ -579,6 +580,8 @@ private Q_SLOTS:
     // First: it waits on sockets, and later tests leave so many file descriptors open (about 1,250 by
     // the Library tests, 11 Dec 2026) that the event loop's poll() fails on their numbers.
     void testLibraryLivePagesSayWhetherTheyAnswer();
+    // Early too: it runs modal dialogs.
+    void testLibraryAddLivePage();
     void testProjectAttachmentManifestMutation();
     void testMentalModelOwnWords();
     void testEmptyLibraryProjectPersistence();
@@ -14620,6 +14623,146 @@ void CommentsOverviewTest::testLibraryWebPages()
     Q_EMIT tree->itemDoubleClicked(embedded, 0);
     QCOMPARE(opened.size(), 3);
     QCOMPARE(opened.last().at(0).toString(), pdf);
+}
+
+// 11 Dec 2026: the user adds a live page from the Library (until then only agents could). Add Live
+// Page… is in the menus of the Web pages group, of each page and of the Project; the group and the
+// pages no longer offer the Project PDF's Open PDF and Information….
+void CommentsOverviewTest::testLibraryAddLivePage()
+{
+    Thoughts::AddLivePageDialog::setTitleLookupEnabled(false);
+    Thoughts::LivePage::forgetWrites();
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    // Nothing listens on port 9: the Library's question to the sites goes nowhere.
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    constexpr int typeRole = Qt::UserRole + 114;
+    constexpr int noteRole = Qt::UserRole + 169;
+    const auto group = [&]() -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i)
+            if (root->child(i)->data(0, identityRole).toString() == projectId + QStringLiteral("/web-pages")) return root->child(i);
+        return nullptr;
+    };
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        for (int i = 0; group() && i < group()->childCount(); ++i)
+            if (group()->child(i)->text(0) == title) return group()->child(i);
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    const auto menuOf = [&](QTreeWidgetItem *item) {
+        QStringList labels;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions())
+                if (!action->isSeparator()) labels.append(action->text());
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(item, tree, {}, true);
+        return labels;
+    };
+    // The group: only what belongs to it.
+    QCOMPARE(menuOf(group()), QStringList {QStringLiteral("Add Live Page…")});
+    // A live page: open it, copy its address, add another; a saved copy has no address.
+    QCOMPARE(menuOf(row(QStringLiteral("Training curves"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Copy Address"), QStringLiteral("Add Live Page…")}));
+    QCOMPARE(menuOf(row(QStringLiteral("Results table"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Add Live Page…")}));
+    // The Project, which has no Web pages group while it has no page.
+    QVERIFY(menuOf(tree->topLevelItem(0)).contains(QStringLiteral("Add Live Page…")));
+
+    // Add Live Page…: the clipboard's address, a name, Add.
+    QApplication::clipboard()->setText(QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest"));
+    QSignalSpy syncs(&overview, &Thoughts::CommentsOverview::syncRequested);
+    QStringList notices;
+    // Answers the dialog and records any message box after it (the folder has no PDF to open the page beside).
+    const auto answer = [&](const std::function<void(QDialog *)> &fill) {
+        auto *timer = new QTimer(&overview);
+        timer->setInterval(20);
+        connect(timer, &QTimer::timeout, &overview, [&, timer, fill] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal) return;
+            if (modal->objectName() == QLatin1String("addLivePageDialog")) {
+                if (!modal->property("answered").toBool()) {
+                    modal->setProperty("answered", true);
+                    fill(modal);
+                }
+                return;
+            }
+            for (auto *label : modal->findChildren<QLabel *>())
+                if (label->text().size() > 20) notices.append(label->text());
+            modal->reject();
+            timer->stop();
+            timer->deleteLater();
+        });
+        timer->start();
+    };
+    QString shownAddress;
+    answer([&](QDialog *dialog) {
+        shownAddress = dialog->findChild<QLineEdit *>(QStringLiteral("addLivePageAddress"))->text();
+        dialog->findChild<QLineEdit *>(QStringLiteral("addLivePageName"))->setText(QStringLiteral("Weekly report"));
+        dialog->findChild<QPushButton *>(QStringLiteral("addLivePageAddButton"))->click();
+    });
+    bool added = false;
+    // As a click does: the menu hides, then its action runs (the menu owns the action).
+    QTimer::singleShot(0, &overview, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) return;
+        menu->hide();
+        for (auto *action : menu->actions())
+            if (action->objectName() == QLatin1String("libraryAddLivePageAction")) {
+                added = true;
+                action->trigger();
+            }
+    });
+    overview.showLibraryItemContextMenu(group(), tree, {}, true);
+    QVERIFY(added);
+    QCOMPARE(shownAddress, QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest"));
+    // Written into the Project's folder, the address as typed.
+    const QString page = html + QStringLiteral("weekly-report.html");
+    QCOMPARE(readFile(temporary.filePath(page)), Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest")), QStringLiteral("Weekly report")));
+    // Shown at once as a live page, selected, and Sync asked to send it.
+    QTRY_VERIFY(row(QStringLiteral("Weekly report")));
+    QCOMPARE(group()->text(0), QStringLiteral("Web pages (3)"));
+    QCOMPARE(row(QStringLiteral("Weekly report"))->data(0, typeRole).toString(), QStringLiteral("Live web page"));
+    QVERIFY(row(QStringLiteral("Weekly report"))->data(0, noteRole).toString().startsWith(QStringLiteral("live")));
+    QCOMPARE(tree->currentItem(), row(QStringLiteral("Weekly report")));
+    QCOMPARE(syncs.size(), 1);
+    // No PDF in the folder yet: it says where the page will open.
+    QTRY_COMPARE(notices.size(), 1);
+    QVERIFY2(notices.first().contains(QStringLiteral("none yet")), qPrintable(notices.first()));
+
+    // The same address again (another fragment): the dialog says so and nothing is written.
+    QApplication::clipboard()->setText(QStringLiteral("http://127.0.0.1:9/weekly?run=3#loss"));
+    notices.clear();
+    QString said;
+    answer([&](QDialog *dialog) {
+        said = dialog->findChild<QLabel *>(QStringLiteral("addLivePageStatus"))->text();
+        dialog->findChild<QPushButton *>(QStringLiteral("addLivePageAddButton"))->click();
+    });
+    overview.addLivePage(tree->topLevelItem(0)->data(0, Qt::UserRole + 140).value<QJsonObject>(), {});
+    QVERIFY2(said.contains(QStringLiteral("already has a live page")) && said.contains(QStringLiteral("Weekly report")), qPrintable(said));
+    QCOMPARE(QDir(temporary.filePath(html)).entryList({QStringLiteral("*.html")}, QDir::Files).size(), 3);
+    QCOMPARE(syncs.size(), 1);
+    Thoughts::LivePage::forgetWrites();
 }
 
 // 11 Dec 2026: a saved copy and a live page look different in the Library. A saved copy has a sheet

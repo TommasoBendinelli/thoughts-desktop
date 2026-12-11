@@ -644,6 +644,13 @@ private:
     static QString livePageKey(const QUrl &address);
     void checkLivePage(const QUrl &address);
     void showLivePageState(QTreeWidgetItem *row);
+    // The published PDFs of a Project's source folder that a web page of it opens beside.
+    QStringList webPageFolderPdfs(const QJsonObject &project, const QString &folder) const;
+    // Opens a web page of the Library beside a PDF of its folder whose build carries it, else the first.
+    void openLibraryWebPage(const QString &page, const QString &pdf, const QStringList &pdfs);
+    // Add Live Page…: asks for the address and name, writes the page into the Project's folder
+    // (@p preferredFolder first, when it has several), shows and opens it, and starts a Sync.
+    void addLivePage(const QJsonObject &project, const QString &preferredFolder = {});
     QHash<QString, LivePageCheck> m_livePageChecks;
     QNetworkAccessManager *m_livePageNetwork = nullptr;
     QTimer *m_libraryTreeTimer = nullptr;

@@ -220,6 +220,7 @@ private Q_SLOTS:
     void areasIgnoreRunningHeadersFootersAndPageNumbers();
     void wordOnTwoNearbyLinesIsPlacedByTheAreasText();
     void mathAreaIsPlacedByItsProse();
+    void accentedWordsAreFoundInTheirSource();
     void figureLabelsInAnAreaAreSkipped();
     void tikzDrawingsAreSkippedByTheTextPlacement();
     void typographicQuotesMatchTheirTexSpelling();
@@ -7676,6 +7677,46 @@ void ReviewStoreTest::mathAreaIsPlacedByItsProse()
     QCOMPARE(locateReviewTextInSource(path, current, skipping).first, 0);
     // A piece that is not in the source refuses the whole area.
     QCOMPARE(locateReviewTextInSource(path, current, meanDifference + pdfWords(QStringLiteral("Something nobody ever wrote here."))).first, 0);
+}
+
+void ReviewStoreTest::accentedWordsAreFoundInTheirSource()
+{
+    // 11 Dec 2026: a card's passage wrote Erd\H{o}s. Accents and letter commands in the source
+    // are the letters the PDF shows, in T1 (one glyph) and in OT1 (accent and letter apart).
+    const QString path = QStringLiteral("docs-concepts/tex/source/accents.tex");
+    const QByteArray source =
+        "\\documentclass{article}\n"                                                           // 1
+        "\\begin{document}\n"                                                                  // 2
+        "Open discovery covers circle packing and the Erd\\H{o}s overlap problem.\n"            // 3
+        "\n"                                                                                   // 4
+        "A na\\\"{\\i}ve reader of G\\\"odel met Wa\\l\\k{e}sa in \\L\\'od\\'z and the Stra\\ss e.\n" // 5
+        "\n"                                                                                   // 6
+        "The t\\^ete-\\`a-t\\^ete with S\\o ren and \\AE sop was held by the Rh\\^one.\n"       // 7
+        "\n"                                                                                   // 8
+        "The waltz king of Vienna was Johann Strau\\ss.\n"                                      // 9
+        "\\end{document}\n";                                                                  // 10
+    // T1: one glyph per accented letter.
+    auto placed = locateReviewTextInSource(path, source, pdfWords(QStringLiteral(
+        "Open discovery covers circle packing and the Erd\u0151s overlap problem.")));
+    QCOMPARE(placed.first, 3);
+    QCOMPARE(placed.last, 3);
+    placed = locateReviewTextInSource(path, source, pdfWords(QStringLiteral(
+        "A na\u00efve reader of G\u00f6del met Wa\u0142\u0119sa in \u0141\u00f3d\u017a and the Stra\u00dfe.")));
+    QCOMPARE(placed.first, 5);
+    QCOMPARE(placed.last, 5);
+    // OT1: the accent is a glyph of its own, the i under it dotless, the L's stroke apart.
+    placed = locateReviewTextInSource(path, source, pdfWords(QStringLiteral(
+        "A na\u00a8\u0131ve reader of G\u00a8odel met Wa\u0142\u0119sa in L\u00b4od\u00b4z and the Stra\u00dfe.")));
+    QCOMPARE(placed.first, 5);
+    QCOMPARE(placed.last, 5);
+    placed = locateReviewTextInSource(path, source, pdfWords(QStringLiteral(
+        "The t\u02c6ete-`a-t\u02c6ete with S\u00f8ren and \u00c6sop was held by the Rh\u02c6one.")));
+    QCOMPARE(placed.first, 7);
+    QCOMPARE(placed.last, 7);
+    // A passage that ends with a letter command ends a word there (\ss before the full stop).
+    placed = locateReviewTextInSource(path, source, pdfWords(QStringLiteral("The waltz king of Vienna was Johann Strau\u00df.")));
+    QCOMPARE(placed.first, 9);
+    QCOMPARE(placed.last, 9);
 }
 
 void ReviewStoreTest::figureLabelsInAnAreaAreSkipped()

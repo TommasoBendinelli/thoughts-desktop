@@ -90,4 +90,34 @@ OKULARCORE_EXPORT void forgetWrites();
 // Writes @p bytes as the Library's page file <@p docsRoot>/<@p path> (atomically), after
 // checking that the page's docs folder is on this computer.
 OKULARCORE_EXPORT bool writeLibraryPage(const QString &docsRoot, const QString &path, const QByteArray &bytes, QString *error = nullptr);
+
+// Adding a live page to a Project from the Library (Add Live Page…). The stub is written into the
+// folder's tex/support/html as a snapshot is; Sync then publishes it as a new page of the folder's
+// list (html-pages.md §4, without base_sha256).
+//
+// What two addresses are compared by: the address without its fragment (a #section of a page is
+// the same page), an empty path as "/" and the scheme's own port left out. Empty when invalid.
+OKULARCORE_EXPORT QString sameAddressKey(const QUrl &address);
+// The name a new live page gets unless the user gives another: the host (with a port that is not
+// the scheme's own) and the path, without a trailing slash ("reports.example.org/weekly").
+OKULARCORE_EXPORT QString defaultName(const QUrl &address);
+// The live page of @p folders (source folders, relative to @p docsRoot) whose address is
+// @p address, fragment aside: its page path; empty when there is none.
+OKULARCORE_EXPORT QString findLivePage(const QString &docsRoot, const QStringList &folders, const QUrl &address);
+// A free path for a new page named @p name in @p folder: <folder>/tex/support/html/<slug>.html, the
+// slug made of the name (else of @p address's host), then -2, -3 … while a file of the folder or a
+// page of the folder's list (tex/support/thoughts_html_attachments.txt: pages Sync has not brought
+// here yet) has that name, case aside. Empty when @p folder is not a source folder.
+OKULARCORE_EXPORT QString newPagePath(const QString &docsRoot, const QString &folder, const QString &name, const QUrl &address = {});
+struct AddedLivePage {
+    QString path; // the page written (relative to the docs root)
+    QString existing; // a live page of the Project with the same address: nothing was written
+    QString error; // a bad address or a failed write: nothing was written
+};
+// Adds the live page @p addressText (kept as typed, fragment included) named @p name (else
+// defaultName()) to @p folder: checks the address (validAddress), looks for a live page with the
+// same address in @p projectFolders (every folder of the Project), writes the stub
+// (writeLibraryPage) and remembers it as written here (rememberWrite), so it opens before Sync.
+OKULARCORE_EXPORT AddedLivePage addLivePage(const QString &docsRoot, const QString &folder, const QStringList &projectFolders, const QString &addressText,
+                                            const QString &name);
 }

@@ -23,6 +23,7 @@ set(okular_SRCS
    buildterminallauncher.cpp
    commentcodexlauncher.cpp
    commentsoverview.cpp
+   addlivepagedialog.cpp
    librarysearch.cpp
    websiteimportdialog.cpp
    documentstyleinformation.cpp
