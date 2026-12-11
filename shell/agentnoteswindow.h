@@ -225,11 +225,22 @@ private:
     void syncDrawing();
     QWidget *createAnswerLine(QWidget *parent);
     // The line above the note shown: whether an agent listens for a reply, which one, and
-    // "Change" (AgentNotes::answerLine). No line for a page the user sent, nor while the server
-    // has not said or cannot tell.
+    // "Change" (AgentNotes::answerLine). For a page the user sent: who it went to and where its
+    // answer stands, with Show Answer once there is one (AgentNotes::pageDelivery). No line while
+    // the server has not said or cannot tell.
     void updateAnswerLine();
-    // Marks the newest listed note of each session at work (WorkingRole), then updatePulse().
+    // The line for a page the user sent (updateAnswerLine).
+    void updatePageLine(const AgentNotes::PageDelivery &delivery);
+    // Marks the newest listed note of each session at work (WorkingRole), a page the session works
+    // on included, then updatePulse(). The pages' rows say who has them (MetaRole).
     void updateWorkingRows();
+    // A row's line under the title: "Today, 12:55 · Claude on thoughts-mac · 1 reply", or for a page
+    // the user sent "Today, 12:55 · You → Agent Study · answered".
+    QString rowMeta(const AgentNotes::Note &note, const QDateTime &now) const;
+    // The note this view shows when it is a page the user sent; empty otherwise.
+    QString pageNoteId() const;
+    // Shows the answer to the page shown (Show Answer).
+    void showPageAnswer();
     // Runs the dots' animation while any working dot is on screen, else stops it.
     void updatePulse();
     // How strong a working dot is drawn now (0.35 to 1, a pulse of 1.2 s).
@@ -314,6 +325,9 @@ private:
     QLabel *m_answerMark = nullptr;
     QLabel *m_answerText = nullptr;
     QToolButton *m_answerChange = nullptr;
+    // A page's line: shows the note that answered it.
+    QToolButton *m_answerShow = nullptr;
+    QString m_pageAnswerId;
     // What to tell the user after a choice that was not saved, for a while.
     QLabel *m_answerFailure = nullptr;
     QTimer *m_answerFailureTimer = nullptr;

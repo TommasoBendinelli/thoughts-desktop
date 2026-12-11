@@ -577,6 +577,8 @@ private Q_SLOTS:
     void answerLineSaysWhoWillBeWoken();
     void answerLineSaysAnAgentIsWorking();
     void viewShowsAnAgentAtWork();
+    void pageDeliverySaysWhereAPageStands();
+    void viewShowsWhoHasAPage();
     void viewSaysWhoWillBeWoken();
     void replyPhotoIsShownWithTheReply();
 
@@ -3892,6 +3894,272 @@ void AgentNotesTest::viewShowsAnAgentAtWork()
     server.wakersSupported = false;
     center.checkWorkingIfOlder(0);
     QVERIFY(waitFor([&] { return !working(QStringLiteral("n1")); }));
+}
+
+void AgentNotesTest::pageDeliverySaysWhereAPageStands()
+{
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QDateTime sent = now.addSecs(-120);
+    QJsonObject pageRecord = noteRecord(QStringLiteral("p1"), 10, sent, QStringLiteral("Notes · page 4"));
+    pageRecord.insert(QStringLiteral("sender_device_id"), QStringLiteral("example-mac"));
+    pageRecord.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("kind"), QStringLiteral("phone_page")}});
+    const Note page = note(pageRecord);
+    const QString study = QStringLiteral("0190a000-0000-7000-8000-0000000000d5");
+    const QJsonObject wakers{{QStringLiteral("wakers"),
+                              QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("example-server")},
+                                                     {QStringLiteral("live"), true},
+                                                     {QStringLiteral("sessions"),
+                                                      QJsonArray{QJsonObject{{QStringLiteral("session_id"), study.toUpper()}, {QStringLiteral("title"), QStringLiteral("Agent Study")}, {QStringLiteral("state"), QStringLiteral("closed")}}}}},
+                                         QJsonObject{{QStringLiteral("machine"), QStringLiteral("mac")},
+                                                     {QStringLiteral("live"), true},
+                                                     {QStringLiteral("sessions"),
+                                                      QJsonArray{QJsonObject{{QStringLiteral("session_id"), ConversationA}, {QStringLiteral("title"), QStringLiteral("Chapter draft")}, {QStringLiteral("state"), QStringLiteral("idle")}}}}},
+                                         // A machine that stopped beating: the live waker's record of the same session wins.
+                                         QJsonObject{{QStringLiteral("machine"), QStringLiteral("old-mac")},
+                                                     {QStringLiteral("live"), false},
+                                                     {QStringLiteral("sessions"),
+                                                      QJsonArray{QJsonObject{{QStringLiteral("session_id"), ConversationA}, {QStringLiteral("title"), QStringLiteral("Old title")}, {QStringLiteral("state"), QStringLiteral("busy")}}}}}}}};
+    QHash<QString, KnownSession> sessions = knownSessions(wakers);
+    QCOMPARE(sessions.size(), 2);
+    QCOMPARE(sessions.value(study).title, QStringLiteral("Agent Study"));
+    QCOMPARE(sessions.value(ConversationA).machine, QStringLiteral("mac"));
+    QVERIFY(sessions.value(ConversationA).wakerLive);
+
+    const auto handlingOf = [&](const QJsonObject &extra) {
+        QJsonObject json{{QStringLiteral("item_id"), QStringLiteral("p1")}, {QStringLiteral("kind"), QStringLiteral("page")}, {QStringLiteral("note_id"), QStringLiteral("p1")},
+                         {QStringLiteral("arrived_at"), iso(sent)}, {QStringLiteral("covered_by"), QJsonArray()}, {QStringLiteral("claim"), QJsonValue()}};
+        for (auto it = extra.begin(); it != extra.end(); ++it) json.insert(it.key(), it.value());
+        return Handling::fromJson(json);
+    };
+    const auto claimBy = [&](const QString &device, const QString &conversation, const QString &role, const QDateTime &at) {
+        return QJsonObject{{QStringLiteral("device_id"), device},
+                           {QStringLiteral("conversation_id"), conversation.isEmpty() ? QJsonValue() : QJsonValue(conversation)},
+                           {QStringLiteral("role"), role},
+                           {QStringLiteral("claimed_at"), iso(at)},
+                           {QStringLiteral("answer_note_id"), QJsonValue()}};
+    };
+    const auto fromSession = [&](const QString &id, qint64 sequence, const QDateTime &at, const QString &conversation) {
+        QJsonObject record = noteRecord(id, sequence, at, QStringLiteral("Answer %1").arg(id));
+        record.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("connector")}, {QStringLiteral("conversation_id"), conversation}});
+        return note(record);
+    };
+    const auto shortTime = [](const QDateTime &time) { return QLocale().toString(time.toLocalTime().time(), QLocale::ShortFormat); };
+
+    QVERIFY(!handlingOf({{QStringLiteral("item_id"), QString()}}));
+    // Not a page the user sent, or nothing known of it: no line.
+    QVERIFY(!pageDelivery(fromSession(QStringLiteral("n1"), 1, sent, study), handlingOf({}), sessions, {}, now));
+    QVERIFY(!pageDelivery(page, std::nullopt, sessions, {}, now));
+
+    // The server's waker took it for its study session (as the responder, through the connector's
+    // device), which answered two minutes later.
+    const auto real = handlingOf({{QStringLiteral("claim"), claimBy(QStringLiteral("connector"), study, QStringLiteral("responder"), sent.addMSecs(126))},
+                                  {QStringLiteral("wake_target"),
+                                   QJsonObject{{QStringLiteral("state"), QStringLiteral("will_be_woken")}, {QStringLiteral("role"), QStringLiteral("responder")},
+                                               {QStringLiteral("device_id"), QStringLiteral("connector")}, {QStringLiteral("machine"), QStringLiteral("example-server")},
+                                               {QStringLiteral("conversation_id"), study}, {QStringLiteral("title"), QStringLiteral("Agent Study")},
+                                               {QStringLiteral("session_state"), QStringLiteral("closed")}, {QStringLiteral("new_session"), false}}}});
+    QVERIFY(real && real->claim);
+    QCOMPARE(real->claim->conversationId, study);
+    QCOMPARE(real->wakeTarget->deviceId, QStringLiteral("connector"));
+    const Note answer = fromSession(QStringLiteral("n1"), 11, sent.addSecs(117), study);
+    const Note later = fromSession(QStringLiteral("n2"), 12, sent.addSecs(130), study);
+    const Note before = fromSession(QStringLiteral("n0"), 9, sent.addSecs(-60), study);
+    auto delivery = pageDelivery(page, real, sessions, {later, answer, page, before}, now);
+    QVERIFY(delivery);
+    QCOMPARE(delivery->state, PageDelivery::State::Answered);
+    QCOMPARE(delivery->answerNoteId, QStringLiteral("n1"));
+    QCOMPARE(delivery->text(), QStringLiteral("To: Agent Study on the server · answered at %1").arg(shortTime(answer.createdAt)));
+    QCOMPARE(delivery->listText(), QStringLiteral("You → Agent Study · answered"));
+    QVERIFY(!delivery->warning && !delivery->muted);
+    // Before the answer, while the session runs (its waker says busy): working.
+    sessions[study].state = QStringLiteral("busy");
+    delivery = pageDelivery(page, real, sessions, {page, before}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Working);
+    QCOMPARE(delivery->conversationId, study);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Agent Study on the server · Agent Study is working"));
+    QCOMPARE(delivery->listText(), QStringLiteral("You → Agent Study · working"));
+    sessions[study].state = QStringLiteral("closed");
+    // Just taken, not running yet: being woken. Taken long ago and no note back: said so, dimmed.
+    QCOMPARE(pageDelivery(page, real, sessions, {page}, sent.addSecs(30))->text(), QStringLiteral("To: Agent Study on the server · being woken"));
+    delivery = pageDelivery(page, real, sessions, {page}, sent.addSecs(PageTakenMinutes * 60 + 60));
+    QCOMPARE(delivery->state, PageDelivery::State::NoAnswer);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Agent Study on the server · no note back yet"));
+    QVERIFY(delivery->muted);
+    // An answer the server named, which this computer does not have.
+    QJsonObject answered = claimBy(QStringLiteral("example-laptop"), ConversationA, QStringLiteral("answered"), sent.addSecs(60));
+    answered.insert(QStringLiteral("answer_note_id"), QStringLiteral("elsewhere"));
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("claim"), answered}}), sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Answered);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Chapter draft on the Mac · answered"));
+    QCOMPARE(delivery->answerNoteId, QStringLiteral("elsewhere"));
+
+    // Nobody took it yet: the session a waker wakes for it.
+    const auto woken = handlingOf({{QStringLiteral("wake_target"), wakeRecord(QStringLiteral("will_be_woken"), QStringLiteral("sender"), QStringLiteral("mac"), QStringLiteral("Chapter draft"))}});
+    delivery = pageDelivery(page, woken, sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Woken);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Chapter draft on the Mac · will be woken"));
+    QCOMPARE(delivery->listText(), QStringLiteral("You → Chapter draft · will be woken"));
+    // Its machine is offline: it answers later, or the study session does.
+    const QDateTime fallbackAt = sent.addSecs(8 * 3600);
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("wake_target"), wakeRecord(QStringLiteral("waker_offline"), QStringLiteral("sender"), QStringLiteral("laptop"), QStringLiteral("Chapter draft"), QStringLiteral("closed"), iso(fallbackAt))}}),
+                            {}, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Offline);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Chapter draft on the server · The server is offline; the study session answers at %1 if it is still offline").arg(shortTime(fallbackAt)));
+    QVERIFY(delivery->muted && !delivery->warning);
+    QHash<QString, KnownSession> asleep = sessions;
+    asleep[ConversationA].wakerLive = false;
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("claim"), claimBy(QStringLiteral("example-laptop"), ConversationA, QStringLiteral("sender"), sent.addSecs(1))}}), asleep, {page}, now);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Chapter draft on the Mac · The Mac is offline; it answers when it is back"));
+    // No study session runs: a new one starts for it.
+    QJsonObject fresh = wakeRecord(QStringLiteral("will_be_woken"), QStringLiteral("responder"), QStringLiteral("example-server"), {}, {});
+    fresh.insert(QStringLiteral("conversation_id"), QJsonValue());
+    fresh.insert(QStringLiteral("new_session"), true);
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("wake_target"), fresh}}), sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::NewSession);
+    QCOMPARE(delivery->text(), QStringLiteral("To: a new session · waiting for the session to start"));
+    QCOMPARE(delivery->listText(), QStringLiteral("You · session starting"));
+
+    // A chat through the connector that no waker reports (claude.ai, ChatGPT): only its chat answers.
+    const QString chat = QStringLiteral("0190a000-0000-7000-8000-0000000000c4");
+    const auto chatTook = handlingOf({{QStringLiteral("claim"), claimBy(QStringLiteral("connector"), chat, QStringLiteral("owner"), sent.addSecs(2))}});
+    delivery = pageDelivery(page, chatTook, sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Chat);
+    QCOMPARE(delivery->text(), QStringLiteral("To: a chat through the connector (claude.ai or ChatGPT) · no waker can start it: open that chat to get an answer"));
+    QCOMPARE(delivery->listText(), QStringLiteral("You → a connector chat · open the chat"));
+    QVERIFY(delivery->warning);
+    // Its note answers it as any session's does.
+    QCOMPARE(pageDelivery(page, chatTook, sessions, {fromSession(QStringLiteral("n5"), 15, sent.addSecs(600), chat), page}, now)->state, PageDelivery::State::Answered);
+    // Without the wakers' sessions nothing says it is no session a waker wakes.
+    QVERIFY(pageDelivery(page, chatTook, {}, {page}, now)->state != PageDelivery::State::Chat);
+
+    // An agent that listens takes it by itself: a topic owner, named by its topic.
+    QJsonObject owner = agentRecord(QStringLiteral("owner"), QStringLiteral("example-laptop"), ConversationB, TopicOwner, QStringLiteral("Course notes"));
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("covered_by"), QJsonArray{owner}}}), sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Listening);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Course notes agent · listening"));
+    // A session of the Thoughts server.
+    delivery = pageDelivery(page, handlingOf({{QStringLiteral("claim"), claimBy(QStringLiteral("server"), QStringLiteral("server-agent:5e55"), QStringLiteral("sender"), sent.addSecs(1))}}), sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::ServerAgent);
+    QCOMPARE(delivery->text(), QStringLiteral("To: Server agent · the Thoughts server runs it"));
+    // Nobody at all: a warning while it may still be taken, dimmed once nobody will.
+    delivery = pageDelivery(page, handlingOf({}), sessions, {page}, now);
+    QCOMPARE(delivery->state, PageDelivery::State::Nobody);
+    QCOMPARE(delivery->text(), QStringLiteral("No agent is listening right now"));
+    QVERIFY(delivery->warning);
+    delivery = pageDelivery(page, handlingOf({}), sessions, {page}, sent.addSecs(PageWaitHours * 3600 + 60));
+    QCOMPARE(delivery->text(), QStringLiteral("No agent took it"));
+    QVERIFY(delivery->muted && !delivery->warning);
+}
+
+void AgentNotesTest::viewShowsWhoHasAPage()
+{
+    FakeServer server;
+    const QByteArray picture = png(QSize(200, 500), QColor(30, 90, 200));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QString study = QStringLiteral("0190a000-0000-7000-8000-0000000000d5");
+    QJsonObject page = noteRecord(QStringLiteral("p1"), 8, now.addSecs(-60), QStringLiteral("Notes · page 4"), picture);
+    page.insert(QStringLiteral("sender_device_id"), server.device);
+    page.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("kind"), QStringLiteral("phone_page")}});
+    QJsonObject older = noteRecord(QStringLiteral("n0"), 7, now.addSecs(-600), QStringLiteral("Earlier answer"), picture);
+    older.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("connector")}, {QStringLiteral("conversation_id"), study}});
+    for (const QString &id : {QStringLiteral("p1"), QStringLiteral("n0"), QStringLiteral("n1")}) server.files.insert(QStringLiteral("/v1/agent-notes/%1/image").arg(id), picture);
+    server.notes = {page, older};
+    server.handling.insert(QStringLiteral("p1"),
+                           QJsonObject{{QStringLiteral("item_id"), QStringLiteral("p1")},
+                                       {QStringLiteral("kind"), QStringLiteral("page")},
+                                       {QStringLiteral("arrived_at"), iso(now.addSecs(-60))},
+                                       {QStringLiteral("covered_by"), QJsonArray()},
+                                       {QStringLiteral("claim"),
+                                        QJsonObject{{QStringLiteral("device_id"), QStringLiteral("connector")}, {QStringLiteral("conversation_id"), study},
+                                                    {QStringLiteral("role"), QStringLiteral("responder")}, {QStringLiteral("claimed_at"), iso(now.addSecs(-59))}}}});
+    const auto wakersWith = [&](const QString &state) {
+        return QJsonObject{{QStringLiteral("wakers"),
+                            QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("example-server")},
+                                                   {QStringLiteral("live"), true},
+                                                   {QStringLiteral("sessions"),
+                                                    QJsonArray{QJsonObject{{QStringLiteral("session_id"), study}, {QStringLiteral("title"), QStringLiteral("Agent Study")}, {QStringLiteral("state"), state}}}}}}}};
+    };
+    server.wakers = wakersWith(QStringLiteral("busy"));
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    center.apply({note(page), note(older)});
+
+    AgentNotesWindow window(&center, {}, {}, {});
+    window.resize(1200, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.showNote(QStringLiteral("p1"));
+    auto *line = window.findChild<QWidget *>(QStringLiteral("agentNoteAnswerLine"));
+    auto *text = window.findChild<QLabel *>(QStringLiteral("agentNoteAnswerText"));
+    auto *mark = window.findChild<QLabel *>(QStringLiteral("agentNoteAnswerMark"));
+    auto *change = window.findChild<QToolButton *>(QStringLiteral("agentNoteAnswerChange"));
+    auto *show = window.findChild<QToolButton *>(QStringLiteral("agentNotePageAnswer"));
+    auto *list = window.findChild<QListWidget *>(QStringLiteral("agentNotesList"));
+    auto *pulse = window.findChild<QTimer *>(QStringLiteral("agentNoteWorkingPulse"));
+    QVERIFY(line && text && mark && change && show && list && pulse);
+    const auto row = [&](const QString &id) -> QListWidgetItem * {
+        for (int index = 0; index < list->count(); ++index) {
+            if (list->item(index)->data(AgentNotesView::NoteIdRole).toString() == id) return list->item(index);
+        }
+        return nullptr;
+    };
+    // The page shown: who has it, and that the session works now; the dot on the page's row only.
+    QVERIFY(waitFor([&] { return text->text() == QStringLiteral("To: Agent Study on the server · Agent Study is working"); }));
+    QVERIFY(server.requests.contains(QStringLiteral("GET /v1/agent-notes/handling/p1")));
+    QVERIFY(line->isVisibleTo(&window));
+    QCOMPARE(mark->property("mark").toString(), QStringLiteral("working"));
+    QVERIFY(!change->isVisibleTo(&window));
+    QVERIFY(!show->isVisibleTo(&window));
+    QVERIFY(row(QStringLiteral("p1"))->data(AgentNotesView::WorkingRole).toBool());
+    QVERIFY(!row(QStringLiteral("n0"))->data(AgentNotesView::WorkingRole).toBool());
+    QVERIFY(row(QStringLiteral("p1"))->data(AgentNotesView::MetaRole).toString().endsWith(QStringLiteral(" · You → Agent Study · working")));
+    QVERIFY(pulse->isActive());
+
+    // The answer comes: the line says when, Show Answer opens it, and the dot goes.
+    QJsonObject reply = noteRecord(QStringLiteral("n1"), 9, now.addSecs(-5), QStringLiteral("Only the draft layers are trained"), picture);
+    reply.insert(QStringLiteral("origin"), QJsonObject{{QStringLiteral("agent"), QStringLiteral("connector")}, {QStringLiteral("conversation_id"), study}});
+    server.notes = {reply, page, older};
+    server.wakers = wakersWith(QStringLiteral("closed"));
+    center.apply({note(reply), note(page), note(older)});
+    center.checkWorkingIfOlder(0);
+    const QString at = QLocale().toString(now.addSecs(-5).toLocalTime().time(), QLocale::ShortFormat);
+    QVERIFY(waitFor([&] { return text->text() == QStringLiteral("To: Agent Study on the server · answered at %1").arg(at); }));
+    QCOMPARE(mark->property("mark").toString(), QStringLiteral("answered"));
+    QCOMPARE(mark->accessibleName(), QStringLiteral("Answered"));
+    QVERIFY(show->isVisibleTo(&window));
+    QVERIFY(row(QStringLiteral("p1"))->data(AgentNotesView::MetaRole).toString().endsWith(QStringLiteral(" · You → Agent Study · answered")));
+    QVERIFY(waitFor([&] { return !row(QStringLiteral("p1"))->data(AgentNotesView::WorkingRole).toBool(); }));
+    // An answered page is not asked about again.
+    const qsizetype asked = server.requests.count(QStringLiteral("GET /v1/agent-notes/handling/p1"));
+    center.checkPagesIfOlder(0);
+    QTest::qWait(200);
+    QCOMPARE(server.requests.count(QStringLiteral("GET /v1/agent-notes/handling/p1")), asked);
+    show->click();
+    QVERIFY(waitFor([&] { return window.currentNoteId() == QStringLiteral("n1"); }));
+    // An agent's note has its own line again, without Show Answer.
+    QVERIFY(!show->isVisibleTo(&window));
+
+    // A page a connector chat took (no waker reports it): the line warns that only the chat answers.
+    QJsonObject second = page;
+    second.insert(QStringLiteral("note_id"), QStringLiteral("p2"));
+    second.insert(QStringLiteral("sequence"), 10.0);
+    second.insert(QStringLiteral("image_url"), QStringLiteral("/v1/agent-notes/p2/image"));
+    server.files.insert(QStringLiteral("/v1/agent-notes/p2/image"), picture);
+    server.notes = {second, reply, page, older};
+    server.handling.insert(QStringLiteral("p2"),
+                           QJsonObject{{QStringLiteral("item_id"), QStringLiteral("p2")},
+                                       {QStringLiteral("kind"), QStringLiteral("page")},
+                                       {QStringLiteral("arrived_at"), iso(now.addSecs(-60))},
+                                       {QStringLiteral("claim"),
+                                        QJsonObject{{QStringLiteral("device_id"), QStringLiteral("connector")}, {QStringLiteral("conversation_id"), ConversationB},
+                                                    {QStringLiteral("role"), QStringLiteral("owner")}, {QStringLiteral("claimed_at"), iso(now.addSecs(-59))}}}});
+    center.apply({note(second), note(reply), note(page), note(older)});
+    window.showNote(QStringLiteral("p2"));
+    QVERIFY(waitFor([&] { return text->text().endsWith(QStringLiteral("open that chat to get an answer")); }));
+    QCOMPARE(mark->property("mark").toString(), QStringLiteral("chat"));
+    QVERIFY(line->property("warning").toBool());
+    QVERIFY(row(QStringLiteral("p2"))->data(AgentNotesView::MetaRole).toString().endsWith(QStringLiteral(" · You → a connector chat · open the chat")));
 }
 
 void AgentNotesTest::viewLetsTheUserChooseWhoAnswers()

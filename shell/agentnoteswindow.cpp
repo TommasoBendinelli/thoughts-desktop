@@ -186,6 +186,34 @@ public:
     }
 };
 
+// The warning look the bar over the reply field had: nobody will act on a reply, or answer a page.
+QColor lineWarningText(const QPalette &palette)
+{
+    return palette.color(QPalette::Window).lightnessF() < 0.5 ? QColor(0xf2, 0xb8, 0xb5) : QColor(0xb3, 0x26, 0x1e);
+}
+
+// The line over a note: tinted with a warning, its text in the warning colour, dimmed, or as the window's.
+void paintLine(QWidget *line, QLabel *text, const QPalette &base, bool warning, bool dimmed)
+{
+    const QColor warningText = lineWarningText(base);
+    QPalette linePalette = base;
+    if (warning) {
+        QColor tint = warningText;
+        tint.setAlphaF(base.color(QPalette::Window).lightnessF() < 0.5 ? 0.16 : 0.10);
+        const QColor window = base.color(QPalette::Window);
+        const qreal alpha = tint.alphaF();
+        linePalette.setColor(QPalette::Window, QColor::fromRgbF(window.redF() * (1 - alpha) + tint.redF() * alpha, window.greenF() * (1 - alpha) + tint.greenF() * alpha,
+                                                                 window.blueF() * (1 - alpha) + tint.blueF() * alpha));
+    }
+    line->setAutoFillBackground(warning);
+    line->setPalette(linePalette);
+    line->setProperty("warning", warning);
+    QPalette textPalette = base;
+    if (warning) textPalette.setColor(QPalette::WindowText, warningText);
+    else if (dimmed) textPalette.setColor(QPalette::WindowText, secondaryText(base));
+    text->setPalette(textPalette);
+}
+
 QLabel *wrappingLabel(const QString &objectName, QWidget *parent)
 {
     auto *label = new QLabel(parent);
@@ -721,7 +749,15 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         m_workingTimer->setObjectName(QStringLiteral("agentNoteWorkingTimer"));
         m_workingTimer->setInterval(WorkingRefreshMs);
         const auto refreshWorking = [this] {
-            if (m_center && m_center->isForeground() && readsNow()) m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+            if (!m_center || !m_center->isForeground() || !readsNow()) return;
+            m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+            // Who has the user's pages, while it may still change; the one shown first.
+            const QString page = pageNoteId();
+            if (!page.isEmpty()) {
+                const auto delivery = m_center->pageDelivery(page);
+                if (!delivery || delivery->state != AgentNotes::PageDelivery::State::Answered) m_center->checkHandling(page);
+            }
+            m_center->checkPagesIfOlder(WorkingRefreshMs - 2000);
         };
         connect(m_workingTimer, &QTimer::timeout, this, refreshWorking);
         connect(m_center, &AgentNotes::Center::foregroundChanged, this, [this, refreshWorking](bool foreground) {
@@ -731,6 +767,10 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         connect(m_center, &AgentNotes::Center::workingChanged, this, [this] {
             updateWorkingRows();
             updateAnswerLine();
+        });
+        connect(m_center, &AgentNotes::Center::deliveryChanged, this, [this](const QString &noteId) {
+            updateWorkingRows();
+            if (noteId == m_shownNoteId) updateAnswerLine();
         });
         m_pulseTimer = new QTimer(this);
         m_pulseTimer->setObjectName(QStringLiteral("agentNoteWorkingPulse"));
@@ -1020,8 +1060,15 @@ QWidget *AgentNotesView::createAnswerLine(QWidget *parent)
     change->setText(i18nc("@action:button choose who answers a reply", "Change"));
     change->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_answerChange = change;
+    m_answerShow = new QToolButton(m_answerLine);
+    m_answerShow->setObjectName(QStringLiteral("agentNotePageAnswer"));
+    m_answerShow->setText(i18nc("@action:button show the note that answered a page", "Show Answer"));
+    m_answerShow->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_answerShow->setToolTip(i18n("Show the note the agent sent back"));
+    m_answerShow->hide();
     row->addWidget(m_answerMark, 0, Qt::AlignVCenter);
     row->addWidget(m_answerText, 1);
+    row->addWidget(m_answerShow, 0, Qt::AlignVCenter);
     row->addWidget(m_answerChange, 0, Qt::AlignVCenter);
     outer->addLayout(row);
     // After a choice the server did not save: what happened, for a while.
@@ -1049,6 +1096,7 @@ QWidget *AgentNotesView::createAnswerLine(QWidget *parent)
         updateAnswerLine();
     });
     connect(m_answerChange, &QToolButton::clicked, this, &AgentNotesView::showAnswerMenu);
+    connect(m_answerShow, &QToolButton::clicked, this, &AgentNotesView::showPageAnswer);
     m_answerLine->hide();
     return m_answerLine;
 }
@@ -1109,7 +1157,10 @@ void AgentNotesView::showEvent(QShowEvent *event)
     // Which sessions are at work: asked now and every few seconds while on screen.
     if (m_workingTimer) {
         m_workingTimer->start();
-        if (m_center->isForeground()) m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+        if (m_center->isForeground()) {
+            m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+            m_center->checkPagesIfOlder(WorkingRefreshMs - 2000);
+        }
     }
     // Whether the glasses answer: asked now and every 20 s while on screen.
     if (m_glassesTimer) {
@@ -1245,10 +1296,7 @@ void AgentNotesView::rebuildList()
             auto *item = new QListWidgetItem(note.title.isEmpty() ? i18n("(untitled note)") : note.title, m_list);
             item->setData(NoteIdRole, note.id);
             item->setData(UnreadRole, m_center->isUnread(note));
-            QStringList meta{AgentNotes::relativeTime(note.createdAt, now), note.senderLabel()};
-            if (!note.replies.isEmpty()) meta.append(i18np("1 reply", "%1 replies", note.replies.size()));
-            else if (!note.isPhonePage()) meta.append(i18n("not answered yet"));
-            item->setData(MetaRole, meta.join(QStringLiteral(" · ")));
+            item->setData(MetaRole, rowMeta(note, now));
             item->setData(PreviewRole, firstLine(!note.message.isEmpty() ? note.message : note.reviewQuestion));
             item->setData(ConversationRole, note.isPhonePage() ? QString() : note.conversationId());
             item->setToolTip(note.title);
@@ -1431,6 +1479,11 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     } else if (m_listeningTimer) {
         m_listeningTimer->stop();
     }
+    if (m_center && note.isPhonePage() && !sameNote && readsNow()) {
+        // Who has the page: asked when it is shown, then with the sessions at work (refreshWorking).
+        const auto delivery = m_center->pageDelivery(note.id);
+        if (!delivery || delivery->state != AgentNotes::PageDelivery::State::Answered) m_center->checkHandling(note.id);
+    }
     updateAnswerLine();
     if (!sameNote) {
         const auto draft = m_center ? m_center->existingDraft(note.id) : nullptr;
@@ -1443,13 +1496,32 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     if (!sameNote) m_scroll->verticalScrollBar()->setValue(0);
 }
 
+QString AgentNotesView::rowMeta(const Note &note, const QDateTime &now) const
+{
+    QStringList meta{AgentNotes::relativeTime(note.createdAt, now)};
+    const auto delivery = note.isPhonePage() && m_center ? m_center->pageDelivery(note.id) : std::nullopt;
+    meta.append(delivery ? delivery->listText() : note.senderLabel());
+    if (!note.replies.isEmpty()) meta.append(i18np("1 reply", "%1 replies", note.replies.size()));
+    else if (!note.isPhonePage()) meta.append(i18n("not answered yet"));
+    return meta.join(QStringLiteral(" · "));
+}
+
 void AgentNotesView::updateWorkingRows()
 {
     if (!m_center) return;
-    // One dot per session: on its newest note (the list runs newest first).
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    // One dot per session: on its newest note (the list runs newest first), or on a page it works on.
     QSet<QString> marked;
     for (int row = 0; row < m_list->count(); ++row) {
         QListWidgetItem *item = m_list->item(row);
+        const QString id = item->data(NoteIdRole).toString();
+        if (const auto note = m_center->note(id); note && note->isPhonePage()) {
+            const auto delivery = m_center->pageDelivery(id);
+            const QString atWork = delivery && delivery->state == AgentNotes::PageDelivery::State::Working ? delivery->conversationId : QString();
+            if (item->data(ConversationRole).toString() != atWork) item->setData(ConversationRole, atWork);
+            const QString meta = rowMeta(*note, now);
+            if (item->data(MetaRole).toString() != meta) item->setData(MetaRole, meta);
+        }
         const QString conversation = item->data(ConversationRole).toString();
         const bool working = !conversation.isEmpty() && !marked.contains(conversation) && m_center->isWorking(conversation);
         if (working) marked.insert(conversation);
@@ -1483,6 +1555,19 @@ QString AgentNotesView::answerNoteId() const
     if (id.isEmpty() || !m_center) return {};
     const auto note = m_center->note(id);
     return note && !note->isPhonePage() ? id : QString();
+}
+
+QString AgentNotesView::pageNoteId() const
+{
+    const QString id = shownNoteId();
+    if (id.isEmpty() || !m_center) return {};
+    const auto note = m_center->note(id);
+    return note && note->isPhonePage() ? id : QString();
+}
+
+void AgentNotesView::showPageAnswer()
+{
+    if (!m_pageAnswerId.isEmpty()) selectNote(m_pageAnswerId);
 }
 
 void AgentNotesView::setListShown(bool shown, bool remember)
@@ -1521,6 +1606,16 @@ void AgentNotesView::updateAnswerLine()
 {
     if (m_sourcesBox) updateSourcesChoice();
     if (!m_answerLine) return;
+    // A page the user sent: who has it and where its answer stands.
+    if (const QString page = pageNoteId(); !page.isEmpty()) {
+        const auto delivery = m_center->pageDelivery(page);
+        if (delivery) {
+            updatePageLine(*delivery);
+            return;
+        }
+    }
+    m_answerShow->hide();
+    m_pageAnswerId.clear();
     const QString id = answerNoteId();
     const auto shownNote = id.isEmpty() ? std::nullopt : m_center->note(id);
     const bool working = shownNote && m_center->isWorking(AgentNotes::answeringConversation(*shownNote, m_center->answer(id)));
@@ -1532,26 +1627,8 @@ void AgentNotesView::updateAnswerLine()
         return;
     }
     const QPalette base = palette();
-    const bool dark = base.color(QPalette::Window).lightnessF() < 0.5;
-    // The warning look the bar over the reply field had: nobody will act on a reply.
-    const QColor warningText = dark ? QColor(0xf2, 0xb8, 0xb5) : QColor(0xb3, 0x26, 0x1e);
-    QPalette linePalette = base;
-    if (line->warning) {
-        QColor tint = warningText;
-        tint.setAlphaF(dark ? 0.16 : 0.10);
-        const QColor window = base.color(QPalette::Window);
-        const qreal alpha = tint.alphaF();
-        linePalette.setColor(QPalette::Window, QColor::fromRgbF(window.redF() * (1 - alpha) + tint.redF() * alpha, window.greenF() * (1 - alpha) + tint.greenF() * alpha,
-                                                                 window.blueF() * (1 - alpha) + tint.blueF() * alpha));
-    }
-    m_answerLine->setAutoFillBackground(line->warning);
-    m_answerLine->setPalette(linePalette);
-    m_answerLine->setProperty("warning", line->warning);
-
-    QPalette textPalette = base;
-    if (line->warning) textPalette.setColor(QPalette::WindowText, warningText);
-    else if (line->muted || line->mark == AgentNotes::AnswerLine::Mark::Waiting) textPalette.setColor(QPalette::WindowText, secondaryText(base));
-    m_answerText->setPalette(textPalette);
+    const QColor warningText = lineWarningText(base);
+    paintLine(m_answerLine, m_answerText, base, line->warning, line->muted || line->mark == AgentNotes::AnswerLine::Mark::Waiting);
     m_answerText->setText(line->text);
     const auto note = m_center->note(id);
     if (line->mark == AgentNotes::AnswerLine::Mark::Nobody) {
@@ -1627,6 +1704,93 @@ void AgentNotesView::updateAnswerLine()
         m_answerFailure->setPalette(failurePalette);
     }
     m_answerFailure->setVisible(failed);
+}
+
+void AgentNotesView::updatePageLine(const AgentNotes::PageDelivery &delivery)
+{
+    using State = AgentNotes::PageDelivery::State;
+    m_answerLine->setVisible(true);
+    paintLine(m_answerLine, m_answerText, palette(), delivery.warning, delivery.muted);
+    m_answerText->setText(delivery.text());
+    QString tip;
+    QString mark;
+    QString markName;
+    QIcon icon;
+    const QIcon done = QIcon::fromTheme(QStringLiteral("checkmark"), style()->standardIcon(QStyle::SP_DialogApplyButton));
+    const QIcon later = QIcon::fromTheme(QStringLiteral("chronometer"), style()->standardIcon(QStyle::SP_MessageBoxInformation));
+    const QIcon warning = QIcon::fromTheme(QStringLiteral("dialog-warning"), style()->standardIcon(QStyle::SP_MessageBoxWarning));
+    switch (delivery.state) {
+    case State::Answered:
+        mark = QStringLiteral("answered");
+        markName = i18nc("@info where the answer to a page stands", "Answered");
+        tip = i18n("The agent sent a note after your page. Show Answer opens it.");
+        icon = done;
+        break;
+    case State::Working:
+        mark = QStringLiteral("working");
+        markName = i18nc("@info the state of the agent that answers", "Working");
+        tip = i18n("This session is running a task right now, perhaps on your page. Its machine reports it every 30 seconds or so; the dot goes when the task is done.");
+        break;
+    case State::Woken:
+        mark = QStringLiteral("woken");
+        markName = i18nc("@info the state of the agent that answers", "Will be woken");
+        tip = i18n("A reply waker wakes this session with your page, or gives it your page when its current task is done.");
+        icon = done;
+        break;
+    case State::NewSession:
+        mark = QStringLiteral("starting");
+        markName = i18nc("@info where the answer to a page stands", "Session starting");
+        tip = i18n("A new session starts for your page and answers it.");
+        icon = later;
+        break;
+    case State::Offline:
+        mark = QStringLiteral("offline");
+        markName = i18nc("@info the state of the agent that answers", "Offline");
+        tip = i18n("The session that should answer is on a machine that is offline. It answers when the machine is back; if it stays offline, the study session answers instead.");
+        icon = later;
+        break;
+    case State::Listening:
+        mark = QStringLiteral("listening");
+        markName = i18nc("@info the state of the agent that answers", "Listening");
+        tip = i18n("This agent waits for pages and answers yours by itself.");
+        icon = done;
+        break;
+    case State::Chat:
+        mark = QStringLiteral("chat");
+        markName = i18nc("@info where the answer to a page stands", "Waits for its chat");
+        tip = i18n("This agent is a chat in claude.ai or ChatGPT that reaches Thoughts through the connector. No reply waker can start it: it reads your page only when you open that chat and ask it to.");
+        icon = warning;
+        break;
+    case State::ServerAgent:
+        mark = QStringLiteral("server");
+        markName = i18nc("@info where the answer to a page stands", "On the server");
+        tip = i18n("A session the Thoughts server runs takes your page and answers it.");
+        icon = done;
+        break;
+    case State::NoAnswer:
+        mark = QStringLiteral("no-note");
+        markName = i18nc("@info where the answer to a page stands", "No note yet");
+        tip = i18n("The session took your page and is not at work now, but no note came back. It may have answered in its own chat or with a proposal.");
+        icon = QIcon::fromTheme(QStringLiteral("dialog-information"), style()->standardIcon(QStyle::SP_MessageBoxInformation));
+        break;
+    case State::Nobody:
+        mark = QStringLiteral("nobody");
+        markName = i18nc("@info the state of the agent that answers", "Not listening");
+        tip = i18n("No agent took your page and none listens for it.");
+        icon = warning;
+        break;
+    }
+    m_answerText->setToolTip(tip);
+    m_answerMark->setPixmap(delivery.state == State::Working ? workingDot(palette(), pulseOpacity(), devicePixelRatioF()) : icon.pixmap(QSize(16, 16), devicePixelRatioF()));
+    m_answerMark->setProperty("mark", mark);
+    m_answerMark->setAccessibleName(markName);
+    m_answerMark->setToolTip(markName);
+    m_pageAnswerId = delivery.answerNoteId;
+    // Only an answer this computer has can be shown.
+    m_answerShow->setVisible(!m_pageAnswerId.isEmpty() && m_center->note(m_pageAnswerId).has_value());
+    m_answerChange->hide();
+    m_answerFailure->hide();
+    updatePulse();
 }
 
 QMenu *AgentNotesView::createAnswerMenu()

@@ -152,6 +152,7 @@ struct Wake {
     QString state;  // "will_be_woken" or "waker_offline"
     QString role;
     QString machine;
+    QString deviceId;  // the device of the waker
     QString title;  // the session's; empty when the server has none
     QString conversationId;  // the session's id; empty for a new session
     QString sessionState;  // idle, busy (running a task) or closed
@@ -395,6 +396,89 @@ std::optional<ContinuedConversation> continuedConversation(const Note &note, con
 // choice first), else the session a reply waker wakes, else the note's own conversation; empty
 // when none is known (a responder without a session, a connector agent).
 QString answeringConversation(const Note &note, const std::optional<ListeningAnswer> &answer);
+
+// A page's or reply's handling (protocol/agent-notes.md endpoint 13, GET
+// /v1/agent-notes/handling/{item_id}; "Who answers", "Wakers"): the agent that took it, the agents
+// that covered it when it arrived, and the session a reply waker wakes for it.
+struct Handling {
+    struct Claim {
+        QString deviceId;
+        QString conversationId;  // lowercase; empty for an agent of a whole device
+        QString role;  // sender, owner, responder, or answered (an answer seen as its claim)
+        QDateTime claimedAt;
+        QString answerNoteId;  // the answer, when the claim is one
+    };
+    // An agent that covered the item when it arrived: a listener, or a session a waker wakes.
+    struct Coverer {
+        QString role;
+        QString deviceId;
+        QString conversationId;  // lowercase
+        QString label;  // a topic owner's
+        QString title;  // a woken session's
+        bool live = false;  // it still covers the item
+        bool woken = false;  // a reply waker wakes it
+    };
+    QDateTime arrivedAt;
+    std::optional<Claim> claim;
+    QList<Coverer> coveredBy;
+    std::optional<Wake> wakeTarget;
+    QString inferredAnswerNoteId;  // an answer the server found for an item nobody claimed
+
+    // Nothing for an answer without item_id.
+    static std::optional<Handling> fromJson(const QJsonObject &json);
+};
+
+// A session a reply waker reported (GET /v1/agent-notes/wakers): enough to name it and to say whether it runs.
+struct KnownSession {
+    QString title;
+    QString machine;  // its waker's machine
+    QString state;  // idle, busy or closed
+    bool wakerLive = false;  // its waker beat lately
+};
+// Every session of a wakers answer by its id (lowercase); a session two wakers list keeps the live one's record.
+QHash<QString, KnownSession> knownSessions(const QJsonObject &wakersAnswer);
+
+// Where a page the user sent stands: who it went to and whether that agent answered it, works on
+// it now, will be woken, cannot be woken, or what else it waits for. From the page's handling (who took it, who a
+// waker wakes), the sessions the reply wakers report and the notes this computer has (an answer is a
+// note of the same conversation sent after the page).
+struct PageDelivery {
+    enum class State {
+        Answered,  // the agent sent a note after the page
+        Working,  // the session runs a task now (its waker says "busy"), perhaps on the page
+        Woken,  // a reply waker wakes the session with the page
+        NewSession,  // a new session starts for it (no study session runs, or the user asked for one)
+        Offline,  // the machine of the session is offline; it answers when it is back
+        Listening,  // an agent listens and takes it by itself
+        Chat,  // a chat no waker can wake (claude.ai or ChatGPT through the connector): it answers when opened
+        ServerAgent,  // a session the Thoughts server runs
+        NoAnswer,  // the session took it and is done, but no note came (it may have answered with a proposal)
+        Nobody,  // no agent took it or listens
+    };
+    State state = State::Nobody;
+    QString to;  // "Agent Study on the server"; empty when nobody is known
+    QString name;  // the agent alone: "Agent Study"
+    QString conversationId;  // the session's, lowercase; empty when none is known
+    QString status;  // "answered at 12:57", "Agent Study is working", "will be woken"…
+    QString shortStatus;  // the list's: "answered", "working", "will be woken"…
+    QString answerNoteId;  // the answer, when this computer has it or the server named it
+    bool warning = false;  // nobody will answer unless the user acts
+    bool muted = false;  // the answer comes later, or no note may come
+
+    // The line under the page: "To: Agent Study on the server · answered at 12:57".
+    QString text() const;
+    // The list's line after the time: "You → Agent Study · answered".
+    QString listText() const;
+};
+// A page that has waited this long with nobody taking it is not taken any more (a waker watches an
+// item 12 hours).
+constexpr int PageWaitHours = 12;
+// A session that took a page this long ago, is not at work and sent no note is done with it.
+constexpr int PageTakenMinutes = 5;
+// Where @p page stands, or nothing for what is not the user's own listed page, and before its
+// handling is known (a server without handling records never tells).
+std::optional<PageDelivery> pageDelivery(const Note &page, const std::optional<Handling> &handling, const QHash<QString, KnownSession> &sessions,
+                                         const QList<Note> &notes, const QDateTime &now);
 
 // The notes of a GET /v1/agent-notes answer ({"notes": [...]}), in the server's order
 // (newest first). Records without note_id are skipped; anything else unreadable is an error.
@@ -646,6 +730,27 @@ public:
     void checkWorkingIfOlder(int maximumAgeMs);
     // Records the sessions at work, lowercase ids (tests). Emits workingChanged when they changed.
     void setBusySessions(const QSet<QString> &sessions);
+    // Records a wakers answer: the sessions at work and every session the wakers report (tests;
+    // checkWorkingIfOlder records the server's). Emits workingChanged when anything changed.
+    void setWakers(const QJsonObject &wakersAnswer);
+    // The sessions the reply wakers reported last, by id (lowercase).
+    QHash<QString, KnownSession> sessions() const { return m_sessions; }
+
+    // A page's or reply's handling, as the server last said it; nothing before any answer.
+    std::optional<Handling> handling(const QString &itemId) const;
+    // Asks the server who has a page or reply (endpoint 13); deliveryChanged follows a change.
+    void checkHandling(const QString &itemId);
+    // Asks about the user's own pages whose answer may still change: the newest few sent within
+    // PagesWatchedDays that this computer does not know answered, each unless the server answered
+    // about it less than @p maximumAgeMs ago. A page known to be taken long ago is asked once.
+    void checkPagesIfOlder(int maximumAgeMs);
+    // Records a handling answer (tests). Emits deliveryChanged when it changed.
+    void setHandling(const QString &itemId, const Handling &handling);
+    // Where a page the user sent stands (AgentNotes::pageDelivery), once the server said who has it
+    // and the wakers answered; nothing before, and for what is not such a page.
+    std::optional<PageDelivery> pageDelivery(const QString &noteId) const;
+    static constexpr int PagesWatchedDays = 7;
+    static constexpr int PagesPerCheck = 6;
     // Records an answer (tests). Emits listeningChanged when it changed.
     void setAnswer(const QString &noteId, const ListeningAnswer &answer);
     // Records what the server said when it took a reply: whether an agent listens and which, and
@@ -775,6 +880,8 @@ Q_SIGNALS:
     void answerOptionsChanged();
     // The sessions at work changed (isWorking).
     void workingChanged();
+    // What the server says about who has a page or reply changed (handling).
+    void deliveryChanged(const QString &itemId);
     void foregroundChanged(bool foreground);
     // The choice of what the agent may use changed (in any view).
     void replySourcesChanged();
@@ -848,6 +955,12 @@ private:
     QSet<QString> m_busySessions;  // lowercase conversation ids
     QDateTime m_busyAnsweredAt;
     bool m_busyAsked = false;  // a request in flight
+    QHash<QString, KnownSession> m_sessions;
+    bool m_sessionsKnown = false;  // the wakers were asked once (answered or not)
+    QHash<QString, Handling> m_handling;
+    QHash<QString, QDateTime> m_handlingAt;  // when the server last answered about each item
+    QSet<QString> m_handlingAsked;  // requests in flight
+    bool m_handlingUnsupported = false;  // a server without handling records
 };
 
 // Human labels shared by the window and notifications.
