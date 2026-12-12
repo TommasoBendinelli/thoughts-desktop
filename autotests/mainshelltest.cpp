@@ -3983,6 +3983,10 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     QVERIFY(mainToolBar);
     shell->resize(1700, 800);
     QVERIFY(QTest::qWaitForWindowExposed(shell));
+    // The sidebar shown, as in a new window (an earlier test of this run may have hidden it). Before the
+    // layout below is set: showing it saves the Part settings.
+    shell->m_sidebar->show();
+    QTRY_VERIFY(shell->m_sidebar->isVisible());
 
     QDomDocument customizedToolbar = shell->domDocument();
     QDomElement mainToolBarElement;
@@ -4080,8 +4084,15 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     shell->updatePdfLibraryWidget(false);
     QTest::qWait(150);
     verifyCustomizedToolbar(firstViewModeAction, secondViewModeAction);
+    // A tab switch must not save the Part settings: every Part's slotNewConfig() then reloads the window's
+    // XML GUI from disk, and the layout set above, never saved there, was lost while the sidebar was shown
+    // (12 Dec 2026). A hidden sidebar hides this: the shared test home used before 1 Oct kept the
+    // ShowSidebar=false an earlier test left there.
+    QVERIFY(shell->m_sidebar->isVisible());
+    QSignalSpy partSettingsSaved(Okular::Settings::self(), &KCoreConfigSkeleton::configChanged);
     shell->setActiveTab(1);
     QTest::qWait(150);
+    QCOMPARE(partSettingsSaved.count(), 0);
     verifyCustomizedToolbar(secondViewModeAction, firstViewModeAction);
     verifyLateOverviewIsNormalized(secondPartCommentsAction, secondViewModeAction, firstViewModeAction);
     shell->setActiveTab(0);

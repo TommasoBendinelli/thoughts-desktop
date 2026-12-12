@@ -899,6 +899,9 @@ private:
     bool m_mainToolBarCenteringScheduled = false;
     bool m_pdfSyncStatusUpdateScheduled = false;
     int m_activatingTab = -1;
+    // Set while createGUI() rebuilds the window for a tab: the sidebar dock's hide and show then are KXMLGUI's,
+    // not the reader's, and must not reach the sidebar's Show action (see setActiveTab()).
+    bool m_rebuildingTabGui = false;
     QList<QPointer<QAction>> m_materializedMainToolBarLayoutActions;
     TabDropOverlay *m_tabDropOverlay = nullptr;
 

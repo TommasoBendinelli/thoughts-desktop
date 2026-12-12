@@ -3043,8 +3043,9 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
         m_sidebar->setContextMenuPolicy(Qt::ActionsContextMenu);
         m_sidebar->setWindowTitle(i18n("Sidebar"));
         connect(m_sidebar, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-            // sync sidebar visibility with the m_showSidebarAction only if welcome screen is hidden
-            if (m_showSidebarAction && m_centralStackedWidget->currentWidget() != m_welcomeScreen) {
+            // sync sidebar visibility with the m_showSidebarAction only if welcome screen is hidden,
+            // and not while a tab switch rebuilds the window (setActiveTab() puts the sidebar back after it)
+            if (m_showSidebarAction && !m_rebuildingTabGui && m_centralStackedWidget->currentWidget() != m_welcomeScreen) {
                 m_showSidebarAction->setChecked(visible);
             }
             if (m_centralStackedWidget->currentWidget() == m_welcomeScreen) {
@@ -13398,9 +13399,17 @@ void Shell::setActiveTab(int tab)
 
     // NOTE : createGUI(...) breaks the visibility of the sidebar, so we need
     // to save and restore it
+    // createGUI() re-applies the window's saved settings (KXmlGuiWindow::finalizeGUI), whose dock state
+    // need not be the sidebar's now: in a new window it is the one saved before the first document showed
+    // the sidebar, so every switch hid and showed it again. Passed on to the outgoing tab's Show Sidebar
+    // action, each change saved the Part settings, and every open Part's slotNewConfig() then reloaded the
+    // window's XML GUI files from disk (refreshActionProperties).
     const bool isSidebarVisible = m_sidebar->isVisible();
-    createGUI(m_tabs[tab].part);
-    m_sidebar->setVisible(isSidebarVisible);
+    {
+        const QScopedValueRollback<bool> rebuildingTabGui(m_rebuildingTabGui, true);
+        createGUI(m_tabs[tab].part);
+        m_sidebar->setVisible(isSidebarVisible);
+    }
     if (!QApplication::focusWidget()) {
         if (focused && partWidget && partWidget->isAncestorOf(focused) && focused->isVisible()) {
             focused->setFocus(Qt::OtherFocusReason);
