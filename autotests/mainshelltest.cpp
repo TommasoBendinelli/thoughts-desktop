@@ -594,6 +594,7 @@ private Q_SLOTS:
     void testSidebarShortcut();
     void testPdfPlaceLinkOpensThePassage();
     void testHistoryOfAnImportedLibraryPdf();
+    void testCardHistoryOfALibraryPdfUnderReview();
     void testMergeDialogsBelongToTheWindowInUse();
     void testDeleteCommentCommand();
     void testTodoCommands();
@@ -2429,6 +2430,11 @@ void MainShellTest::testOpenAnAgentNoteWithThisPage()
     QTRY_VERIFY((composer = shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer"))));
     QVERIFY(composer->isPage());
     QVERIFY(composer->hasPage());
+    // To: one of the agents running now (the app's list), never an automatic choice.
+    QVERIFY(composer->choosesRecipient());
+    QCOMPARE(composer->sessionList(), Thoughts::AgentSessionList::instance());
+    QVERIFY(!composer->findChild<QAction *>(QStringLiteral("agentNoteComposerToAutomatic")));
+    QCOMPARE(composer->recipient().has_value(), !Thoughts::AgentNotes::availableRecipients(composer->sessionList()->sessions()).isEmpty());
     QCOMPARE(composer->m_page.page, 2);
     QVERIFY(composer->m_page.title.endsWith(QStringLiteral("page 2")));
     const QImage plain = composer->m_page.image;
@@ -4295,6 +4301,101 @@ void MainShellTest::testHistoryOfAnImportedLibraryPdf()
     QVERIFY(!historyShown(partOf(elsewhere)));
 }
 
+// The card menu's Show history during a review opens its document's History in the sidebar,
+// with the sidebar open or closed ("This document has no History: it is not a Library PDF." on a
+// Library PDF, 11 Dec 2026).
+void MainShellTest::testCardHistoryOfALibraryPdfUnderReview()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    QVERIFY(root.mkpath(QStringLiteral("current_pdfs")));
+    QVERIFY(root.mkpath(QStringLiteral("reviews/cards")));
+    const QString filename = QStringLiteral("document_0123456789abcdef0abc.pdf");
+    const QString pdf = root.filePath(QStringLiteral("current_pdfs/") + filename);
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"), pdf));
+    QFile bytes(pdf);
+    QVERIFY(bytes.open(QIODevice::ReadOnly));
+    const QString sha256 = QString::fromLatin1(QCryptographicHash::hash(bytes.readAll(), QCryptographicHash::Sha256).toHex());
+    bytes.close();
+    const QString documentId = QStringLiteral("00000000-0000-4000-8000-0000000000d7");
+    QFile index(root.filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json")));
+    QVERIFY(index.open(QIODevice::WriteOnly));
+    index.write(QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1},
+                                           {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), filename},
+                                                                                             {QStringLiteral("document_id"), documentId},
+                                                                                             {QStringLiteral("pdf_sha256"), sha256}}}}})
+                    .toJson());
+    index.close();
+    const QString cardId = QStringLiteral("00000000-0000-4000-8000-0000000000c7");
+    const QJsonObject primary {{QStringLiteral("pdf_stem"), QFileInfo(filename).completeBaseName()}, {QStringLiteral("pdf_sha256"), sha256},
+                               {QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_document_id"), documentId},
+                               {QStringLiteral("page"), 1}, {QStringLiteral("rect"), QJsonArray {0.1, 0.2, 0.5, 0.4}},
+                               {QStringLiteral("page_visual_sha256"), QString(64, QLatin1Char('a'))},
+                               {QStringLiteral("question"), QStringLiteral("What does the figure on this page show?")}};
+    const QJsonObject record {{QStringLiteral("schema_version"), 3}, {QStringLiteral("card_type"), QStringLiteral("visual_region")},
+                              {QStringLiteral("card_id"), cardId}, {QStringLiteral("status"), QStringLiteral("approved")}, {QStringLiteral("primary"), primary}};
+    QFile cardFile(root.filePath(QStringLiteral("reviews/cards/%1.json").arg(cardId)));
+    QVERIFY(cardFile.open(QIODevice::WriteOnly));
+    cardFile.write(QJsonDocument(record).toJson(QJsonDocument::Compact));
+    cardFile.close();
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    const auto closeShell = qScopeGuard([shell] { shell->close(); delete shell; });
+    shell->show();
+    // Any message box is closed and remembered: none is expected.
+    QStringList messages;
+    QTimer closer;
+    connect(&closer, &QTimer::timeout, &closer, [&messages] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *box = qobject_cast<QDialog *>(widget);
+            if (!box || !box->isVisible() || box->windowTitle() != QLatin1String("History")) continue;
+            const auto labels = box->findChildren<QLabel *>();
+            QStringList texts;
+            for (const QLabel *label : labels) texts << label->text();
+            messages << texts.join(QLatin1Char(' '));
+            box->reject();
+        }
+    });
+    closer.start(50);
+    QString error;
+    Thoughts::ReviewCard card;
+    card.record = record;
+    QVERIFY2(shell->presentReviewCard(card, false, &error), qPrintable(error));
+    QVERIFY(QTest::qWaitFor([&] { return shell->findTabIndex(QUrl::fromLocalFile(pdf)) >= 0; }));
+    KParts::ReadOnlyPart *part = shell->m_tabs.at(shell->findTabIndex(QUrl::fromLocalFile(pdf))).part;
+    QAction *sidebar = part->actionCollection()->action(QStringLiteral("show_leftpanel"));
+    QAction *historyDisplay = part->actionCollection()->action(QStringLiteral("sidebar_display_history"));
+    QVERIFY(sidebar && historyDisplay);
+    // One panel, however often the History is attached (each refresh of the sidebar's cards
+    // added another one before).
+    const auto panels = [] {
+        int count = 0;
+        for (QWidget *widget : QApplication::allWidgets()) count += widget->objectName() == QLatin1String("documentHistoryPanel") ? 1 : 0;
+        return count;
+    };
+    shell->attachDocumentHistory(part);
+    shell->attachDocumentHistory(part);
+    QCOMPARE(panels(), 1);
+    for (const bool open : {true, false}) {
+        if (sidebar->isChecked() != open) sidebar->trigger();
+        QCOMPARE(sidebar->isChecked(), open);
+        shell->showCardHistory(cardId);
+        QTest::qWait(200);
+        QVERIFY2(messages.isEmpty(), qPrintable(messages.join(QStringLiteral(" | "))));
+        QVERIFY(sidebar->isChecked());
+        QVERIFY(historyDisplay->isChecked());
+    }
+    QCOMPARE(panels(), 1);
+}
+
 // A page link from a chat (thoughts://open/document/<id>?page=N&first=F&version=<sha256>)
 // opens the Library PDF of that document at page F+N-1, kept within the PDF, with a note on
 // the page when the PDF is not the version the link was made from.
@@ -4577,6 +4678,8 @@ void MainShellTest::testAskAboutReadingOverlayMark()
         if (composer) composer->close();
     });
     QVERIFY(composer->isPage());
+    // It names its session: no To: to choose.
+    QVERIFY(!composer->choosesRecipient());
     // Named as Send Page names the page: the reader's title for the document, page 2 of its pages.
     const auto &page = composer->m_page;
     const QString name = Shell::readerDocumentTitle(part, pdf, documentId);
@@ -6627,15 +6730,15 @@ void MainShellTest::testReaderBarHoldsTitleAndTools()
     QCOMPARE(shell->m_documentTitle->toolTip(), longTitle);
     QVERIFY(shell->m_documentTitle->testAttribute(Qt::WA_TransparentForMouseEvents));
 
-    // Right-clicking the page reaches the panels and both windows.
+    // Right-clicking the page reaches the panels; Thoughts Overview and Review are not on it.
     KParts::ReadWritePart *part = shell->m_tabs.at(0).part;
     auto *pageView = part->widget()->findChild<QAbstractScrollArea *>(QStringLiteral("okular::pageView"));
     QVERIFY(pageView);
     QMenu menu;
     QVERIFY(QMetaObject::invokeMethod(pageView, "contextMenuReady", Qt::DirectConnection, Q_ARG(QMenu *, &menu)));
     QVERIFY(menu.actions().contains(part->actionCollection()->action(QStringLiteral("sidebar_display_annotations"))));
-    QVERIFY(menu.actions().contains(part->actionCollection()->action(QStringLiteral("comments_overview"))));
-    QVERIFY(menu.actions().contains(shell->actionCollection()->action(QStringLiteral("review_overview"))));
+    QVERIFY(!menu.actions().contains(part->actionCollection()->action(QStringLiteral("comments_overview"))));
+    QVERIFY(!menu.actions().contains(shell->actionCollection()->action(QStringLiteral("review_overview"))));
 
     // Cmd+S syncs, says so in its tooltip, and nothing else claims the key.
     const QKeySequence syncKey(Qt::CTRL | Qt::Key_S);
@@ -19013,6 +19116,10 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
     QVERIFY(state.value(QStringLiteral("live")).toBool());
     QCOMPARE(state.value(QStringLiteral("live_url")).toString(), address.toString());
     QCOMPARE(KLocalizedString::removeAcceleratorMarker(shell->m_tabWidget->tabText(1)), QStringLiteral("Training curves"));
+    // Its tab shows what it is, as the Library does (12 Dec 2026): a live page (asked, not loaded here).
+    const auto pageIcon = [shell](Thoughts::LivePage::PageKind kind) { return Thoughts::LivePage::pageKindIcon(kind, shell->m_tabWidget->palette()).cacheKey(); };
+    QCOMPARE(shell->m_tabWidget->tabIcon(1).cacheKey(), pageIcon(Thoughts::LivePage::PageKind(state.value(QStringLiteral("page_kind")).toInt())));
+    QVERIFY(state.value(QStringLiteral("page_kind")).toInt() != int(Thoughts::LivePage::PageKind::Saved));
     const auto menuNames = [shell](QMenu *menu) {
         QStringList names;
         for (QAction *action : menu->actions()) {
@@ -19021,15 +19128,46 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
         return names;
     };
     {
-        // The menu of any page (no Go Live Again: it is live), and Copy for agent says so.
+        // The menu of a live page (no Go Live Again: it is live): its site's address and that
+        // address as a link that opens it in Thoughts, instead of its name and Copy for agent
+        // (12 Dec 2026).
         QMenu menu;
         shell->addTabContextMenuActions(&menu, 1);
         QCOMPARE(menuNames(&menu),
-                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyNameAction"),
-                              QStringLiteral("htmlPageCopyForAgentAction"), QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"),
+                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyUrlAction"),
+                              QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"),
                               QStringLiteral("closeOtherTabsAction")}));
         QApplication::clipboard()->clear();
+        menu.actions().at(2)->trigger();
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("http://localhost:18770/"));
         menu.actions().at(3)->trigger();
+        const QString thoughtsUrl = QApplication::clipboard()->text();
+        QCOMPARE(thoughtsUrl, QStringLiteral("thoughts://open/web?url=http%3A%2F%2Flocalhost%3A18770%2F"));
+        // That link opens the site in Thoughts, in a web tab, not in the browser.
+        WebLinkCatcher browser;
+        QDesktopServices::setUrlHandler(QStringLiteral("http"), &browser, "open");
+        const auto unsetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler(QStringLiteral("http")); });
+        Shell::openPageLink(QUrl(thoughtsUrl));
+        QTRY_COMPARE(shell->m_tabs.size(), 3);
+        int webTab = -1;
+        for (int i = 0; i < shell->m_tabs.size(); ++i) {
+            if (shell->isWebTab(i)) webTab = i;
+        }
+        QVERIFY(webTab >= 0);
+        auto *web = qobject_cast<Okular::Part *>(shell->m_tabs.at(webTab).part);
+        QVERIFY(web);
+        QCOMPARE(QUrl(web->htmlAttachmentState().value(QStringLiteral("live_url")).toString()), address);
+        QVERIFY(browser.opened.isEmpty());
+        // A web tab offers the same two.
+        QMenu webMenu;
+        shell->addTabContextMenuActions(&webMenu, webTab);
+        QVERIFY(menuNames(&webMenu).contains(QStringLiteral("htmlPageCopyThoughtsUrlAction")));
+        QVERIFY(!menuNames(&webMenu).contains(QStringLiteral("htmlPageCopyNameAction")));
+        shell->closeTab(webTab);
+        QCOMPARE(shell->m_tabs.size(), 2);
+        // Send to Agent still says what the page is.
+        QApplication::clipboard()->clear();
+        shell->copyTabForAgent(1);
         const QString copied = QApplication::clipboard()->text();
         QVERIFY2(copied.contains(QStringLiteral("\nHTML page: \"Training curves\"\nLive page: it shows http://localhost:18770/ as that address serves it now")), qPrintable(copied));
         QVERIFY2(copied.contains(QStringLiteral("(the live page's stub;")), qPrintable(copied));
@@ -19049,6 +19187,8 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
     QVERIFY(snapshotDocument->openHtmlAttachmentLink(QUrl(QStringLiteral("thoughts-html:") + PageTabPath)));
     const int pageTab = shell->findHtmlAttachmentTab(QUrl::fromLocalFile(snapshotPdf), PageTabPath);
     QVERIFY(pageTab >= 0);
+    // A snapshot is a saved copy: the sheet on its tab.
+    QTRY_COMPARE(shell->m_tabWidget->tabIcon(pageTab).cacheKey(), pageIcon(Thoughts::LivePage::PageKind::Saved));
     page = qobject_cast<Okular::Part *>(shell->m_tabs.at(pageTab).part);
     QVERIFY(page);
     state = page->htmlAttachmentState();

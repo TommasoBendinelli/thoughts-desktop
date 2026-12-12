@@ -37,6 +37,46 @@ struct PageLink {
     }
 };
 
+// A web page in Thoughts (12 Dec 2026): thoughts://open/web?url=<the address, percent-encoded>.
+// It opens the address in a web tab of Thoughts instead of the browser; Copy Thoughts URL on a
+// live page's tab writes it. The address is an http(s) URL of a host, with no user name or
+// password, of at most 2048 characters (as a live page's, html-live-pages.md §1); its query
+// and fragment travel encoded in the parameter.
+inline bool isLinkableWebAddress(const QUrl &address)
+{
+    const QString scheme = address.scheme();
+    return address.isValid() && (scheme == QLatin1String("https") || scheme == QLatin1String("http")) && !address.host().isEmpty()
+        && address.userInfo().isEmpty() && address.toString(QUrl::FullyEncoded).size() <= 2048;
+}
+
+// The thoughts:// link of @p address; invalid when the address cannot be one.
+inline QUrl webPageLink(const QUrl &address)
+{
+    if (!isLinkableWebAddress(address)) return {};
+    return QUrl(QStringLiteral("thoughts://open/web?url=") + QString::fromLatin1(QUrl::toPercentEncoding(address.toString(QUrl::FullyEncoded))), QUrl::StrictMode);
+}
+
+// The address of a web page link, or nothing for any other URL, or for one whose url parameter
+// is missing, given twice or no address isLinkableWebAddress accepts. Other parameters are ignored.
+inline std::optional<QUrl> parseWebPageLink(const QUrl &url)
+{
+    if (!url.isValid() || url.scheme() != QLatin1String("thoughts") || url.authority(QUrl::FullyEncoded) != QLatin1String("open")
+        || url.path(QUrl::FullyEncoded) != QLatin1String("/web") || url.hasFragment()) {
+        return std::nullopt;
+    }
+    QString encoded;
+    int found = 0;
+    for (const QString &part : url.query(QUrl::FullyEncoded).split(QLatin1Char('&'))) {
+        if (!part.startsWith(QLatin1String("url="))) continue;
+        encoded = part.mid(4);
+        ++found;
+    }
+    if (found != 1 || encoded.isEmpty()) return std::nullopt;
+    const QUrl address(QUrl::fromPercentEncoding(encoded.toUtf8()), QUrl::StrictMode);
+    if (!isLinkableWebAddress(address)) return std::nullopt;
+    return address;
+}
+
 // Whether @p url is meant as a page link (thoughts://open/...), valid or not.
 inline bool isPageLinkUrl(const QUrl &url)
 {

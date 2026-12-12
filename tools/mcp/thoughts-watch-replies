@@ -148,10 +148,18 @@ def main(argv=None):
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--all", action="store_true", help="listen for replies to every note this Mac sent")
     scope.add_argument("--conversation", help="listen for the notes of this conversation ID")
+    parser.add_argument("--force", action="store_true", help="listen even when a reply waker wakes this conversation")
     args = parser.parse_args(argv)
     conversation_id, first_line = conversation_to_hear(args)
-    say(first_line)
     client = a.default_client()
+    if conversation_id and not args.force:
+        machine = a.waker_covering(client, conversation_id)
+        if machine:
+            say(f"NOT NEEDED: the reply waker on {machine} wakes this conversation when the user replies, so this "
+                "watcher stops. Do not start it again; a watcher here only costs a turn every 30 minutes "
+                "(--force runs it anyway, for a computer without a waker).")
+            return
+    say(first_line)
     say_rules(client)
     if a.OWNERS_CAPABILITY in client.capabilities():
         if conversation_id:

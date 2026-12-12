@@ -10,6 +10,7 @@
 #include "thoughtignore.h"
 
 #include <QDateTime>
+#include <QFile>
 #include <QMap>
 #include <QRegularExpression>
 #include <QSet>
@@ -53,6 +54,15 @@ Json stringArray(QStringList values)
 Py::Path statePathOf(const Py::Path &publisherState)
 {
     return publisherState.parent() / QStringLiteral("html-pages.json");
+}
+
+// Pages the Library removed here (Remove Page…, 11 Dec 2026): path -> the SHA-256 of the bytes
+// removed, written by the app beside this state (Thoughts::LivePage::pageRemovalsFile), same
+// layout as the agreed versions. A page gone here that Fedora still has with exactly those bytes is
+// deleted on Fedora even without an agreed version, so a stale copy is never installed again.
+Py::Path removalsPathOf(const Py::Path &publisherState)
+{
+    return publisherState.parent() / QStringLiteral("html-page-removals.json");
 }
 
 // path -> the version this computer and Fedora last agreed on.
@@ -235,8 +245,13 @@ HtmlPageSync syncHtmlPages(SourceApi &api, const Py::Path &docsRoot, const Py::P
         return report;
     }
     const Py::Path agreedPath = statePathOf(statePath);
+    // Kept with the rest of this server's state: signing in to another server sets it all aside
+    // (libraryswitch.h), so a page this record names and the server lacks is one the server removed.
     QMap<QString, QString> agreed = readAgreed(agreedPath);
     const QMap<QString, QString> recorded = agreed;
+    const Py::Path removalsPath = removalsPathOf(statePath);
+    const QMap<QString, QString> removals = readAgreed(removalsPath);
+    QSet<QString> settledRemovals; // removals nothing is left to do for
     const QString conflictTime = stamp.isEmpty() ? conflictStamp() : stamp;
     for (const QString &folder : folders) {
         if (!isFolder(folder) || !Py::isDir(docsRoot / folder)) {
@@ -255,10 +270,15 @@ HtmlPageSync syncHtmlPages(SourceApi &api, const Py::Path &docsRoot, const Py::P
         }
         QStringList ordered(paths.cbegin(), paths.cend());
         std::sort(ordered.begin(), ordered.end(), Py::codePointLess);
-        // A page gone on both sides is forgotten.
+        // A page gone on both sides is forgotten, a removal of it settled.
         for (const QString &known : agreed.keys()) {
             if (known.startsWith(folder + QLatin1Char('/')) && !paths.contains(known)) {
                 agreed.remove(known);
+            }
+        }
+        for (const QString &known : removals.keys()) {
+            if (known.startsWith(folder + QLatin1Char('/')) && !paths.contains(known)) {
+                settledRemovals.insert(known);
             }
         }
         QList<Change> changes;
@@ -266,6 +286,11 @@ HtmlPageSync syncHtmlPages(SourceApi &api, const Py::Path &docsRoot, const Py::P
             const std::optional<QString> mine = local.contains(path) ? std::optional<QString>(local.value(path).sha256) : std::nullopt;
             const std::optional<QString> theirs = remote.contains(path) ? std::optional<QString>(remote.value(path)) : std::nullopt;
             const std::optional<QString> both = agreed.contains(path) ? std::optional<QString>(agreed.value(path)) : std::nullopt;
+            const std::optional<QString> removed = removals.contains(path) ? std::optional<QString>(removals.value(path)) : std::nullopt;
+            // Here again, or gone from Fedora, or changed there since it was removed here (Fedora's wins).
+            if (removed && (mine || theirs != removed)) {
+                settledRemovals.insert(path);
+            }
             if (mine == theirs) {
                 if (mine) {
                     agreed.insert(path, *mine);
@@ -300,13 +325,36 @@ HtmlPageSync syncHtmlPages(SourceApi &api, const Py::Path &docsRoot, const Py::P
                 }
             };
             if (!mine) {
-                if (both == theirs && directoryExists) {
+                if ((both == theirs && directoryExists) || (removed && removed == theirs)) {
                     changes.append({path, std::nullopt, theirs}); // Deleted here.
                 } else {
                     install(false);
                 }
+            } else if (!theirs && both == mine) {
+                // Removed on Fedora (Remove Page… on another device, or by someone a shared Project is
+                // shared with): removed here too, its file kept in .thoughts/html-pages-removed/<UTC
+                // time>/ (11 Dec 2026; until then it was added again, so a removal never stayed).
+                try {
+                    const Py::Path file = docsRoot / path;
+                    if (!isRealProjectPath(docsRoot / folder, file)) {
+                        report.errors.append(path + QStringLiteral(": not removed, because its place in the folder is reached through a symbolic link"));
+                        continue;
+                    }
+                    const Py::Path kept = docsRoot / QStringLiteral(".thoughts/html-pages-removed") / conflictTime / path;
+                    Py::makeDirectories(kept.parent());
+                    Py::atomicWrite(kept, local.value(path).content);
+                    // Only the version agreed on: a page changed since it was read is decided next time.
+                    if (sha256Hex(Py::readBytes(file)) != *mine || !QFile::remove(file.str())) {
+                        report.errors.append(path + QStringLiteral(": removed on the server, but not here: it changed or cannot be removed"));
+                        continue;
+                    }
+                    agreed.remove(path);
+                    report.removed.append(path);
+                } catch (const Py::Exception &error) {
+                    report.errors.append(path + QStringLiteral(": ") + error.line());
+                }
             } else if (!theirs) {
-                changes.append({path, mine, std::nullopt}); // New here (or re-adds one Fedora lost).
+                changes.append({path, mine, std::nullopt}); // New here, changed here since Fedora removed it, or one Fedora lost.
             } else if (both == mine) {
                 install(false); // Changed on Fedora.
             } else if (both == theirs) {
@@ -344,12 +392,29 @@ HtmlPageSync syncHtmlPages(SourceApi &api, const Py::Path &docsRoot, const Py::P
             } else {
                 agreed.remove(change.path);
                 report.removed.append(change.path);
+                if (removals.contains(change.path)) {
+                    settledRemovals.insert(change.path);
+                }
             }
         }
     }
     try {
         if (agreed != recorded) {
             writeAgreed(agreedPath, agreed);
+        }
+        if (!settledRemovals.isEmpty()) {
+            // Read again: the app may have recorded another removal meanwhile.
+            QMap<QString, QString> current = readAgreed(removalsPath);
+            bool changed = false;
+            for (const QString &path : std::as_const(settledRemovals)) {
+                if (current.contains(path) && current.value(path) == removals.value(path)) {
+                    current.remove(path);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                writeAgreed(removalsPath, current);
+            }
         }
     } catch (const Py::Exception &error) {
         report.errors.append(QStringLiteral("HTML pages: ") + error.line());

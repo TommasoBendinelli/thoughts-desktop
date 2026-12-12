@@ -57,6 +57,7 @@ private Q_SLOTS:
     void refusesOtherPdfLinks();
     void convertsPdfPointsToThePageAsShown();
     void parsesReadingOverlayLinks();
+    void webPageLinksCarryTheAddress();
 };
 
 void ThoughtsPageLinkTest::parsesValidLinks()
@@ -491,6 +492,35 @@ void ThoughtsPageLinkTest::parsesReadingOverlayLinks()
                                  QStringLiteral("thoughts://elsewhere/document?document_id=%1&overlay=%2").arg(Document, overlay),
                                  QStringLiteral("https://open/document?document_id=%1&overlay=%2").arg(Document, overlay)})
         QVERIFY2(!Thoughts::parseOverlayLink(QUrl(value)), qPrintable(value));
+}
+
+void ThoughtsPageLinkTest::webPageLinksCarryTheAddress()
+{
+    // A live page's Copy Thoughts URL (12 Dec 2026): its address, query and fragment included,
+    // encoded in one parameter of thoughts://open/web, and read back as it was.
+    const QUrl address(QStringLiteral("https://curves.example.org:8443/?r=7&x=a%20b#sec-ft"));
+    const QUrl link = Thoughts::webPageLink(address);
+    QCOMPARE(link.toString(QUrl::FullyEncoded), QStringLiteral("thoughts://open/web?url=https%3A%2F%2Fcurves.example.org%3A8443%2F%3Fr%3D7%26x%3Da%2520b%23sec-ft"));
+    QVERIFY(Thoughts::isPageLinkUrl(link));
+    QVERIFY(!Thoughts::parsePageLink(link));
+    const std::optional<QUrl> read = Thoughts::parseWebPageLink(QUrl(link.toString(QUrl::FullyEncoded)));
+    QVERIFY(read);
+    QCOMPARE(read->toString(QUrl::FullyEncoded), address.toString(QUrl::FullyEncoded));
+    QCOMPARE(read->fragment(), QStringLiteral("sec-ft"));
+    QCOMPARE(Thoughts::parseWebPageLink(QUrl(QStringLiteral("thoughts://open/web?from=tab&url=http%3A%2F%2Flocalhost%3A18770%2F"))), std::optional<QUrl>(QUrl(QStringLiteral("http://localhost:18770/"))));
+    // Only http(s) addresses of a host, without a user, in one url parameter.
+    for (const QString &value : {QStringLiteral("file:///etc/passwd"), QStringLiteral("https://user:secret@example.org/"), QStringLiteral("https:///path"),
+                                 QStringLiteral("javascript:alert(1)")}) {
+        QVERIFY2(!Thoughts::webPageLink(QUrl(value)).isValid(), qPrintable(value));
+        const QUrl wrapped(QStringLiteral("thoughts://open/web?url=") + QString::fromLatin1(QUrl::toPercentEncoding(value)));
+        QVERIFY2(!Thoughts::parseWebPageLink(wrapped), qPrintable(value));
+    }
+    QVERIFY(!Thoughts::webPageLink(QUrl(QStringLiteral("https://example.org/") + QString(2100, QLatin1Char('a')))).isValid());
+    for (const QString &value : {QStringLiteral("thoughts://open/web"), QStringLiteral("thoughts://open/web?url="),
+                                 QStringLiteral("thoughts://open/web?url=https%3A%2F%2Fa.org%2F&url=https%3A%2F%2Fb.org%2F"),
+                                 QStringLiteral("thoughts://open/web?url=https%3A%2F%2Fa.org%2F#x"), QStringLiteral("thoughts://open/webs?url=https%3A%2F%2Fa.org%2F"),
+                                 QStringLiteral("thoughts://elsewhere/web?url=https%3A%2F%2Fa.org%2F"), QStringLiteral("https://open/web?url=https%3A%2F%2Fa.org%2F")})
+        QVERIFY2(!Thoughts::parseWebPageLink(QUrl(value)), qPrintable(value));
 }
 
 QTEST_GUILESS_MAIN(ThoughtsPageLinkTest)

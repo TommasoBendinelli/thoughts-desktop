@@ -31,6 +31,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDirIterator>
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDialogButtonBox>
@@ -235,6 +236,7 @@ private Q_SLOTS:
     void testNewMarkdownDocument();
     void testNewLatexDocument();
     void testNewLivePage();
+    void testRemovedPage();
     void testAnchorRemovedComment();
     void testProposalDecisions();
     void testNestedLatexEntryPoint();
@@ -1347,6 +1349,91 @@ void DocumentPipelineE2ETest::testNewLivePage()
     QCOMPARE(readFile(QDir(m_docs).filePath(added.path)), stub);
     QCOMPARE(Thoughts::LivePage::addLivePage(m_docs, folder, {folder}, QStringLiteral("https://reports.example.org/weekly?run=3"), QString()).existing, added.path);
     VERIFY_SETTLED(QStringLiteral("new live page"));
+}
+
+// 11 Dec 2026, the Library's Remove Page… on the page testNewLivePage added: the file goes to the
+// Trash (a folder of the test here) and Sync removes the page from the server's list and the folder's.
+// The versions this computer and the server agreed on are dropped first: without the removal record,
+// a page gone here that the server still has reads as one the server added, and would come back.
+void DocumentPipelineE2ETest::testRemovedPage()
+{
+    const QString page = QStringLiteral("docs-alpha/tex/support/html/weekly-report.html");
+    QVERIFY(QFileInfo::exists(QDir(m_docs).filePath(page)));
+    const auto serverPages = [this] {
+        QNetworkAccessManager network;
+        network.setProxy(QNetworkProxy::NoProxy);
+        QNetworkRequest request(m_server.resolved(QUrl(QStringLiteral("/v1/html-pages"))));
+        request.setRawHeader("Authorization", "Bearer " + qgetenv("THOUGHTS_SOURCE_TOKEN"));
+        QNetworkReply *reply = network.get(request);
+        QEventLoop loop;
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        loop.exec();
+        QStringList pages;
+        for (const QJsonValue &value : QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("pages")).toArray())
+            pages.append(value.toObject().value(QStringLiteral("path")).toString());
+        reply->deleteLater();
+        return pages;
+    };
+    QVERIFY(serverPages().contains(page));
+    QTemporaryDir trash;
+    QVERIFY(trash.isValid());
+    Thoughts::LivePage::setTrashForTests([&](const QString &file) { return QFile::rename(file, QDir(trash.path()).filePath(QStringLiteral("removed.html"))); });
+    const QString agreed = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/html-pages.json"));
+    QVERIFY2(QFile::exists(agreed), qPrintable(agreed));
+    QVERIFY(QFile::remove(agreed));
+    QString error;
+    QVERIFY2(Thoughts::LivePage::removeLibraryPage(m_docs, page, &error), qPrintable(error));
+    Thoughts::LivePage::setTrashForTests({});
+    QVERIFY(QFileInfo::exists(QDir(trash.path()).filePath(QStringLiteral("removed.html"))));
+
+    const Outcome outcome = sync(QStringLiteral("removed page"));
+    QVERIFY2(outcome.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(outcome.message));
+    QVERIFY2(!serverPages().contains(page), qPrintable(serverPages().join(QLatin1Char(','))));
+    // The file stays gone and the removal is settled. (This computer's copy of the folder's list,
+    // thoughts_html_attachments.txt, is not checked: it is read again only while a note links a page.)
+    QVERIFY(!QFileInfo::exists(QDir(m_docs).filePath(page)));
+    QVERIFY(readJson(Thoughts::LivePage::pageRemovalsFile()).value(QStringLiteral("pages")).toObject().isEmpty());
+    const Outcome again = sync(QStringLiteral("removed page again"));
+    QVERIFY2(again.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(again.message));
+    QVERIFY(!QFileInfo::exists(QDir(m_docs).filePath(page)));
+    QVERIFY(!serverPages().contains(page));
+
+    // Removed on another device: a page both agreed on goes here too, kept under .thoughts.
+    const QString saved = QStringLiteral("docs-alpha/tex/support/html/results.html");
+    const QByteArray bytes = "<!doctype html><title>Results</title><p>Every run.</p>";
+    QVERIFY(writeFile(QDir(m_docs).filePath(saved), bytes));
+    const Outcome added = sync(QStringLiteral("saved copy added"));
+    QVERIFY2(added.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(added.message));
+    QVERIFY(syncUntil(QStringLiteral("saved copy listed"), [&] { return serverPages().contains(saved); }));
+    {
+        QNetworkAccessManager network;
+        network.setProxy(QNetworkProxy::NoProxy);
+        QNetworkRequest request(m_server.resolved(QUrl(QStringLiteral("/v1/html-pages"))));
+        request.setRawHeader("Authorization", "Bearer " + qgetenv("THOUGHTS_SOURCE_TOKEN"));
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        const QString digest = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        const QJsonObject body {{QStringLiteral("folder"), QStringLiteral("docs-alpha")},
+                                {QStringLiteral("operation_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                {QStringLiteral("changes"), QJsonArray {QJsonObject {{QStringLiteral("path"), saved}, {QStringLiteral("sha256"), QJsonValue::Null},
+                                                                                      {QStringLiteral("base_sha256"), digest}}}}};
+        QNetworkReply *reply = network.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        QEventLoop loop;
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        loop.exec();
+        QVERIFY2(reply->error() == QNetworkReply::NoError, qPrintable(reply->errorString() + QLatin1Char(' ') + QString::fromUtf8(reply->readAll())));
+        reply->deleteLater();
+    }
+    QVERIFY(syncUntil(QStringLiteral("saved copy removed elsewhere"), [&] { return !QFileInfo::exists(QDir(m_docs).filePath(saved)); }));
+    QStringList kept;
+    QDirIterator keptFiles(QDir(m_docs).filePath(QStringLiteral(".thoughts/html-pages-removed")), {QStringLiteral("results.html")}, QDir::Files, QDirIterator::Subdirectories);
+    while (keptFiles.hasNext()) kept.append(keptFiles.next());
+    QCOMPARE(kept.size(), 1);
+    QCOMPARE(readFile(kept.first()), bytes);
+    const Outcome after = sync(QStringLiteral("saved copy stays removed"));
+    QVERIFY2(after.state == FedoraRepository::ManualSyncState::Succeeded, qPrintable(after.message));
+    QVERIFY(!serverPages().contains(saved));
+    QVERIFY(!QFileInfo::exists(QDir(m_docs).filePath(saved)));
+    VERIFY_SETTLED(QStringLiteral("removed page"));
 }
 
 void DocumentPipelineE2ETest::testAnchorRemovedComment()

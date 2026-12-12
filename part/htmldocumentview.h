@@ -10,6 +10,7 @@
 // view shows on top of the text (highlights, review mask) lives in the page.
 #include "okularpart_export.h"
 #include <QJsonArray>
+#include <QIcon>
 #include <QJsonObject>
 #include <QMap>
 #include <QPointer>
@@ -151,6 +152,12 @@ public:
     // set by setTakeSnapshotAction; not at all without @p takeSnapshot); an empty text hides them.
     void setLiveBar(const QString &text, bool takeSnapshot = true);
     QString liveBarText() const;
+    // What the page is, at the left of the bar (12 Dec 2026): its symbol, as in the Library and on
+    // its tab (none: hidden), and for a saved copy @p savedText ("Saved copy · <date>"); a live
+    // page says "Live · <address>" (setLiveBar). @p toolTip explains both.
+    void setPageKind(const QIcon &icon, const QString &savedText, const QString &toolTip);
+    QString savedBarText() const;
+    bool pageKindSymbolShown() const;
     void setTakeSnapshotAction(bool enabled, const QString &toolTip);
     bool takeSnapshotEnabled() const;
     QString takeSnapshotToolTip() const;
@@ -246,6 +253,8 @@ private:
     QToolButton *m_messageAction = nullptr;
     QToolButton *m_messageCancel = nullptr;
     QLabel *m_liveLabel = nullptr;
+    QLabel *m_kindSymbol = nullptr;
+    QLabel *m_savedLabel = nullptr;
     QToolButton *m_reload = nullptr;
     QToolButton *m_takeSnapshot = nullptr;
     HtmlLiveWebView *m_liveWeb = nullptr;

@@ -2176,6 +2176,27 @@ def preview_result(note_id: str, title: str, image: bytes, media_type: str, widt
     return result
 
 
+
+def waker_covering(client, conversation_id):
+    """The machine whose live reply waker wakes session @p conversation_id when the user replies (the waker
+    lists it as wakeable), else None. Such a session needs no thoughts-watch-replies watcher: a watcher only
+    costs it a turn every 30 minutes (12 Dec 2026)."""
+    if not conversation_id:
+        return None
+    try:
+        answer = client.request("GET", "/v1/agent-notes/wakers", read_timeout=10.0)
+    except Exception:
+        return None
+    for waker in (answer or {}).get("wakers") or []:
+        if not isinstance(waker, dict) or not waker.get("live"):
+            continue
+        for session in waker.get("sessions") or []:
+            if (isinstance(session, dict) and session.get("session_id") == conversation_id
+                    and session.get("wakeable", True) is not False):
+                return str(waker.get("machine") or "this computer")
+    return None
+
+
 def send_note(title: str, *, image_path: str | None = None, html: str | None = None, html_path: str | None = None,
               markdown: str | None = None, message: str | None = None, review_card_id: str | None = None,
               document_id: str | None = None, document_filename: str | None = None, conversation_id: str | None = None,
@@ -2287,10 +2308,15 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
     ours = [row for row in reply_listening.get("listeners") or [] if isinstance(row, dict)
             and row.get("role", "sender") == "sender" and not row.get("responder")]
     if reply_listening.get("state") != "listening" or not ours:
-        next_step += (" Nothing in this conversation is listening for the user's reply yet, and the phone shows the user "
-                      "that no agent is listening. Before you end your turn, start thoughts-watch-replies as a background "
-                      "monitor (one line per reply or page; it listens for this conversation's notes), so a reply that "
-                      "comes after your turn still reaches you.")
+        waker = waker_covering(client, conversation_id)
+        if waker:
+            next_step += (f" The reply waker on {waker} wakes this conversation when the user replies, so start no "
+                          "thoughts-watch-replies watcher (one only costs this conversation a turn every 30 minutes).")
+        else:
+            next_step += (" Nothing in this conversation is listening for the user's reply yet, and no reply waker "
+                          "can wake it. Before you end your turn, start thoughts-watch-replies as a background "
+                          "monitor (one line per reply or page; it listens for this conversation's notes), so a reply that "
+                          "comes after your turn still reaches you.")
     next_step += (" You answer the replies to your notes while you run: get_note_reply claims a reply for this "
                   "conversation and hands you the user's answering rules; follow them.")
     result = {"note_id": note_id, "title": note.get("title", title), "created_at": note.get("created_at"),

@@ -399,6 +399,8 @@ public:
 
     QList<AgentNotes::Recipient> sessions() const { return m_sessions; }
     bool isRefreshing() const { return m_refreshing; }
+    // The server answered since this list was made (before that the sessions are those kept from the last run).
+    bool answered() const { return m_answered; }
     // Why the last refresh did not bring the list (empty when it did).
     QString error() const { return m_error; }
     // Asks the server again (GET /v1/agent-notes/wakers) unless a request is on its way; changed()
@@ -426,6 +428,10 @@ public:
     // lists what comes while it is open.
     using DocumentProvider = std::function<AgentNotes::DocumentSources()>;
     void populate(QMenu *menu, std::function<void(const AgentNotes::Recipient &)> send, bool refreshNow = true, DocumentProvider document = {});
+    // After a separator: the server agent session started from here last, then New Session ▸ with each
+    // agent that can start one (this computer's Codex, Antigravity, Claude Code, the server agent).
+    // Nothing when none can. A click calls @p send.
+    void addNewSessions(QMenu *menu, const std::function<void(const AgentNotes::Recipient &)> &send);
 
     // The Thoughts server's own agent (thoughts-server protocol/server-agents.md, server_agents_v1;
     // 27 Nov 2026, for people without a computer that runs a reply waker): after the computers'

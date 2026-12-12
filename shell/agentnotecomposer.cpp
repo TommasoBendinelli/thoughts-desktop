@@ -283,8 +283,8 @@ AgentNoteComposer::AgentNoteComposer(AgentNotes::Center *center, const AgentNote
 {
     setObjectName(QStringLiteral("agentNotePageComposer"));
     // A page that already names its session (Ask About This: the overlay's) keeps it.
-    const bool chooseSession = !m_page.origin.contains(QStringLiteral("conversation_id"));
-    setWindowTitle(chooseSession ? i18n("New Note") : i18n("Send Page to Agent"));
+    m_chooseSession = !m_page.origin.contains(QStringLiteral("conversation_id"));
+    setWindowTitle(m_chooseSession ? i18n("New Note") : i18n("Send Page to Agent"));
     // One note ID for this page: sending it again after a failure is the same note.
     if (m_page.noteId.isEmpty()) m_page.noteId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_noteId = m_page.noteId;
@@ -296,7 +296,7 @@ AgentNoteComposer::AgentNoteComposer(AgentNotes::Center *center, const AgentNote
     } else {
         imageReady(m_page.image);
     }
-    if (!chooseSession && m_to) m_to->parentWidget()->hide();
+    if (!m_chooseSession && m_to) m_to->parentWidget()->hide();
     QTimer::singleShot(0, this, [this] {
         if (m_page.image.isNull()) m_comment->setFocus();
     });
@@ -305,15 +305,81 @@ AgentNoteComposer::AgentNoteComposer(AgentNotes::Center *center, const AgentNote
 void AgentNoteComposer::setRecipient(const std::optional<AgentNotes::Recipient> &recipient)
 {
     m_recipient = recipient;
+    m_recipientChosen = recipient.has_value();
     updateTo();
+    if (m_send) updateControls();
+}
+
+void AgentNoteComposer::followSessions()
+{
+    if (!m_sessionList) return;
+    const QList<AgentNotes::Recipient> available = AgentNotes::availableRecipients(m_sessionList->sessions());
+    if (!m_recipientChosen) {
+        m_recipient = available.isEmpty() ? std::nullopt : std::optional<AgentNotes::Recipient>(available.first());
+    } else if (m_recipient) {
+        // The chosen session as the server lists it now (its title, whether it is working).
+        for (const AgentNotes::Recipient &session : available) {
+            if (session.sessionId == m_recipient->sessionId) m_recipient = session;
+        }
+    }
+    updateTo();
+    if (m_send) updateControls();
 }
 
 void AgentNoteComposer::updateTo()
 {
     if (!m_to) return;
-    m_to->setText(m_recipient ? m_recipient->label() : i18n("Whoever answers your pages"));
-    m_to->setToolTip(m_recipient ? QString()
-                                 : i18n("The agent that owns this document's topic answers, as for a page from the phone; else the agent that answers notes in general."));
+    if (m_recipient) {
+        m_to->setText(m_recipient->whereText());
+        QString tip = i18n("The note goes to %1.", m_recipient->whereText());
+        if (m_recipient->state == QLatin1String("busy")) tip += QLatin1Char('\n') + i18n("Working now: it reads the note when it is done.");
+        if (!m_recipientChosen) tip += QLatin1Char('\n') + i18n("The agent active most recently. Choose another under To:.");
+        m_to->setToolTip(tip);
+        return;
+    }
+    const bool asking = m_sessionList && !m_sessionList->answered() && m_sessionList->error().isEmpty();
+    m_to->setText(asking ? i18n("Looking for agents…") : i18n("No agent is available: choose New Session"));
+    m_to->setToolTip(asking ? i18n("Asking the server which agents are running now.")
+                            : i18n("No agent is running now on a computer whose Thoughts is on. Start one under To: › New Session."));
+}
+
+void AgentNoteComposer::fillTo()
+{
+    if (!m_toMenu || !m_sessionList) return;
+    m_toMenu->clear();
+    // An earlier fill's submenus go with their entries.
+    for (QMenu *sub : m_toMenu->findChildren<QMenu *>(QString(), Qt::FindDirectChildrenOnly)) sub->deleteLater();
+    const auto pick = [this](const AgentNotes::Recipient &session) { setRecipient(session); };
+    const QList<AgentNotes::Recipient> available = AgentNotes::availableRecipients(m_sessionList->sessions());
+    if (available.isEmpty()) {
+        const QString why = !m_sessionList->answered() && m_sessionList->error().isEmpty() ? i18n("Looking for agents…")
+            : !m_sessionList->error().isEmpty() && !m_sessionList->answered()             ? i18n("No agents: %1", m_sessionList->error())
+                                                                                          : i18n("No agent is available now");
+        QAction *none = m_toMenu->addAction(why);
+        none->setObjectName(QStringLiteral("agentNoteComposerToNone"));
+        none->setEnabled(false);
+    }
+    // The most recent first; past the first few, under More Agents in the same order.
+    constexpr int Shown = 10;
+    QMenu *more = nullptr;
+    for (int index = 0; index < available.size(); ++index) {
+        const AgentNotes::Recipient &session = available.at(index);
+        if (index == Shown) {
+            more = new QMenu(i18n("More Agents"), m_toMenu);
+            more->setObjectName(QStringLiteral("agentNoteComposerToMore"));
+            m_toMenu->addMenu(more);
+        }
+        QMenu *into = more ? more : m_toMenu;
+        QAction *action = into->addAction(session.state == QLatin1String("busy") ? i18nc("@item agent · working now", "%1 · busy", session.whereText())
+                                                                                 : session.whereText());
+        action->setObjectName(QStringLiteral("agentNoteComposerToSession"));
+        action->setData(session.sessionId);
+        action->setCheckable(true);
+        action->setChecked(m_recipient && m_recipient->sessionId == session.sessionId);
+        if (session.state == QLatin1String("busy")) action->setToolTip(i18n("Working now: it reads the note when it is done."));
+        connect(action, &QAction::triggered, this, [pick, session] { pick(session); });
+    }
+    m_sessionList->addNewSessions(m_toMenu, pick);
 }
 
 void AgentNoteComposer::dropPage()
@@ -350,7 +416,7 @@ void AgentNoteComposer::setUp(const QString &heading)
     outer->setSpacing(8);
 
     if (m_isPage) {
-        // To: whoever answers the user's pages, or a session of Send to Agent's (its menu).
+        // To: one of the agents available now, the most recent first (preselected), or New Session ▸.
         auto *toRow = new QWidget(this);
         auto *toLayout = new QHBoxLayout(toRow);
         toLayout->setContentsMargins(0, 0, 0, 0);
@@ -359,20 +425,32 @@ void AgentNoteComposer::setUp(const QString &heading)
         m_to->setObjectName(QStringLiteral("agentNoteComposerTo"));
         m_to->setPopupMode(QToolButton::InstantPopup);
         m_to->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        auto *toMenu = new QMenu(m_to);
-        toMenu->setObjectName(QStringLiteral("agentNoteComposerToMenu"));
-        QAction *automatic = toMenu->addAction(i18n("Whoever answers your pages"));
-        automatic->setObjectName(QStringLiteral("agentNoteComposerToAutomatic"));
-        automatic->setCheckable(true);
-        connect(automatic, &QAction::triggered, this, [this] { setRecipient(std::nullopt); });
-        connect(toMenu, &QMenu::aboutToShow, this, [this, automatic] { automatic->setChecked(!m_recipient); });
-        // The sessions as Send to Agent lists them, in the app (AgentSessionList needs its Center).
-        if (AgentNotes::Center::instance()) {
-            QMenu *sessions = toMenu->addMenu(i18n("Session"));
-            sessions->setObjectName(QStringLiteral("agentNoteComposerToSessions"));
-            AgentSessionList::instance()->populate(sessions, [this](const AgentNotes::Recipient &session) { setRecipient(session); }, false);
+        m_toMenu = new QMenu(m_to);
+        m_toMenu->setObjectName(QStringLiteral("agentNoteComposerToMenu"));
+        m_toMenu->setToolTipsVisible(true);
+        m_to->setMenu(m_toMenu);
+        if (m_chooseSession && m_center) {
+            // The app's list (kept between runs, so the last known agents show at once); a Center of
+            // its own (tests) gets a list of its own.
+            m_sessionList = m_center == AgentNotes::Center::instance() ? AgentSessionList::instance() : new AgentSessionList(m_center, this);
+            connect(m_sessionList, &AgentSessionList::changed, this, [this] {
+                followSessions();
+                if (m_toMenu->isVisible()) fillTo();
+            });
+            connect(m_toMenu, &QMenu::aboutToShow, this, [this] {
+                fillTo();
+                m_sessionList->refresh();
+            });
+            // Who is running changes while a note is drawn: asked again now and then.
+            auto *again = new QTimer(this);
+            again->setInterval(30000);
+            connect(again, &QTimer::timeout, this, [this] {
+                if (isVisible() && m_sessionList) m_sessionList->refresh();
+            });
+            again->start();
+            followSessions();
+            m_sessionList->refresh();
         }
-        m_to->setMenu(toMenu);
         toLayout->addWidget(m_to);
         toLayout->addStretch(1);
         outer->addWidget(toRow);
@@ -557,7 +635,9 @@ void AgentNoteComposer::updateControls()
     const bool hasContent = !drawing->isEmpty() || words;
     // A page goes as it is, words alone need words; a reply needs a drawing or a comment.
     const bool sendable = m_isPage ? (hasPage() ? ready : words) : (ready && hasContent);
-    m_send->setEnabled(sendable && !m_sending);
+    // A new note always goes to one chosen agent: none available, none chosen, no Send.
+    const bool addressed = !m_isPage || !m_chooseSession || m_recipient.has_value();
+    m_send->setEnabled(sendable && addressed && !m_sending);
 }
 
 void AgentNoteComposer::send()
@@ -587,12 +667,13 @@ void AgentNoteComposer::send()
         }
         AgentNotes::Center::Page page = m_page;
         const auto session = m_recipient;
+        QPointer<AgentSessionList> list = m_sessionList;
         if (session) {
             AgentSessionList::preparePage(page, *session);
-            AgentSessionList::instance()->setLastSession(*session);
+            if (list) list->setLastSession(*session);
         }
-        m_center->sendPage(page, [finished, page, session](bool ok, const QString &error) {
-            if (ok && session) AgentSessionList::instance()->pageSent(page, *session);
+        m_center->sendPage(page, [finished, page, session, list](bool ok, const QString &error) {
+            if (ok && session && list) list->pageSent(page, *session);
             finished(ok, error);
         });
     } else {

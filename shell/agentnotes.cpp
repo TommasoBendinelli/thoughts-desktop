@@ -587,6 +587,19 @@ QString Recipient::choiceText() const
     return label();
 }
 
+QString Recipient::whereText() const
+{
+    const QString name = title.trimmed().isEmpty() ? i18nc("@item a Claude session without a title", "Session %1", sessionId.left(8)) : title.simplified();
+    const QString value = kind.trimmed().toLower();
+    const QString agent = value.isEmpty()                      ? QString()
+        : value == QLatin1String("codex")                     ? QStringLiteral("Codex")
+        : value == QLatin1String("antigravity")               ? QStringLiteral("Antigravity")
+                                                               : QStringLiteral("Claude Code");
+    if (agent.isEmpty()) return machine.isEmpty() ? name : i18nc("@item session title · machine", "%1 · %2", name, machine);
+    if (machine.isEmpty()) return i18nc("@item session title · its agent (Claude Code, Codex, Antigravity)", "%1 · %2", name, agent);
+    return i18nc("@item session title · its agent on its machine", "%1 · %2 on %3", name, agent, machine);
+}
+
 QSet<QString> busySessions(const QJsonObject &wakersAnswer)
 {
     QSet<QString> busy;
@@ -635,6 +648,21 @@ QList<Recipient> recipients(const QJsonObject &wakersAnswer)
                      return false;
                  }),
                  result.end());
+    return result;
+}
+
+QList<Recipient> availableRecipients(const QList<Recipient> &sessions)
+{
+    QList<Recipient> result;
+    QSet<QString> seen;
+    for (const Recipient &session : sessions) {
+        if (!session.live || session.state == QLatin1String("closed") || seen.contains(session.sessionId)) continue;
+        seen.insert(session.sessionId);
+        result.append(session);
+    }
+    std::stable_sort(result.begin(), result.end(), [](const Recipient &a, const Recipient &b) {
+        return a.lastActive.isValid() && (!b.lastActive.isValid() || a.lastActive > b.lastActive);
+    });
     return result;
 }
 

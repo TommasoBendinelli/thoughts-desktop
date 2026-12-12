@@ -34,6 +34,7 @@
 #include <QClipboard>
 #include <QStackedWidget>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
@@ -43,6 +44,7 @@
 #include <QJsonDocument>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLocale>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -2127,6 +2129,10 @@ void HtmlViewTest::livePageAsksThenLoadsWithoutTheBridge()
     QVERIFY(!part.m_attachmentView->isLive());
     // Its bar, and what needs an embedded page.
     QCOMPARE(state.value(QStringLiteral("live_bar")).toString(), QStringLiteral("Live · http://localhost:18770/"));
+    // What the page is, in its bar and on its tab (12 Dec 2026): a live page, not yet asked.
+    QCOMPARE(state.value(QStringLiteral("page_kind")).toInt(), int(Thoughts::LivePage::PageKind::Live));
+    QVERIFY(state.value(QStringLiteral("page_kind_symbol")).toBool());
+    QVERIFY(state.value(QStringLiteral("saved_bar")).toString().isEmpty());
     QVERIFY(button("thoughtsHtmlLiveReload") && !button("thoughtsHtmlLiveReload")->isHidden());
     QVERIFY(!state.value(QStringLiteral("snapshot_enabled")).toBool());
     QVERIFY(!state.value(QStringLiteral("new_card_enabled")).toBool());
@@ -2156,6 +2162,7 @@ void HtmlViewTest::livePageAsksThenLoadsWithoutTheBridge()
     QCOMPARE(part.m_attachmentView->transportKind(), QStringLiteral("live"));
     state = part.htmlAttachmentState();
     QCOMPARE(state.value(QStringLiteral("live_state")).toString(), QStringLiteral("unreachable"));
+    QCOMPARE(state.value(QStringLiteral("page_kind")).toInt(), int(Thoughts::LivePage::PageKind::LiveSilent));
     // Why, as the web view said it (here: there is none).
     QCOMPARE(state.value(QStringLiteral("message")).toString(),
              QStringLiteral("This live page is at http://localhost:18770/, which this device cannot reach.\nthere is no web view for live pages here"));
@@ -2167,6 +2174,7 @@ void HtmlViewTest::livePageAsksThenLoadsWithoutTheBridge()
     Q_EMIT part.m_attachmentView->liveLoaded(LiveAddress);
     state = part.htmlAttachmentState();
     QCOMPARE(state.value(QStringLiteral("live_state")).toString(), QStringLiteral("loaded"));
+    QCOMPARE(state.value(QStringLiteral("page_kind")).toInt(), int(Thoughts::LivePage::PageKind::LiveAnswering));
     QVERIFY(!state.value(QStringLiteral("snapshot_enabled")).toBool());
     QCOMPARE(state.value(QStringLiteral("snapshot_tip")).toString(), QStringLiteral("This page's folder is not on this computer."));
     QVERIFY(QDir().mkpath(m_docs + QStringLiteral("/docs-ideas")));
@@ -2202,6 +2210,8 @@ void HtmlViewTest::livePageAsksThenLoadsWithoutTheBridge()
     part.closeHtmlAttachment();
     QVERIFY(!part.m_attachmentView->isLive());
     QVERIFY(part.htmlAttachmentState().value(QStringLiteral("live_bar")).toString().isEmpty());
+    QCOMPARE(part.htmlAttachmentState().value(QStringLiteral("page_kind")).toInt(), -1);
+    QVERIFY(!part.htmlAttachmentState().value(QStringLiteral("page_kind_symbol")).toBool());
 
     // Cancel at the question: the document again, nothing loaded or remembered.
     Thoughts::LivePage::forgetOrigins();
@@ -2226,6 +2236,13 @@ void HtmlViewTest::livePageAsksThenLoadsWithoutTheBridge()
     QVERIFY(plain.htmlAttachmentState().value(QStringLiteral("live_bar")).toString().isEmpty());
     QVERIFY(plain.htmlAttachmentState().value(QStringLiteral("snapshot_of")).toString().isEmpty());
     QVERIFY(plain.m_attachmentView->isAttachment());
+    // It says it is a saved copy, and when it last changed.
+    const QVariantMap saved = plain.htmlAttachmentState();
+    QCOMPARE(saved.value(QStringLiteral("page_kind")).toInt(), int(Thoughts::LivePage::PageKind::Saved));
+    QVERIFY(saved.value(QStringLiteral("page_kind_symbol")).toBool());
+    const QString today = QLocale().toString(QDate::currentDate(), QStringLiteral("d MMM"));
+    QVERIFY2(saved.value(QStringLiteral("saved_bar")).toString().startsWith(QStringLiteral("Saved copy · ") + today + QLatin1Char(' ')),
+             qPrintable(saved.value(QStringLiteral("saved_bar")).toString()));
 }
 
 void HtmlViewTest::liveSnapshotAndGoLiveAgain()
@@ -2294,6 +2311,9 @@ void HtmlViewTest::liveSnapshotAndGoLiveAgain()
     QCOMPARE(state.value(QStringLiteral("path")).toString(), AttachmentPath);
     QCOMPARE(state.value(QStringLiteral("sha256")).toString(), sha(snapshot));
     QCOMPARE(state.value(QStringLiteral("snapshot_of")).toString(), LiveAddress.toString());
+    // A saved copy of the site now, from where.
+    QCOMPARE(state.value(QStringLiteral("page_kind")).toInt(), int(Thoughts::LivePage::PageKind::Saved));
+    QVERIFY(state.value(QStringLiteral("saved_bar")).toString().startsWith(QStringLiteral("Saved copy of localhost · ")));
     QCOMPARE(state.value(QStringLiteral("title")).toString(), QStringLiteral("Training curves"));
     QVERIFY(state.value(QStringLiteral("live_bar")).toString().isEmpty());
     QVERIFY(state.value(QStringLiteral("url")).toString().startsWith(QStringLiteral("http://127.0.0.1:"))); // sealed off again

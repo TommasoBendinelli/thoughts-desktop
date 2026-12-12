@@ -469,14 +469,22 @@ enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked
 // The green of a live page that answers: legible on a light and on a dark Library.
 QColor livePageAnsweringColor(const QPalette &palette, bool text)
 {
-    const bool dark = palette.color(QPalette::Base).lightness() < 128;
-    if (text) return dark ? QColor(110, 205, 130) : QColor(26, 127, 55);
-    return dark ? QColor(70, 190, 100) : QColor(40, 167, 69);
+    return Thoughts::LivePage::answeringColor(palette, text);
 }
 
 // Small palette-aware outlines stay legible even when the platform PDF icon is tiny.
 QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
 {
+    // Pages: the same symbols as their tabs and bars (Thoughts::LivePage::pageKindIcon).
+    using Thoughts::LivePage::PageKind;
+    switch (symbol) {
+    case LibrarySymbol::SavedPage: return Thoughts::LivePage::pageKindIcon(PageKind::Saved, palette);
+    case LibrarySymbol::WebPage: return Thoughts::LivePage::pageKindIcon(PageKind::Web, palette);
+    case LibrarySymbol::LivePage: return Thoughts::LivePage::pageKindIcon(PageKind::Live, palette);
+    case LibrarySymbol::LivePageAnswering: return Thoughts::LivePage::pageKindIcon(PageKind::LiveAnswering, palette);
+    case LibrarySymbol::LivePageSilent: return Thoughts::LivePage::pageKindIcon(PageKind::LiveSilent, palette);
+    default: break;
+    }
     QIcon icon;
     QColor ink = palette.color(QPalette::Text);
     if (symbol == LibrarySymbol::MissingSource) { ink = QColor(180, 105, 0); }
@@ -522,51 +530,6 @@ QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
                 painter.drawLine(QPointF(3, 3), QPointF(21, 21));
                 painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
                 painter.drawLine(QPointF(3, 3), QPointF(21, 21));
-            }
-            painter.end();
-            icon.addPixmap(pixmap);
-            continue;
-        }
-        if (symbol == LibrarySymbol::SavedPage) {
-            // A saved copy of a web page (11 Dec 2026): a sheet with a folded corner, a globe at its
-            // corner where a live page has its dot. It opens without the network.
-            QPainterPath sheet;
-            sheet.moveTo(4, 2.5); sheet.lineTo(12, 2.5); sheet.lineTo(16.5, 7); sheet.lineTo(16.5, 10.5);
-            sheet.moveTo(10, 21.5); sheet.lineTo(4, 21.5); sheet.lineTo(4, 2.5);
-            painter.drawPath(sheet);
-            painter.drawPolyline(QPolygonF({QPointF(12, 2.5), QPointF(12, 7), QPointF(16.5, 7)}));
-            painter.drawEllipse(QPointF(16, 16), 5.5, 5.5);
-            painter.setPen(QPen(ink, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter.drawEllipse(QPointF(16, 16), 2.2, 5.5);
-            painter.drawLine(QPointF(10.5, 16), QPointF(21.5, 16));
-            painter.end();
-            icon.addPixmap(pixmap);
-            continue;
-        }
-        if (symbol == LibrarySymbol::WebPage || symbol == LibrarySymbol::LivePage || symbol == LibrarySymbol::LivePageAnswering
-            || symbol == LibrarySymbol::LivePageSilent) {
-            // A globe. A live page (the site as it is now) has a dot: green while the site answers,
-            // grey when it does not, an empty ring until it was asked (11 Dec 2026).
-            painter.drawEllipse(QPointF(12, 12), 8.5, 8.5);
-            painter.drawEllipse(QPointF(12, 12), 3.6, 8.5);
-            painter.drawLine(QPointF(3.5, 12), QPointF(20.5, 12));
-            painter.drawLine(QPointF(5.2, 7.5), QPointF(18.8, 7.5));
-            painter.drawLine(QPointF(5.2, 16.5), QPointF(18.8, 16.5));
-            if (symbol != LibrarySymbol::WebPage) {
-                const QColor base = palette.color(QPalette::Base);
-                const QColor grey((ink.red() + base.red()) / 2, (ink.green() + base.green()) / 2, (ink.blue() + base.blue()) / 2);
-                painter.setPen(QPen(base, 2));
-                painter.setBrush(base);
-                painter.drawEllipse(QPointF(18.5, 18.5), 4.6, 4.6);
-                if (symbol == LibrarySymbol::LivePage) {
-                    painter.setPen(QPen(grey, 1.4));
-                    painter.setBrush(Qt::NoBrush);
-                    painter.drawEllipse(QPointF(18.5, 18.5), 3.2, 3.2);
-                } else {
-                    painter.setPen(Qt::NoPen);
-                    painter.setBrush(symbol == LibrarySymbol::LivePageAnswering ? livePageAnsweringColor(palette, false) : grey);
-                    painter.drawEllipse(QPointF(18.5, 18.5), 3.9, 3.9);
-                }
             }
             painter.end();
             icon.addPixmap(pixmap);
@@ -9641,6 +9604,15 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
             menu.addSeparator();
         }
         addLivePageAction(menu, project, Thoughts::htmlSourceFolder(webPage));
+        if (!webPage.isEmpty()) {
+            // 11 Dec 2026: until then a page went only by deleting its file by hand, then Sync.
+            menu.addSeparator();
+            const QString title = item->text(0);
+            const bool live = !item->data(0, LibraryLivePageAddressRole).toString().isEmpty();
+            auto *remove = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), i18n("Remove Page…"));
+            remove->setObjectName(QStringLiteral("libraryRemoveWebPageAction"));
+            connect(remove, &QAction::triggered, this, [this, project, webPage, title, live] { removeLibraryWebPage(project, webPage, title, live); });
+        }
         menu.exec(view->viewport()->mapToGlobal(position));
         return;
     }
@@ -13550,6 +13522,50 @@ void CommentsOverview::addLivePage(const QJsonObject &project, const QString &pr
         return;
     }
     openLibraryWebPage(page, pdfs.first(), pdfs);
+}
+
+// Remove Page… of a page row (11 Dec 2026): the file goes to the Trash, the removal is recorded for
+// Sync, which deletes the page on the server and so on the other devices (html-pages.md §4: a page
+// deleted here). It warns first about the notes whose links to the page stop working, and about the
+// people the Project is shared with, for whom the page goes too.
+void CommentsOverview::removeLibraryWebPage(const QJsonObject &project, const QString &page, const QString &title, bool live)
+{
+    const QString file = page.section(QLatin1Char('/'), -1);
+    QString text = live ? i18n("Remove the live page “%1” (%2) from the Project?", title, file)
+                        : i18n("Remove the saved copy “%1” (%2) from the Project?", title, file);
+#ifdef Q_OS_WIN
+    text += QStringLiteral("\n\n") + i18n("Its file goes to the Recycle Bin, and Sync removes the page from the server and your other devices.");
+#else
+    text += QStringLiteral("\n\n") + i18n("Its file goes to the Trash, and Sync removes the page from the server and your other devices.");
+#endif
+    QStringList notes = Thoughts::LivePage::notesLinkingPage(m_docsRoot, page);
+    const QString folder = Thoughts::htmlSourceFolder(page);
+    for (QString &note : notes) note = note.mid(folder.size() + 1);
+    if (!notes.isEmpty()) {
+        text += QStringLiteral("\n\n")
+            + i18np("This note links to the page, and its link will no longer open:", "These notes link to the page, and their links will no longer open:", notes.size());
+        for (const QString &note : std::as_const(notes).mid(0, 12)) text += QStringLiteral("\n  • ") + note;
+        if (notes.size() > 12) text += QStringLiteral("\n  • ") + i18np("and %1 more", "and %1 more", notes.size() - 12);
+    }
+    const auto link = m_projectLinks.constFind(project.value(QStringLiteral("id")).toString());
+    if (link != m_projectLinks.constEnd() && link->live()) {
+        const QStringList people = link->peers;
+        text += QStringLiteral("\n\n")
+            + (people.isEmpty() ? i18n("This Project is shared: the page goes for the people it is shared with too.")
+                                : i18n("This Project is shared with %1: the page goes for them too.", QLocale().createSeparatedList(people)));
+    }
+    if (KMessageBox::warningContinueCancel(this, text, i18n("Remove Page"), KGuiItem(i18n("Remove Page"), QStringLiteral("edit-delete")),
+                                           KStandardGuiItem::cancel(), QString(), KMessageBox::Notify | KMessageBox::Dangerous)
+        != KMessageBox::Continue) {
+        return;
+    }
+    QString error;
+    if (!Thoughts::LivePage::removeLibraryPage(m_docsRoot, page, &error)) {
+        KMessageBox::error(this, error);
+        return;
+    }
+    updateLibraryTree();
+    Q_EMIT syncRequested();
 }
 
 // A live page's row: the globe with a dot (green: the site answered, grey: it did not, a ring until

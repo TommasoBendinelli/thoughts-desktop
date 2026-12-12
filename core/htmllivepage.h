@@ -12,9 +12,15 @@
 #include "okularcore_export.h"
 
 #include <QByteArray>
+#include <QColor>
+#include <QIcon>
 #include <QDateTime>
 #include <QString>
 #include <QUrl>
+
+#include <functional>
+
+class QPalette;
 
 namespace Thoughts::LivePage
 {
@@ -120,4 +126,35 @@ struct AddedLivePage {
 // (writeLibraryPage) and remembers it as written here (rememberWrite), so it opens before Sync.
 OKULARCORE_EXPORT AddedLivePage addLivePage(const QString &docsRoot, const QString &folder, const QStringList &projectFolders, const QString &addressText,
                                             const QString &name);
+
+// Removing a page from the Library (Remove Page…), a saved copy or a live page alike (11 Dec 2026).
+//
+// The notes of the page's folder (.tex, .md and .markdown files) that link @p page with
+// thoughts-html:<page> (a #fragment aside), as paths relative to @p docsRoot, in name order: the
+// links that stop working when the page goes.
+OKULARCORE_EXPORT QStringList notesLinkingPage(const QString &docsRoot, const QString &page);
+// The record of pages removed here that Sync has not settled yet: {"pages": {path: SHA-256 of the
+// removed bytes}}, next to the publisher's agreed page versions (<application data>/thoughts-server/,
+// the Sync state root). A page gone here whose server copy still has those bytes is deleted on the
+// server even when no agreed version is recorded, so a stale copy is never installed again
+// (tools/publisher/htmlpages.cpp reads it as html-page-removals.json beside its state).
+OKULARCORE_EXPORT QString pageRemovalsFile();
+// Moves the page file <@p docsRoot>/<@p page> to the Trash (the Recycle Bin on Windows), where it can
+// be recovered, records the removal (pageRemovalsFile) and forgets a version written here
+// (rememberWrite). Sync then deletes the page on the server and on the other devices.
+OKULARCORE_EXPORT bool removeLibraryPage(const QString &docsRoot, const QString &page, QString *error = nullptr);
+// Tests: what moves a removed page's file instead of the Trash (a test never fills the real Trash;
+// in test mode a removal without one fails).
+OKULARCORE_EXPORT void setTrashForTests(const std::function<bool(const QString &file)> &trash);
+
+// What a page is, the same in the Library, on its tab and in its bar (11–12 Dec 2026): a saved copy
+// opens without the network; a live page shows the site as it is now, with a dot that is green
+// while the site answers, grey when it does not, an empty ring until it was asked; Web is a globe
+// alone (the Library's group of pages).
+enum class PageKind { Saved, Web, Live, LiveAnswering, LiveSilent };
+// A saved copy is a sheet with a folded corner and a globe at its corner; the others a globe.
+// Drawn in @p palette's text colour, so it stays legible in light and dark.
+OKULARCORE_EXPORT QIcon pageKindIcon(PageKind kind, const QPalette &palette);
+// The green of a live page that answers on @p palette's background (@p text: for words in it).
+OKULARCORE_EXPORT QColor answeringColor(const QPalette &palette, bool text);
 }

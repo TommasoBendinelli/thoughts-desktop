@@ -2,13 +2,15 @@
 // The Library's Add Live Page… (11 Dec 2026): the page a Project gets (the stub of
 // html-live-pages.md §1 in <folder>/tex/support/html, remembered as written here so it opens before
 // Sync), a live page the Project has already, addresses that are refused, the file names new pages
-// get, and the dialog that asks for the address and the name.
+// get, and the dialog that asks for the address and the name. And Remove Page…: the notes that link
+// a page, and its file going to the Trash with the removal recorded for Sync.
 #include "core/htmllivepage.h"
 #include "shell/addlivepagedialog.h"
 
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -66,6 +68,9 @@ private Q_SLOTS:
     void dialogFolders();
     void dialogSaysWhenTheProjectHasThePage();
     void dialogLooksUpThePageTitle();
+    void notesThatLinkAPage();
+    void removingAPage();
+    void aRemovalThatCannotReachTheTrashChangesNothing();
 
 private:
     QTemporaryDir m_docs;
@@ -92,11 +97,15 @@ void AddLivePageTest::init()
     QVERIFY(QDir().mkpath(QDir(m_root).filePath(Folder + QStringLiteral("/tex"))));
     QVERIFY(QDir().mkpath(QDir(m_root).filePath(DefaultFolder)));
     Thoughts::LivePage::forgetWrites();
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+    Thoughts::LivePage::setTrashForTests({});
 }
 
 void AddLivePageTest::cleanupTestCase()
 {
     Thoughts::LivePage::forgetWrites();
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+    Thoughts::LivePage::setTrashForTests({});
 }
 
 void AddLivePageTest::addingAPage()
@@ -340,6 +349,81 @@ void AddLivePageTest::dialogLooksUpThePageTitle()
         QCOMPARE(asked.size(), 1);
     }
     Thoughts::AddLivePageDialog::setTitleLookupEnabled(false);
+}
+
+// The notes of the page's folder whose thoughts-html: links name it, in LaTeX and Markdown.
+void AddLivePageTest::notesThatLinkAPage()
+{
+    const QString page = Folder + QStringLiteral("/tex/support/html/curves.html");
+    const QDir root(m_root);
+    QVERIFY(write(root.filePath(page), "<!doctype html><title>Curves</title>"));
+    QVERIFY(write(root.filePath(Folder + QStringLiteral("/tex/source/report.tex")),
+                  "See \\href{thoughts-html:docs-runs/tex/support/html/curves.html\\#loss}{the curves}.\n"));
+    QVERIFY(write(root.filePath(Folder + QStringLiteral("/markdown/notes.md")), "[curves](thoughts-html:docs-runs/tex/support/html/curves.html#loss)\n"));
+    // Another page, a bare file name, a page linking it and a note of another folder are not notes that link it.
+    QVERIFY(write(root.filePath(Folder + QStringLiteral("/tex/source/other.tex")),
+                  "\\href{thoughts-html:docs-runs/tex/support/html/curves-old.html}{old} and curves.html\n"));
+    QVERIFY(write(root.filePath(Folder + QStringLiteral("/tex/support/html/index.html")),
+                  "<a href=\"thoughts-html:docs-runs/tex/support/html/curves.html\">curves</a>"));
+    QVERIFY(write(root.filePath(DefaultFolder + QStringLiteral("/notes.md")), "[curves](thoughts-html:docs-runs/tex/support/html/curves.html)\n"));
+    QCOMPARE(Thoughts::LivePage::notesLinkingPage(m_root, page),
+             (QStringList{Folder + QStringLiteral("/markdown/notes.md"), Folder + QStringLiteral("/tex/source/report.tex")}));
+    QVERIFY(Thoughts::LivePage::notesLinkingPage(m_root, Folder + QStringLiteral("/tex/support/html/index.html")).isEmpty());
+    QVERIFY(Thoughts::LivePage::notesLinkingPage(m_root, QStringLiteral("docs-runs/tex/source/report.tex")).isEmpty());
+}
+
+// A saved copy and a live page go to the Trash (here a folder of the test), each removal recorded
+// with the bytes removed, and a version written here is forgotten.
+void AddLivePageTest::removingAPage()
+{
+    QTemporaryDir trash;
+    QVERIFY(trash.isValid());
+    QStringList trashed;
+    Thoughts::LivePage::setTrashForTests([&](const QString &file) {
+        trashed.append(QDir(m_root).relativeFilePath(file));
+        return QFile::rename(file, QDir(trash.path()).filePath(QString::number(trashed.size()) + QStringLiteral(".html")));
+    });
+    const QDir root(m_root);
+    const QString saved = Folder + QStringLiteral("/tex/support/html/results.html");
+    const QByteArray savedBytes = "<!doctype html><title>Results table</title><p>Every run.";
+    QVERIFY(write(root.filePath(saved), savedBytes));
+    const auto added = Thoughts::LivePage::addLivePage(m_root, DefaultFolder, {DefaultFolder}, QStringLiteral("https://runs.example.org/curves"), QString());
+    QVERIFY2(added.error.isEmpty(), qPrintable(added.error));
+    const QByteArray liveBytes = read(root.filePath(added.path));
+    QVERIFY(Thoughts::LivePage::writtenPage(added.path, {}, m_root).isValid());
+
+    QString error;
+    QVERIFY2(Thoughts::LivePage::removeLibraryPage(m_root, saved, &error), qPrintable(error));
+    QVERIFY2(Thoughts::LivePage::removeLibraryPage(m_root, added.path, &error), qPrintable(error));
+    QCOMPARE(trashed, (QStringList{saved, added.path}));
+    QVERIFY(!QFileInfo::exists(root.filePath(saved)) && !QFileInfo::exists(root.filePath(added.path)));
+    QCOMPARE(read(QDir(trash.path()).filePath(QStringLiteral("1.html"))), savedBytes);
+    // Recorded for Sync: the bytes each page had.
+    const QJsonObject record = QJsonDocument::fromJson(read(Thoughts::LivePage::pageRemovalsFile())).object().value(QStringLiteral("pages")).toObject();
+    QCOMPARE(record.value(saved).toString(), QString::fromLatin1(QCryptographicHash::hash(savedBytes, QCryptographicHash::Sha256).toHex()));
+    QCOMPARE(record.value(added.path).toString(), QString::fromLatin1(QCryptographicHash::hash(liveBytes, QCryptographicHash::Sha256).toHex()));
+    QVERIFY(!Thoughts::LivePage::writtenPage(added.path, {}, m_root).isValid());
+    // Gone already, or not a page: refused.
+    QVERIFY(!Thoughts::LivePage::removeLibraryPage(m_root, saved, &error));
+    QVERIFY2(error.contains(QStringLiteral("not on this computer")), qPrintable(error));
+    QVERIFY(!Thoughts::LivePage::removeLibraryPage(m_root, Folder + QStringLiteral("/tex/source/report.tex"), &error));
+    QCOMPARE(trashed.size(), 2);
+}
+
+// No Trash (a test without one, or a volume without a Trash): the page stays and nothing is recorded.
+void AddLivePageTest::aRemovalThatCannotReachTheTrashChangesNothing()
+{
+    const QString page = Folder + QStringLiteral("/tex/support/html/results.html");
+    QVERIFY(write(QDir(m_root).filePath(page), "<!doctype html><p>kept"));
+    QString error;
+    QVERIFY(!Thoughts::LivePage::removeLibraryPage(m_root, page, &error));
+    QVERIFY2(error.contains(QStringLiteral("Could not move results.html")), qPrintable(error));
+    QVERIFY(QFileInfo::exists(QDir(m_root).filePath(page)));
+    QVERIFY(!QFileInfo::exists(Thoughts::LivePage::pageRemovalsFile()));
+    Thoughts::LivePage::setTrashForTests([](const QString &) { return false; });
+    QVERIFY(!Thoughts::LivePage::removeLibraryPage(m_root, page, &error));
+    QVERIFY(QFileInfo::exists(QDir(m_root).filePath(page)));
+    QVERIFY(!QFileInfo::exists(Thoughts::LivePage::pageRemovalsFile()));
 }
 
 QTEST_MAIN(AddLivePageTest)

@@ -759,7 +759,8 @@ private:
     Thoughts::ReaderDisplayTitleStore *m_readerDisplayTitles = nullptr;
     void refreshReaderTabTitles();
     // A reader tab's icon: a dot while its Part keeps an earlier version on screen (a newer one is
-    // ready), else its document type's (none where tabs are pills of their title).
+    // ready); a page's tab what the page is (a saved copy, a live page); else its document type's
+    // (none where tabs are pills of their title).
     QIcon readerTabIcon(int tab) const;
     // The dot of a tab that keeps an earlier version (one icon, so tests can tell it).
     static QIcon keptVersionTabIcon();

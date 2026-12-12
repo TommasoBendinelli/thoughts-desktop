@@ -999,6 +999,42 @@ class ReplyListeningTest(FakeServerCase):
         self.assertIn('start thoughts-watch-replies', result['next_step'])
         self.assertIn("answering rules", result['next_step'])
 
+    def cover(self, sessions, live=True):
+        """GET /v1/agent-notes/wakers answers one waker, "mac", with @p sessions."""
+        wakers = {'wakers': [{'machine': 'mac', 'live': live, 'sessions': sessions}], 'checked_at': now_iso()}
+        original = self.fake.route
+        self.fake.route = lambda method, path, query, body: (
+            (200, wakers, 'application/json') if path == '/v1/agent-notes/wakers' else original(method, path, query, body))
+        return wakers
+
+    def test_a_session_a_reply_waker_wakes_starts_no_watcher(self):
+        # protocol/agent-notes.md "Wakers": the live waker of its machine wakes the session for its replies, so a
+        # watcher would only cost it a turn every 30 minutes.
+        self.fake.reply_listening = {'state': 'not_listening', 'listeners': []}
+        wakers = self.cover([{'session_id': CONVERSATION, 'state': 'idle', 'wakeable': True}])
+        result = self.send(conversation_id=CONVERSATION)
+        self.assertIn('reply waker on mac wakes this conversation', result['next_step'])
+        self.assertNotIn('start thoughts-watch-replies', result['next_step'])
+        # Another session, an offline waker, a session it cannot wake, no conversation: the watcher, as before.
+        for sessions, live, conversation in (([{'session_id': 'another', 'state': 'idle'}], True, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'idle'}], False, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'closed', 'wakeable': False}], True, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'idle'}], True, None)):
+            wakers['wakers'][0].update(sessions=sessions, live=live)
+            self.assertIn('start thoughts-watch-replies', self.send(conversation_id=conversation)['next_step'])
+
+    def test_the_watcher_stops_when_a_reply_waker_wakes_its_conversation(self):
+        self.cover([{'session_id': CONVERSATION, 'state': 'idle', 'wakeable': True}])
+        process, lines = self.watcher('--conversation', CONVERSATION)
+        self.assertEqual(process.wait(20), 0)
+        self.wait_until(lambda: lines)
+        self.assertTrue(lines and lines[0].startswith('NOT NEEDED: the reply waker on mac'), lines)
+        self.assertFalse(any(line.startswith('LISTENING') for line in lines), lines)
+        # --force listens anyway.
+        process, lines = self.watcher('--conversation', CONVERSATION, '--force')
+        self.wait_until(lambda: any(line.startswith('LISTENING') for line in lines))
+        self.assertIsNone(process.poll())
+
     def test_feed_cursor_is_the_newest_reply_not_the_first_page(self):
         ours = self.fake.add_note(title='Ours', origin={'agent': 'mcp', 'conversation_id': CONVERSATION})
         other = self.fake.add_note(title='Other')

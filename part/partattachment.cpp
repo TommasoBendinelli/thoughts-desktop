@@ -102,6 +102,14 @@ QByteArray readPage(const QString &file, qint64 limit)
     return page.open(QIODevice::ReadOnly) ? page.read(limit) : QByteArray();
 }
 
+// When a saved copy was taken or last changed, as the bar says it: "12 Dec 16:02" this year.
+QString pageKindDate(const QDateTime &at)
+{
+    if (!at.isValid()) return QString();
+    const QDateTime local = at.toLocalTime();
+    return QLocale().toString(local, local.date().year() == QDate::currentDate().year() ? QStringLiteral("d MMM HH:mm") : QStringLiteral("d MMM yyyy"));
+}
+
 // What a page's tab is called: the page's <title>, else its file name without .html.
 QString attachmentTitle(const Thoughts::HtmlAttachmentTarget &target)
 {
@@ -718,9 +726,64 @@ void Part::reloadLivePage()
     m_attachmentView->reloadLive();
 }
 
+int Part::htmlAttachmentKind() const
+{
+    using Thoughts::LivePage::PageKind;
+    if (!m_attachmentReader || !m_attachmentReader->isOpen()) return -1;
+    if (!m_attachmentReader->isLive()) return int(PageKind::Saved);
+    if (m_liveState == LiveLoaded) return int(PageKind::LiveAnswering);
+    if (m_liveState == LiveUnreachable) return int(PageKind::LiveSilent);
+    return int(PageKind::Live);
+}
+
+void Part::updatePageKind()
+{
+    using Thoughts::LivePage::PageKind;
+    const int kind = htmlAttachmentKind();
+    QIcon icon;
+    QString saved;
+    QString tip;
+    if (kind >= 0) {
+        icon = Thoughts::LivePage::pageKindIcon(PageKind(kind), m_attachmentView->palette());
+        if (kind == int(PageKind::Saved)) {
+            // A snapshot of a live page says where and when it was taken; any other saved page
+            // when it last changed, as the Library's date: its Library file, while it is the
+            // version shown (the same size), else the version shown.
+            const auto target = m_attachmentReader->target();
+            const QByteArray head = readPage(target.file, 256 * 1024);
+            const QUrl source = Thoughts::LivePage::snapshotSource(head);
+            QDateTime at = QDateTime::fromString(Thoughts::LivePage::metaContent(head, QStringLiteral("thoughts-snapshot-at")), Qt::ISODate);
+            if (!at.isValid()) {
+                const QFileInfo library(QDir(m_docsRenderRoot).filePath(target.path));
+                const QFileInfo shown(target.file);
+                at = !m_docsRenderRoot.isEmpty() && library.isFile() && library.size() == shown.size() ? library.lastModified() : shown.lastModified();
+            }
+            const QString when = pageKindDate(at);
+            if (source.isValid()) {
+                saved = when.isEmpty() ? i18nc("@info the bar of a saved HTML page: where it was taken from", "Saved copy of %1", source.host())
+                                       : i18nc("@info the bar of a saved HTML page: where it was taken from, when", "Saved copy of %1 \u00b7 %2", source.host(), when);
+                tip = i18n("A saved copy of %1: it opens without the network and stays as it was taken.", source.toDisplayString());
+            } else {
+                saved = when.isEmpty() ? i18nc("@info the bar of a saved HTML page", "Saved copy")
+                                       : i18nc("@info the bar of a saved HTML page: when it last changed", "Saved copy \u00b7 %1", when);
+                tip = i18n("A saved copy: it opens without the network.");
+            }
+        } else {
+            tip = kind == int(PageKind::LiveAnswering) ? i18n("A live page: the site as it is now (it answers).")
+                : kind == int(PageKind::LiveSilent)    ? i18n("A live page: the site as it is now (it does not answer).")
+                                                       : i18n("A live page: the site as it is now.");
+        }
+    }
+    m_attachmentView->setPageKind(icon, saved, tip);
+    if (kind == m_shownPageKind) return;
+    m_shownPageKind = kind;
+    Q_EMIT htmlAttachmentKindChanged();
+}
+
 void Part::updateLivePageBar()
 {
     if (!m_attachmentView) return;
+    updatePageKind();
     const bool live = m_attachmentReader && m_attachmentReader->isLive();
     // A web tab: the address it shows, Reload; no Library page to replace with a snapshot.
     if (live && m_webTab) {
@@ -1547,6 +1610,9 @@ QVariantMap Part::htmlAttachmentState() const
             {QStringLiteral("live_error"), m_liveError},
             {QStringLiteral("live_state"), m_liveState},
             {QStringLiteral("live_bar"), m_attachmentView->liveBarText()},
+            {QStringLiteral("saved_bar"), m_attachmentView->savedBarText()},
+            {QStringLiteral("page_kind"), htmlAttachmentKind()},
+            {QStringLiteral("page_kind_symbol"), m_attachmentView->pageKindSymbolShown()},
             {QStringLiteral("snapshot_enabled"), m_attachmentView->takeSnapshotEnabled()},
             {QStringLiteral("snapshot_tip"), m_attachmentView->takeSnapshotToolTip()},
             {QStringLiteral("message_action"), m_attachmentView->messageActionText()},

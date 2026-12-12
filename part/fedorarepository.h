@@ -20,9 +20,12 @@
 #include <QVariantMap>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace Thoughts
@@ -520,7 +523,7 @@ private:
         QString error;
     };
 
-    explicit FedoraRepository(QString docsRoot, QObject *parent = nullptr);
+    OKULARPART_EXPORT explicit FedoraRepository(QString docsRoot, QObject *parent = nullptr);
     OKULARPART_EXPORT QJsonObject readRepositoryState() const;
     OKULARPART_EXPORT bool writeRepositoryState(const QJsonObject &state) const;
     QJsonObject withRenderStatusSnapshot(QJsonObject state) const;
@@ -579,12 +582,17 @@ private:
     Q_INVOKABLE bool libraryGenerationMatches(const QString &directory, const QJsonObject &generation) const;
     Q_INVOKABLE int garbageCollectLibraryGenerations();
     // Removes superseded Library generations using only the given state and
-    // pure file checks, so it may run on a detached thread.
-    OKULARPART_EXPORT static int collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds);
-    void scheduleLibraryGenerationCleanup(int delayMs);
+    // pure file checks, so it may run on a worker thread. Once stop is set it
+    // returns between steps (a directory, a PDF, a slice of the lsof wait).
+    OKULARPART_EXPORT static int collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds,
+                                                                   const std::atomic_bool *stop = nullptr);
+    OKULARPART_EXPORT void scheduleLibraryGenerationCleanup(int delayMs);
+    // Stops the cleanup worker and waits for it: the destructor's, so the worker
+    // never runs on while the app exits (crash on quit, 11 Dec 2026).
+    void stopLibraryGenerationCleanup();
     void emitSyncTiming(const QString &key, const QString &message);
     Q_INVOKABLE void reconcileInterruptedWorkOnStartup();
-    static bool directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error);
+    static bool directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error, const std::atomic_bool *stop = nullptr);
     static bool validateSourceIndex(const QByteArray &contents, const QJsonObject &library, QString *error);
     OKULARPART_EXPORT void finalizeLibraryGeneration(const QJsonObject &generation);
     void startPendingSourcePublication();
@@ -871,8 +879,19 @@ private:
     QHash<QString, int> m_explicitTraceAttempts;
     QSet<QString> m_stoppedTraceWatches;
     bool m_libraryMutationRunning = false;
-    // Shared with detached cleanup workers, which may outlive this object.
+    // Shared with the cleanup worker, which outlives this object only when the
+    // destructor gave up waiting for it (stopLibraryGenerationCleanup).
     std::shared_ptr<std::atomic_bool> m_libraryGarbageCollecting = std::make_shared<std::atomic_bool>(false);
+    // What the scheduled cleanup's worker thread shares with the repository: its
+    // stop request, and when it has finished.
+    struct LibraryCleanupJob {
+        std::atomic_bool stop {false};
+        std::mutex mutex;
+        std::condition_variable finishedCondition;
+        bool finished = false;
+    };
+    std::shared_ptr<LibraryCleanupJob> m_libraryCleanupJob;
+    std::thread m_libraryCleanupThread;
     QString m_targetedBuildTarget;
     QString m_pendingLibraryBuildActivationTarget;
     QJsonObject m_targetActivationPublication;

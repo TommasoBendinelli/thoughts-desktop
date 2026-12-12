@@ -651,6 +651,7 @@ private:
     // Add Live Page…: asks for the address and name, writes the page into the Project's folder
     // (@p preferredFolder first, when it has several), shows and opens it, and starts a Sync.
     void addLivePage(const QJsonObject &project, const QString &preferredFolder = {});
+    void removeLibraryWebPage(const QJsonObject &project, const QString &page, const QString &title, bool live);
     QHash<QString, LivePageCheck> m_livePageChecks;
     QNetworkAccessManager *m_livePageNetwork = nullptr;
     QTimer *m_libraryTreeTimer = nullptr;

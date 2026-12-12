@@ -323,6 +323,9 @@ struct Recipient {
     // The label, with what the session is doing when it is not simply waiting: "· busy",
     // "· closed", "· offline" (its machine's waker is not live).
     QString choiceText() const;
+    // New Note's To: which agent and which computer, "<title> · Claude Code on <machine>" (also Codex,
+    // Antigravity); without a kind "<title> · <machine>".
+    QString whereText() const;
 };
 // A note's message holds at most this many characters (agent-notes.md, the server refuses more).
 constexpr int MaxMessageCharacters = 4000;
@@ -334,6 +337,10 @@ constexpr int MaxCopyForAgentCharacters = 60000;
 // open sessions (idle, busy) before closed ones, then the most recently active first. A session
 // with wakeable false is left out (its waker cannot wake it).
 QList<Recipient> recipients(const QJsonObject &wakersAnswer);
+// The sessions a new note can go to (New Note's To:, user 11 Dec 2026: only agents available now,
+// the most recent first): those of live wakers that are running (idle or busy), the most recently
+// active first. A closed session or one of a machine whose waker stopped beating is left out.
+QList<Recipient> availableRecipients(const QList<Recipient> &sessions);
 // The same as kept between runs (AgentSessionList's cache), and back.
 QJsonArray recipientsJson(const QList<Recipient> &sessions);
 QList<Recipient> recipientsFromJson(const QJsonArray &json);

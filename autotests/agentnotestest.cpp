@@ -556,6 +556,7 @@ private Q_SLOTS:
     void highlightOnTheNoteItself();
     void pageGoesToTheAgent();
     void newNoteWithoutAPage();
+    void newNoteGoesToAnAgentRunningNow();
     void markNotesAreNeverListed();
     void markNoteOpensByItsId();
     void askedPageNamesItsSession();
@@ -1687,6 +1688,27 @@ AgentNoteComposer *openComposer()
     }
     return nullptr;
 }
+
+// Send to Agent's and New Note's sessions as kept between runs, forgotten.
+void forgetSessionSettings()
+{
+    QSettings settings;
+    for (const QString &key : {QStringLiteral("AgentNotes/SendToSessions"), QStringLiteral("AgentNotes/SendToSession"), QStringLiteral("AgentNotes/SendToSessionLabel"),
+                               QStringLiteral("AgentNotes/ServerAgents"), QStringLiteral("AgentNotes/ServerSession")})
+        settings.remove(key);
+}
+
+// A wakers answer with one agent running now on one live machine (New Note sends to it).
+const QString PaperSession = QStringLiteral("0190a000-0000-7000-8000-0000000000e1");
+QJsonObject oneAgentRunning()
+{
+    return QJsonObject{{QStringLiteral("wakers"),
+                        QJsonArray{QJsonObject{{QStringLiteral("machine"), QStringLiteral("example-laptop")}, {QStringLiteral("live"), true},
+                                               {QStringLiteral("sessions"),
+                                                QJsonArray{QJsonObject{{QStringLiteral("session_id"), PaperSession}, {QStringLiteral("title"), QStringLiteral("Paper session")},
+                                                                       {QStringLiteral("state"), QStringLiteral("idle")}, {QStringLiteral("kind"), QStringLiteral("desktop")},
+                                                                       {QStringLiteral("last_active_at"), QStringLiteral("2026-11-20T12:00:00Z")}}}}}}}};
+}
 }
 
 // The stroke document and the drawing as the phone makes them (AnnotationDocument.kt).
@@ -2255,7 +2277,10 @@ void AgentNotesTest::drawnReplySendsTheComposite()
 // as the phone's study mode sends it (origin.kind "phone_page"); the agent's page watcher finds it.
 void AgentNotesTest::pageGoesToTheAgent()
 {
+    forgetSessionSettings();
+    const auto restore = qScopeGuard(forgetSessionSettings);
     FakeServer server;
+    server.wakers = oneAgentRunning();
     Client client(cachePath());
     client.setServer(server.url(), "secret");
     Center center(&client, statePath());
@@ -2289,6 +2314,8 @@ void AgentNotesTest::pageGoesToTheAgent()
     QVERIFY(composer->isPage());
     QCOMPARE(composer->findChild<QLineEdit *>(QStringLiteral("agentNoteComposerTitle"))->text(), QStringLiteral("AgentsVsNetwork · page 3"));
     QCOMPARE(composer->canvas()->image().width(), 1600);
+    // To: the agent running now.
+    QVERIFY(waitFor([&] { return composer->recipient() && composer->recipient()->sessionId == PaperSession; }));
     QVERIFY(QTest::qWaitForWindowExposed(composer));
     QVERIFY(waitFor([&] { return composer->canvas()->width() > 100; }));
     const qreal toCanvas = composer->canvas()->width() / 1600.0;
@@ -2305,7 +2332,7 @@ void AgentNotesTest::pageGoesToTheAgent()
     QCOMPARE(body.value(QStringLiteral("origin")).toObject(),
              (QJsonObject{{QStringLiteral("kind"), QStringLiteral("phone_page")}, {QStringLiteral("device"), QStringLiteral("mac")},
                           {QStringLiteral("page"), 3}, {QStringLiteral("pages"), 12}, {QStringLiteral("document_name"), QStringLiteral("AgentsVsNetwork")},
-                          {QStringLiteral("stroke_count"), 1}}));
+                          {QStringLiteral("stroke_count"), 1}, {QStringLiteral("conversation_id"), PaperSession}}));
     const QImage sent = QImage::fromData(QByteArray::fromBase64(body.value(QStringLiteral("image")).toObject().value(QStringLiteral("data_base64")).toString().toLatin1()));
     QCOMPARE(sent.width(), 1600);
     QCOMPARE(sent.pixelColor(500, 100), QColor(Qt::black));
@@ -2324,7 +2351,10 @@ void AgentNotesTest::pageGoesToTheAgent()
 // agent_note_text_pages_v1); such a note shows its words and no picture or drawing tools.
 void AgentNotesTest::newNoteWithoutAPage()
 {
+    forgetSessionSettings();
+    const auto restore = qScopeGuard(forgetSessionSettings);
     FakeServer server;
+    server.wakers = oneAgentRunning();
     Client client(cachePath());
     client.setServer(server.url(), "secret");
     Center center(&client, statePath());
@@ -2345,7 +2375,7 @@ void AgentNotesTest::newNoteWithoutAPage()
     QVERIFY(!composer->findChild<QScrollArea *>(QStringLiteral("agentNoteComposerScroll"))->isVisible());
     QVERIFY(!composer->findChild<QToolButton *>(QStringLiteral("agentNotePen"))->isVisible());
     QVERIFY(composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"))->isVisible());
-    QCOMPARE(composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"))->text(), QStringLiteral("Whoever answers your pages"));
+    QVERIFY(waitFor([&] { return composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"))->text() == QStringLiteral("Paper session · Claude Code on example-laptop"); }));
     auto *send = composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"));
     // Words alone need words.
     QVERIFY(!send->isEnabled());
@@ -2359,6 +2389,7 @@ void AgentNotesTest::newNoteWithoutAPage()
     QCOMPARE(body.value(QStringLiteral("title")).toString(), QStringLiteral("Why does the reward drop after step 200?"));
     QCOMPARE(body.value(QStringLiteral("message")).toString(), QStringLiteral("Why does the reward drop after step 200?\nOn the GRPO run."));
     QCOMPARE(body.value(QStringLiteral("origin")).toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("phone_page"));
+    QCOMPARE(body.value(QStringLiteral("origin")).toObject().value(QStringLiteral("conversation_id")).toString(), PaperSession);
 
     // A page left out with Without the Page: the same words-only note.
     window.setPageProvider([]() -> std::optional<AgentNotesView::PageCapture> {
@@ -2383,6 +2414,7 @@ void AgentNotesTest::newNoteWithoutAPage()
     QVERIFY(!composer->hasPage());
     QVERIFY(!composer->findChild<QScrollArea *>(QStringLiteral("agentNoteComposerScroll"))->isVisible());
     composer->findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"))->setPlainText(QStringLiteral("About this paper in general"));
+    QVERIFY(waitFor([&] { return composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"))->isEnabled(); }));
     QPointer<AgentNoteComposer> second(composer);
     composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"))->click();
     QVERIFY(waitFor([&] { return !second || !second->isVisible(); }));
@@ -2625,6 +2657,129 @@ QJsonObject testWakers()
                                                            session(QStringLiteral("0f9e8d7c-6b5a-4938-a271-605f4e3d2c1b"), QString(), QStringLiteral("idle"), QString()),
                                                            session(QStringLiteral("s1"), QStringLiteral("Thought Editor"), QStringLiteral("idle"), QStringLiteral("2026-11-20T10:00:00Z"))}}}}},
                        {QStringLiteral("checked_at"), QStringLiteral("2026-11-20T13:30:00Z")}};
+}
+
+// New Note's To: (11 Dec 2026): no automatic choice; only the running sessions of live machines, the
+// most recently active first, the first chosen until the user chooses; each says which agent on which
+// computer. With none, Send waits and To: offers New Session.
+void AgentNotesTest::newNoteGoesToAnAgentRunningNow()
+{
+    // Pure: who is available, in which order, and how each reads.
+    QStringList available;
+    for (const Recipient &session : availableRecipients(recipients(testWakers()))) available.append(session.whereText());
+    // s4 cannot be woken, s2 is closed, s6's machine is offline; the untitled one has no time (last).
+    QCOMPARE(available, (QStringList{QStringLiteral("Thought Editor · Claude Code on example-server"), QStringLiteral("Busy one · Claude Code on example-server"),
+                                     QStringLiteral("Session 0f9e8d7c · Claude Code on example-server")}));
+    QCOMPARE((Recipient{QStringLiteral("x"), QStringLiteral("Paper"), QStringLiteral("example-laptop"), QStringLiteral("idle"), true, {}, QStringLiteral("codex")}).whereText(),
+             QStringLiteral("Paper · Codex on example-laptop"));
+    QCOMPARE((Recipient{QStringLiteral("x"), QStringLiteral("Paper"), QStringLiteral("example-laptop"), QStringLiteral("idle"), true, {}, QString()}).whereText(),
+             QStringLiteral("Paper · example-laptop"));
+    QCOMPARE(AgentSessionList::newComputerSession().whereText(), QStringLiteral("New Claude session · this computer"));
+
+    forgetSessionSettings();
+    const auto restore = qScopeGuard(forgetSessionSettings);
+    FakeServer server;
+    // Nobody running: an offline machine's session and a closed one only.
+    QJsonObject nobody = testWakers();
+    QJsonArray machines = nobody.value(QStringLiteral("wakers")).toArray();
+    QJsonObject live = machines.at(1).toObject();
+    live.insert(QStringLiteral("sessions"), QJsonArray{live.value(QStringLiteral("sessions")).toArray().at(0)});
+    machines.replace(1, live);
+    nobody.insert(QStringLiteral("wakers"), machines);
+    server.wakers = nobody;
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    AgentNotesView window(AgentNotesView::Layout::Split, &center, {}, {}, {});
+    window.setPageProvider([]() -> std::optional<AgentNotesView::PageCapture> { return std::nullopt; });
+    window.resize(900, 700);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.findChild<QAbstractButton *>(QStringLiteral("agentNotesNewNote"))->click();
+    AgentNoteComposer *composer = nullptr;
+    QVERIFY(waitFor([&] { return (composer = openComposer()) != nullptr; }));
+    QVERIFY(composer->choosesRecipient());
+    QVERIFY(composer->sessionList() && composer->sessionList() != AgentSessionList::instance());
+    composer->sessionList()->setClaudeFinder([] { return QStringLiteral("/opt/example/claude"); });
+    composer->sessionList()->setAgentFinder([](const QString &) { return false; });
+    auto *to = composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"));
+    auto *menu = composer->findChild<QMenu *>(QStringLiteral("agentNoteComposerToMenu"));
+    auto *send = composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"));
+    QVERIFY(to && menu && send);
+    QVERIFY(waitFor([&] { return composer->sessionList()->answered(); }));
+    QVERIFY(!composer->recipient());
+    QCOMPARE(to->text(), QStringLiteral("No agent is available: choose New Session"));
+    composer->findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"))->setPlainText(QStringLiteral("Why does the loss spike?"));
+    // Words, but nobody to read them: no Send.
+    QVERIFY(!send->isEnabled());
+    Q_EMIT menu->aboutToShow();
+    QCOMPARE(menuEntries(*menu), (QStringList{QStringLiteral("No agent is available now [off]"), QStringLiteral("---"), QStringLiteral("New Session > [Claude]")}));
+    // New Session › Claude: a new session on this computer gets it.
+    QMenu *fresh = menu->findChild<QMenu *>(QStringLiteral("sendToAgentNewSession"));
+    QVERIFY(fresh);
+    fresh->findChild<QAction *>(QStringLiteral("sendToAgentComputerNew"))->trigger();
+    QVERIFY(composer->recipient() && AgentSessionList::isNewComputerSession(composer->recipient()->sessionId));
+    QCOMPARE(to->text(), QStringLiteral("New Claude session · this computer"));
+    QVERIFY(send->isEnabled());
+    QVERIFY(waitFor([&] { return !composer->sessionList()->isRefreshing(); }));
+
+    // Agents start: the most recent first, each with its machine; the choice made stays.
+    QJsonObject running = testWakers();
+    QJsonArray both = running.value(QStringLiteral("wakers")).toArray();
+    QJsonObject laptop = both.at(0).toObject();
+    laptop.insert(QStringLiteral("live"), true);
+    laptop.insert(QStringLiteral("machine"), QStringLiteral("example-laptop"));
+    both.replace(0, laptop);
+    running.insert(QStringLiteral("wakers"), both);
+    server.wakers = running;
+    composer->sessionList()->refresh();
+    QVERIFY(waitFor([&] { return composer->sessionList()->sessions().size() == 5 && !composer->sessionList()->isRefreshing(); }));
+    QVERIFY(AgentSessionList::isNewComputerSession(composer->recipient()->sessionId));
+    Q_EMIT menu->aboutToShow();
+    QCOMPARE(menuEntries(*menu), (QStringList{QStringLiteral("Laptop session · Codex on example-laptop"), QStringLiteral("Thought Editor · Claude Code on example-server"),
+                                              QStringLiteral("Busy one · Claude Code on example-server · busy"),
+                                              QStringLiteral("Session 0f9e8d7c · Claude Code on example-server"), QStringLiteral("---"),
+                                              QStringLiteral("New Session > [Claude]")}));
+    composer->close();
+
+    // A new composer: the most recent one is chosen at once; another can be chosen, and the note goes there.
+    window.findChild<QAbstractButton *>(QStringLiteral("agentNotesNewNote"))->click();
+    QPointer<AgentNoteComposer> first(composer);
+    QVERIFY(waitFor([&] { return (composer = openComposer()) != nullptr && composer != first; }));
+    to = composer->findChild<QToolButton *>(QStringLiteral("agentNoteComposerTo"));
+    menu = composer->findChild<QMenu *>(QStringLiteral("agentNoteComposerToMenu"));
+    send = composer->findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"));
+    QVERIFY(waitFor([&] { return composer->recipient() && composer->recipient()->sessionId == QStringLiteral("s6"); }));
+    QCOMPARE(to->text(), QStringLiteral("Laptop session · Codex on example-laptop"));
+    Q_EMIT menu->aboutToShow();
+    QCOMPARE(menuEntries(*menu).first(), QStringLiteral("Laptop session · Codex on example-laptop [x]"));
+    QAction *thoughtEditor = nullptr;
+    for (QAction *action : menu->actions()) {
+        if (action->data().toString() == QStringLiteral("s1")) thoughtEditor = action;
+    }
+    QVERIFY(thoughtEditor);
+    thoughtEditor->trigger();
+    QCOMPARE(to->text(), QStringLiteral("Thought Editor · Claude Code on example-server"));
+    // The next list leaves the choice alone.
+    composer->sessionList()->refresh();
+    QVERIFY(waitFor([&] { return !composer->sessionList()->isRefreshing(); }));
+    QCOMPARE(composer->recipient()->sessionId, QStringLiteral("s1"));
+    composer->findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"))->setPlainText(QStringLiteral("Is the editor still on section 2?"));
+    QVERIFY(send->isEnabled());
+    QPointer<AgentNoteComposer> guard(composer);
+    send->click();
+    QVERIFY(waitFor([&] { return !guard || !guard->isVisible(); }));
+    QCOMPARE(server.bodies.last().value(QStringLiteral("origin")).toObject().value(QStringLiteral("conversation_id")).toString(), QStringLiteral("s1"));
+
+    // Ask About This names its session: no To:, and Send needs no choice.
+    Center::Page asked;
+    asked.title = QStringLiteral("About a mark");
+    asked.message = QStringLiteral("Is this the key step?");
+    asked.origin = QJsonObject{{QStringLiteral("conversation_id"), QStringLiteral("0190a000-0000-7000-8000-0000000000e2")}};
+    AgentNoteComposer named(&center, asked);
+    QVERIFY(!named.choosesRecipient());
+    QVERIFY(!named.sessionList());
+    QVERIFY(named.findChild<QPushButton *>(QStringLiteral("agentNoteComposerSend"))->isEnabled());
 }
 
 // Send to Agent's "To:": the sessions reply wakers can wake, those of live machines first, open

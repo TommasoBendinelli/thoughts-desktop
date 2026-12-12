@@ -236,6 +236,8 @@ public:
     Q_INVOKABLE bool setHistorySidebarPanel(QWidget *panel);
     // Shows the sidebar on History; false when this document has none.
     Q_INVOKABLE bool showHistorySidebar();
+    // The History panel setHistorySidebarPanel gave this part (null when it has none).
+    Q_INVOKABLE QWidget *historySidebarPanel() const;
     // The agents' notes, an "Agent Notes" choice of the Sidebar menu (for every document);
     // the choice is named by the panel's window title.
     Q_INVOKABLE bool setAgentNotesSidebarPanel(QWidget *panel);
@@ -395,6 +397,9 @@ public:
     {
         return m_attachmentTitle;
     }
+    // What the page shown is (12 Dec 2026), a Thoughts::LivePage::PageKind: a saved copy, or a live
+    // page with the state of its site; -1 without a page. htmlAttachmentKindChanged when it changes.
+    Q_INVOKABLE int htmlAttachmentKind() const;
     // A web tab's page is a web address a link opened (no page of the Library).
     Q_INVOKABLE bool isWebTab() const
     {
@@ -547,6 +552,7 @@ Q_SIGNALS:
     void requestWebTab(const QUrl &address);
     // A web tab's page has its title, or its tab's page path changed (a link followed in it).
     void htmlAttachmentTitleChanged();
+    void htmlAttachmentKindChanged();
     // Feedback on the PDF chosen in a page's tab: shown in the document's tab (Shell::openTrackedFeedback).
     void requestOpenDocumentFeedback(const QString &pdfPath, const QString &feedbackId);
     void requestEditReviewCard(const QString &cardId);
@@ -1053,6 +1059,7 @@ private:
     // A live page: "consent" (asking), "loading", "loaded", "unreachable", "unavailable" (no web
     // view for it here); empty for an embedded page.
     QString m_liveState;
+    int m_shownPageKind = -1;
     // When the live page shown last loaded (RFC 3339 UTC, ms): the version its feedback is given on.
     QString m_liveLoadedAt;
     // Why it could not be loaded, as the web view said (said with the unreachable message).
@@ -1060,6 +1067,8 @@ private:
     bool m_liveSnapshotBusy = false;
     void showLiveMessage();
     void updateLivePageBar();
+    // The page's symbol and "Saved copy · <date>" in its bar (htmlAttachmentKind).
+    void updatePageKind();
     void liveMessageAction();
     void liveMessageCancel();
     // Take Snapshot after the page's serializer answered (@p serialized: its JSON): confirms,

@@ -5088,11 +5088,7 @@ void Part::addReadingActions(QMenu *menu)
     menu->addAction(m_sidebarContentsAction);
     menu->addAction(m_sidebarHistoryAction);
     menu->addAction(m_sidebarAgentNotesAction);
-    menu->addSeparator();
-    menu->addAction(actionCollection()->action(QStringLiteral("comments_overview")));
-    if (auto *review = findActionInKPartHierarchy<QAction>(QStringLiteral("review_overview"))) {
-        menu->addAction(review);
-    }
+    // Thoughts Overview and Review stay in the toolbar and the File menu, not on the page (11 Dec 2026).
 }
 
 template<class Action> Action *Part::findActionInKPartHierarchy(const QString &actionName)
@@ -10659,6 +10655,11 @@ bool Part::setHistorySidebarPanel(QWidget *panel)
     m_sidebarHistoryAction->setVisible(true);
     updateSidebarDisplayActions();
     return true;
+}
+
+QWidget *Part::historySidebarPanel() const
+{
+    return m_historyPanel.data();
 }
 
 bool Part::showHistorySidebar()

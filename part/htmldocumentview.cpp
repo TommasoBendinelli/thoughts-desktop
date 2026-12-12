@@ -12,6 +12,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QPalette>
+#include <QPixmap>
 #include <QStackedLayout>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -74,6 +75,19 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
     m_bar->setObjectName(QStringLiteral("thoughtsHtmlViewBar"));
     auto *bar = new QHBoxLayout(m_bar);
     bar->setContentsMargins(8, 2, 8, 2);
+    // What the page is: its symbol (a sheet for a saved copy, a globe with a dot for a live page),
+    // then "Saved copy · <date>" or "Live · <address>".
+    m_kindSymbol = new QLabel(m_bar);
+    m_kindSymbol->setObjectName(QStringLiteral("thoughtsHtmlPageKindSymbol"));
+    m_kindSymbol->hide();
+    bar->addWidget(m_kindSymbol);
+    m_savedLabel = new QLabel(m_bar);
+    m_savedLabel->setObjectName(QStringLiteral("thoughtsHtmlSavedLabel"));
+    m_savedLabel->setTextFormat(Qt::PlainText);
+    m_savedLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_savedLabel->setMinimumWidth(80);
+    m_savedLabel->hide();
+    bar->addWidget(m_savedLabel, 2);
     // A live page: "Live · <address>" (its Reload and Take Snapshot are with the buttons).
     m_liveLabel = new QLabel(m_bar);
     m_liveLabel->setObjectName(QStringLiteral("thoughtsHtmlLiveLabel"));
@@ -1035,6 +1049,28 @@ void HtmlDocumentView::setLiveBar(const QString &text, bool takeSnapshot)
 QString HtmlDocumentView::liveBarText() const
 {
     return m_liveLabel->isHidden() ? QString() : m_liveLabel->text();
+}
+
+void HtmlDocumentView::setPageKind(const QIcon &icon, const QString &savedText, const QString &toolTip)
+{
+    const int side = m_bar->fontMetrics().height();
+    m_kindSymbol->setPixmap(icon.isNull() ? QPixmap() : icon.pixmap(QSize(side, side), devicePixelRatioF()));
+    m_kindSymbol->setFixedSize(icon.isNull() ? QSize() : QSize(side, side));
+    m_kindSymbol->setToolTip(toolTip);
+    m_kindSymbol->setVisible(!icon.isNull());
+    m_savedLabel->setText(savedText);
+    m_savedLabel->setToolTip(toolTip);
+    m_savedLabel->setVisible(!savedText.isEmpty());
+}
+
+QString HtmlDocumentView::savedBarText() const
+{
+    return m_savedLabel->isHidden() ? QString() : m_savedLabel->text();
+}
+
+bool HtmlDocumentView::pageKindSymbolShown() const
+{
+    return !m_kindSymbol->isHidden();
 }
 
 void HtmlDocumentView::setTakeSnapshotAction(bool enabled, const QString &toolTip)

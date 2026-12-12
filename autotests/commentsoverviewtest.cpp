@@ -582,6 +582,7 @@ private Q_SLOTS:
     void testLibraryLivePagesSayWhetherTheyAnswer();
     // Early too: it runs modal dialogs.
     void testLibraryAddLivePage();
+    void testLibraryRemoveWebPage();
     void testProjectAttachmentManifestMutation();
     void testMentalModelOwnWords();
     void testEmptyLibraryProjectPersistence();
@@ -14684,8 +14685,9 @@ void CommentsOverviewTest::testLibraryAddLivePage()
     // The group: only what belongs to it.
     QCOMPARE(menuOf(group()), QStringList {QStringLiteral("Add Live Page…")});
     // A live page: open it, copy its address, add another; a saved copy has no address.
-    QCOMPARE(menuOf(row(QStringLiteral("Training curves"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Copy Address"), QStringLiteral("Add Live Page…")}));
-    QCOMPARE(menuOf(row(QStringLiteral("Results table"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Add Live Page…")}));
+    QCOMPARE(menuOf(row(QStringLiteral("Training curves"))),
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy Address"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+    QCOMPARE(menuOf(row(QStringLiteral("Results table"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
     // The Project, which has no Web pages group while it has no page.
     QVERIFY(menuOf(tree->topLevelItem(0)).contains(QStringLiteral("Add Live Page…")));
 
@@ -14763,6 +14765,135 @@ void CommentsOverviewTest::testLibraryAddLivePage()
     QCOMPARE(QDir(temporary.filePath(html)).entryList({QStringLiteral("*.html")}, QDir::Files).size(), 3);
     QCOMPARE(syncs.size(), 1);
     Thoughts::LivePage::forgetWrites();
+}
+
+// 11 Dec 2026: Remove Page… of a page row, a live page and a saved copy alike. It names the notes that
+// link the page and the people the Project is shared with; then the file goes to the Trash (a folder of
+// the test here), the row goes, and Sync is asked to remove the page on the server.
+void CommentsOverviewTest::testLibraryRemoveWebPage()
+{
+    Thoughts::LivePage::forgetWrites();
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+    QTemporaryDir temporary;
+    QTemporaryDir trash;
+    QVERIFY(temporary.isValid() && trash.isValid());
+    QStringList trashed;
+    Thoughts::LivePage::setTrashForTests([&](const QString &file) {
+        trashed.append(QFileInfo(file).fileName());
+        return QFile::rename(file, QDir(trash.path()).filePath(QFileInfo(file).fileName()));
+    });
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+    // A note of the folder links the live page.
+    QVERIFY(writeFile(temporary.filePath(folder + QStringLiteral("/notes.md")),
+                      QStringLiteral("See [the curves](thoughts-html:%1curves.html#loss).\n").arg(html).toUtf8()));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    const auto group = [&]() -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i)
+            if (root->child(i)->data(0, identityRole).toString() == projectId + QStringLiteral("/web-pages")) return root->child(i);
+        return nullptr;
+    };
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        for (int i = 0; group() && i < group()->childCount(); ++i)
+            if (group()->child(i)->text(0) == title) return group()->child(i);
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    QSignalSpy syncs(&overview, &Thoughts::CommentsOverview::syncRequested);
+    // The Project is shared with one person.
+    Thoughts::ProjectShares::LinkState link;
+    link.linkId = QStringLiteral("link-1");
+    link.projectId = projectId;
+    link.role = QStringLiteral("owner");
+    link.status = QStringLiteral("active");
+    link.peers = {QStringLiteral("Alex Example")};
+    overview.m_projectLinks.insert(projectId, link);
+
+    // Chooses Remove Page… on the row and answers the warning (Remove Page or Cancel); returns its text.
+    const auto removeFromMenu = [&](const QString &title, bool remove) {
+        QString asked;
+        auto *answer = new QTimer(&overview);
+        answer->setInterval(20);
+        connect(answer, &QTimer::timeout, &overview, [&asked, answer, remove] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal) return;
+            for (auto *label : modal->findChildren<QLabel *>()) asked += label->text() + QLatin1Char('\n');
+            for (auto *text : modal->findChildren<QTextBrowser *>()) asked += text->toPlainText() + QLatin1Char('\n');
+            answer->stop();
+            answer->deleteLater();
+            if (!remove) {
+                modal->reject();
+                return;
+            }
+            for (auto *button : modal->findChildren<QPushButton *>())
+                if (button->text().remove(QLatin1Char('&')) == QLatin1String("Remove Page")) {
+                    button->click();
+                    return;
+                }
+        });
+        answer->start();
+        bool chosen = false;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            menu->hide();
+            for (auto *action : menu->actions())
+                if (action->objectName() == QLatin1String("libraryRemoveWebPageAction")) {
+                    chosen = true;
+                    action->trigger();
+                }
+        });
+        overview.showLibraryItemContextMenu(row(title), tree, {}, true);
+        if (!chosen) asked = QStringLiteral("(no Remove Page… on the menu)");
+        return asked;
+    };
+
+    // The live page: the warning names the note and the person; Cancel keeps it.
+    QString asked = removeFromMenu(QStringLiteral("Training curves"), false);
+    QVERIFY2(asked.contains(QStringLiteral("Remove the live page “Training curves” (curves.html)")), qPrintable(asked));
+    QVERIFY2(asked.contains(QStringLiteral("notes.md")) && asked.contains(QStringLiteral("no longer open")), qPrintable(asked));
+    QVERIFY2(asked.contains(QStringLiteral("shared with Alex Example")), qPrintable(asked));
+    QVERIFY(QFileInfo::exists(temporary.filePath(html + QStringLiteral("curves.html"))));
+    QVERIFY(trashed.isEmpty());
+    QCOMPARE(syncs.size(), 0);
+    // Remove Page: to the Trash, recorded for Sync, gone from the Library, Sync asked.
+    asked = removeFromMenu(QStringLiteral("Training curves"), true);
+    QVERIFY2(asked.contains(QStringLiteral("Training curves")), qPrintable(asked));
+    QCOMPARE(trashed, QStringList {QStringLiteral("curves.html")});
+    QVERIFY(!QFileInfo::exists(temporary.filePath(html + QStringLiteral("curves.html"))));
+    QVERIFY(QJsonDocument::fromJson(readFile(Thoughts::LivePage::pageRemovalsFile())).object().value(QStringLiteral("pages")).toObject().contains(html + QStringLiteral("curves.html")));
+    QTRY_VERIFY(!row(QStringLiteral("Training curves")));
+    QCOMPARE(group()->text(0), QStringLiteral("Web pages (1)"));
+    QCOMPARE(syncs.size(), 1);
+
+    // The saved copy of a Project shared with nobody, linked by no note: a plain question.
+    overview.m_projectLinks.clear();
+    asked = removeFromMenu(QStringLiteral("Results table"), true);
+    QVERIFY2(asked.contains(QStringLiteral("Remove the saved copy “Results table” (results.html)")), qPrintable(asked));
+    QVERIFY2(!asked.contains(QStringLiteral("no longer open")) && !asked.contains(QStringLiteral("shared")), qPrintable(asked));
+    QCOMPARE(trashed, (QStringList {QStringLiteral("curves.html"), QStringLiteral("results.html")}));
+    QTRY_VERIFY(!group());
+    QCOMPARE(syncs.size(), 2);
+    Thoughts::LivePage::setTrashForTests({});
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
 }
 
 // 11 Dec 2026: a saved copy and a live page look different in the Library. A saved copy has a sheet

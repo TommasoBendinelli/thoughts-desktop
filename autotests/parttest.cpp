@@ -167,6 +167,10 @@
 
 #include <thoughts/syncclient.h>
 
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -714,6 +718,7 @@ private Q_SLOTS:
     void testPublicationOutsideCompleteRenderStateIsNoBuildTarget();
     void testLibraryRemovalQueuesAgainstReadOnlyGeneration();
     void testLibraryGenerationGarbageCollectionAndReadOnlyActivation();
+    void testLibraryGenerationCleanupStopsWithItsRepository();
     void testFedoraLivePublicationActivation();
     void testFedoraLiveUnchangedBuildActivation();
     void testLibraryActivationReloadsOnlyChangedOpenPdf();
@@ -13580,6 +13585,105 @@ void PartTest::testLibraryRemovalQueuesAgainstReadOnlyGeneration()
     QCOMPARE(pendingActivationOperations.first().toObject().value(QStringLiteral("state")).toString(), QStringLiteral("pending_activation"));
 }
 
+// A verified Library generation .thoughts-library-stage-<64 × revisionCharacter> with one
+// PDF, and its source artifact under stateRoot: (generation, staging directory).
+static QPair<QJsonObject, QString> createVerifiedLibraryGeneration(FedoraRepository *repository, const QDir &root, const QString &stateRoot, QChar revisionCharacter)
+{
+    const QString revision(64, revisionCharacter);
+    const QString staging = root.filePath(QStringLiteral(".thoughts-library-stage-%1").arg(revision));
+    if (!QDir().mkpath(staging)) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    const QByteArray pdfContents = QByteArrayLiteral("%PDF-1.7\nverified generation\n") + revisionCharacter.toLatin1();
+    const QString pdfDigest = QString::fromLatin1(QCryptographicHash::hash(pdfContents, QCryptographicHash::Sha256).toHex());
+    QFile pdf(QDir(staging).filePath(QStringLiteral("paper.pdf")));
+    if (!pdf.open(QIODevice::WriteOnly) || pdf.write(pdfContents) != pdfContents.size()) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    pdf.close();
+
+    const QJsonObject sourceIndexRoot {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfDigest}}}},
+    };
+    const QByteArray sourceIndexContents = QJsonDocument(sourceIndexRoot).toJson(QJsonDocument::Compact);
+    const QString sourceIndexDigest = QString::fromLatin1(QCryptographicHash::hash(sourceIndexContents, QCryptographicHash::Sha256).toHex());
+    QFile sourceIndex(QDir(staging).filePath(QStringLiteral(".thoughts-source-index.json")));
+    if (!sourceIndex.open(QIODevice::WriteOnly) || sourceIndex.write(sourceIndexContents) != sourceIndexContents.size()) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    sourceIndex.close();
+
+    QJsonObject publication {
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+        {QStringLiteral("sha256"), pdfDigest},
+        {QStringLiteral("generation_id"), QString(64, QLatin1Char('1'))},
+        {QStringLiteral("size_bytes"), pdfContents.size()},
+        {QStringLiteral("project"), QStringLiteral("docs-paper")},
+        {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("kind"), QStringLiteral("source_linked")}}},
+    };
+    const QJsonObject sourceArtifact {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+        {QStringLiteral("pdf"),
+         QJsonObject {
+             {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+             {QStringLiteral("pdf_sha256"), pdfDigest},
+             {QStringLiteral("page_count"), 1},
+             {QStringLiteral("segments"),
+              QJsonArray {QJsonObject {
+                  {QStringLiteral("start_page"), 1},
+                  {QStringLiteral("page_count"), 1},
+                  {QStringLiteral("source_available"), false},
+              }}},
+         }},
+    };
+    const QByteArray sourceArtifactContents = QJsonDocument(sourceArtifact).toJson(QJsonDocument::Compact);
+    const QString sourceArtifactDigest = QString::fromLatin1(QCryptographicHash::hash(sourceArtifactContents, QCryptographicHash::Sha256).toHex());
+    publication.insert(QStringLiteral("source_artifact_sha256"), sourceArtifactDigest);
+    const QDir bundleRoot(QDir(stateRoot).filePath(QStringLiteral("source-bundle")));
+    if (!QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))) || !QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents")))) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    QFile artifact(bundleRoot.filePath(QStringLiteral("objects/%1").arg(sourceArtifactDigest)));
+    if (!artifact.open(QIODevice::WriteOnly) || artifact.write(sourceArtifactContents) != sourceArtifactContents.size()) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    artifact.close();
+    const QJsonObject pointer {
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact-pointer")},
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
+        {QStringLiteral("artifact_sha256"), sourceArtifactDigest},
+        {QStringLiteral("pdf_sha256"), pdfDigest},
+    };
+    const QByteArray pointerContents = QJsonDocument(pointer).toJson(QJsonDocument::Compact);
+    QFile pointerFile(bundleRoot.filePath(QStringLiteral("documents/paper.pdf.json")));
+    if (!pointerFile.open(QIODevice::WriteOnly | QIODevice::Truncate) || pointerFile.write(pointerContents) != pointerContents.size()) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    pointerFile.close();
+    const QJsonObject library {
+        {QStringLiteral("library_revision"), revision},
+        {QStringLiteral("artifact_revision"), revision},
+        {QStringLiteral("source_index_sha256"), sourceIndexDigest},
+        {QStringLiteral("publications"), QJsonArray {publication}},
+    };
+    bool wroteMetadata = false;
+    if (!QMetaObject::invokeMethod(repository, "writeLibraryGenerationMetadata", Qt::DirectConnection, Q_RETURN_ARG(bool, wroteMetadata), Q_ARG(QJsonObject, library), Q_ARG(QString, staging)) || !wroteMetadata) {
+        return qMakePair(QJsonObject(), QString());
+    }
+    const QJsonObject generation {
+        {QStringLiteral("library_revision"), revision},
+        {QStringLiteral("artifact_revision"), revision},
+        {QStringLiteral("source_index_sha256"), sourceIndexDigest},
+        {QStringLiteral("staging_path"), staging},
+        {QStringLiteral("library"), library},
+    };
+    return qMakePair(generation, staging);
+}
+
 void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
 {
     const QTemporaryDir docsRoot;
@@ -13598,99 +13702,7 @@ void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
     const QDir root(docsRoot.path());
 
     const auto createGeneration = [repository, &root, &stateRoot](QChar revisionCharacter) {
-        const QString revision(64, revisionCharacter);
-        const QString staging = root.filePath(QStringLiteral(".thoughts-library-stage-%1").arg(revision));
-        if (!QDir().mkpath(staging)) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        const QByteArray pdfContents = QByteArrayLiteral("%PDF-1.7\nverified generation\n") + revisionCharacter.toLatin1();
-        const QString pdfDigest = QString::fromLatin1(QCryptographicHash::hash(pdfContents, QCryptographicHash::Sha256).toHex());
-        QFile pdf(QDir(staging).filePath(QStringLiteral("paper.pdf")));
-        if (!pdf.open(QIODevice::WriteOnly) || pdf.write(pdfContents) != pdfContents.size()) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        pdf.close();
-
-        const QJsonObject sourceIndexRoot {
-            {QStringLiteral("schema_version"), 1},
-            {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("pdf_sha256"), pdfDigest}}}},
-        };
-        const QByteArray sourceIndexContents = QJsonDocument(sourceIndexRoot).toJson(QJsonDocument::Compact);
-        const QString sourceIndexDigest = QString::fromLatin1(QCryptographicHash::hash(sourceIndexContents, QCryptographicHash::Sha256).toHex());
-        QFile sourceIndex(QDir(staging).filePath(QStringLiteral(".thoughts-source-index.json")));
-        if (!sourceIndex.open(QIODevice::WriteOnly) || sourceIndex.write(sourceIndexContents) != sourceIndexContents.size()) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        sourceIndex.close();
-
-        QJsonObject publication {
-            {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-            {QStringLiteral("sha256"), pdfDigest},
-            {QStringLiteral("generation_id"), QString(64, QLatin1Char('1'))},
-            {QStringLiteral("size_bytes"), pdfContents.size()},
-            {QStringLiteral("project"), QStringLiteral("docs-paper")},
-            {QStringLiteral("metadata"), QJsonObject {{QStringLiteral("kind"), QStringLiteral("source_linked")}}},
-        };
-        const QJsonObject sourceArtifact {
-            {QStringLiteral("schema_version"), 1},
-            {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact")},
-            {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-            {QStringLiteral("pdf"),
-             QJsonObject {
-                 {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-                 {QStringLiteral("pdf_sha256"), pdfDigest},
-                 {QStringLiteral("page_count"), 1},
-                 {QStringLiteral("segments"),
-                  QJsonArray {QJsonObject {
-                      {QStringLiteral("start_page"), 1},
-                      {QStringLiteral("page_count"), 1},
-                      {QStringLiteral("source_available"), false},
-                  }}},
-             }},
-        };
-        const QByteArray sourceArtifactContents = QJsonDocument(sourceArtifact).toJson(QJsonDocument::Compact);
-        const QString sourceArtifactDigest = QString::fromLatin1(QCryptographicHash::hash(sourceArtifactContents, QCryptographicHash::Sha256).toHex());
-        publication.insert(QStringLiteral("source_artifact_sha256"), sourceArtifactDigest);
-        const QDir bundleRoot(QDir(stateRoot.path()).filePath(QStringLiteral("source-bundle")));
-        if (!QDir().mkpath(bundleRoot.filePath(QStringLiteral("objects"))) || !QDir().mkpath(bundleRoot.filePath(QStringLiteral("documents")))) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        QFile artifact(bundleRoot.filePath(QStringLiteral("objects/%1").arg(sourceArtifactDigest)));
-        if (!artifact.open(QIODevice::WriteOnly) || artifact.write(sourceArtifactContents) != sourceArtifactContents.size()) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        artifact.close();
-        const QJsonObject pointer {
-            {QStringLiteral("schema_version"), 1},
-            {QStringLiteral("kind"), QStringLiteral("thoughts-document-source-artifact-pointer")},
-            {QStringLiteral("filename"), QStringLiteral("paper.pdf")},
-            {QStringLiteral("artifact_sha256"), sourceArtifactDigest},
-            {QStringLiteral("pdf_sha256"), pdfDigest},
-        };
-        const QByteArray pointerContents = QJsonDocument(pointer).toJson(QJsonDocument::Compact);
-        QFile pointerFile(bundleRoot.filePath(QStringLiteral("documents/paper.pdf.json")));
-        if (!pointerFile.open(QIODevice::WriteOnly | QIODevice::Truncate) || pointerFile.write(pointerContents) != pointerContents.size()) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        pointerFile.close();
-        const QJsonObject library {
-            {QStringLiteral("library_revision"), revision},
-            {QStringLiteral("artifact_revision"), revision},
-            {QStringLiteral("source_index_sha256"), sourceIndexDigest},
-            {QStringLiteral("publications"), QJsonArray {publication}},
-        };
-        bool wroteMetadata = false;
-        if (!QMetaObject::invokeMethod(repository, "writeLibraryGenerationMetadata", Qt::DirectConnection, Q_RETURN_ARG(bool, wroteMetadata), Q_ARG(QJsonObject, library), Q_ARG(QString, staging)) || !wroteMetadata) {
-            return qMakePair(QJsonObject(), QString());
-        }
-        const QJsonObject generation {
-            {QStringLiteral("library_revision"), revision},
-            {QStringLiteral("artifact_revision"), revision},
-            {QStringLiteral("source_index_sha256"), sourceIndexDigest},
-            {QStringLiteral("staging_path"), staging},
-            {QStringLiteral("library"), library},
-        };
-        return qMakePair(generation, staging);
+        return createVerifiedLibraryGeneration(repository, root, stateRoot.path(), revisionCharacter);
     };
 
     const auto active = createGeneration(QLatin1Char('a'));
@@ -13827,6 +13839,99 @@ void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
     repository->m_docsRoot = originalDocsRoot;
     repository->m_stateRoot = originalStateRoot;
     repository->m_cachedRepositoryStateValid = false;
+}
+
+void PartTest::testLibraryGenerationCleanupStopsWithItsRepository()
+{
+    const QTemporaryDir docsRoot;
+    const QTemporaryDir stateRoot;
+    QVERIFY(docsRoot.isValid());
+    QVERIFY(stateRoot.isValid());
+    const QDir root(docsRoot.path());
+    // A repository of its own, which the test deletes as the app does when it quits.
+    auto *repository = new FedoraRepository(docsRoot.path());
+    repository->m_stateRoot = stateRoot.path();
+    repository->m_cachedRepositoryStateValid = false;
+    const auto running = repository->m_libraryGarbageCollecting;
+
+    const auto active = createVerifiedLibraryGeneration(repository, root, stateRoot.path(), QLatin1Char('a'));
+    const auto stale = createVerifiedLibraryGeneration(repository, root, stateRoot.path(), QLatin1Char('b'));
+    const auto older = createVerifiedLibraryGeneration(repository, root, stateRoot.path(), QLatin1Char('c'));
+    QVERIFY(!active.first.isEmpty());
+    QVERIFY(!stale.first.isEmpty());
+    QVERIFY(!older.first.isEmpty());
+    QVERIFY(linkDirectory(active.second, root.filePath(QStringLiteral("current_pdfs"))));
+    const QJsonObject state {
+        {QStringLiteral("library"), active.first.value(QStringLiteral("library"))},
+        {QStringLiteral("active_library_revision"), active.first.value(QStringLiteral("library_revision"))},
+        {QStringLiteral("active_artifact_revision"), active.first.value(QStringLiteral("artifact_revision"))},
+    };
+    QFile stateFile(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));
+    QVERIFY(stateFile.open(QIODevice::WriteOnly));
+    const QByteArray stateContents = QJsonDocument(state).toJson(QJsonDocument::Compact) + '\n';
+    QCOMPARE(stateFile.write(stateContents), stateContents.size());
+    stateFile.close();
+    repository->m_cachedRepositoryStateValid = false;
+    // The scheduled cleanup removes only generations older than ten minutes.
+    for (const QString &directory : {stale.second, older.second}) {
+        std::error_code error;
+        std::filesystem::last_write_time(QFileInfo(directory).filesystemAbsoluteFilePath(), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1), error);
+        QVERIFY2(!error, error.message().c_str());
+    }
+
+    // A stopped run removes nothing.
+    const std::atomic_bool stop {true};
+    QCOMPARE(FedoraRepository::collectObsoleteLibraryGenerations(docsRoot.path(), state, 10 * 60, &stop), -1);
+    QVERIFY(QFileInfo::exists(stale.second));
+    QVERIFY(QFileInfo::exists(older.second));
+
+    // The scheduled cleanup still removes old generations on its own thread.
+    repository->scheduleLibraryGenerationCleanup(0);
+    QTRY_VERIFY_WITH_TIMEOUT(repository->m_libraryCleanupThread.joinable(), 5000);
+    // A cold system-wide lsof may take up to 30 s on macOS.
+    QTRY_VERIFY_WITH_TIMEOUT(!running->load(), 40000);
+    QVERIFY(!QFileInfo::exists(stale.second));
+    QVERIFY(!QFileInfo::exists(older.second));
+    QVERIFY(QFileInfo::exists(active.second));
+
+    // Deleting the repository stops a running cleanup and waits for its thread, which then
+    // can no longer run while the app's statics and Qt are torn down (crash on quit, 11 Dec 2026).
+    const auto oldest = createVerifiedLibraryGeneration(repository, root, stateRoot.path(), QLatin1Char('d'));
+    QVERIFY(!oldest.first.isEmpty());
+    {
+        std::error_code error;
+        std::filesystem::last_write_time(QFileInfo(oldest.second).filesystemAbsoluteFilePath(), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1), error);
+        QVERIFY2(!error, error.message().c_str());
+    }
+    const auto finishedJob = repository->m_libraryCleanupJob;
+    repository->scheduleLibraryGenerationCleanup(0);
+    QTRY_VERIFY_WITH_TIMEOUT(repository->m_libraryCleanupJob != finishedJob, 5000);
+    const auto job = repository->m_libraryCleanupJob;
+    QVERIFY(job);
+    const bool runningWhenDeleted = running->load();
+    QElapsedTimer stopping;
+    stopping.start();
+    delete repository;
+    const qint64 stoppedAfter = stopping.elapsed();
+    QVERIFY(job->stop);
+    QVERIFY(job->finished);
+    QVERIFY(!running->load());
+    QVERIFY2(stoppedAfter < 5000, qPrintable(QStringLiteral("%1 ms").arg(stoppedAfter)));
+#ifdef Q_OS_MACOS
+    // Its system-wide lsof keeps the worker busy for well over the moment it takes to get here.
+    QVERIFY(runningWhenDeleted);
+#endif
+    qInfo() << "Cleanup running when deleted:" << runningWhenDeleted << "stopped after" << stoppedAfter << "ms";
+
+    QFile::remove(root.filePath(QStringLiteral("current_pdfs")));
+    for (const QFileInfo &info : root.entryInfoList({QStringLiteral(".thoughts-library-stage-*")}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        QDirIterator iterator(info.absoluteFilePath(), QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (iterator.hasNext()) {
+            const QFileInfo child(iterator.next());
+            QFile::setPermissions(child.absoluteFilePath(), child.isDir() ? QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner : QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
+        QFile::setPermissions(info.absoluteFilePath(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
 }
 
 void PartTest::testFedoraLivePublicationActivation()
@@ -14637,6 +14742,9 @@ void PartTest::testAgentNotesSidebar()
     QCOMPARE(items.indexOf(contents), items.indexOf(annotations) + 1);
     QCOMPARE(items.indexOf(history), items.indexOf(contents) + 1);
     QCOMPARE(items.indexOf(agentNotes), items.indexOf(history) + 1);
+    // Nothing after the panels: Thoughts Overview and Review are not on the page's menu.
+    QCOMPARE(items.last(), agentNotes);
+    QVERIFY(!items.contains(part.actionCollection()->action(QStringLiteral("comments_overview"))));
 
     // Chosen with the sidebar hidden, and from another panel; the chooser follows.
     part.chooseSidebarDisplay(nullptr);

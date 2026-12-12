@@ -362,6 +362,85 @@ private Q_SLOTS:
         QCOMPARE(read(page), QByteArray("<!doctype html><p>raced"));
         QCOMPARE(read(QStringLiteral(".thoughts/html-page-conflicts/20261109T120000Z/") + page), QByteArray("<!doctype html><p>mine"));
     }
+
+    // 11 Dec 2026, the Library's Remove Page…: the app records the removed bytes beside the state
+    // (html-page-removals.json). A page this computer never agreed on would otherwise come back: gone
+    // here and on Fedora reads as "added there".
+    void aRemovedPageIsDeletedEvenWithoutAnAgreedVersion()
+    {
+        FakePages fedora;
+        const QByteArray bytes = "<!doctype html><p>a saved copy";
+        fedora.put(page, bytes);
+        fedora.put(other, bytes);
+        // Without the record: installed again.
+        HtmlPageSync report = sync(fedora);
+        QCOMPARE(report.installed, (QStringList{page, other}));
+        QVERIFY(QFile::remove(file(QStringLiteral("state/html-pages.json"))));
+        QVERIFY(QFile::remove(file(other)));
+        report = sync(fedora);
+        QCOMPARE(report.installed, QStringList{other});
+        // With it: deleted on Fedora, naming the version removed, and the record settled.
+        QVERIFY(QFile::remove(file(QStringLiteral("state/html-pages.json"))));
+        QVERIFY(QFile::remove(file(page)));
+        write(QStringLiteral("state/html-page-removals.json"),
+              QJsonDocument(QJsonObject{{"schema_version", 1}, {"pages", QJsonObject{{page, sha(bytes)}}}}).toJson());
+        report = sync(fedora);
+        QCOMPARE(report.removed, QStringList{page});
+        QVERIFY(report.installed.isEmpty());
+        const QJsonObject change = fedora.changes.last().value("changes").toArray().first().toObject();
+        QCOMPARE(change.value("path").toString(), page);
+        QVERIFY(change.value("sha256").isNull());
+        QCOMPARE(change.value("base_sha256").toString(), sha(bytes));
+        QVERIFY(!fedora.pages.contains(page));
+        QVERIFY(!QFileInfo::exists(file(page)));
+        QVERIFY(QJsonDocument::fromJson(read(QStringLiteral("state/html-page-removals.json"))).object().value("pages").toObject().isEmpty());
+        QVERIFY(!sync(fedora).changed());
+        QVERIFY(!QFileInfo::exists(file(page)));
+    }
+
+    // Changed on Fedora after it was removed here: Fedora's version comes back, the removal is dropped.
+    void aRemovalGivesWayToANewerVersion()
+    {
+        FakePages fedora;
+        fedora.put(page, "<!doctype html><p>v1");
+        sync(fedora);
+        QVERIFY(QFile::remove(file(page)));
+        write(QStringLiteral("state/html-page-removals.json"),
+              QJsonDocument(QJsonObject{{"schema_version", 1}, {"pages", QJsonObject{{page, sha("<!doctype html><p>v1")}}}}).toJson());
+        fedora.put(page, "<!doctype html><p>v2 there");
+        const HtmlPageSync report = sync(fedora);
+        QCOMPARE(report.installed, QStringList{page});
+        QCOMPARE(read(page), QByteArray("<!doctype html><p>v2 there"));
+        QVERIFY(fedora.changes.isEmpty());
+        QVERIFY(QJsonDocument::fromJson(read(QStringLiteral("state/html-page-removals.json"))).object().value("pages").toObject().isEmpty());
+    }
+
+    // 11 Dec 2026: a page removed on Fedora (Remove Page… on another device, or by someone a shared
+    // Project is shared with) goes here too, its file kept under .thoughts. Until then it was added
+    // again, so a removal never stayed.
+    void aPageRemovedOnFedoraIsRemovedHere()
+    {
+        FakePages fedora;
+        fedora.put(page, "<!doctype html><p>v1");
+        fedora.put(other, "<!doctype html><p>other");
+        sync(fedora);
+        fedora.pages.remove(page);
+        HtmlPageSync report = sync(fedora);
+        QCOMPARE(report.removed, QStringList{page});
+        QVERIFY(report.errors.isEmpty());
+        QVERIFY(fedora.changes.isEmpty());
+        QVERIFY(!QFileInfo::exists(file(page)));
+        QCOMPARE(read(QStringLiteral(".thoughts/html-pages-removed/20261109T120000Z/") + page), QByteArray("<!doctype html><p>v1"));
+        QCOMPARE(read(other), QByteArray("<!doctype html><p>other"));
+        QVERIFY(!sync(fedora).changed());
+        QVERIFY(!fedora.pages.contains(page));
+        // Changed here since it was agreed on: sent again (a change here is never lost).
+        fedora.pages.remove(other);
+        write(other, "<!doctype html><p>other, changed here");
+        report = sync(fedora);
+        QCOMPARE(report.uploaded, QStringList{other});
+        QCOMPARE(fedora.pages.value(other), sha("<!doctype html><p>other, changed here"));
+    }
 };
 
 QTEST_GUILESS_MAIN(HtmlPagesSyncTest)

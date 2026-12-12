@@ -4292,16 +4292,12 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
     connect(browserAction, &QAction::triggered, this, [part]() {
         if (part) QMetaObject::invokeMethod(part, "openHtmlAttachmentInBrowser", Qt::DirectConnection);
     });
-    // A web tab: its address, as the bar shows it.
-    if (isWebTab(tab)) {
-        QVariantMap shownPage;
-        if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shownPage));
-        const QString address = shownPage.value(QStringLiteral("web_url")).toString();
-        QAction *copyAddress = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Address"));
-        copyAddress->setObjectName(QStringLiteral("webTabCopyAddressAction"));
-        copyAddress->setEnabled(!address.isEmpty());
-        connect(copyAddress, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
-    }
+    // A live page or a web tab: the site it shows (a web tab's as the bar shows it).
+    QVariantMap shownPage;
+    if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shownPage));
+    const bool web = isWebTab(tab);
+    const bool live = web || shownPage.value(QStringLiteral("live")).toBool();
+    const QUrl siteAddress(shownPage.value(web ? QStringLiteral("web_url") : QStringLiteral("live_url")).toString());
     // Its document's tab, opened again when it was closed (a web tab of no document has none).
     if (!pdf.isEmpty()) {
         QAction *documentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("application-pdf")), i18n("Show Document"));
@@ -4315,17 +4311,34 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
             }
         });
     }
-    const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
-    QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));
-    copyNameAction->setObjectName(QStringLiteral("htmlPageCopyNameAction"));
-    copyNameAction->setData(name);
-    copyNameAction->setEnabled(!name.isEmpty());
-    connect(copyNameAction, &QAction::triggered, this, [name]() { QApplication::clipboard()->setText(name); });
-    // Paste into Codex or Claude: the document, the page, and what was given on this version of it.
-    QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
-    copyForAgentAction->setObjectName(QStringLiteral("htmlPageCopyForAgentAction"));
-    copyForAgentAction->setEnabled(pdf.isLocalFile());
-    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    if (live) {
+        // A live page is its site (12 Dec 2026): its address, and that address as a link that
+        // opens it in Thoughts (thoughts://open/web), in place of its name and Copy for agent.
+        const QString address = siteAddress.toString(QUrl::FullyEncoded);
+        QAction *copyUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy URL"));
+        copyUrl->setObjectName(QStringLiteral("htmlPageCopyUrlAction"));
+        copyUrl->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
+        connect(copyUrl, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
+        const QUrl thoughtsLink = Thoughts::webPageLink(siteAddress);
+        QAction *copyThoughtsUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Thoughts URL"));
+        copyThoughtsUrl->setObjectName(QStringLiteral("htmlPageCopyThoughtsUrlAction"));
+        copyThoughtsUrl->setToolTip(i18n("A link that opens this page in Thoughts instead of the browser"));
+        copyThoughtsUrl->setEnabled(thoughtsLink.isValid());
+        const QString link = thoughtsLink.toString(QUrl::FullyEncoded);
+        connect(copyThoughtsUrl, &QAction::triggered, this, [link]() { QApplication::clipboard()->setText(link); });
+    } else {
+        const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
+        QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));
+        copyNameAction->setObjectName(QStringLiteral("htmlPageCopyNameAction"));
+        copyNameAction->setData(name);
+        copyNameAction->setEnabled(!name.isEmpty());
+        connect(copyNameAction, &QAction::triggered, this, [name]() { QApplication::clipboard()->setText(name); });
+        // Paste into Codex or Claude: the document, the page, and what was given on this version of it.
+        QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
+        copyForAgentAction->setObjectName(QStringLiteral("htmlPageCopyForAgentAction"));
+        copyForAgentAction->setEnabled(pdf.isLocalFile());
+        connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    }
     // The same, sent at once with the page as the tab shows it to the session clicked.
     QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));
     sendMenu->setObjectName(QStringLiteral("htmlPageSendToAgentMenu"));
@@ -4333,9 +4346,7 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
     sendMenu->menuAction()->setEnabled(pdf.isLocalFile());
     if (pdf.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
     // A snapshot of a live page (thoughts-server protocol/html-live-pages.md §3): the live page again.
-    QVariantMap page;
-    if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, page));
-    const QString snapshotOf = page.value(QStringLiteral("snapshot_of")).toString();
+    const QString snapshotOf = shownPage.value(QStringLiteral("snapshot_of")).toString();
     if (!snapshotOf.isEmpty()) {
         QAction *liveAction = menu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Go Live Again"));
         liveAction->setObjectName(QStringLiteral("htmlPageGoLiveAgainAction"));
@@ -7413,6 +7424,16 @@ void Shell::handleLibraryRemovalFinished(const QString &requestId, const QString
     updateCommentsOverviewDocumentSyncPresentations();
 }
 
+// The History panel the Shell gave a part (Part::setHistorySidebarPanel). Asked of the part: its
+// sidebar is not inside part->widget(), so a search there never found the panel. Show history then
+// said "not a Library PDF" on a Library PDF and every refresh added another panel (11 Dec 2026).
+static Thoughts::ReviewFeedbackPanel *documentHistoryPanelOf(KParts::ReadOnlyPart *part)
+{
+    QWidget *panel = nullptr;
+    if (part) QMetaObject::invokeMethod(part, "historySidebarPanel", Qt::DirectConnection, Q_RETURN_ARG(QWidget *, panel));
+    return qobject_cast<Thoughts::ReviewFeedbackPanel *>(panel);
+}
+
 void Shell::showReviewOverview()
 {
     if (!m_reviewOverview) {
@@ -7477,7 +7498,7 @@ void Shell::showReviewOverview()
         connect(m_reviewOverview, &Thoughts::ReviewOverview::maskedHistoryCardChanged, this, [this] {
             for (const TabState &tab : std::as_const(m_tabs)) {
                 if (!tab.part || !tab.part->widget()) continue;
-                auto *panel = tab.part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"));
+                auto *panel = documentHistoryPanelOf(tab.part);
                 if (panel && panel->isVisible()) updateDocumentHistory(tab.part, panel);
             }
         });
@@ -9021,7 +9042,7 @@ static QString libraryIndexDocumentId(const QString &filename)
 void Shell::attachDocumentHistory(KParts::ReadOnlyPart *part)
 {
     if (!part || !part->widget() || !part->url().isLocalFile()) return;
-    if (auto *panel = part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"))) {
+    if (auto *panel = documentHistoryPanelOf(part)) {
         // Kept up to date while shown; else when it is next shown.
         if (panel->isVisible()) updateDocumentHistory(part, panel);
         return;
@@ -9139,7 +9160,7 @@ void Shell::showCardHistory(const QString &cardId)
     KParts::ReadOnlyPart *part = activeTab >= 0 && activeTab < m_tabs.size() ? m_tabs.at(activeTab).part : nullptr;
     if (!part || !part->widget()) return;
     attachDocumentHistory(part);
-    auto *panel = part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"));
+    auto *panel = documentHistoryPanelOf(part);
     bool shown = false;
     if (panel) QMetaObject::invokeMethod(part, "showHistorySidebar", Qt::DirectConnection, Q_RETURN_ARG(bool, shown));
     if (!shown) {
@@ -10950,6 +10971,13 @@ void Shell::openPageLink(const QUrl &url)
 {
     Shell *shell = shellForCommentsOverview();
     QWidget *parent = QApplication::activeWindow() ? QApplication::activeWindow() : static_cast<QWidget *>(shell);
+    // A web page in Thoughts (thoughts://open/web?url=…, Copy Thoughts URL): a web tab of it; the
+    // browser where Thoughts has no web view.
+    if (const std::optional<QUrl> web = Thoughts::parseWebPageLink(url)) {
+        if (!openWebPage(*web) && !QDesktopServices::openUrl(*web))
+            KMessageBox::error(parent, i18n("The link could not be opened: %1", web->toDisplayString()), i18n("Open Link"));
+        return;
+    }
     // An agent's reading overlay (reading-overlays.md §3.1 open_url, §4): the document, with the
     // Overlay tab on that overlay.
     if (const std::optional<Thoughts::OverlayLink> overlay = Thoughts::parseOverlayLink(url)) {
@@ -14413,6 +14441,8 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(requestHtmlAttachmentTab(QJsonObject)), this, SLOT(openHtmlAttachmentTab(QJsonObject))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestWebTab(QUrl)), this, SLOT(openWebTabOfPart(QUrl))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(htmlAttachmentTitleChanged()), this, SLOT(webTabTitleChanged())); // clazy:exclude=old-style-connect
+    // A page's tab shows what the page is (a saved copy, a live page and its dot).
+    connect(part, SIGNAL(htmlAttachmentKindChanged()), this, SLOT(webTabTitleChanged())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestCloseHtmlAttachmentTab()), this, SLOT(closeHtmlAttachmentTab())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenDocumentFeedback(QString, QString)), this, SLOT(openTrackedFeedback(QString, QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(navigationViewportChanged(bool)), this, SLOT(recordNavigationViewport(bool))); // clazy:exclude=old-style-connect
@@ -14602,6 +14632,11 @@ QIcon Shell::readerTabIcon(int tab) const
         bool keptPage = false;
         QMetaObject::invokeMethod(part, "keepsEarlierPageVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, keptPage));
         if (keptPage) return keptVersionTabIcon();
+        // Else what the page is, as the Library shows it, also where tabs are pills (12 Dec 2026: a
+        // saved copy and a live page looked the same).
+        int kind = -1;
+        QMetaObject::invokeMethod(part, "htmlAttachmentKind", Qt::DirectConnection, Q_RETURN_ARG(int, kind));
+        if (kind >= 0) return Thoughts::LivePage::pageKindIcon(Thoughts::LivePage::PageKind(kind), m_tabWidget->palette());
         return Thoughts::ReaderChrome::mergesTitleBar() ? QIcon() : QIcon::fromTheme(isWebTab(tab) ? QStringLiteral("internet-web-browser") : QStringLiteral("text-html"));
     }
     bool kept = false;

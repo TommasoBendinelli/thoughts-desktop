@@ -95,6 +95,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1539,6 +1540,13 @@ QList<Thoughts::DesktopTrackedPath> desktopMonitoringBaselines(
                                iterator.value());
             }
         }
+        // The folder's HTML pages (protocol/html-pages.md): no note includes a page, so a new one is
+        // found only by discovery. Once a page was accepted its directory became the page's parent
+        // sensor, which discovery skips: a second page was never sent (11 Dec 2026).
+        mergeDirectory(iterator.key() + QStringLiteral("/tex/support/html"),
+                       QStringLiteral("discovery"),
+                       iterator.key(),
+                       iterator.value());
     }
 
     QList<Thoughts::DesktopTrackedPath> baselines = result.values();
@@ -2788,6 +2796,12 @@ bool setGenerationReadOnly(const QString &directory)
     return QFile::setPermissions(directory, QFileDevice::ReadOwner | QFileDevice::ExeOwner | QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther);
 }
 
+// The Library cleanup worker's stop request (FedoraRepository::stopLibraryGenerationCleanup).
+bool cleanupStopped(const std::atomic_bool *stop)
+{
+    return stop && stop->load();
+}
+
 bool removeReadOnlyGeneration(const QString &directory)
 {
     QStringList directories {directory};
@@ -2803,7 +2817,7 @@ bool removeReadOnlyGeneration(const QString &directory)
     return QDir(directory).removeRecursively();
 }
 
-bool externallyOpenGenerationDirectories(const QString &docsRoot, QSet<QString> *result)
+bool externallyOpenGenerationDirectories(const QString &docsRoot, QSet<QString> *result, const std::atomic_bool *stop = nullptr)
 {
     if (!result) {
         return false;
@@ -2813,7 +2827,19 @@ bool externallyOpenGenerationDirectories(const QString &docsRoot, QSet<QString> 
     QProcess process;
     process.start(QStringLiteral("/usr/sbin/lsof"), {QStringLiteral("-Fn")});
     // A cold system-wide lsof can take several seconds; cleanup runs off the UI thread.
-    if (!process.waitForStarted(1000) || !process.waitForFinished(30000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+    // It waits in slices so that a stop request (quitting) never waits for lsof.
+    bool finished = false;
+    if (process.waitForStarted(1000)) {
+        QElapsedTimer waited;
+        waited.start();
+        while (!cleanupStopped(stop) && waited.elapsed() < 30000) {
+            if (process.waitForFinished(100) || process.state() == QProcess::NotRunning) {
+                finished = true;
+                break;
+            }
+        }
+    }
+    if (!finished || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
         process.kill();
         process.waitForFinished();
         return false;
@@ -2842,12 +2868,16 @@ bool externallyOpenGenerationDirectories(const QString &docsRoot, QSet<QString> 
     // Windows cannot delete a file another process has open, such as a PDF
     // still shown from an older generation, so keep those generations.
     for (const QFileInfo &info : QDir(docsRoot).entryInfoList({QStringLiteral(".thoughts-library-stage-*")}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (cleanupStopped(stop)) {
+            return false;
+        }
         if (Thoughts::Platform::directoryHasFilesInUse(info.absoluteFilePath())) {
             result->insert(QDir::cleanPath(info.absoluteFilePath()));
         }
     }
 #else
     Q_UNUSED(docsRoot)
+    Q_UNUSED(stop)
 #endif
     return true;
 }
@@ -3660,7 +3690,10 @@ FedoraRepository::FedoraRepository(QString docsRoot, QObject *parent)
     QTimer::singleShot(0, this, &FedoraRepository::retireUnusedRepositoryState);
 }
 
-FedoraRepository::~FedoraRepository() = default;
+FedoraRepository::~FedoraRepository()
+{
+    stopLibraryGenerationCleanup();
+}
 
 void FedoraRepository::reconcileInterruptedWorkOnStartup()
 {
@@ -12211,7 +12244,7 @@ bool FedoraRepository::validateSourceIndex(const QByteArray &contents, const QJs
     return true;
 }
 
-bool FedoraRepository::directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error)
+bool FedoraRepository::directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error, const std::atomic_bool *stop)
 {
     const QString revision = generation.value(QStringLiteral("library_revision")).toString();
     const QString artifactRevision = generation.value(QStringLiteral("artifact_revision")).toString(revision);
@@ -12235,13 +12268,19 @@ bool FedoraRepository::directoryMatchesLibraryGeneration(const QString &director
         return false;
     }
 
-    if (!Thoughts::prepareProjectReadings(library, directory, QString(), false, error)) return false;
+    if (!Thoughts::prepareProjectReadings(library, directory, QString(), false, error, {}, stop)) return false;
 
     const QString target = generation.value(QStringLiteral("targeted_activation")).toBool()
         ? generation.value(QStringLiteral("target_publication")).toObject().value(QStringLiteral("filename")).toString() : QString();
     if (!target.isEmpty() && !safePdfFilename(target)) return false;
     QSet<QString> verifiedFilenames;
     for (const QJsonValue &value : library.value(QStringLiteral("publications")).toArray()) {
+        if (cleanupStopped(stop)) {
+            if (error) {
+                *error = QStringLiteral("Stopped.");
+            }
+            return false;
+        }
         const QJsonObject publication = value.toObject();
         const QString filename = publication.value(QStringLiteral("filename")).toString();
         const QString digest = publication.value(QStringLiteral("sha256")).toString();
@@ -12381,22 +12420,66 @@ void FedoraRepository::scheduleLibraryGenerationCleanup(int delayMs)
         if (running->exchange(true)) {
             return;
         }
+        // The previous worker has finished (it cleared running); let its thread end.
+        if (m_libraryCleanupThread.joinable()) {
+            m_libraryCleanupThread.join();
+        }
         // Read the state here: readRepositoryState() updates caches and is not
-        // thread-safe. The worker only receives copies, and is detached so an
-        // unavailable File Provider can never block the UI or shutdown.
-        std::thread([running, docsRoot = m_docsRoot, state = readRepositoryState()] {
-            const int removed = collectObsoleteLibraryGenerations(docsRoot, state, 10 * 60);
-            if (removed < 0) {
-                qWarning() << "Obsolete Library generations were kept: the active generation or open-file check could not be verified.";
-            } else if (removed > 0) {
-                qInfo() << "Removed" << removed << "obsolete Library generation(s).";
+        // thread-safe. The worker only receives copies. It runs on its own thread
+        // so an unavailable File Provider never blocks the UI, and the destructor
+        // stops it, so it never runs on while statics and Qt are torn down.
+        const auto job = std::make_shared<LibraryCleanupJob>();
+        m_libraryCleanupJob = job;
+        m_libraryCleanupThread = std::thread([running, job, docsRoot = m_docsRoot, state = readRepositoryState()] {
+            const int removed = collectObsoleteLibraryGenerations(docsRoot, state, 10 * 60, &job->stop);
+            // Stopped means the app is quitting; the next run removes the rest.
+            if (!job->stop) {
+                if (removed < 0) {
+                    qWarning() << "Obsolete Library generations were kept: the active generation or open-file check could not be verified.";
+                } else if (removed > 0) {
+                    qInfo() << "Removed" << removed << "obsolete Library generation(s).";
+                }
             }
             running->store(false);
-        }).detach();
+            const std::lock_guard lock(job->mutex);
+            job->finished = true;
+            job->finishedCondition.notify_all();
+        });
     });
 }
 
-int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds)
+void FedoraRepository::stopLibraryGenerationCleanup()
+{
+    if (!m_libraryCleanupThread.joinable()) {
+        return;
+    }
+    const auto job = std::exchange(m_libraryCleanupJob, nullptr);
+    QElapsedTimer waited;
+    waited.start();
+    bool interrupted = false;
+    bool finished = false;
+    {
+        // The worker checks the request between PDFs, directories and slices of
+        // the lsof wait, so it ends within about a second. A file system call that
+        // hangs (an unavailable File Provider) does not return, and quitting must
+        // not wait for it: then the thread is left to end with the process.
+        std::unique_lock lock(job->mutex);
+        interrupted = !job->finished;
+        job->stop = true;
+        finished = job->finishedCondition.wait_for(lock, std::chrono::seconds(5), [&job] { return job->finished; });
+    }
+    if (finished) {
+        m_libraryCleanupThread.join();
+        if (interrupted) {
+            qInfo() << "Stopped the Library generation cleanup in" << waited.elapsed() << "ms; its next run removes the rest.";
+        }
+    } else {
+        qWarning() << "The Library generation cleanup did not stop within 5 s; it is left to end with the app.";
+        m_libraryCleanupThread.detach();
+    }
+}
+
+int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds, const std::atomic_bool *stop)
 {
     const QJsonObject activeLibrary = state.value(QStringLiteral("library")).toObject();
     const QString activeRevision = state.value(QStringLiteral("active_library_revision")).toString();
@@ -12409,12 +12492,12 @@ int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot,
         {QStringLiteral("source_index_sha256"), activeSourceIndex},
         {QStringLiteral("library"), activeLibrary},
     };
-    if (!validSha256(activeRevision) || !validSha256(activeArtifactRevision) || !validSha256(activeSourceIndex) || activeLibrary.isEmpty() || !directoryMatchesLibraryGeneration(current, activeGeneration, nullptr)) {
+    if (!validSha256(activeRevision) || !validSha256(activeArtifactRevision) || !validSha256(activeSourceIndex) || activeLibrary.isEmpty() || !directoryMatchesLibraryGeneration(current, activeGeneration, nullptr, stop)) {
         return -1;
     }
 
     QSet<QString> protectedDirectories;
-    if (!externallyOpenGenerationDirectories(docsRoot, &protectedDirectories)) {
+    if (!externallyOpenGenerationDirectories(docsRoot, &protectedDirectories, stop)) {
         return -1;
     }
     const QFileInfo currentInfo(current);
@@ -12434,6 +12517,9 @@ int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot,
     const QDir root(docsRoot);
     const QDateTime newestRemovable = QDateTime::currentDateTimeUtc().addSecs(-minimumAgeSeconds);
     for (const QFileInfo &info : root.entryInfoList({QStringLiteral(".thoughts-library-stage-*")}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (cleanupStopped(stop)) {
+            break;
+        }
         const QRegularExpressionMatch nameMatch = stageName.match(info.fileName());
         const QString directory = QDir::cleanPath(info.absoluteFilePath());
         // A recent directory may belong to a Sync that has not recorded its
@@ -12464,8 +12550,14 @@ int FedoraRepository::collectObsoleteLibraryGenerations(const QString &docsRoot,
             {QStringLiteral("library"), library},
         };
         if (manifest.value(QStringLiteral("schema_version")).toInt() != 1 || revision != nameMatch.captured(1) || !validSha256(artifactRevision) || !validSha256(sourceIndex) || publications.isEmpty() ||
-            !directoryMatchesLibraryGeneration(directory, generation, nullptr)) {
+            !directoryMatchesLibraryGeneration(directory, generation, nullptr, stop)) {
             continue;
+        }
+        // Once stopped, no removal begins. One that has begun finishes: a
+        // half-removed generation no longer verifies, so no later run would
+        // remove the rest.
+        if (cleanupStopped(stop)) {
+            break;
         }
         if (removeReadOnlyGeneration(directory)) {
             ++removed;
