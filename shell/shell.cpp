@@ -13409,6 +13409,9 @@ void Shell::setActiveTab(int tab)
         }
     }
 
+    // A page's tab shows a page, not its PDF: no Edit Source, which opened the PDF's LaTeX (12 Dec 2026).
+    if (QAction *editSource = actionCollection()->action(QStringLiteral("edit_source"))) editSource->setVisible(!isHtmlAttachmentTab(tab));
+
     QAction *openFromUrlAction = actionCollection()->action(QStringLiteral("open_from_url"));
     QMenu *fileMenu = factory() ? qobject_cast<QMenu *>(factory()->container(QStringLiteral("file"), nullptr)) : nullptr;
     // KXMLGUI recreates menus when the active part changes. Older customized

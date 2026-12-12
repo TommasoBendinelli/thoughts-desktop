@@ -19116,6 +19116,14 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
     QVERIFY(state.value(QStringLiteral("live")).toBool());
     QCOMPARE(state.value(QStringLiteral("live_url")).toString(), address.toString());
     QCOMPARE(KLocalizedString::removeAcceleratorMarker(shell->m_tabWidget->tabText(1)), QStringLiteral("Training curves"));
+    // No Edit Source on a page's tab: it opened the PDF's LaTeX (12 Dec 2026); the document's tab has it.
+    QAction *editSource = shell->actionCollection()->action(QStringLiteral("edit_source"));
+    QVERIFY(editSource);
+    shell->setActiveTab(1);
+    QVERIFY(!editSource->isVisible());
+    shell->setActiveTab(0);
+    QVERIFY(editSource->isVisible());
+    shell->setActiveTab(1);
     // Its tab shows what it is, as the Library does (12 Dec 2026): a live page (asked, not loaded here).
     const auto pageIcon = [shell](Thoughts::LivePage::PageKind kind) { return Thoughts::LivePage::pageKindIcon(kind, shell->m_tabWidget->palette()).cacheKey(); };
     QCOMPARE(shell->m_tabWidget->tabIcon(1).cacheKey(), pageIcon(Thoughts::LivePage::PageKind(state.value(QStringLiteral("page_kind")).toInt())));
