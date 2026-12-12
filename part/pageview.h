@@ -120,7 +120,7 @@ public:
     void setupActionsPostGUIActivated();
     OKULARPART_EXPORT void updateActionState(bool docHasPages, bool docHasFormWidgets);
     // What the reader shows instead of the PDF's pages: an HTML attachment page, where the pencil
-    // draws on a snapshot of the page (setHtmlPagePencil, instead of its mode) and the PDF's other
+    // draws on the page where it is shown (setHtmlPagePencil, instead of its mode) and the PDF's other
     // tools do nothing, or the HTML edition, where none of them does. Those tools are greyed out
     // meanwhile, with "Works on PDF pages"; the mode in use stays for the PDF.
     enum class ShownInstead {
@@ -131,6 +131,8 @@ public:
     OKULARPART_EXPORT void setShownInstead(ShownInstead shown);
     OKULARPART_EXPORT ShownInstead shownInstead() const;
     OKULARPART_EXPORT void setHtmlPagePencil(std::function<void()> drawOnPage);
+    // The pencil shows pressed while the reader draws on the HTML page; the PDF keeps its tool.
+    OKULARPART_EXPORT void setHtmlPageDrawing(bool drawing);
 
     // misc methods (from RMB menu/children)
     bool canFitPageWidth() const;

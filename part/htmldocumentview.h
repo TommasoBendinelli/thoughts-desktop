@@ -11,6 +11,9 @@
 #include "okularpart_export.h"
 #include <QJsonArray>
 #include <QIcon>
+#include <QImage>
+#include <QList>
+#include <QRectF>
 #include <QJsonObject>
 #include <QMap>
 #include <QPointer>
@@ -136,6 +139,34 @@ public:
     // The page as the web view draws it (screenshots in tests); a null image when unavailable.
     void snapshotPage(std::function<void(const QImage &)> done);
 
+    // Drawing on the page shown, where it is (document-feedback.md 10.1): part/html-live/draw.js in
+    // the page (a live page's isolated script world, else next to the viewer) does @p name with
+    // @p args; @p done gets its answer ({"ok": false, "error"} when the page could not be asked).
+    void drawingCall(const QString &name, const QJsonObject &args, std::function<void(const QJsonObject &answer)> done);
+    // A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too)
+    // at @p scale pixels per CSS pixel: WebKit's rendering of the page (macOS), the DevTools
+    // protocol's (WebView2). A null image when it cannot be taken.
+    void capturePageRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
+    // Tests, where there is no web view: a page that answers drawingCall and capturePageRegion.
+    class PageForTesting
+    {
+    public:
+        virtual ~PageForTesting() = default;
+        virtual QJsonObject drawingCall(const QString &name, const QJsonObject &args) = 0;
+        virtual QImage capture(const QRectF &region, qreal scale) = 0;
+    };
+    static void setPageForTesting(PageForTesting *page);
+    // The drawing bar, under the page's bar while the reader draws on the page: the pencil's
+    // colours and its eraser, Undo, Clear, then Delete (a drawing made before, @p existing), Cancel
+    // and Save. @p text says what is drawn on.
+    void setDrawingBar(bool shown, bool existing = false, const QString &text = QString());
+    bool drawingBarShown() const;
+    QString drawingBarText() const;
+    // The colour chosen ("#rrggbb", empty for the pencil's own blue) or the eraser.
+    void setDrawingPen(const QString &colour, bool eraser);
+    // What the buttons may do now; @p full says that the drawing holds as many strokes as it can.
+    void setDrawingButtons(bool undo, bool clear, bool save, bool full);
+
     // The bar above the page (alien widgets beside, never over, the web view): a notice with a
     // button, the text size (A−, size, A+; `handler(delta)`, 0 = reset) and "PDF".
     void setNotice(const QString &text, const QString &buttonText);
@@ -191,6 +222,13 @@ Q_SIGNALS:
     // The message's buttons (showMessage).
     void messageActionClicked();
     void messageCancelClicked();
+    // The drawing bar: a colour or the eraser chosen, Undo, Clear, Save, Cancel and Delete.
+    void drawingPenChosen(const QString &colour, bool eraser);
+    void drawingUndoRequested();
+    void drawingClearRequested();
+    void drawingSaveRequested();
+    void drawingCancelRequested();
+    void drawingDeleteRequested();
     // A link of an attachment page that would leave it (http, https, mailto). userGesture: the
     // reader clicked or typed in this window just before, so the page did not navigate by itself
     // (always false where Thoughts cannot see the page's clicks; the receiver then asks).
@@ -257,6 +295,17 @@ private:
     QLabel *m_savedLabel = nullptr;
     QToolButton *m_reload = nullptr;
     QToolButton *m_takeSnapshot = nullptr;
+    QWidget *m_drawingBar = nullptr;
+    QLabel *m_drawingText = nullptr;
+    QList<QToolButton *> m_drawingColours;
+    QToolButton *m_drawingEraser = nullptr;
+    QToolButton *m_drawingUndo = nullptr;
+    QToolButton *m_drawingClear = nullptr;
+    QLabel *m_drawingFull = nullptr;
+    QToolButton *m_drawingDelete = nullptr;
+    QToolButton *m_drawingCancel = nullptr;
+    QToolButton *m_drawingSave = nullptr;
+    void makeDrawingBar();
     HtmlLiveWebView *m_liveWeb = nullptr;
     std::function<bool()> m_liveSelectionFeedback;
     QWidget *m_liveContainer = nullptr;

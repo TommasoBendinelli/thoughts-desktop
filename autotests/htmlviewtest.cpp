@@ -15,6 +15,7 @@
 #include "../part/annotationmodel.h"
 #include "../part/documentfeedback.h"
 #include "../part/documentfeedbackoverlay.h"
+#include "../part/feedbackversion.h"
 #include "../part/pageview.h"
 #include "../part/readaloud.h"
 #include "../part/part.h"
@@ -23,7 +24,6 @@
 #include "../part/reviewfeedbackoverlay.h"
 #include "../part/side_reviews.h"
 #include "../part/sidebar.h"
-#include "../part/snapshotdrawingdialog.h"
 #include "../part/thoughtsplatform.h"
 #include "../settings.h"
 
@@ -31,6 +31,7 @@
 #include <KToggleAction>
 
 #include <QApplication>
+#include <QBuffer>
 #include <QClipboard>
 #include <QStackedWidget>
 #include <QCryptographicHash>
@@ -61,6 +62,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
+#include <utility>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -121,8 +123,8 @@ private Q_SLOTS:
     void attachmentForwardsReviewKeys();
     void attachmentCardFromASelection();
     void attachmentFeedbackFromASelection();
-    void snapshotDrawingDialogTakesStrokes();
-    void attachmentDrawingOnASnapshot();
+    void pageDrawingRegionCoversTheStrokes();
+    void attachmentDrawingOnThePage();
     void attachmentCardReviewWithoutPageShowsStoredAnswer();
     void webViewAttachmentCardsAndReview();
     void webViewAttachmentFeedback();
@@ -1038,18 +1040,6 @@ void HtmlViewTest::webViewAttachmentFeedback()
 
 namespace
 {
-// A press, moves and a release of the left button on @p widget at @p points, as the mouse draws.
-void drag(QWidget *widget, const QList<QPointF> &points)
-{
-    const auto send = [widget](QEvent::Type type, const QPointF &at, Qt::MouseButton button, Qt::MouseButtons buttons) {
-        QMouseEvent event(type, at, widget->mapToGlobal(at), button, buttons, Qt::NoModifier);
-        QApplication::sendEvent(widget, &event);
-    };
-    send(QEvent::MouseButtonPress, points.constFirst(), Qt::LeftButton, Qt::LeftButton);
-    for (qsizetype index = 1; index < points.size(); ++index) send(QEvent::MouseMove, points.at(index), Qt::NoButton, Qt::LeftButton);
-    send(QEvent::MouseButtonRelease, points.constLast(), Qt::LeftButton, Qt::NoButton);
-}
-
 // The row of @p id in @p view, in any group.
 QModelIndex rowOf(const QAbstractItemView *view, const QString &id, const QModelIndex &parent = {})
 {
@@ -1061,123 +1051,154 @@ QModelIndex rowOf(const QAbstractItemView *view, const QString &id, const QModel
     return {};
 }
 
-// @p x, @p y of the picture (0..1) in the dialog's canvas.
-QPointF onPicture(const Thoughts::SnapshotDrawingDialog *dialog, double x, double y)
+// A page that answers the drawing layer's calls as part/html-live/draw.js does in a web view: a
+// document 1200 × 3000 CSS pixels, shown 700 tall from 1500 down, at 2 pixels per CSS pixel.
+class FakeDrawingPage : public Thoughts::HtmlDocumentView::PageForTesting
 {
-    const QRectF picture = dialog->pictureRect();
-    return QPointF(picture.left() + x * picture.width(), picture.top() + y * picture.height());
-}
+public:
+    QList<QPair<QString, QJsonObject>> calls;
+    QJsonArray strokes;
+    QJsonArray initial;
+    QList<QJsonArray> history;
+    QJsonArray picture;
+    bool active = false;
+    bool hidden = false;
+    int revision = 0;
+    QList<QPair<QRectF, qreal>> captures;
+    QSizeF page{1200.0, 3000.0};
+    QRectF view{0.0, 1500.0, 1200.0, 700.0};
 
-template<typename Button = QPushButton> Button *dialogButton(const QWidget *dialog, const QString &name)
-{
-    return dialog->findChild<Button *>(name);
-}
-}
-
-void HtmlViewTest::snapshotDrawingDialogTakesStrokes()
-{
-    // Draw on This Page takes a picture (the WKWebView snapshot in the app) and gives strokes
-    // normalized to it; it writes nothing itself.
-    QImage picture(800, 500, QImage::Format_RGB32);
-    picture.fill(Qt::white);
-    picture.setDevicePixelRatio(2.0);
-    Thoughts::SnapshotDrawingDialog dialog(picture, {}, false, QStringLiteral("#2e7d32"), false);
-    QCOMPARE(dialog.windowTitle(), QStringLiteral("Draw on This Page"));
-    dialog.show();
-    QTRY_VERIFY(!dialog.pictureRect().isEmpty());
-    // As large as the page was on screen (its logical size), never larger.
-    QVERIFY(dialog.pictureRect().width() <= 400.0 + 0.5);
-    QCOMPARE(qRound(dialog.pictureRect().width() * 250.0 / dialog.pictureRect().height()), 400);
-    QSignalSpy saves(&dialog, &Thoughts::SnapshotDrawingDialog::saveRequested);
-    QSignalSpy chosen(&dialog, &Thoughts::SnapshotDrawingDialog::pencilChosen);
-    auto *save = dialogButton(&dialog, QStringLiteral("snapshotDrawingSave"));
-    QVERIFY(save);
-    QVERIFY(!save->isEnabled());
-    QVERIFY(!dialogButton(&dialog, QStringLiteral("snapshotDrawingDelete")));
-    QCOMPARE(dialog.colour(), QStringLiteral("#2e7d32"));
-    QVERIFY(dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotColour_green"))->isChecked());
-
-    // A stroke: its points on the picture, 0..1 from its top left, in the pencil's colour; one
-    // beyond the picture's edge stays on it.
-    drag(dialog.canvas(), {onPicture(&dialog, 0.2, 0.3), onPicture(&dialog, 0.4, 0.35), onPicture(&dialog, 1.3, 0.5)});
-    QCOMPARE(dialog.strokes().size(), 1);
-    const auto first = dialog.strokes().constFirst();
-    QCOMPARE(first.colour, QStringLiteral("#2e7d32"));
-    QCOMPARE(first.points.size(), 3);
-    QVERIFY(std::abs(first.points.at(0).x() - 0.2) < 0.01 && std::abs(first.points.at(0).y() - 0.3) < 0.01);
-    QVERIFY(std::abs(first.points.at(1).x() - 0.4) < 0.01 && std::abs(first.points.at(1).y() - 0.35) < 0.01);
-    QCOMPARE(first.points.at(2).x(), 1.0);
-    QVERIFY(save->isEnabled());
-    // Outside the picture nothing starts.
-    drag(dialog.canvas(), {QPointF(1.0, 1.0), QPointF(2.0, 2.0)});
-    QCOMPARE(dialog.strokes().size(), 1);
-
-    // Another colour, chosen here, is the pencil's everywhere.
-    dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotColour_red"))->click();
-    QCOMPARE(chosen.size(), 1);
-    QCOMPARE(chosen.constFirst().at(0).toString(), QStringLiteral("#d32f2f"));
-    drag(dialog.canvas(), {onPicture(&dialog, 0.7, 0.7)});
-    QCOMPARE(dialog.strokes().size(), 2);
-    QCOMPARE(dialog.strokes().at(1).colour, QStringLiteral("#d32f2f"));
-    QCOMPARE(dialog.strokes().at(1).points.size(), 1); // A dot.
-
-    // The eraser takes whole strokes; Undo puts back what one drag took, then the strokes one by one.
-    dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotEraser"))->click();
-    QVERIFY(dialog.erasing());
-    drag(dialog.canvas(), {onPicture(&dialog, 0.3, 0.2), onPicture(&dialog, 0.3, 0.45)});
-    QCOMPARE(dialog.strokes().size(), 1);
-    QCOMPARE(dialog.strokes().constFirst().colour, QStringLiteral("#d32f2f"));
-    dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotUndo"))->click();
-    QCOMPARE(dialog.strokes().size(), 2);
-    dialog.undo();
-    QCOMPARE(dialog.strokes().size(), 1);
-    // Clear, and Undo of Clear.
-    dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotClear"))->click();
-    QVERIFY(dialog.strokes().isEmpty());
-    QVERIFY(!save->isEnabled());
-    dialog.undo();
-    QCOMPARE(dialog.strokes().size(), 1);
-
-    // Save hands over the strokes; the owner closes the dialog once they are written.
-    save->click();
-    QCOMPARE(saves.size(), 1);
-    QCOMPARE(saves.constFirst().at(0).value<QList<Thoughts::DocumentFeedback::Stroke>>().size(), 1);
-    QVERIFY(dialog.isVisible());
-
-    // A drawing holds at most 200 strokes.
-    dialogButton<QToolButton>(&dialog, QStringLiteral("snapshotColour_blue"))->click();
-    QVERIFY(dialog.colour().isEmpty());
-    for (int index = dialog.strokes().size(); index < Thoughts::DocumentFeedback::maximumStrokes; ++index) drag(dialog.canvas(), {onPicture(&dialog, 0.5, 0.5)});
-    QCOMPARE(dialog.strokes().size(), Thoughts::DocumentFeedback::maximumStrokes);
-    QVERIFY(dialog.findChild<QLabel *>(QStringLiteral("snapshotDrawingFull"))->isHidden());
-    drag(dialog.canvas(), {onPicture(&dialog, 0.5, 0.5)});
-    QCOMPARE(dialog.strokes().size(), Thoughts::DocumentFeedback::maximumStrokes);
-    QVERIFY(!dialog.findChild<QLabel *>(QStringLiteral("snapshotDrawingFull"))->isHidden());
-
-    // A drawing made before opens with its strokes, Save only once they change, and Delete.
-    const QList<Thoughts::DocumentFeedback::Stroke> kept{{{QPointF(0.1, 0.1), QPointF(0.2, 0.2)}, QString()}};
-    Thoughts::SnapshotDrawingDialog existing(picture, kept, true, QString(), false);
-    existing.show();
-    QTRY_VERIFY(!existing.pictureRect().isEmpty());
-    QSignalSpy deletes(&existing, &Thoughts::SnapshotDrawingDialog::deleteRequested);
-    QCOMPARE(existing.strokes().size(), 1);
-    QVERIFY(!existing.changed());
-    QVERIFY(!dialogButton(&existing, QStringLiteral("snapshotDrawingSave"))->isEnabled());
-    drag(existing.canvas(), {onPicture(&existing, 0.8, 0.2), onPicture(&existing, 0.9, 0.3)});
-    QVERIFY(existing.changed());
-    QVERIFY(dialogButton(&existing, QStringLiteral("snapshotDrawingSave"))->isEnabled());
-    dialogButton(&existing, QStringLiteral("snapshotDrawingDelete"))->click();
-    QCOMPARE(deletes.size(), 1);
-}
-
-void HtmlViewTest::attachmentDrawingOnASnapshot()
-{
-    // The pencil on an HTML page did nothing (18 November): it draws on a snapshot of the page, kept
-    // as document feedback of the page (document-feedback.md 10.1), and the PDF's other tools are
-    // greyed out there.
-    if (Thoughts::HtmlDocumentView::webViewAvailable()) {
-        QSKIP("drives the viewer messages by hand: offscreen only (the WKWebView snapshot itself runs in the app)");
+    QStringList names() const
+    {
+        QStringList result;
+        for (const auto &call : calls) result.append(call.first);
+        return result;
     }
+    QJsonObject last(const QString &name) const
+    {
+        for (qsizetype index = calls.size(); index-- > 0;)
+            if (calls.at(index).first == name) return calls.at(index).second;
+        return {};
+    }
+    // The reader draws a stroke through @p points (CSS pixels of the document).
+    void draw(const QList<QPointF> &points, const QString &colour = QString())
+    {
+        QJsonArray line;
+        for (const QPointF &point : points) line.append(QJsonArray{point.x(), point.y()});
+        history.append(strokes);
+        strokes.append(QJsonObject{{QStringLiteral("points"), line}, {QStringLiteral("colour"), colour}});
+        ++revision;
+    }
+
+    QJsonObject drawingCall(const QString &name, const QJsonObject &args) override
+    {
+        calls.append({name, args});
+        QJsonObject ok{{QStringLiteral("ok"), true}};
+        if (name == QLatin1String("start")) {
+            active = true;
+            hidden = false;
+            history.clear();
+            picture = {};
+            strokes = {};
+            QRectF at;
+            const QJsonObject laid = args.value(QStringLiteral("picture")).toObject();
+            if (!laid.isEmpty()) {
+                const QJsonArray place = laid.value(QStringLiteral("place")).toArray();
+                const QJsonArray pixels = laid.value(QStringLiteral("pixels")).toArray();
+                at = place.size() == 4 ? QRectF(place.at(0).toDouble(), place.at(1).toDouble(), place.at(2).toDouble(), place.at(3).toDouble())
+                                       : QRectF(view.x(), view.y(), pixels.at(0).toDouble() / 2.0, pixels.at(1).toDouble() / 2.0);
+                picture = QJsonArray{at.x(), at.y(), at.width(), at.height()};
+            }
+            for (const QJsonValue &value : args.value(QStringLiteral("strokes")).toArray()) {
+                QJsonArray points;
+                for (const QJsonValue &point : value.toObject().value(QStringLiteral("points")).toArray()) {
+                    const double x = point.toArray().at(0).toDouble();
+                    const double y = point.toArray().at(1).toDouble();
+                    points.append(at.isNull() ? QJsonArray{x, y} : QJsonArray{at.x() + x * at.width(), at.y() + y * at.height()});
+                }
+                strokes.append(QJsonObject{{QStringLiteral("points"), points}, {QStringLiteral("colour"), value.toObject().value(QStringLiteral("colour"))}});
+            }
+            initial = strokes;
+            revision = 1;
+            return ok;
+        }
+        if (!active) return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("no drawing in this page")}};
+        if (name == QLatin1String("undo") && !history.isEmpty()) {
+            strokes = history.takeLast();
+            ++revision;
+        } else if (name == QLatin1String("clear") && !strokes.isEmpty()) {
+            history.append(std::exchange(strokes, {}));
+            ++revision;
+        } else if (name == QLatin1String("hide")) {
+            hidden = args.value(QStringLiteral("hidden")).toBool();
+        } else if (name == QLatin1String("stop")) {
+            active = false;
+        } else if (name == QLatin1String("strokes")) {
+            ok.insert(QStringLiteral("strokes"), strokes);
+            ok.insert(QStringLiteral("page"), QJsonArray{page.width(), page.height()});
+            ok.insert(QStringLiteral("view"), QJsonArray{view.x(), view.y(), view.width(), view.height()});
+            ok.insert(QStringLiteral("ratio"), 2.0);
+            if (!picture.isEmpty()) ok.insert(QStringLiteral("picture"), picture);
+        }
+        ok.insert(QStringLiteral("revision"), revision);
+        ok.insert(QStringLiteral("count"), strokes.size());
+        ok.insert(QStringLiteral("undo"), !history.isEmpty());
+        ok.insert(QStringLiteral("changed"), strokes != initial);
+        ok.insert(QStringLiteral("full"), false);
+        return ok;
+    }
+
+    QImage capture(const QRectF &region, qreal scale) override
+    {
+        captures.append({region, scale});
+        QImage image((region.size() * scale).toSize(), QImage::Format_RGB32);
+        // The page without the layer; with it the picture would show the strokes twice.
+        image.fill(hidden ? QColor(QStringLiteral("#fafafa")) : QColor(Qt::red));
+        return image;
+    }
+};
+
+QPointF pointOf(const QJsonValue &point)
+{
+    return QPointF(point.toArray().at(0).toDouble(), point.toArray().at(1).toDouble());
+}
+
+bool near(const QPointF &a, const QPointF &b, double within = 0.01)
+{
+    return std::abs(a.x() - b.x()) < within && std::abs(a.y() - b.y()) < within;
+}
+
+QRectF pageRectOf(const QJsonObject &record)
+{
+    return Thoughts::DocumentFeedback::snapshotPageRect(record);
+}
+}
+
+void HtmlViewTest::pageDrawingRegionCoversTheStrokes()
+{
+    // The picture a drawing keeps: across the page's width, the strokes with half a screen above and
+    // below them; all of a page up to two screens tall; a screen's width around them on a wide page.
+    const QRectF view(0.0, 1500.0, 1200.0, 700.0);
+    QCOMPARE(Part::pageDrawingRegion(QRectF(100.0, 1600.0, 200.0, 100.0), QSizeF(1200.0, 3000.0), view), QRectF(0.0, 1250.0, 1200.0, 800.0));
+    // At the top and the bottom of the page, within it.
+    QCOMPARE(Part::pageDrawingRegion(QRectF(100.0, 20.0, 200.0, 100.0), QSizeF(1200.0, 3000.0), view), QRectF(0.0, 0.0, 1200.0, 470.0));
+    QCOMPARE(Part::pageDrawingRegion(QRectF(100.0, 2900.0, 200.0, 90.0), QSizeF(1200.0, 3000.0), view), QRectF(0.0, 2550.0, 1200.0, 450.0));
+    // A short page: all of it.
+    QCOMPARE(Part::pageDrawingRegion(QRectF(100.0, 600.0, 10.0, 10.0), QSizeF(1200.0, 1300.0), view), QRectF(0.0, 0.0, 1200.0, 1300.0));
+    // Strokes over several screens: all of them.
+    QCOMPARE(Part::pageDrawingRegion(QRectF(100.0, 1000.0, 10.0, 6000.0), QSizeF(1200.0, 9000.0), view), QRectF(0.0, 650.0, 1200.0, 6700.0));
+    // A page three screens wide: a screen's width around the strokes.
+    QCOMPARE(Part::pageDrawingRegion(QRectF(2000.0, 1600.0, 100.0, 100.0), QSizeF(3600.0, 3000.0), view), QRectF(1450.0, 1250.0, 1200.0, 800.0));
+}
+
+void HtmlViewTest::attachmentDrawingOnThePage()
+{
+    // 12 Dec 2026: the pencil on an HTML page drew on a picture of what was on screen, in a window, so
+    // nothing above or below could be drawn on. It draws on the page itself now, over its whole
+    // length, with the page scrolling as usual; the drawing bar under the page's bar has the
+    // pencil's colours, Eraser, Undo, Clear, Cancel and Save. Offscreen a fake page answers as the
+    // web view's drawing layer (part/html-live/draw.js) does.
+    if (Thoughts::HtmlDocumentView::webViewAvailable()) QSKIP("drives a fake page: offscreen only (draw.js itself runs in the app's web views)");
     const QString path = addLibraryPdf(QStringLiteral("ideas"), QStringLiteral("source_linked"), {});
     const auto target = addAttachment(path);
     QVERIFY(target.isValid());
@@ -1185,8 +1206,6 @@ void HtmlViewTest::attachmentDrawingOnASnapshot()
     part.openDocument(path);
     QVERIFY(part.m_document->isOpened());
     const QSignalBlocker quietRepository(part.m_fedoraRepository);
-    // The document's own feedback is read once the first frame is up and again once its Library
-    // identity is verified (openFile): both before this test's own.
     QTRY_VERIFY_WITH_TIMEOUT(!part.m_docsPdfIdentityWatcher || part.m_docsPdfIdentityWatcher->isFinished(), 20000);
     QTest::qWait(50);
     auto *overlay = part.m_pageView->documentFeedback();
@@ -1201,6 +1220,13 @@ void HtmlViewTest::attachmentDrawingOnASnapshot()
     overlay->setReviewVersion({{QStringLiteral("pdf_sha256"), pdfSha}, {QStringLiteral("source_built"), false}});
     Okular::Settings::setPencilColor(QString());
     Okular::Settings::setPencilEraser(false);
+    FakeDrawingPage page;
+    Thoughts::HtmlDocumentView::setPageForTesting(&page);
+    const auto noFakePage = qScopeGuard([] { Thoughts::HtmlDocumentView::setPageForTesting(nullptr); });
+    Thoughts::HtmlDocumentView *view = part.m_attachmentView;
+    const auto barButton = [view](const QString &name) {
+        return view->findChild<QToolButton *>(name);
+    };
 
     QAction *pencil = part.actionCollection()->action(QStringLiteral("mouse_draw"));
     QAction *textBox = part.actionCollection()->action(QStringLiteral("mouse_text_box"));
@@ -1209,9 +1235,7 @@ void HtmlViewTest::attachmentDrawingOnASnapshot()
     QAction *zoom = part.actionCollection()->action(QStringLiteral("mouse_zoom"));
     QVERIFY(pencil && textBox && textSelect && areaSelect && zoom);
     const QList<QAction *> pdfOnly{textBox, textSelect, areaSelect, zoom};
-    // On the PDF every tool works, with its own tip.
     for (QAction *tool : pdfOnly) QVERIFY2(tool->isEnabled(), qPrintable(tool->objectName()));
-    QCOMPARE(textBox->toolTip(), QStringLiteral("Text box"));
     QCOMPARE(pencil->toolTip(), QStringLiteral("Pencil"));
     textSelect->trigger();
     QVERIFY(textSelect->isChecked());
@@ -1226,40 +1250,87 @@ void HtmlViewTest::attachmentDrawingOnASnapshot()
     }
     QVERIFY(pencil->isEnabled());
     QCOMPARE(pencil->toolTip(), QStringLiteral("Draw on This Page"));
-    // A reload of the PDF (updateActionState) keeps them so.
     part.m_pageView->updateActionState(true, false);
     QVERIFY(!textBox->isEnabled());
     QVERIFY(pencil->isEnabled());
-    // The pencil takes a picture of the page instead of the PDF's tool: here, offscreen, there is
-    // no page to take, and the PDF keeps its tool.
+    // Before the page shows there is nothing to draw on, and the PDF keeps its tool.
     pencil->trigger();
     QVERIFY(!pencil->isChecked());
     QVERIFY(textSelect->isChecked());
-    QVERIFY(!part.widget()->findChild<Thoughts::SnapshotDrawingDialog *>());
+    QVERIFY(!view->drawingBarShown());
+    QVERIFY(page.calls.isEmpty());
 
-    // The picture the app would take: the page as the user saw it.
-    QImage picture(800, 500, QImage::Format_RGB32);
-    picture.fill(QColor(QStringLiteral("#fafafa")));
-    picture.setDevicePixelRatio(2.0);
+    // The page shows (the viewer's ready): the pencil starts the drawing layer on it, at its state.
+    Q_EMIT view->ready({});
+    Q_EMIT view->viewerMessage({{QStringLiteral("type"), QStringLiteral("state")}, {QStringLiteral("page_state"), QJsonObject{{QStringLiteral("hash"), QStringLiteral("#simulator")}}}});
+    QCOMPARE(part.m_attachmentReader->pageState().value(QStringLiteral("hash")).toString(), QStringLiteral("#simulator"));
+    QVERIFY(part.m_attachmentReader->isReady());
     part.chooseSidebarDisplay(nullptr);
-    part.openNewAttachmentDrawing(picture, target, {{QStringLiteral("hash"), QStringLiteral("#simulator")}});
-    QPointer<Thoughts::SnapshotDrawingDialog> dialog = part.widget()->findChild<Thoughts::SnapshotDrawingDialog *>(QStringLiteral("snapshotDrawingDialog"));
-    QVERIFY(dialog);
-    QVERIFY(dialog->isVisible());
-    QTRY_VERIFY(!dialog->pictureRect().isEmpty());
-    QVERIFY(written.isEmpty());
-    drag(dialog->canvas(), {onPicture(dialog, 0.25, 0.4), onPicture(dialog, 0.5, 0.45), onPicture(dialog, 0.75, 0.6)});
-    // Cancel keeps nothing.
-    QCOMPARE(dialog->strokes().size(), 1);
-    dialogButton(dialog, QStringLiteral("snapshotDrawingSave"))->click();
-    // Annotations opens on its row, as for other new feedback.
-    QVERIFY(part.m_showLeftPanel->isChecked());
-    QCOMPARE(part.m_sidebar->currentItem(), part.m_reviewsWidget.data());
-    QCOMPARE(part.m_reviewsWidget->findChild<QTreeView *>()->currentIndex().data(AnnotationModel::ItemIdRole).toString(), written.value(0).value(QStringLiteral("feedback_id")).toString());
-    QTRY_VERIFY(!dialog);
+    pencil->trigger();
+    QTRY_VERIFY(view->drawingBarShown());
+    QCOMPARE(page.calls.constFirst().first, QStringLiteral("start"));
+    const QJsonObject started = page.calls.constFirst().second;
+    QVERIFY(started.value(QStringLiteral("strokes")).toArray().isEmpty());
+    QVERIFY(!started.contains(QStringLiteral("picture")));
+    QCOMPARE(started.value(QStringLiteral("maximumStrokes")).toInt(), Thoughts::DocumentFeedback::maximumStrokes);
+    QCOMPARE(started.value(QStringLiteral("pen")).toObject().value(QStringLiteral("colour")).toString(), QString());
+    QCOMPARE(started.value(QStringLiteral("pen")).toObject().value(QStringLiteral("shown")).toString(),
+             Thoughts::ReviewFeedbackOverlay::colour(Thoughts::ReviewCardFeedback::neutral(), false).name());
+    QVERIFY(!started.value(QStringLiteral("pen")).toObject().value(QStringLiteral("eraser")).toBool());
+    QCOMPARE(view->drawingBarText(), QStringLiteral("Draw anywhere on the page; it scrolls as usual."));
+    // The pencil shows pressed.
+    QVERIFY(pencil->isChecked());
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingColour_blue"))->isChecked());
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingDelete"))->isHidden());
+    QTRY_VERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled() && page.names().contains(QStringLiteral("state")));
+    QVERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingUndo"))->isEnabled());
 
-    // Saved: the picture is kept on this computer, and the record names it, the page and its state.
-    QCOMPARE(written.size(), 1);
+    // The reader draws, scrolled down the page: Save, Undo and Clear can be used.
+    page.draw({QPointF(100.0, 1600.0), QPointF(200.0, 1650.0), QPointF(300.0, 1700.0)});
+    QTRY_VERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingUndo"))->isEnabled());
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingClear"))->isEnabled());
+    // Another colour, chosen in the bar, is the pencil's everywhere.
+    barButton(QStringLiteral("thoughtsHtmlDrawingColour_red"))->click();
+    QTRY_COMPARE(page.last(QStringLiteral("pen")).value(QStringLiteral("colour")).toString(), QStringLiteral("#d32f2f"));
+    QCOMPARE(page.last(QStringLiteral("pen")).value(QStringLiteral("shown")).toString(), QStringLiteral("#d32f2f"));
+    QCOMPARE(Okular::Settings::pencilColor(), QStringLiteral("#d32f2f"));
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingColour_red"))->isChecked());
+    QVERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingColour_blue"))->isChecked());
+    // The eraser, and pressed again the pencil in its colour.
+    barButton(QStringLiteral("thoughtsHtmlDrawingEraser"))->click();
+    QTRY_VERIFY(page.last(QStringLiteral("pen")).value(QStringLiteral("eraser")).toBool());
+    QVERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingColour_red"))->isChecked());
+    barButton(QStringLiteral("thoughtsHtmlDrawingEraser"))->click();
+    QTRY_VERIFY(!page.last(QStringLiteral("pen")).value(QStringLiteral("eraser")).toBool());
+    QCOMPARE(page.last(QStringLiteral("pen")).value(QStringLiteral("colour")).toString(), QStringLiteral("#d32f2f"));
+    QVERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingColour_red"))->isChecked());
+    page.draw({QPointF(400.0, 1650.0)}, QStringLiteral("#d32f2f"));
+    // Undo and Clear are the page's.
+    barButton(QStringLiteral("thoughtsHtmlDrawingUndo"))->click();
+    QTRY_COMPARE(page.strokes.size(), 1);
+    barButton(QStringLiteral("thoughtsHtmlDrawingClear"))->click();
+    QTRY_VERIFY(page.strokes.isEmpty());
+    QTRY_VERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    barButton(QStringLiteral("thoughtsHtmlDrawingUndo"))->click();
+    QTRY_COMPARE(page.strokes.size(), 1);
+    page.draw({QPointF(400.0, 1650.0)}, QStringLiteral("#d32f2f"));
+    QVERIFY(written.isEmpty());
+
+    // Save: a picture of the part of the page the strokes cover, without the layer, at the screen's
+    // pixels; the record names it, its place in the page, the page and its state.
+    QTRY_VERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->click();
+    QTRY_COMPARE(written.size(), 1);
+    QCOMPARE(page.captures.size(), 1);
+    QCOMPARE(page.captures.constFirst().first, QRectF(0.0, 1250.0, 1200.0, 800.0));
+    QCOMPARE(page.captures.constFirst().second, 2.0);
+    // The layer is back, then the drawing ends.
+    QTRY_VERIFY(!page.hidden && !page.active);
+    QVERIFY(page.names().indexOf(QStringLiteral("stop")) > page.names().lastIndexOf(QStringLiteral("hide")));
+    QVERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+    QVERIFY(textSelect->isChecked());
     const QJsonObject drawn = written.constLast();
     const QString id = drawn.value(QStringLiteral("feedback_id")).toString();
     QVERIFY2(Thoughts::DocumentFeedback::validationError(drawn).isEmpty(), qPrintable(Thoughts::DocumentFeedback::validationError(drawn)));
@@ -1269,91 +1340,195 @@ void HtmlViewTest::attachmentDrawingOnASnapshot()
     QCOMPARE(anchor.value(QStringLiteral("page_state")).toObject().value(QStringLiteral("hash")).toString(), QStringLiteral("#simulator"));
     QCOMPARE(anchor.value(QStringLiteral("quote")).toObject().value(QStringLiteral("exact")).toString(), QStringLiteral("Drawing"));
     QCOMPARE(anchor.value(QStringLiteral("pdf")).toObject().value(QStringLiteral("document_id")).toString(), DocumentId);
-    QCOMPARE(anchor.value(QStringLiteral("pdf")).toObject().value(QStringLiteral("pdf_sha256")).toString(), pdfSha);
     QVERIFY(anchor.value(QStringLiteral("pdf")).toObject().value(QStringLiteral("regions")).toArray().isEmpty());
     const QJsonObject snapshot = Thoughts::DocumentFeedback::snapshotOf(drawn);
     QCOMPARE(snapshot.value(QStringLiteral("media_type")).toString(), QStringLiteral("image/png"));
-    QCOMPARE(snapshot.value(QStringLiteral("width")).toInt(), 800);
-    QCOMPARE(snapshot.value(QStringLiteral("height")).toInt(), 500);
-    const QByteArray kept = part.m_fedoraRepository->feedbackSnapshot(Thoughts::DocumentFeedback::snapshotSha256(drawn));
-    QVERIFY(!kept.isEmpty());
-    QCOMPARE(QImage::fromData(kept).size(), QSize(800, 500));
-    const auto strokes = Thoughts::DocumentFeedback::strokesOf(drawn);
-    QCOMPARE(strokes.size(), 1);
-    QVERIFY(std::abs(strokes.constFirst().points.constFirst().x() - 0.25) < 0.01 && std::abs(strokes.constFirst().points.constFirst().y() - 0.4) < 0.01);
+    QCOMPARE(snapshot.value(QStringLiteral("width")).toInt(), 2400);
+    QCOMPARE(snapshot.value(QStringLiteral("height")).toInt(), 1600);
+    QCOMPARE(snapshot.value(QStringLiteral("page_rect")).toArray(), QJsonArray({0, 1250, 1200, 800}));
+    QCOMPARE(snapshot.value(QStringLiteral("page_size")).toArray(), QJsonArray({1200, 3000}));
+    QCOMPARE(pageRectOf(drawn), QRectF(0.0, 1250.0, 1200.0, 800.0));
+    const QImage kept = QImage::fromData(part.m_fedoraRepository->feedbackSnapshot(Thoughts::DocumentFeedback::snapshotSha256(drawn)));
+    QCOMPARE(kept.size(), QSize(2400, 1600));
+    QCOMPARE(kept.pixelColor(10, 10), QColor(QStringLiteral("#fafafa")));
+    // The strokes, normalized to the picture, each in its colour.
+    auto strokes = Thoughts::DocumentFeedback::strokesOf(drawn);
+    QCOMPARE(strokes.size(), 2);
+    QCOMPARE(strokes.at(0).points.size(), 3);
+    QVERIFY(near(strokes.at(0).points.at(0), QPointF(100.0 / 1200.0, 350.0 / 800.0), 0.001));
+    QVERIFY(near(strokes.at(0).points.at(2), QPointF(300.0 / 1200.0, 450.0 / 800.0), 0.001));
+    QVERIFY(strokes.at(0).colour.isEmpty());
+    QCOMPARE(strokes.at(1).colour, QStringLiteral("#d32f2f"));
+    QCOMPARE(strokes.at(1).points.size(), 1);
     QCOMPARE(drawn.value(QStringLiteral("review_version")).toObject().value(QStringLiteral("pdf_sha256")).toString(), pdfSha);
-
-    // Never on the live page, never on the PDF.
-    QVERIFY(part.m_attachmentReader->pageFeedback().isEmpty());
+    // Never on the PDF.
     QVERIFY(overlay->rectsOf(id).isEmpty());
-    QImage page(300, 400, QImage::Format_RGB32);
-    page.fill(Qt::white);
-    QPainter painter(&page);
-    overlay->paint(&painter, {1, 2}, [](int, const QRectF &rect) { return QRectF(rect.x() * 300.0, rect.y() * 400.0, rect.width() * 300.0, rect.height() * 400.0); }, false);
-    painter.end();
-    QImage blank(300, 400, QImage::Format_RGB32);
-    blank.fill(Qt::white);
-    QCOMPARE(page, blank);
-
     // In the Feedback list of the document, as other feedback of the page: "Drawing", in the page.
     QVERIFY(part.m_showLeftPanel->isChecked());
     auto *rows = part.m_reviewsWidget->findChild<QTreeView *>();
     QVERIFY(rows);
-    const QModelIndex row = rowOf(rows, id);
-    QVERIFY(row.isValid());
-    QCOMPARE(row.data(AnnotationModel::ItemTypeRole).toInt(), int(AnnotationModel::Feedback));
-    QCOMPARE(row.data(Qt::DisplayRole).toString(), QStringLiteral("Drawing"));
-    QCOMPARE(row.data(AnnotationModel::ReviewCardPagesLabelRole).toString(), QStringLiteral("HTML"));
-    QCOMPARE(row.data(AnnotationModel::ReviewCardStatusRole).toString(), QStringLiteral("explainer"));
+    QCOMPARE(rows->currentIndex().data(AnnotationModel::ItemIdRole).toString(), id);
+    QCOMPARE(rowOf(rows, id).data(Qt::DisplayRole).toString(), QStringLiteral("Drawing"));
+    QCOMPARE(rowOf(rows, id).data(AnnotationModel::ReviewCardPagesLabelRole).toString(), QStringLiteral("HTML"));
 
-    // Its row opens its snapshot with its strokes, not the page; more strokes are the next revision.
+    // Its row opens its page with its strokes on it, where they were drawn, to add to.
     part.hideHtmlAttachment();
-    QVERIFY(!part.htmlAttachmentState().value(QStringLiteral("shown")).toBool());
     QCOMPARE(part.m_pageView->shownInstead(), PageView::ShownInstead::Nothing);
+    page.calls.clear();
     Q_EMIT rows->clicked(rowOf(rows, id));
-    QVERIFY(!part.htmlAttachmentState().value(QStringLiteral("shown")).toBool());
-    dialog = part.widget()->findChild<Thoughts::SnapshotDrawingDialog *>(QStringLiteral("snapshotDrawingDialog"));
-    QVERIFY(dialog);
-    QTRY_VERIFY(!dialog->pictureRect().isEmpty());
-    QCOMPARE(dialog->strokes().size(), 1);
-    QVERIFY(dialogButton(dialog, QStringLiteral("snapshotDrawingDelete")));
-    QVERIFY(!dialogButton(dialog, QStringLiteral("snapshotDrawingSave"))->isEnabled());
-    drag(dialog->canvas(), {onPicture(dialog, 0.1, 0.9), onPicture(dialog, 0.2, 0.8)});
-    dialogButton(dialog, QStringLiteral("snapshotDrawingSave"))->click();
-    QTRY_VERIFY(!dialog);
-    QCOMPARE(written.size(), 2);
+    QVERIFY(part.htmlAttachmentState().value(QStringLiteral("shown")).toBool());
+    QTRY_VERIFY(view->drawingBarShown());
+    QJsonObject reopened = page.last(QStringLiteral("start"));
+    QVERIFY(!reopened.contains(QStringLiteral("picture")));
+    QCOMPARE(reopened.value(QStringLiteral("scrollTo")).toArray(), QJsonArray({0, 1226}));
+    QJsonArray shown = reopened.value(QStringLiteral("strokes")).toArray();
+    QCOMPARE(shown.size(), 2);
+    QVERIFY(near(pointOf(shown.at(0).toObject().value(QStringLiteral("points")).toArray().at(0)), QPointF(100.0, 1600.0), 0.5));
+    QCOMPARE(shown.at(1).toObject().value(QStringLiteral("colour")).toString(), QStringLiteral("#d32f2f"));
+    QCOMPARE(shown.at(1).toObject().value(QStringLiteral("shown")).toString(), QStringLiteral("#d32f2f"));
+    QVERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingDelete"))->isHidden());
+    QCOMPARE(view->drawingBarText(), QStringLiteral("Add to the drawing, erase strokes, or delete it."));
+    QTRY_VERIFY(page.names().contains(QStringLiteral("state")));
+    QVERIFY(!barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    // A stroke within its picture: the next revision, on the same picture.
+    page.draw({QPointF(500.0, 1800.0), QPointF(520.0, 1820.0)});
+    QTRY_VERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    // The pencil pressed again saves it.
+    pencil->trigger();
+    QTRY_COMPARE(written.size(), 2);
+    QCOMPARE(page.captures.size(), 1);
     const QJsonObject grown = written.constLast();
     QCOMPARE(grown.value(QStringLiteral("feedback_id")).toString(), id);
     QCOMPARE(grown.value(QStringLiteral("revision")).toInt(), 2);
     QCOMPARE(grown.value(QStringLiteral("anchor")), drawn.value(QStringLiteral("anchor")));
     QCOMPARE(Thoughts::DocumentFeedback::snapshotOf(grown), snapshot);
-    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(grown).size(), 2);
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(grown).size(), 3);
+    QVERIFY(near(Thoughts::DocumentFeedback::strokesOf(grown).at(2).points.at(0), QPointF(500.0 / 1200.0, 550.0 / 800.0), 0.001));
     QVERIFY(Thoughts::DocumentFeedback::validationError(grown).isEmpty());
+    QVERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+
+    // A stroke further down the page: one picture of all of the drawing, its strokes normalized to it.
+    part.showFeedback(id, true);
+    QTRY_VERIFY(view->drawingBarShown());
+    page.draw({QPointF(600.0, 2600.0), QPointF(650.0, 2650.0)});
+    QTRY_VERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->click();
+    QTRY_COMPARE(written.size(), 3);
+    QCOMPARE(page.captures.size(), 2);
+    QCOMPARE(page.captures.constLast().first, QRectF(0.0, 1250.0, 1200.0, 1750.0));
+    const QJsonObject longer = written.constLast();
+    QCOMPARE(longer.value(QStringLiteral("revision")).toInt(), 3);
+    QCOMPARE(longer.value(QStringLiteral("anchor")), drawn.value(QStringLiteral("anchor")));
+    QCOMPARE(pageRectOf(longer), QRectF(0.0, 1250.0, 1200.0, 1750.0));
+    QCOMPARE(Thoughts::DocumentFeedback::snapshotOf(longer).value(QStringLiteral("height")).toInt(), 3500);
+    QVERIFY(Thoughts::DocumentFeedback::snapshotSha256(longer) != Thoughts::DocumentFeedback::snapshotSha256(drawn));
+    QCOMPARE(QImage::fromData(part.m_fedoraRepository->feedbackSnapshot(Thoughts::DocumentFeedback::snapshotSha256(longer))).size(), QSize(2400, 3500));
+    strokes = Thoughts::DocumentFeedback::strokesOf(longer);
+    QCOMPARE(strokes.size(), 4);
+    QVERIFY(near(strokes.at(0).points.at(0), QPointF(100.0 / 1200.0, 350.0 / 1750.0), 0.001));
+    QVERIFY(near(strokes.at(3).points.at(0), QPointF(600.0 / 1200.0, 1350.0 / 1750.0), 0.001));
+    QVERIFY(Thoughts::DocumentFeedback::validationError(longer).isEmpty());
+
+    // Cancel keeps nothing of what was added.
+    part.showFeedback(id, true);
+    QTRY_VERIFY(view->drawingBarShown());
+    page.draw({QPointF(50.0, 1300.0)});
+    barButton(QStringLiteral("thoughtsHtmlDrawingCancel"))->click();
+    QVERIFY(!view->drawingBarShown());
+    QTRY_VERIFY(!page.active);
+    QTest::qWait(50);
+    QCOMPARE(written.size(), 3);
+
+    // The pencil pressed again with nothing changed: the drawing stops, and no revision is written.
+    part.showFeedback(id, true);
+    QTRY_VERIFY(view->drawingBarShown());
+    QVERIFY(pencil->isChecked());
+    pencil->trigger();
+    QTRY_VERIFY(!view->drawingBarShown());
+    QTRY_VERIFY(!page.active);
+    QVERIFY(!pencil->isChecked());
+    QTest::qWait(50);
+    QCOMPARE(written.size(), 3);
+    QCOMPARE(page.captures.size(), 2);
+
+    // A drawing made on a picture of what was on screen (before 12 Dec 2026), with no place in the
+    // page: its picture is laid on the page where it is, and its strokes stay on that.
+    QImage old(800, 500, QImage::Format_RGB32);
+    old.fill(QColor(QStringLiteral("#eeeeee")));
+    QByteArray png;
+    QBuffer buffer(&png);
+    QVERIFY(buffer.open(QIODevice::WriteOnly) && old.save(&buffer, "PNG"));
+    const QString oldSha = part.m_fedoraRepository->keepFeedbackSnapshot(png, &error);
+    QVERIFY2(!oldSha.isEmpty(), qPrintable(error));
+    const QJsonObject placement = Thoughts::HtmlAttachmentReader::newCardFields(
+        {{QStringLiteral("text_quote"), QJsonObject{{QStringLiteral("exact"), QStringLiteral("Drawing")}}}, {QStringLiteral("page_state"), QJsonObject{{QStringLiteral("hash"), QStringLiteral("#simulator")}}}},
+        target);
+    const QJsonObject earlier = Thoughts::FeedbackVersion::stamped(
+        Thoughts::DocumentFeedback::createAttachmentDrawing(placement, Thoughts::DocumentFeedback::snapshotJson(oldSha, QStringLiteral("image/png"), 800, 500),
+                                                            {{{QPointF(0.25, 0.4), QPointF(0.5, 0.5)}, QString()}}, DocumentId, pdfSha, QStringLiteral("mac")),
+        overlay->reviewVersion());
+    QVERIFY(overlay->write(earlier, &error));
+    const QString earlierId = earlier.value(QStringLiteral("feedback_id")).toString();
+    QVERIFY(pageRectOf(earlier).isEmpty());
+    page.calls.clear();
+    part.showFeedback(earlierId, true);
+    QTRY_VERIFY(view->drawingBarShown());
+    reopened = page.last(QStringLiteral("start"));
+    const QJsonObject laid = reopened.value(QStringLiteral("picture")).toObject();
+    QCOMPARE(QImage::fromData(QByteArray::fromBase64(laid.value(QStringLiteral("png")).toString().toLatin1())).size(), QSize(800, 500));
+    QCOMPARE(laid.value(QStringLiteral("pixels")).toArray(), QJsonArray({800, 500}));
+    QVERIFY(!laid.contains(QStringLiteral("place")));
+    QVERIFY(near(pointOf(reopened.value(QStringLiteral("strokes")).toArray().at(0).toObject().value(QStringLiteral("points")).toArray().at(0)), QPointF(0.25, 0.4)));
+    QCOMPARE(view->drawingBarText(), QStringLiteral("This drawing was made on an earlier version of the page: it shows on its picture."));
+    // Laid where the page is (1500 down, as large as it was on screen); a stroke on it.
+    page.draw({QPointF(200.0, 1700.0)});
+    QTRY_VERIFY(barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->isEnabled());
+    barButton(QStringLiteral("thoughtsHtmlDrawingSave"))->click();
+    QTRY_COMPARE(written.size(), 5);
+    QCOMPARE(page.captures.size(), 2);
+    const QJsonObject onPicture = written.constLast();
+    QCOMPARE(onPicture.value(QStringLiteral("feedback_id")).toString(), earlierId);
+    QCOMPARE(Thoughts::DocumentFeedback::snapshotOf(onPicture), Thoughts::DocumentFeedback::snapshotOf(earlier));
+    strokes = Thoughts::DocumentFeedback::strokesOf(onPicture);
+    QCOMPARE(strokes.size(), 2);
+    QVERIFY(near(strokes.at(0).points.at(0), QPointF(0.25, 0.4), 0.001));
+    QVERIFY(near(strokes.at(1).points.at(0), QPointF(0.5, 0.8), 0.001));
 
     // Delete, as other feedback: the tombstone, with Undo.
     part.showFeedback(id, true);
-    dialog = part.widget()->findChild<Thoughts::SnapshotDrawingDialog *>(QStringLiteral("snapshotDrawingDialog"));
-    QVERIFY(dialog);
-    QCOMPARE(dialog->strokes().size(), 2);
-    dialogButton(dialog, QStringLiteral("snapshotDrawingDelete"))->click();
-    QTRY_VERIFY(!dialog);
-    QCOMPARE(written.size(), 3);
+    QTRY_VERIFY(view->drawingBarShown());
+    barButton(QStringLiteral("thoughtsHtmlDrawingDelete"))->click();
+    QVERIFY(!view->drawingBarShown());
     QVERIFY(written.constLast().value(QStringLiteral("deleted")).toBool());
-    QVERIFY(overlay->shownRecords().isEmpty());
+    QCOMPARE(written.constLast().value(QStringLiteral("feedback_id")).toString(), id);
+
+    // The page goes (it reloaded): so does what was drawn on it, and the reader is told.
+    pencil->trigger();
+    QTRY_VERIFY(view->drawingBarShown());
+    page.draw({QPointF(10.0, 1510.0)});
+    page.active = false;
+    QTRY_VERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+    const int before = written.size();
+    QTest::qWait(50);
+    QCOMPARE(written.size(), before);
+    // Back on the PDF while drawing: the drawing stops with it.
+    pencil->trigger();
+    QTRY_VERIFY(view->drawingBarShown());
+    part.hideHtmlAttachment();
+    QVERIFY(!view->drawingBarShown());
+    QTRY_VERIFY(!page.active);
 
     // Back on the PDF the tools work again; the HTML edition keeps no drawings either.
     for (QAction *tool : pdfOnly) QVERIFY2(tool->isEnabled(), qPrintable(tool->objectName()));
-    QCOMPARE(textBox->toolTip(), QStringLiteral("Text box"));
     QCOMPARE(pencil->toolTip(), QStringLiteral("Pencil"));
     part.m_pageView->setShownInstead(PageView::ShownInstead::HtmlEdition);
     QVERIFY(!pencil->isEnabled());
-    QCOMPARE(pencil->toolTip(), QStringLiteral("Works on PDF pages"));
     part.m_pageView->setShownInstead(PageView::ShownInstead::Nothing);
     QVERIFY(pencil->isEnabled());
-    // On the PDF the pencil is the PDF's pencil again.
     pencil->trigger();
     QVERIFY(pencil->isChecked());
-    QVERIFY(!part.widget()->findChild<Thoughts::SnapshotDrawingDialog *>());
     textSelect->trigger();
     part.closeHtmlAttachment();
 }

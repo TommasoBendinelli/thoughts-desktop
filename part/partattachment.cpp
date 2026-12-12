@@ -25,9 +25,9 @@
 #include "pageview.h"
 #include "reviewcardfeedback.h"
 #include "reviewfeedbackeditor.h"
+#include "reviewfeedbackoverlay.h"
 #include "settings.h"
 #include "side_reviews.h"
-#include "snapshotdrawingdialog.h"
 #include "thoughtsplatform.h"
 
 #include <KDirWatch>
@@ -61,6 +61,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <limits>
 
 namespace
 {
@@ -149,6 +150,8 @@ void Part::setupHtmlAttachmentView()
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::takeSnapshotRequested, this, &Part::takeLiveSnapshot);
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::liveLoaded, this, [this](const QUrl &loaded) {
         if (!m_attachmentReader->isLive()) return;
+        // A new document: what was drawn on the one before went with it.
+        if (m_pageDrawing.active) endPageDrawing(i18n("The page changed: the drawing was not saved."));
         m_liveState = LiveLoaded;
         m_liveError.clear();
         // A web tab follows the page (a link within the site) and names itself after it.
@@ -164,6 +167,8 @@ void Part::setupHtmlAttachmentView()
         updateLivePageBar();
         // Back and Forward may now go through the page's own history.
         updateViewActions();
+        // A drawing of this page whose row was opened.
+        showPendingPageDrawing();
     });
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::liveLoadFailed, this, [this](const QString &error) {
         if (!m_attachmentReader->isLive()) return;
@@ -180,6 +185,11 @@ void Part::setupHtmlAttachmentView()
     m_attachmentView->setLiveSelectionFeedbackProvider([this] { return liveSelectionFeedbackOffered(); });
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::messageActionClicked, this, &Part::liveMessageAction);
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::messageCancelClicked, this, &Part::liveMessageCancel);
+    connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::ready, this, [this] {
+        // A new document (the page reloaded itself): what was drawn on the one before went with it.
+        if (m_pageDrawing.active && m_pageDrawing.ready) endPageDrawing(i18n("The page changed: the drawing was not saved."));
+        showPendingPageDrawing();
+    });
     connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::selectionChanged, this, &Part::updateAttachmentSelectionAction);
     connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::reviewMaskChanged, this, &Part::updateAttachmentSelectionAction);
     connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::itemTapped, this, [this](const QJsonObject &message) {
@@ -232,7 +242,7 @@ void Part::setupHtmlAttachmentView()
     });
     // Links of the PDF (core) open the page here instead of the browser.
     Thoughts::setHtmlAttachmentHandler(m_document, this, [this](const QUrl &link) { openHtmlAttachmentLink(link); });
-    // The pencil on the page draws on a snapshot of it (document-feedback.md 10.1).
+    // The pencil on the page draws on it, where it is shown (document-feedback.md 10.1).
     m_pageView->setHtmlPagePencil([this] { drawOnAttachmentPage(); });
     // A newer version of the shown page (Sync): shown in its place, once the writes settled.
     m_attachmentWatcher = new KDirWatch(this);
@@ -267,7 +277,8 @@ void Part::followHtmlAttachmentSource()
 {
     if (!m_attachmentReader || !m_attachmentShown || !m_attachmentReader->isOpen()) return;
     // A card presented on the page keeps it until the review moves on (clearReviewMask).
-    if (m_attachmentReviewShown || !m_attachmentReader->reviewCardId().isEmpty()) {
+    // So does a drawing under way, until it is saved or cancelled.
+    if (m_attachmentReviewShown || !m_attachmentReader->reviewCardId().isEmpty() || m_pageDrawing.active) {
         m_attachmentFollowPending = true;
         return;
     }
@@ -617,6 +628,9 @@ void Part::readWebPageTitle()
 bool Part::showHtmlAttachment(const Thoughts::HtmlAttachmentTarget &target, bool forReview, QString *error, const QString &hash)
 {
     if (!m_attachmentReader || !m_documentStack) return false;
+    // Another page, or another version of it: a drawing under way stops (Save first to keep it).
+    if (m_pageDrawing.active && (target.path != m_pageDrawing.path || target.sha256 != m_pageDrawing.sha256)) endPageDrawing(i18n("The page changed: the drawing was not saved."));
+    if (target.path != m_attachmentReader->target().path) m_pendingPageDrawing.clear();
     const auto owner = attachmentOwner(localFilePath(), m_docsRenderRoot);
     // A live page's stub: its address instead, once the user agreed to its origin on this computer.
     const QUrl live = target.isValid() ? Thoughts::LivePage::stubAddressOfFile(target.file) : QUrl();
@@ -809,6 +823,8 @@ void Part::hideHtmlAttachment()
 {
     // A page's tab shows its page alone (Close closes the tab).
     if (!m_attachmentShown || !m_documentStack || m_attachmentTab) return;
+    endPageDrawing();
+    m_pendingPageDrawing.clear();
     m_attachmentShown = false;
     m_attachmentForReview = false;
     const bool html = m_htmlReader && m_htmlReader->isActive();
@@ -832,6 +848,8 @@ void Part::updateToolsForShownView()
 void Part::closeHtmlAttachment()
 {
     if (!m_attachmentReader) return;
+    endPageDrawing();
+    m_pendingPageDrawing.clear();
     hideHtmlAttachment();
     m_attachmentReviewShown = false;
     setNewerPageVersion(nullptr);
@@ -1317,6 +1335,20 @@ bool Part::requestHtmlAttachmentPicture(const QString &requestId)
 void Part::drawOnAttachmentPage()
 {
     if (!m_attachmentReader || !m_attachmentReader->isOpen() || !m_attachmentShown) return;
+    // The pencil again: the drawing is done; saved if it changed, else it just stops.
+    if (m_pageDrawing.active) {
+        m_pageView->setHtmlPageDrawing(true);
+        if (!m_pageDrawing.ready || m_pageDrawing.saving) return;
+        QPointer<Part> self(this);
+        const QString sha256 = m_pageDrawing.sha256;
+        m_attachmentView->drawingCall(QStringLiteral("state"), {}, [self, sha256](const QJsonObject &state) {
+            if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256 || self->m_pageDrawing.saving) return;
+            if (!state.value(QStringLiteral("ok")).toBool()) self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
+            else if (state.value(QStringLiteral("count")).toInt() > 0 && state.value(QStringLiteral("changed")).toBool()) self->savePageDrawing();
+            else self->endPageDrawing();
+        });
+        return;
+    }
     if (!m_pageView->documentFeedback()->hasDocument()) {
         displayInfoMessage(i18n("Drawings are kept with Library documents, and this page's PDF is not one."), KMessageWidget::Information, 4000);
         return;
@@ -1331,139 +1363,429 @@ void Part::drawOnAttachmentPage()
         return;
     }
     QPointer<Part> self(this);
-    const auto target = m_attachmentReader->target();
-    // The page as the user sees it, with the page state it was in.
-    const auto take = [self, target](const QJsonObject &state) {
-        self->m_attachmentView->snapshotPage([self, target, state](const QImage &image) {
-            if (!self || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != target.sha256) return;
-            if (image.isNull()) {
-                self->displayInfoMessage(i18n("Could not take a picture of this page."), KMessageWidget::Warning, 5000);
-                return;
-            }
-            QImage shown = image;
-            // At the size it has on screen (the snapshot has the screen's pixels).
-            const QWidget *container = self->m_attachmentView->webContainer();
-            if (container && container->width() > 0 && shown.width() > container->width()) shown.setDevicePixelRatio(qreal(shown.width()) / container->width());
-            self->openNewAttachmentDrawing(shown, target, state);
-        });
+    const QString sha256 = m_attachmentReader->target().sha256;
+    const auto start = [self, sha256](const QJsonObject &state) {
+        if (!self || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != sha256 || self->m_pageDrawing.active) return;
+        self->m_pageDrawing = {};
+        self->m_pageDrawing.pageState = state;
+        self->startPageDrawing(QString(), {{QStringLiteral("strokes"), QJsonArray()}}, QRectF(), false);
     };
     // A live page has no viewer to ask for its state (its own address is its place).
     if (live) {
-        take(QJsonObject());
+        start(QJsonObject());
         return;
     }
-    // The page state now (its tab), then the picture.
-    m_attachmentView->call(QStringLiteral("getPageState"), {}, [self, target, take](bool ok, const QJsonValue &result, const QString &) {
-        if (!self || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != target.sha256) return;
-        take(ok && result.isObject() ? result.toObject() : self->m_attachmentReader->pageState());
+    // The page state now (its tab): the drawing belongs to it.
+    m_attachmentView->call(QStringLiteral("getPageState"), {}, [self, start](bool ok, const QJsonValue &result, const QString &) {
+        if (self) start(ok && result.isObject() ? result.toObject() : self->m_attachmentReader->pageState());
     });
 }
 
-Thoughts::SnapshotDrawingDialog *Part::newSnapshotDrawingDialog(const QImage &snapshot, const QJsonObject &record)
+QJsonObject Part::pageDrawingPen() const
 {
-    // One drawing at a time (the dialog is modal).
-    if (m_snapshotDrawing) m_snapshotDrawing->close();
-    // The pencil's colour as chosen last; it starts drawing, not erasing.
-    auto *dialog = new Thoughts::SnapshotDrawingDialog(snapshot, Thoughts::DocumentFeedback::strokesOf(record), !record.isEmpty(), Okular::Settings::pencilColor(), false, widget());
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setModal(true);
-    // A colour chosen here is the pencil's everywhere, as in the menu of its button.
-    connect(dialog, &Thoughts::SnapshotDrawingDialog::pencilChosen, this, [](const QString &colour, bool eraser) {
-        if (eraser) return;
+    const QString colour = Thoughts::DocumentFeedback::strokeColour(Okular::Settings::pencilColor());
+    // The pencil's own blue as on a light page: pages are drawn as their authors made them.
+    const QString shown = colour.isEmpty() ? Thoughts::ReviewFeedbackOverlay::colour(Thoughts::ReviewCardFeedback::neutral(), false).name() : colour;
+    return {{QStringLiteral("colour"), colour}, {QStringLiteral("shown"), shown}, {QStringLiteral("eraser"), m_pageDrawing.eraser}};
+}
+
+void Part::startPageDrawing(const QString &feedbackId, const QJsonObject &args, const QRectF &placed, bool onPicture)
+{
+    if (!m_attachmentReader || !m_attachmentShown) return;
+    if (!m_pageDrawingPoll) {
+        m_pageDrawingPoll = new QTimer(this);
+        m_pageDrawingPoll->setInterval(250);
+        connect(m_pageDrawingPoll, &QTimer::timeout, this, &Part::pollPageDrawing);
+        connect(m_attachmentView, &Thoughts::HtmlDocumentView::drawingPenChosen, this, &Part::choosePageDrawingPen);
+        connect(m_attachmentView, &Thoughts::HtmlDocumentView::drawingSaveRequested, this, &Part::savePageDrawing);
+        connect(m_attachmentView, &Thoughts::HtmlDocumentView::drawingCancelRequested, this, [this] { endPageDrawing(); });
+        connect(m_attachmentView, &Thoughts::HtmlDocumentView::drawingDeleteRequested, this, [this] {
+            const QString id = m_pageDrawing.feedbackId;
+            if (id.isEmpty() || m_pageDrawing.saving) return;
+            // As other feedback is deleted: the tombstone, and Undo for a few seconds.
+            if (m_pageView->deleteDocumentFeedback(id)) endPageDrawing();
+        });
+        for (const auto &[signal, name] : {std::pair{&Thoughts::HtmlDocumentView::drawingUndoRequested, QStringLiteral("undo")},
+                                           std::pair{&Thoughts::HtmlDocumentView::drawingClearRequested, QStringLiteral("clear")}}) {
+            connect(m_attachmentView, signal, this, [this, name = name] {
+                if (!m_pageDrawing.active || !m_pageDrawing.ready || m_pageDrawing.saving) return;
+                QPointer<Part> self(this);
+                m_attachmentView->drawingCall(name, {}, [self](const QJsonObject &) {
+                    if (self) self->pollPageDrawing();
+                });
+            });
+        }
+    }
+    const QString path = m_attachmentReader->target().path;
+    const QString sha256 = m_attachmentReader->target().sha256;
+    const QJsonObject pageState = m_pageDrawing.pageState;
+    m_pageDrawing = {};
+    m_pageDrawing.active = true;
+    m_pageDrawing.feedbackId = feedbackId;
+    m_pageDrawing.path = path;
+    m_pageDrawing.sha256 = sha256;
+    m_pageDrawing.pageState = pageState;
+    m_pageDrawing.placed = placed;
+    m_pageDrawing.onPicture = onPicture;
+    QJsonObject start = args;
+    start.insert(QStringLiteral("pen"), pageDrawingPen());
+    start.insert(QStringLiteral("maximumStrokes"), Thoughts::DocumentFeedback::maximumStrokes);
+    start.insert(QStringLiteral("maximumPoints"), Thoughts::DocumentFeedback::maximumStrokePoints);
+    m_pageView->setHtmlPageDrawing(true);
+    QPointer<Part> self(this);
+    m_attachmentView->drawingCall(QStringLiteral("start"), start, [self, sha256](const QJsonObject &answer) {
+        if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
+        if (!answer.value(QStringLiteral("ok")).toBool()) {
+            self->endPageDrawing(i18n("Could not draw on this page: %1", str(answer, QStringLiteral("error"))));
+            return;
+        }
+        auto &drawing = self->m_pageDrawing;
+        drawing.ready = true;
+        const QString text = drawing.onPicture ? i18n("This drawing was made on an earlier version of the page: it shows on its picture.")
+            : drawing.feedbackId.isEmpty()     ? i18n("Draw anywhere on the page; it scrolls as usual.")
+                                               : i18n("Add to the drawing, erase strokes, or delete it.");
+        self->m_attachmentView->setDrawingBar(true, !drawing.feedbackId.isEmpty(), text);
+        self->m_attachmentView->setDrawingPen(Thoughts::DocumentFeedback::strokeColour(Okular::Settings::pencilColor()), drawing.eraser);
+        self->m_attachmentView->setDrawingButtons(false, false, false, false);
+        self->m_pageDrawingPoll->start();
+        self->pollPageDrawing();
+    });
+}
+
+void Part::choosePageDrawingPen(const QString &colour, bool eraser)
+{
+    if (!m_pageDrawing.active) return;
+    // A colour chosen here is the pencil's everywhere, as in the menu of its button; the eraser is
+    // this drawing's.
+    if (!eraser) {
         Okular::Settings::setPencilColor(colour);
         Okular::Settings::setPencilEraser(false);
         Okular::Settings::self()->save();
-    });
-    m_snapshotDrawing = dialog;
-    return dialog;
+    }
+    m_pageDrawing.eraser = eraser;
+    m_attachmentView->drawingCall(QStringLiteral("pen"), pageDrawingPen(), [](const QJsonObject &) { });
 }
 
-void Part::openNewAttachmentDrawing(QImage snapshot, const Thoughts::HtmlAttachmentTarget &target, const QJsonObject &pageState)
+void Part::pollPageDrawing()
 {
+    if (!m_pageDrawing.active || !m_pageDrawing.ready || m_pageDrawing.saving) return;
+    QPointer<Part> self(this);
+    const QString sha256 = m_pageDrawing.sha256;
+    m_attachmentView->drawingCall(QStringLiteral("state"), {}, [self, sha256](const QJsonObject &state) {
+        if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256 || self->m_pageDrawing.saving) return;
+        if (!state.value(QStringLiteral("ok")).toBool()) {
+            // The page went (it reloaded or left): so did what was drawn on it.
+            if (str(state, QStringLiteral("error")) == QLatin1String("no drawing in this page") || ++self->m_pageDrawing.failures >= 8)
+                self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
+            return;
+        }
+        self->m_pageDrawing.failures = 0;
+        const int count = state.value(QStringLiteral("count")).toInt();
+        self->m_attachmentView->setDrawingButtons(state.value(QStringLiteral("undo")).toBool(), count > 0, count > 0 && state.value(QStringLiteral("changed")).toBool(),
+                                                  state.value(QStringLiteral("full")).toBool());
+    });
+}
+
+void Part::endPageDrawing(const QString &message)
+{
+    if (!m_pageDrawing.active) return;
+    const bool ready = m_pageDrawing.ready;
+    m_pageDrawing = {};
+    if (m_pageDrawingPoll) m_pageDrawingPoll->stop();
+    m_attachmentView->setDrawingBar(false);
+    m_pageView->setHtmlPageDrawing(false);
+    if (ready) m_attachmentView->drawingCall(QStringLiteral("stop"), {}, [](const QJsonObject &) { });
+    if (!message.isEmpty()) displayInfoMessage(message, KMessageWidget::Warning, 5000);
+    // A newer version that came meanwhile.
+    if (m_attachmentFollowPending && m_attachmentFollowTimer) m_attachmentFollowTimer->start();
+}
+
+QRectF Part::pageDrawingRegion(const QRectF &strokes, const QSizeF &page, const QRectF &view)
+{
+    const double pageWidth = std::max({page.width(), view.width(), strokes.right(), 1.0});
+    const double pageHeight = std::max({page.height(), view.height(), strokes.bottom(), 1.0});
+    const double screen = view.height() > 0.0 ? view.height() : 800.0;
+    // Across: the page's width, or a screen's width around the strokes on a page much wider.
+    double left = 0.0;
+    double right = pageWidth;
+    if (view.width() > 0.0 && pageWidth > view.width() * 1.5) {
+        left = std::max(0.0, strokes.center().x() - std::max(view.width(), strokes.width() + 48.0) / 2.0);
+        right = std::min(pageWidth, left + std::max(view.width(), strokes.width() + 48.0));
+        left = std::max(0.0, right - std::max(view.width(), strokes.width() + 48.0));
+    }
+    // Down: all of a short page; else the strokes with half a screen above and below them.
+    double top = 0.0;
+    double bottom = pageHeight;
+    if (pageHeight > screen * 2.0) {
+        top = std::max(0.0, strokes.top() - screen / 2.0);
+        bottom = std::min(pageHeight, strokes.bottom() + screen / 2.0);
+    }
+    return QRectF(QPointF(left, top), QPointF(right, bottom));
+}
+
+void Part::savePageDrawing()
+{
+    if (!m_pageDrawing.active || !m_pageDrawing.ready || m_pageDrawing.saving) return;
+    m_pageDrawing.saving = true;
+    m_attachmentView->setDrawingButtons(false, false, false, false);
+    QPointer<Part> self(this);
+    const QString sha256 = m_pageDrawing.sha256;
+    const auto failed = [self](const QString &error) {
+        if (!self) return;
+        self->m_pageDrawing.saving = false;
+        self->displayInfoMessage(i18n("The drawing could not be saved: %1", error), KMessageWidget::Error, 5000);
+        self->pollPageDrawing();
+    };
+    m_attachmentView->drawingCall(QStringLiteral("strokes"), {}, [self, sha256, failed](const QJsonObject &answer) {
+        if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
+        if (!answer.value(QStringLiteral("ok")).toBool()) {
+            failed(str(answer, QStringLiteral("error")));
+            return;
+        }
+        const QJsonArray strokes = answer.value(QStringLiteral("strokes")).toArray();
+        if (strokes.isEmpty()) {
+            // Nothing to keep: Delete removes a drawing made before.
+            self->m_pageDrawing.saving = false;
+            self->pollPageDrawing();
+            return;
+        }
+        auto &drawing = self->m_pageDrawing;
+        // On its picture: the picture stays as it is.
+        if (drawing.onPicture) {
+            self->writePageDrawing(answer, drawing.placed, QImage());
+            return;
+        }
+        // (Points by hand: QRectF::united drops a rect of no size, as a dot's or a line's.)
+        double left = std::numeric_limits<double>::max(), top = left, right = std::numeric_limits<double>::lowest(), bottom = right;
+        for (const QJsonValue &stroke : strokes) {
+            for (const QJsonValue &point : stroke.toObject().value(QStringLiteral("points")).toArray()) {
+                const double x = point.toArray().at(0).toDouble();
+                const double y = point.toArray().at(1).toDouble();
+                left = std::min(left, x);
+                right = std::max(right, x);
+                top = std::min(top, y);
+                bottom = std::max(bottom, y);
+            }
+        }
+        if (left > right) {
+            failed(i18n("the strokes have no points"));
+            return;
+        }
+        const QRectF covered(QPointF(left, top), QPointF(right, bottom));
+        // Still within the picture it has: the same picture.
+        const QRectF &placed = drawing.placed;
+        if (!placed.isEmpty() && placed.left() <= left && right <= placed.right() && placed.top() <= top && bottom <= placed.bottom()) {
+            self->writePageDrawing(answer, drawing.placed, QImage());
+            return;
+        }
+        const QJsonArray page = answer.value(QStringLiteral("page")).toArray();
+        const QJsonArray view = answer.value(QStringLiteral("view")).toArray();
+        QRectF region = pageDrawingRegion(covered, QSizeF(page.at(0).toDouble(), page.at(1).toDouble()),
+                                          QRectF(view.at(0).toDouble(), view.at(1).toDouble(), view.at(2).toDouble(), view.at(3).toDouble()));
+        // A drawing that grew past its picture: one picture of all of it.
+        if (!drawing.placed.isEmpty()) region = region.united(drawing.placed);
+        // The screen's pixels, at most `largest` on a side (the server keeps up to 20000).
+        constexpr double largest = 8192.0;
+        const double ratio = std::max(1.0, answer.value(QStringLiteral("ratio")).toDouble(1.0));
+        const double scale = std::min(ratio, largest / std::max(region.width(), region.height()));
+        // The page without the drawing layer, then the layer again.
+        self->m_attachmentView->drawingCall(QStringLiteral("hide"), {{QStringLiteral("hidden"), true}}, [self, sha256, answer, region, scale, failed](const QJsonObject &) {
+            if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
+            // A frame without it, for a web view that pictures what it last drew.
+            QTimer::singleShot(120, self, [self, sha256, answer, region, scale, failed] {
+                if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
+                self->m_attachmentView->capturePageRegion(region, scale, [self, sha256, answer, region, failed](const QImage &picture) {
+                    if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
+                    self->m_attachmentView->drawingCall(QStringLiteral("hide"), {{QStringLiteral("hidden"), false}}, [](const QJsonObject &) { });
+                    if (picture.isNull()) {
+                        failed(i18n("Could not take a picture of this page."));
+                        return;
+                    }
+                    self->writePageDrawing(answer, region, picture);
+                });
+            });
+        });
+    });
+}
+
+void Part::writePageDrawing(const QJsonObject &answer, const QRectF &region, const QImage &picture)
+{
+    auto &drawing = m_pageDrawing;
     auto *overlay = m_pageView->documentFeedback();
-    // Its anchor is that of feedback in the page (§8), with the page state the snapshot shows.
-    const QJsonObject placement = Thoughts::HtmlAttachmentReader::newCardFields(
-        {{QStringLiteral("text_quote"), QJsonObject{{QStringLiteral("exact"), QStringLiteral("Drawing")}}}, {QStringLiteral("page_state"), pageState}}, target);
-    if (placement.isEmpty() || !overlay->hasDocument()) {
-        displayInfoMessage(i18n("Drawings are kept with Library documents, and this page's PDF is not one."), KMessageWidget::Information, 4000);
-        return;
+    QString error;
+    // The strokes, normalized to the picture (or to the picture laid on the page).
+    QRectF onto = region;
+    if (drawing.onPicture) {
+        const QJsonArray laid = answer.value(QStringLiteral("picture")).toArray();
+        if (laid.size() == 4) onto = QRectF(laid.at(0).toDouble(), laid.at(1).toDouble(), laid.at(2).toDouble(), laid.at(3).toDouble());
     }
-    // A picture of a screen; the server keeps one up to 20000 pixels on a side.
-    constexpr int largest = 8192;
-    if (std::max(snapshot.width(), snapshot.height()) > largest) {
-        const qreal ratio = snapshot.devicePixelRatio() * largest / std::max(snapshot.width(), snapshot.height());
-        snapshot = snapshot.scaled(QSize(largest, largest), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        snapshot.setDevicePixelRatio(ratio);
+    QList<Thoughts::DocumentFeedback::Stroke> strokes;
+    if (onto.isEmpty()) error = i18n("The drawing has no place on the page.");
+    for (const QJsonValue &value : answer.value(QStringLiteral("strokes")).toArray()) {
+        const QJsonObject stroke = value.toObject();
+        Thoughts::DocumentFeedback::Stroke normalized;
+        normalized.colour = Thoughts::DocumentFeedback::strokeColour(str(stroke, QStringLiteral("colour")));
+        for (const QJsonValue &point : stroke.value(QStringLiteral("points")).toArray()) {
+            const QJsonArray at = point.toArray();
+            normalized.points.append(QPointF(std::clamp((at.at(0).toDouble() - onto.left()) / onto.width(), 0.0, 1.0),
+                                             std::clamp((at.at(1).toDouble() - onto.top()) / onto.height(), 0.0, 1.0)));
+        }
+        if (!normalized.points.isEmpty()) strokes.append(normalized);
     }
-    auto *dialog = newSnapshotDrawingDialog(snapshot, {});
-    connect(dialog, &Thoughts::SnapshotDrawingDialog::saveRequested, this, [this, dialog, snapshot, placement](const QList<Thoughts::DocumentFeedback::Stroke> &strokes) {
-        auto *overlay = m_pageView->documentFeedback();
+    QJsonObject snapshot;
+    if (error.isEmpty() && !picture.isNull()) {
         // The picture first: it is kept here and uploaded before the record (FedoraRepository).
         QByteArray png;
         QBuffer buffer(&png);
-        QString error;
-        const QString sha256 = buffer.open(QIODevice::WriteOnly) && snapshot.save(&buffer, "PNG") && m_fedoraRepository
-            ? m_fedoraRepository->keepFeedbackSnapshot(png, &error) : QString();
-        if (sha256.isEmpty()) {
-            displayInfoMessage(i18n("The drawing could not be saved: %1", error.isEmpty() ? i18n("The picture of the page could not be kept.") : error), KMessageWidget::Error, 5000);
-            return;
-        }
-        const QJsonObject record = Thoughts::FeedbackVersion::stamped(
-            Thoughts::DocumentFeedback::createAttachmentDrawing(placement, Thoughts::DocumentFeedback::snapshotJson(sha256, QStringLiteral("image/png"), snapshot.width(), snapshot.height()),
-                                                                strokes, overlay->documentId(), overlay->pdfSha256(), Thoughts::Platform::reviewOriginId()),
-            overlay->reviewVersion());
-        error = Thoughts::DocumentFeedback::validationError(record);
-        if (!error.isEmpty() || !overlay->write(record, &error)) {
-            displayInfoMessage(i18n("The drawing could not be saved: %1", error), KMessageWidget::Error, 5000);
-            return;
-        }
-        dialog->accept();
-        if (showAnnotationsForNewEntry()) m_reviewsWidget->selectFeedback(str(record, QStringLiteral("feedback_id")));
-    });
-    dialog->show();
+        const QString sha256 = buffer.open(QIODevice::WriteOnly) && picture.save(&buffer, "PNG") && m_fedoraRepository ? m_fedoraRepository->keepFeedbackSnapshot(png, &error)
+                                                                                                                : QString();
+        if (sha256.isEmpty() && error.isEmpty()) error = i18n("The picture of the page could not be kept.");
+        const QJsonArray page = answer.value(QStringLiteral("page")).toArray();
+        if (error.isEmpty())
+            snapshot = Thoughts::DocumentFeedback::withPagePlace(Thoughts::DocumentFeedback::snapshotJson(sha256, QStringLiteral("image/png"), picture.width(), picture.height()), region,
+                                                                 QSizeF(page.at(0).toDouble(), page.at(1).toDouble()));
+    }
+    QJsonObject record;
+    if (error.isEmpty() && drawing.feedbackId.isEmpty()) {
+        // Its anchor is that of feedback in the page (§8), with the page state it was drawn in, and on
+        // a live page the load it was drawn on.
+        Thoughts::HtmlAttachmentTarget target = m_attachmentReader->target();
+        QJsonObject placement = Thoughts::HtmlAttachmentReader::newCardFields(
+            {{QStringLiteral("text_quote"), QJsonObject{{QStringLiteral("exact"), QStringLiteral("Drawing")}}}, {QStringLiteral("page_state"), drawing.pageState}}, target);
+        if (!placement.isEmpty() && m_attachmentReader->isLive() && !m_liveLoadedAt.isEmpty())
+            placement.insert(QStringLiteral("live"), QJsonObject{{QStringLiteral("address"), m_attachmentReader->liveAddress().toString()},
+                                                                 {QStringLiteral("loaded_at"), m_liveLoadedAt}});
+        if (placement.isEmpty() || !overlay->hasDocument()) error = i18n("Drawings are kept with Library documents, and this page's PDF is not one.");
+        else
+            record = Thoughts::FeedbackVersion::stamped(Thoughts::DocumentFeedback::createAttachmentDrawing(placement, snapshot, strokes, overlay->documentId(), overlay->pdfSha256(),
+                                                                                                            Thoughts::Platform::reviewOriginId()),
+                                                        overlay->reviewVersion());
+    } else if (error.isEmpty()) {
+        const QJsonObject latest = overlay->record(drawing.feedbackId);
+        if (latest.isEmpty() || latest.value(QStringLiteral("deleted")).toBool()) error = i18n("This drawing was deleted.");
+        // The next revision: its anchor as first written, these strokes, and the larger picture if
+        // the drawing grew past its own.
+        else if (!snapshot.isEmpty())
+            record = Thoughts::FeedbackVersion::stamped(Thoughts::DocumentFeedback::withSnapshot(latest, snapshot, strokes, Thoughts::Platform::reviewOriginId()), overlay->reviewVersion());
+        else record = Thoughts::FeedbackVersion::stamped(Thoughts::DocumentFeedback::withStrokes(latest, strokes, Thoughts::Platform::reviewOriginId()), overlay->reviewVersion());
+    }
+    if (error.isEmpty()) error = Thoughts::DocumentFeedback::validationError(record);
+    if (error.isEmpty() && !overlay->write(record, &error) && error.isEmpty()) error = i18n("It could not be written.");
+    if (!error.isEmpty()) {
+        drawing.saving = false;
+        displayInfoMessage(i18n("The drawing could not be saved: %1", error), KMessageWidget::Error, 5000);
+        pollPageDrawing();
+        return;
+    }
+    const bool created = drawing.feedbackId.isEmpty();
+    endPageDrawing();
+    if (created && showAnnotationsForNewEntry()) m_reviewsWidget->selectFeedback(str(record, QStringLiteral("feedback_id")));
 }
 
 void Part::openAttachmentDrawing(const QString &feedbackId)
 {
     const QJsonObject record = m_pageView->documentFeedback()->record(feedbackId);
     if (!Thoughts::DocumentFeedback::isAttachmentDrawing(record) || record.value(QStringLiteral("deleted")).toBool()) return;
+    // Its page, where it was drawn: its own tab, or here, at the page state it was drawn in.
+    const QJsonObject anchor = record.value(QStringLiteral("anchor")).toObject();
+    const QString path = str(anchor.value(QStringLiteral("html_attachment")).toObject(), QStringLiteral("path"));
+    const QString hash = str(anchor.value(QStringLiteral("page_state")).toObject(), QStringLiteral("hash"));
+    if (m_pageDrawing.active && m_pageDrawing.feedbackId == feedbackId) return;
+    endPageDrawing();
+    // Made in a web page a link of this document opened: that page, in its web tab.
+    if (Thoughts::LivePage::isWebPagePath(path)) {
+        if (m_webTab && m_attachmentShown && m_attachmentReader->target().path == path) {
+            m_pendingPageDrawing = feedbackId;
+            showPendingPageDrawing();
+            return;
+        }
+        const QUrl address(str(anchor.value(QStringLiteral("live")).toObject(), QStringLiteral("address")));
+        if (!webTabsAvailable() || !isSignalConnected(QMetaMethod::fromSignal(&Part::requestHtmlAttachmentTab))) {
+            displayInfoMessage(i18n("This drawing was made in the web page %1.", path), KMessageWidget::Information, 6000);
+            return;
+        }
+        Q_EMIT requestHtmlAttachmentTab({{QStringLiteral("path"), path},
+                                         {QStringLiteral("address"), Thoughts::LivePage::webPagePath(address) == path ? address.toString() : path},
+                                         {QStringLiteral("feedback_id"), feedbackId},
+                                         {QStringLiteral("edit"), true}});
+        return;
+    }
+    QString error;
+    const auto target = namedAttachment(anchor.value(QStringLiteral("html_attachment")).toObject(), localFilePath(), m_docsRenderRoot, &error);
+    if (target.isValid() && !m_attachmentReviewShown && wantsHtmlAttachmentTab(target.path)) {
+        Q_EMIT requestHtmlAttachmentTab({{QStringLiteral("path"), target.path}, {QStringLiteral("feedback_id"), feedbackId}, {QStringLiteral("edit"), true}});
+        return;
+    }
+    const bool shown = m_attachmentShown && m_attachmentReader->isOpen() && m_attachmentReader->target().path == target.path;
+    if (!target.isValid() || (!shown && !showHtmlAttachment(target, false, &error, hash))) {
+        displayInfoMessage(error.isEmpty() ? i18n("The HTML attachment of this drawing is not on this computer.") : error, KMessageWidget::Warning, 6000);
+        return;
+    }
+    if (shown && !m_attachmentReader->isLive() && !hash.isEmpty() && str(m_attachmentReader->pageState(), QStringLiteral("hash")) != hash)
+        showHtmlAttachment(target, false, &error, hash);
+    m_pendingPageDrawing = feedbackId;
+    showPendingPageDrawing();
+}
+
+void Part::showPendingPageDrawing()
+{
+    const QString feedbackId = m_pendingPageDrawing;
+    if (feedbackId.isEmpty() || !m_attachmentReader || !m_attachmentShown) return;
+    const QJsonObject record = m_pageView->documentFeedback()->record(feedbackId);
+    if (!Thoughts::DocumentFeedback::isAttachmentDrawing(record) || record.value(QStringLiteral("deleted")).toBool()) {
+        m_pendingPageDrawing.clear();
+        return;
+    }
+    // Once the page shows (the reader's ready, a live page's load).
+    if (m_attachmentReader->isLive() ? m_liveState != LiveLoaded : !m_attachmentReader->isReady()) return;
+    m_pendingPageDrawing.clear();
+    const QJsonObject anchor = record.value(QStringLiteral("anchor")).toObject();
+    const QString path = str(anchor.value(QStringLiteral("html_attachment")).toObject(), QStringLiteral("path"));
+    if (m_attachmentReader->target().path != path) return;
+    const QRectF placed = Thoughts::DocumentFeedback::snapshotPageRect(record);
+    const QList<Thoughts::DocumentFeedback::Stroke> strokes = Thoughts::DocumentFeedback::strokesOf(record);
+    const auto strokesJson = [this, &strokes](const QRectF &onto) {
+        QJsonArray result;
+        for (const auto &stroke : strokes) {
+            QJsonArray points;
+            for (const QPointF &point : stroke.points) points.append(QJsonArray{onto.left() + point.x() * onto.width(), onto.top() + point.y() * onto.height()});
+            result.append(QJsonObject{{QStringLiteral("points"), points},
+                                      {QStringLiteral("colour"), stroke.colour},
+                                      {QStringLiteral("shown"), stroke.colour.isEmpty() ? pageDrawingPen().value(QStringLiteral("shown")).toString() : stroke.colour}});
+        }
+        return result;
+    };
+    m_pageDrawing = {};
+    m_pageDrawing.pageState = anchor.value(QStringLiteral("page_state")).toObject();
+    // On the version it was drawn on, where its place is known: its strokes on the page itself.
+    const QString shownVersion = attachmentVersion(path);
+    if (!placed.isEmpty() && Thoughts::DocumentFeedback::shownOn(record, QString(), shownVersion)) {
+        startPageDrawing(feedbackId,
+                         {{QStringLiteral("strokes"), strokesJson(placed)},
+                          {QStringLiteral("scrollTo"), QJsonArray{std::max(0.0, placed.left()), std::max(0.0, placed.top() - 24.0)}}},
+                         placed, false);
+        return;
+    }
+    // Else on its picture, laid where it lies in the page (or, without its place, where the page is
+    // now): drawn on that, never over what the page shows now.
     const QString sha256 = Thoughts::DocumentFeedback::snapshotSha256(record);
     QPointer<Part> self(this);
-    const auto open = [self, feedbackId, sha256](bool found) {
-        if (!self) return;
-        const QJsonObject current = self->m_pageView->documentFeedback()->record(feedbackId);
-        if (current.isEmpty() || current.value(QStringLiteral("deleted")).toBool()) return;
-        QImage snapshot;
-        if (found && self->m_fedoraRepository) snapshot.loadFromData(self->m_fedoraRepository->feedbackSnapshot(sha256));
-        if (snapshot.isNull()) {
+    const QString pageSha256 = m_attachmentReader->target().sha256;
+    const auto open = [self, feedbackId, placed, pageSha256, strokesJson](bool found) {
+        if (!self || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != pageSha256 || self->m_pageDrawing.active) return;
+        const QByteArray bytes = found && self->m_fedoraRepository ? self->m_fedoraRepository->feedbackSnapshot(Thoughts::DocumentFeedback::snapshotSha256(self->m_pageView->documentFeedback()->record(feedbackId))) : QByteArray();
+        const QImage picture = QImage::fromData(bytes);
+        if (picture.isNull()) {
             self->displayInfoMessage(i18n("The picture of this drawing is not on this computer yet. Sync, then open it again."), KMessageWidget::Warning, 5000);
             return;
         }
-        // The screen's pixels, as when it was taken.
-        snapshot.setDevicePixelRatio(std::max<qreal>(1.0, self->widget()->devicePixelRatioF()));
-        auto *dialog = self->newSnapshotDrawingDialog(snapshot, current);
-        Part *part = self.data();
-        connect(dialog, &Thoughts::SnapshotDrawingDialog::saveRequested, part, [part, dialog, feedbackId](const QList<Thoughts::DocumentFeedback::Stroke> &strokes) {
-            auto *overlay = part->m_pageView->documentFeedback();
-            const QJsonObject latest = overlay->record(feedbackId);
-            QString error;
-            if (latest.isEmpty() || latest.value(QStringLiteral("deleted")).toBool()) error = i18n("This drawing was deleted.");
-            // The next revision: its anchor and snapshot as first written, these strokes.
-            else if (!overlay->write(Thoughts::FeedbackVersion::stamped(Thoughts::DocumentFeedback::withStrokes(latest, strokes, Thoughts::Platform::reviewOriginId()), overlay->reviewVersion()),
-                                     &error)
-                     && error.isEmpty())
-                error = i18n("It could not be written.");
-            if (!error.isEmpty()) {
-                part->displayInfoMessage(i18n("The drawing could not be saved: %1", error), KMessageWidget::Error, 5000);
-                return;
-            }
-            dialog->accept();
-        });
-        // As other feedback is deleted: the tombstone, and Undo for a few seconds.
-        connect(dialog, &Thoughts::SnapshotDrawingDialog::deleteRequested, part, [part, dialog, feedbackId] {
-            if (part->m_pageView->deleteDocumentFeedback(feedbackId)) dialog->accept();
-        });
-        dialog->show();
+        QJsonObject laid{{QStringLiteral("png"), QString::fromLatin1(bytes.toBase64())}, {QStringLiteral("pixels"), QJsonArray{picture.width(), picture.height()}}};
+        if (!placed.isEmpty()) laid.insert(QStringLiteral("place"), QJsonArray{placed.left(), placed.top(), placed.width(), placed.height()});
+        self->startPageDrawing(feedbackId,
+                               {{QStringLiteral("strokes"), strokesJson(QRectF(0.0, 0.0, 1.0, 1.0))},
+                                {QStringLiteral("picture"), laid},
+                                {QStringLiteral("scrollTo"), placed.isEmpty() ? QJsonValue() : QJsonValue(QJsonArray{std::max(0.0, placed.left()), std::max(0.0, placed.top() - 24.0)})}},
+                               placed, true);
     };
     // A drawing made on another computer: its picture comes from the server first.
     if (!m_fedoraRepository) open(false);
@@ -1492,7 +1814,7 @@ QString Part::attachmentVersion(const QString &path)
 void Part::showFeedback(const QString &feedbackId, bool edit)
 {
     const QJsonObject record = m_pageView->documentFeedback()->record(feedbackId);
-    // A drawing in a page is on its snapshot, never on the live page: the snapshot opens, wherever this is.
+    // A drawing in a page: its page opens, with the drawing on it to add to or delete.
     if (Thoughts::DocumentFeedback::isAttachmentDrawing(record)) {
         openAttachmentDrawing(feedbackId);
         return;

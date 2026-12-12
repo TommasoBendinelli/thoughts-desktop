@@ -126,17 +126,30 @@ QJsonObject createDrawing(int page, const QList<Stroke> &strokes, const QString 
 // another client added) stays.
 QJsonObject withStrokes(const QJsonObject &record, const QList<Stroke> &strokes, const QString &originId, const QDateTime &now = QDateTime::currentDateTimeUtc());
 
-// A drawing in an HTML attachment (§10.1): an interactive page has no fixed layout, so it is drawn
-// on a snapshot, a picture of the page as the user saw it, uploaded as an object before the record
-// ("drawing.snapshot": object_sha256, media_type, width and height in pixels). Its strokes are
-// normalized to the snapshot, its anchor is that of §8 with the quote "Drawing", and it is shown as
-// its snapshot with the strokes on top, never on the live page or on the PDF.
+// A drawing in an HTML attachment (§10.1): an interactive page has no fixed layout, so the drawing
+// keeps a snapshot, a picture of the part of the page it was drawn on, uploaded as an object before
+// the record ("drawing.snapshot": object_sha256, media_type, width and height in pixels). Its strokes
+// are normalized to the snapshot, and its anchor is that of §8 with the quote "Drawing". Since 12 Dec
+// 2026 it is drawn on the page where it is shown, and the snapshot says where in the page it lies
+// (snapshotPageRect): on that version of the page its strokes show there; elsewhere, and for a
+// drawing made before (on a picture of what was on screen), it shows as its snapshot with the strokes
+// on top. Never on the PDF.
 bool isAttachmentDrawing(const QJsonObject &record);
 constexpr int maximumSnapshotSide = 20000;
 // drawing.snapshot of @p record (empty without one), and its object.
 QJsonObject snapshotOf(const QJsonObject &record);
 QString snapshotSha256(const QJsonObject &record);
 QJsonObject snapshotJson(const QString &objectSha256, const QString &mediaType, int width, int height);
+// Where @p snapshot lies in its page: "page_rect" [x, y, width, height] in CSS pixels of the page's
+// document (its top left is 0, 0) and "page_size" [width, height], the document's size then.
+QJsonObject withPagePlace(const QJsonObject &snapshot, const QRectF &rect, const QSizeF &page);
+// The snapshot's place in its page; empty when it has none (a drawing made on a picture of what was
+// on screen, before 12 Dec 2026).
+QRectF snapshotPageRect(const QJsonObject &record);
+// The next revision of a drawing in an HTML attachment on a new @p snapshot (grown over more of the
+// page), with @p strokes normalized to it.
+QJsonObject withSnapshot(const QJsonObject &record, const QJsonObject &snapshot, const QList<Stroke> &strokes, const QString &originId,
+                         const QDateTime &now = QDateTime::currentDateTimeUtc());
 // A first write of a drawing on @p snapshot of the page @p placement names
 // (HtmlAttachmentReader::newCardFields: html_attachment and page_state) in the document @p documentId,
 // whose PDF @p pdfSha256 linked the page.

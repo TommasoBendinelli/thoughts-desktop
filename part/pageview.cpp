@@ -3208,6 +3208,14 @@ void PageView::setHtmlPagePencil(std::function<void()> drawOnPage)
     d->htmlPagePencil = std::move(drawOnPage);
 }
 
+void PageView::setHtmlPageDrawing(bool drawing)
+{
+    if (!d->aMouseDraw) return;
+    if (drawing) d->aMouseDraw->setChecked(true);
+    else if (QAction *inUse = mouseModeAction()) inUse->setChecked(true);
+    else d->aMouseDraw->setChecked(false);
+}
+
 void PageView::applyShownInsteadToTools()
 {
     // Before setupActions there are no tools of the reader to grey out.
@@ -3234,7 +3242,7 @@ void PageView::applyShownInsteadToTools()
         tool.action->setToolTip(pdf ? tool.tip : elsewhere);
     }
     if (d->aMouseModeMenu) d->aMouseModeMenu->setEnabled(pdf && d->hasPages);
-    // The pencil draws on a snapshot of an HTML attachment page; the HTML edition keeps no drawings.
+    // The pencil draws on an HTML attachment page where it is shown; the HTML edition keeps no drawings.
     d->aMouseDraw->setEnabled(d->hasPages && d->shownInstead != ShownInstead::HtmlEdition);
     d->aMouseDraw->setToolTip(d->shownInstead == ShownInstead::HtmlEdition ? elsewhere
                                   : d->shownInstead == ShownInstead::HtmlPage ? i18n("Draw on This Page")
@@ -10791,7 +10799,8 @@ void PageView::slotSetMouseTextSelect()
 
 void PageView::slotSetMouseDraw()
 {
-    // On an HTML page the pencil draws on a snapshot of the page; the PDF keeps the tool it had.
+    // On an HTML page the pencil draws on the page where it is shown (and, pressed again while it
+    // does, saves the drawing); the PDF keeps the tool it had.
     if (d->shownInstead == ShownInstead::HtmlPage && d->htmlPagePencil) {
         if (QAction *inUse = mouseModeAction()) inUse->setChecked(true);
         else d->aMouseDraw->setChecked(false);

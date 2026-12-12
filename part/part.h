@@ -84,7 +84,6 @@ class HtmlDocumentView;
 class HtmlReader;
 class HtmlAttachmentReader;
 struct HtmlAttachmentTarget;
-class SnapshotDrawingDialog;
 namespace HtmlEdition
 {
 class Store;
@@ -1101,16 +1100,51 @@ private:
     void replaceShownPage(const Thoughts::HtmlAttachmentTarget &newest, bool announce);
     void setNewerPageVersion(const Thoughts::HtmlAttachmentTarget *newest);
     void updateNewerPageNotice();
-    // Draw on This Page (document-feedback.md 10.1): the pencil on an HTML attachment page takes a
-    // snapshot of the page as the user sees it and opens it to draw on; Save keeps the picture on
-    // this computer and queues the drawing, which the next Sync uploads after its picture. A
-    // drawing's row opens its snapshot with its strokes, to add strokes or delete it. Never drawn on
-    // the live page.
+    // Drawing on an HTML attachment page (document-feedback.md 10.1), where the page is shown (12 Dec
+    // 2026; before, in a window with a picture of what was on screen): the pencil puts a drawing
+    // layer over the page's whole length (part/html-live/draw.js), the page scrolls under it as
+    // usual, and the drawing bar under the page's bar has the pencil's colours, Eraser, Undo, Clear,
+    // Cancel and Save. Save takes a picture of the part of the page the strokes cover (with a screen's
+    // height around them), keeps it on this computer and queues the drawing, its strokes normalized
+    // to the picture and the picture's place in the page, which the next Sync uploads after its
+    // picture. The pencil pressed again saves too. A drawing's row opens its page and shows its
+    // strokes there, to add to, erase or delete; one made on another version of the page, or before
+    // its place was kept, shows on its picture, laid on the page where it was (or where the page is).
     void drawOnAttachmentPage();
-    void openNewAttachmentDrawing(QImage snapshot, const Thoughts::HtmlAttachmentTarget &target, const QJsonObject &pageState);
     void openAttachmentDrawing(const QString &feedbackId);
-    Thoughts::SnapshotDrawingDialog *newSnapshotDrawingDialog(const QImage &snapshot, const QJsonObject &record);
-    QPointer<Thoughts::SnapshotDrawingDialog> m_snapshotDrawing;
+    void showPendingPageDrawing();
+    void startPageDrawing(const QString &feedbackId, const QJsonObject &args, const QRectF &placed, bool onPicture);
+    void endPageDrawing(const QString &message = QString());
+    void savePageDrawing();
+    void writePageDrawing(const QJsonObject &answer, const QRectF &region, const QImage &picture);
+    void pollPageDrawing();
+    void choosePageDrawingPen(const QString &colour, bool eraser);
+    QJsonObject pageDrawingPen() const;
+    // The part of the page a drawing's picture shows: the strokes (@p strokes, CSS pixels of the
+    // document) with a screen's height around them (@p view: what was on screen), across the page's
+    // width (or a screen's width around them on a page much wider than the screen); all of a page
+    // up to two screens tall.
+    static QRectF pageDrawingRegion(const QRectF &strokes, const QSizeF &page, const QRectF &view);
+    struct PageDrawing {
+        bool active = false;
+        bool ready = false;
+        bool saving = false;
+        bool eraser = false;
+        // Empty for a new drawing.
+        QString feedbackId;
+        // The page drawn on (path and version) and its page state then.
+        QString path;
+        QString sha256;
+        QJsonObject pageState;
+        // Where the drawing's picture lies in the page (CSS pixels); empty for a new one.
+        QRectF placed;
+        // Drawn on its earlier picture, laid on the page, and not on the page itself.
+        bool onPicture = false;
+        int failures = 0;
+    } m_pageDrawing;
+    QTimer *m_pageDrawingPoll = nullptr;
+    // A drawing to show once its page is ready (its row was opened).
+    QString m_pendingPageDrawing;
     // The PDF's tools for what is shown: greyed out on an HTML page or the HTML edition.
     void updateToolsForShownView();
     QPointer<TOC> m_toc;

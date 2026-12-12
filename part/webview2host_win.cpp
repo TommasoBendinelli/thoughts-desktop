@@ -862,6 +862,25 @@ void Host::capture(std::function<void(const QImage &)> done)
     }
 }
 
+void Host::captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    if (!m_web || region.isEmpty() || scale <= 0.0) {
+        done(QImage());
+        return;
+    }
+    const QJsonObject clip{{QStringLiteral("x"), region.x()},
+                           {QStringLiteral("y"), region.y()},
+                           {QStringLiteral("width"), region.width()},
+                           {QStringLiteral("height"), region.height()},
+                           {QStringLiteral("scale"), scale}};
+    const QJsonObject params{{QStringLiteral("format"), QStringLiteral("png")}, {QStringLiteral("clip"), clip}, {QStringLiteral("captureBeyondViewport"), true}};
+    devTools(QStringLiteral("Page.captureScreenshot"), params, [done](bool ok, const QJsonObject &reply, const QString &) {
+        QImage image;
+        if (ok) image = QImage::fromData(QByteArray::fromBase64(reply.value(QStringLiteral("data")).toString().toLatin1()), "PNG");
+        done(image);
+    });
+}
+
 void Host::setColorScheme(int mode)
 {
     m_colorScheme = mode;
