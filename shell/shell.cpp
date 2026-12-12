@@ -4312,17 +4312,17 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
         });
     }
     if (live) {
-        // A live page is its site (12 Dec 2026): its address, and that address as a link that
-        // opens it in Thoughts (thoughts://open/web), in place of its name and Copy for agent.
+        // A live page is its site (12 Dec 2026): its address, and that address as a link any
+        // browser opens inside Thoughts Web (<server>/app/?url=), in place of its name and Copy for agent.
         const QString address = siteAddress.toString(QUrl::FullyEncoded);
         QAction *copyUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy URL"));
         copyUrl->setObjectName(QStringLiteral("htmlPageCopyUrlAction"));
         copyUrl->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
         connect(copyUrl, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
-        const QUrl thoughtsLink = Thoughts::webPageLink(siteAddress);
+        const QUrl thoughtsLink = Thoughts::thoughtsWebPageLink(Thoughts::ServerAddress::configured(), siteAddress);
         QAction *copyThoughtsUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Thoughts URL"));
         copyThoughtsUrl->setObjectName(QStringLiteral("htmlPageCopyThoughtsUrlAction"));
-        copyThoughtsUrl->setToolTip(i18n("A link that opens this page in Thoughts instead of the browser"));
+        copyThoughtsUrl->setToolTip(i18n("A link that opens this page inside Thoughts Web, in any browser"));
         copyThoughtsUrl->setEnabled(thoughtsLink.isValid());
         const QString link = thoughtsLink.toString(QUrl::FullyEncoded);
         connect(copyThoughtsUrl, &QAction::triggered, this, [link]() { QApplication::clipboard()->setText(link); });

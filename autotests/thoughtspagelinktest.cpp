@@ -516,6 +516,14 @@ void ThoughtsPageLinkTest::webPageLinksCarryTheAddress()
         QVERIFY2(!Thoughts::parseWebPageLink(wrapped), qPrintable(value));
     }
     QVERIFY(!Thoughts::webPageLink(QUrl(QStringLiteral("https://example.org/") + QString(2100, QLatin1Char('a')))).isValid());
+    // Copy Thoughts URL: the same address inside Thoughts Web, a link any browser opens.
+    QCOMPARE(Thoughts::thoughtsWebPageLink(QStringLiteral("https://thoughts.example.org/"), address).toString(QUrl::FullyEncoded),
+             QStringLiteral("https://thoughts.example.org/app/?url=https%3A%2F%2Fcurves.example.org%3A8443%2F%3Fr%3D7%26x%3Da%2520b%23sec-ft"));
+    const QUrlQuery web(Thoughts::thoughtsWebPageLink(QStringLiteral("https://thoughts.example.org"), address));
+    QCOMPARE(QUrl(web.queryItemValue(QStringLiteral("url"), QUrl::FullyDecoded)).toString(QUrl::FullyEncoded), address.toString(QUrl::FullyEncoded));
+    QVERIFY(!Thoughts::thoughtsWebPageLink(QString(), address).isValid());
+    QVERIFY(!Thoughts::thoughtsWebPageLink(QStringLiteral("ftp://thoughts.example.org"), address).isValid());
+    QVERIFY(!Thoughts::thoughtsWebPageLink(QStringLiteral("https://thoughts.example.org"), QUrl(QStringLiteral("file:///etc/passwd"))).isValid());
     for (const QString &value : {QStringLiteral("thoughts://open/web"), QStringLiteral("thoughts://open/web?url="),
                                  QStringLiteral("thoughts://open/web?url=https%3A%2F%2Fa.org%2F&url=https%3A%2F%2Fb.org%2F"),
                                  QStringLiteral("thoughts://open/web?url=https%3A%2F%2Fa.org%2F#x"), QStringLiteral("thoughts://open/webs?url=https%3A%2F%2Fa.org%2F"),

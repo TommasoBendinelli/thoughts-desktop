@@ -19141,9 +19141,13 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
         menu.actions().at(2)->trigger();
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("http://localhost:18770/"));
         menu.actions().at(3)->trigger();
-        const QString thoughtsUrl = QApplication::clipboard()->text();
+        // The page inside Thoughts Web, a link any browser opens (html-live-pages.md §6.4).
+        QString server = Thoughts::ServerAddress::configured();
+        while (server.endsWith(QLatin1Char('/'))) server.chop(1);
+        QCOMPARE(QApplication::clipboard()->text(), server + QStringLiteral("/app/?url=http%3A%2F%2Flocalhost%3A18770%2F"));
+        // A thoughts://open/web link of the site opens it in Thoughts, in a web tab, not in the browser.
+        const QString thoughtsUrl = Thoughts::webPageLink(address).toString(QUrl::FullyEncoded);
         QCOMPARE(thoughtsUrl, QStringLiteral("thoughts://open/web?url=http%3A%2F%2Flocalhost%3A18770%2F"));
-        // That link opens the site in Thoughts, in a web tab, not in the browser.
         WebLinkCatcher browser;
         QDesktopServices::setUrlHandler(QStringLiteral("http"), &browser, "open");
         const auto unsetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler(QStringLiteral("http")); });

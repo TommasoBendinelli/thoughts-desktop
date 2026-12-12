@@ -77,6 +77,22 @@ inline std::optional<QUrl> parseWebPageLink(const QUrl &url)
     return address;
 }
 
+// The Thoughts Web link of a web page (12 Dec 2026): <server>/app/?url=<the address, percent-
+// encoded>. Any browser opens it as the page inside Thoughts Web, with its feedback, after the
+// sign-in (thoughts-server protocol/html-live-pages.md §6.4); Copy Thoughts URL on a live page's
+// tab writes it. Invalid without a server address or for an address isLinkableWebAddress refuses.
+inline QUrl thoughtsWebPageLink(const QString &serverAddress, const QUrl &address)
+{
+    QString server = serverAddress.trimmed();
+    while (server.endsWith(QLatin1Char('/'))) server.chop(1);
+    const QUrl base(server, QUrl::StrictMode);
+    if (!isLinkableWebAddress(address) || !base.isValid() || (base.scheme() != QLatin1String("https") && base.scheme() != QLatin1String("http"))
+        || base.host().isEmpty()) {
+        return {};
+    }
+    return QUrl(server + QStringLiteral("/app/?url=") + QString::fromLatin1(QUrl::toPercentEncoding(address.toString(QUrl::FullyEncoded))), QUrl::StrictMode);
+}
+
 // Whether @p url is meant as a page link (thoughts://open/...), valid or not.
 inline bool isPageLinkUrl(const QUrl &url)
 {
