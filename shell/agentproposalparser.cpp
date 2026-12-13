@@ -1112,6 +1112,9 @@ bool observeAgentProposalSource(const QString &docsRoot, const QString &sourcePa
     if (!observationLock.tryLock(5000)) return fail(error, QStringLiteral("Proposal history observation is busy."));
     QFile currentSource(sourcePath);
     if (!currentSource.open(QIODevice::ReadOnly) || currentSource.readAll() != source) return fail(error, QStringLiteral("The proposal source changed during observation."));
+    // Closed before the history write below: on Windows an open QFile stops the source being deleted, renamed
+    // or replaced (an editor's save, a Git checkout, Delete Document) for as long as the write takes (29 Nov 2026).
+    currentSource.close();
     if (!latestBatch && !ProposalHistory::latest(docsRoot, &latest, error)) return false;
     QJsonArray additions;
     for (const QString &id : vanishedFrom(latest)) {
