@@ -1982,7 +1982,7 @@ void MainShellTest::testDocumentTitleOpensTheTabMenu()
     QContextMenuEvent event(QContextMenuEvent::Mouse, mainToolBar->mapFromGlobal(global), global);
     QApplication::sendEvent(mainToolBar, &event);
     QVERIFY(names.contains(QStringLiteral("tabContextMenu")));
-    QVERIFY(names.contains(QStringLiteral("copyForAgentAction")));
+    QVERIFY(names.contains(QStringLiteral("tabCopyAction")));
     shell->closeUrl();
 }
 
@@ -2583,11 +2583,9 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     // The same text as the tab menu's Copy for agent.
     QMenu menu;
     shell->addTabContextMenuActions(&menu, shell->m_tabWidget->currentIndex());
-    QAction *tabCopy = menu.findChild<QAction *>(QStringLiteral("copyForAgentAction"));
-    if (!tabCopy) {
-        for (QAction *action : menu.actions())
-            if (action->objectName() == QStringLiteral("copyForAgentAction")) tabCopy = action;
-    }
+    QMenu *copyMenu = menu.findChild<QMenu *>(QStringLiteral("tabCopyMenu"));
+    QVERIFY(copyMenu);
+    QAction *tabCopy = copyMenu->findChild<QAction *>(QStringLiteral("copyForAgentAction"));
     QVERIFY(tabCopy);
     QApplication::clipboard()->clear();
     tabCopy->trigger();
@@ -2604,7 +2602,7 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
         if (action->objectName() == QStringLiteral("sendToAgentAction")) tabSend = action;
     QVERIFY(tabSend && tabSend->menu());
     QCOMPARE(tabSend->text(), QStringLiteral("Send to Agent"));
-    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(tabCopy) + 1);
+    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(copyMenu->menuAction()) + 1);
     struct NotesServer {
         QTcpServer server;
         QHash<QTcpSocket *, QByteArray> buffers;
@@ -2780,7 +2778,9 @@ void MainShellTest::testReaderDisplayTitlesRefreshInactiveTabs()
     QCOMPARE(shell->m_tabWidget->currentIndex(), 1);
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 0);
-    QCOMPARE(menu.actions().at(1)->data().toString(), QStringLiteral("OLMo 3.1"));
+    auto *copyName = menu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyName);
+    QCOMPARE(copyName->data().toString(), QStringLiteral("OLMo 3.1"));
     shell->setActiveTab(0);
     shell->setCaption(QStringLiteral("A PDF metadata title"));
     QCOMPARE(tabTitle(0), QStringLiteral("OLMo 3.1"));
@@ -2813,9 +2813,9 @@ void MainShellTest::testTabRevealInFinderAction()
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 1);
 
-    QCOMPARE(menu.actions().size(), 9);
-    QCOMPARE(menu.actions().at(8)->objectName(), QStringLiteral("documentViewTabAction"));
-    QCOMPARE(menu.actions().at(8)->text(), QStringLiteral("Show as HTML"));
+    QCOMPARE(menu.actions().size(), 8);
+    QCOMPARE(menu.actions().at(7)->objectName(), QStringLiteral("documentViewTabAction"));
+    QCOMPARE(menu.actions().at(7)->text(), QStringLiteral("Show as HTML"));
     QAction *revealInFinderAction = menu.actions().constFirst();
     QCOMPARE(revealInFinderAction->objectName(), QStringLiteral("revealInFinderAction"));
 #ifdef Q_OS_WIN
@@ -2825,30 +2825,37 @@ void MainShellTest::testTabRevealInFinderAction()
 #endif
     QVERIFY(revealInFinderAction->isEnabled());
     QCOMPARE(revealInFinderAction->data().toUrl(), secondUrl);
-    QAction *copyDocumentNameAction = menu.actions().at(1);
+    QMenu *copy = menu.actions().at(1)->menu();
+    QVERIFY(copy);
+    QCOMPARE(copy->title(), QStringLiteral("Copy"));
+    QCOMPARE(copy->actions().size(), 3);
+    QAction *copyDocumentNameAction = copy->actions().at(0);
     QCOMPARE(copyDocumentNameAction->objectName(), QStringLiteral("copyDocumentNameAction"));
-    QCOMPARE(copyDocumentNameAction->text(), QStringLiteral("Copy document name"));
+    QCOMPARE(copyDocumentNameAction->text(), QStringLiteral("Document name"));
     QVERIFY(copyDocumentNameAction->isEnabled());
     QCOMPARE(copyDocumentNameAction->data().toString(), QStringLiteral("file2.pdf"));
     // No Copy project name (removed 24 Nov).
     QVERIFY(std::none_of(menu.actions().cbegin(), menu.actions().cend(), [](const QAction *action) { return action->text() == QStringLiteral("Copy project name"); }));
-    QAction *copyForAgentAction = menu.actions().at(2);
+    QAction *copyUrl = copy->actions().at(1);
+    QCOMPARE(copyUrl->text(), QStringLiteral("Thoughts URL"));
+    QVERIFY(!copyUrl->isEnabled()); // outside the Library
+    QAction *copyForAgentAction = copy->actions().at(2);
     QCOMPARE(copyForAgentAction->objectName(), QStringLiteral("copyForAgentAction"));
-    QCOMPARE(copyForAgentAction->text(), QStringLiteral("Copy for agent"));
+    QCOMPARE(copyForAgentAction->text(), QStringLiteral("For agent"));
     QVERIFY(copyForAgentAction->isEnabled());
     // Whole-document review cards are gone: a document note in a card's Tags window replaces them.
     QVERIFY(!menu.findChild<QAction *>(QStringLiteral("wholeDocumentReviewCardAction")));
-    QAction *sendToAgentAction = menu.actions().at(3);
+    QAction *sendToAgentAction = menu.actions().at(2);
     QCOMPARE(sendToAgentAction->objectName(), QStringLiteral("sendToAgentAction"));
     QCOMPARE(sendToAgentAction->text(), QStringLiteral("Send to Agent"));
     QVERIFY(sendToAgentAction->menu());
     QVERIFY(sendToAgentAction->isEnabled());
-    QVERIFY(menu.actions().at(4)->isSeparator());
-    QAction *moveTabToNewWindowAction = menu.actions().at(5);
+    QVERIFY(menu.actions().at(3)->isSeparator());
+    QAction *moveTabToNewWindowAction = menu.actions().at(4);
     QCOMPARE(moveTabToNewWindowAction->objectName(), QStringLiteral("moveTabToNewWindowAction"));
     QCOMPARE(moveTabToNewWindowAction->text(), QStringLiteral("Move Tab to New Window"));
     QVERIFY(moveTabToNewWindowAction->isEnabled());
-    QAction *closeOtherTabsAction = menu.actions().at(6);
+    QAction *closeOtherTabsAction = menu.actions().at(5);
     QCOMPARE(closeOtherTabsAction->objectName(), QStringLiteral("closeOtherTabsAction"));
     QCOMPARE(closeOtherTabsAction->text(), QStringLiteral("Close Other Tabs"));
     QVERIFY(closeOtherTabsAction->isEnabled());
@@ -2868,10 +2875,11 @@ void MainShellTest::testTabRevealInFinderAction()
     QVERIFY(Thoughts::LibraryProjectStore::recordSourceLink(library.path(), QStringLiteral("file2.pdf"), link));
     QMenu linkedMenu;
     shell->addTabContextMenuActions(&linkedMenu, 1);
-    QCOMPARE(linkedMenu.actions().size(), 10);
-    QAction *copyLinkAction = linkedMenu.actions().at(2);
+    QCOMPARE(linkedMenu.actions().size(), 8);
+    QAction *copyLinkAction = linkedMenu.findChild<QAction *>(QStringLiteral("copyLinkAction"));
+    QVERIFY(copyLinkAction);
     QCOMPARE(copyLinkAction->objectName(), QStringLiteral("copyLinkAction"));
-    QCOMPARE(copyLinkAction->text(), QStringLiteral("Copy link"));
+    QCOMPARE(copyLinkAction->text(), QStringLiteral("Original link"));
     QCOMPARE(copyLinkAction->data().toUrl(), link);
     copyLinkAction->trigger();
     QCOMPARE(QApplication::clipboard()->text(), link.toString());
@@ -3143,7 +3151,20 @@ void MainShellTest::testSidebarShortcut()
 void MainShellTest::testTabCopyDocumentNameAction()
 {
     const QUrl firstUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
-    const QUrl secondUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file2.pdf"));
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/A & B+100% #2.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QUrl secondUrl = QUrl::fromLocalFile(file);
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        qputenv("THOUGHTS_SERVER_URL", savedServer);
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
     const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
 
     Okular::Settings::self()->setShellOpenFileInTabs(true);
@@ -3163,7 +3184,13 @@ void MainShellTest::testTabCopyDocumentNameAction()
     QApplication::clipboard()->setText(QStringLiteral("sentinel"));
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 1);
-    QAction *copyDocumentNameAction = menu.actions().at(1);
+    QAction *copyUrl = menu.findChild<QAction *>(QStringLiteral("copyThoughtsUrlAction"));
+    QVERIFY(copyUrl && copyUrl->isEnabled());
+    copyUrl->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("https://test.example.org/prefix/app/#/library/doc?file=A%20%26%20B%2B100%25%20%232.pdf&page=1"));
+    QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
+    QAction *copyDocumentNameAction = menu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
     QCOMPARE(copyDocumentNameAction->objectName(), QStringLiteral("copyDocumentNameAction"));
     QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
     copyDocumentNameAction->trigger();
@@ -3174,13 +3201,17 @@ void MainShellTest::testTabCopyDocumentNameAction()
     shell->m_tabWidget->setTabText(1, fullDocumentName + QStringLiteral(" *"));
     QMenu modifiedMenu;
     shell->addTabContextMenuActions(&modifiedMenu, 1);
-    QCOMPARE(modifiedMenu.actions().at(1)->data().toString(), fullDocumentName);
+    copyDocumentNameAction = modifiedMenu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
+    QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
 
     // Neither is the mnemonic KDE's accelerator manager adds to tab labels.
     shell->m_tabWidget->setTabText(1, QStringLiteral("&") + fullDocumentName);
     QMenu mnemonicMenu;
     shell->addTabContextMenuActions(&mnemonicMenu, 1);
-    QCOMPARE(mnemonicMenu.actions().at(1)->data().toString(), fullDocumentName);
+    copyDocumentNameAction = mnemonicMenu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
+    QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
 }
 
 void MainShellTest::testAgentDocumentDescription()

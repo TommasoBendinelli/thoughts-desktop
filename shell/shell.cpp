@@ -4190,7 +4190,10 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         menu->insertSeparator(menu->actions().value(1));
     }
 
-    QAction *copyDocumentNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy document name"));
+    QMenu *copyMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+    copyMenu->setObjectName(QStringLiteral("tabCopyMenu"));
+    copyMenu->menuAction()->setObjectName(QStringLiteral("tabCopyAction"));
+    QAction *copyDocumentNameAction = copyMenu->addAction(i18n("Document name"));
     copyDocumentNameAction->setObjectName(QStringLiteral("copyDocumentNameAction"));
     // QTabBar elides the visible label but keeps the complete document name in
     // the tab data, so copy that instead of the truncated painting. KDE's
@@ -4208,11 +4211,35 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         QApplication::clipboard()->setText(documentName);
     });
 
+    // Read the clicked tab, which need not be the active one. An outside PDF can
+    // have the same filename as a Library PDF and must not link to it.
+    QString thoughtsLink;
+    if (url.isLocalFile() && isCurrentLibraryPdf(ShellUtils::docsRoot(), QFileInfo(url.toLocalFile()))) {
+        uint page = 0;
+        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, page));
+        thoughtsLink = Thoughts::thoughtsWebDocumentLink(Thoughts::ServerAddress::configured(), url.fileName(), page);
+    }
+    QAction *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
+    copyThoughtsUrl->setObjectName(QStringLiteral("copyThoughtsUrlAction"));
+    copyThoughtsUrl->setEnabled(!thoughtsLink.isEmpty());
+    copyThoughtsUrl->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a Library PDF and a configured Thoughts server")
+                                                      : i18n("Open this page in Thoughts Web"));
+    connect(copyThoughtsUrl, &QAction::triggered, this, [thoughtsLink]() {
+        if (!thoughtsLink.isEmpty()) QApplication::clipboard()->setText(thoughtsLink);
+    });
+
+    // Paste into Codex or Claude: the document, its source and the reader's place, then the cards
+    // reviewed and the text feedback given on the PDF version on screen.
+    QAction *copyForAgentAction = copyMenu->addAction(i18n("For agent"));
+    copyForAgentAction->setObjectName(QStringLiteral("copyForAgentAction"));
+    copyForAgentAction->setEnabled(url.isLocalFile());
+    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+
     // Only documents imported from a link know where they came from: by this
     // computer, or by Fedora from a URL (an agent's import_pdf).
     const QUrl sourceLink = url.isLocalFile() ? Thoughts::LibraryProjectStore::sourceLinkForPdf(ShellUtils::docsRoot(), url.fileName()) : QUrl();
     if (!sourceLink.isEmpty()) {
-        QAction *copyLinkAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy link"));
+        QAction *copyLinkAction = copyMenu->addAction(i18n("Original link"));
         copyLinkAction->setObjectName(QStringLiteral("copyLinkAction"));
         copyLinkAction->setData(sourceLink);
         connect(copyLinkAction, &QAction::triggered, this, [sourceLink]() {
@@ -4220,12 +4247,6 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         });
     }
 
-    // Paste into Codex or Claude: the document, its source and the reader's place, then the cards
-    // reviewed and the text feedback given on the PDF version on screen.
-    QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
-    copyForAgentAction->setObjectName(QStringLiteral("copyForAgentAction"));
-    copyForAgentAction->setEnabled(url.isLocalFile());
-    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
     // The same, with the page on screen, straight to a session (Send Page's composer, with "To:").
     // The same, sent at once with the page on screen to the session clicked.
     QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));

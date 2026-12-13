@@ -93,6 +93,19 @@ inline QUrl thoughtsWebPageLink(const QString &serverAddress, const QUrl &addres
     return QUrl(server + QStringLiteral("/app/?url=") + QString::fromLatin1(QUrl::toPercentEncoding(address.toString(QUrl::FullyEncoded))), QUrl::StrictMode);
 }
 
+// Thoughts Web resolves a Library PDF by its filename, not its display title or local path.
+// The query belongs to the hash route. Escape the filename before joining the parameters.
+inline QString thoughtsWebDocumentLink(const QString &serverAddress, const QString &filename, uint page)
+{
+    const QString server = ServerAddress::normalized(serverAddress);
+    if (server.isEmpty() || !filename.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) || filename.contains(QLatin1Char('/'))) {
+        return {};
+    }
+    QString link = server + QStringLiteral("/app/#/library/doc?file=") + QString::fromLatin1(QUrl::toPercentEncoding(filename));
+    if (page > 0) link += QStringLiteral("&page=") + QString::number(page);
+    return link;
+}
+
 // Whether @p url is meant as a page link (thoughts://open/...), valid or not.
 inline bool isPageLinkUrl(const QUrl &url)
 {
