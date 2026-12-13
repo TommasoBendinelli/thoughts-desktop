@@ -1351,7 +1351,7 @@ void Reviews::setDocsSourceLinkStatus(DocsSourceLinkState state, int sourceFileC
         QColor dimmedColor = palette().color(QPalette::WindowText);
         dimmedColor.setAlphaF(dimmedColor.alphaF() * 0.35);
         icon = docsSourceLinkIcon(dimmedColor);
-        description = i18n("Not source linked. Only canonical PDFs in current_pdfs are monitored.");
+        description = i18n("This PDF has no LaTeX or Markdown source file.");
     }
 
     m_sourceLinkIndicator->setPixmap(icon.isNull() ? QPixmap() : icon.pixmap(QSize(16, 16), devicePixelRatioF()));
