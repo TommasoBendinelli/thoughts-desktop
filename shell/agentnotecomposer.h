@@ -10,6 +10,8 @@
 #include <optional>
 
 class QLabel;
+class QHBoxLayout;
+class QMimeData;
 class QMenu;
 class QLineEdit;
 class QPlainTextEdit;
@@ -118,7 +120,15 @@ private:
     void updateControls();
     void fitCanvas();
     void send();
-    // New Note: send the words without the page.
+    void setUpPictures(QHBoxLayout *buttons);
+#ifdef Q_OS_MACOS
+    void pickPictures(bool camera);
+#endif
+    bool addPictures(const QMimeData *data);
+    void addPicture(const QByteArray &data);
+    void appendPicture(const std::optional<AgentNotes::ReplyPhoto> &picture, const QString &error);
+    void rebuildPictures();
+    // Keep the comment and any attached pictures.
     void dropPage();
     void updateTo();
     // To:'s menu as the session list is now.
@@ -152,6 +162,10 @@ private:
     QToolButton *m_undo = nullptr;
     QToolButton *m_redo = nullptr;
     QToolButton *m_clear = nullptr;
+    QList<AgentNotes::ReplyPhoto> m_pictures;
+    QWidget *m_strip = nullptr;
+    QToolButton *m_attach = nullptr;
+    bool m_loadingPictures = false;
     QPlainTextEdit *m_comment = nullptr;
     QLabel *m_status = nullptr;
     QPushButton *m_send = nullptr;

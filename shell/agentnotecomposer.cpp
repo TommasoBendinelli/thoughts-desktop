@@ -4,7 +4,18 @@
 
 #include <KLocalizedString>
 
+#include "../part/glassescamera.h"
+#ifdef Q_OS_MACOS
+#include "agentnotepicturesmac.h"
+#endif
+
 #include <QButtonGroup>
+#include <QClipboard>
+#include <QDropEvent>
+#include <QFileDialog>
+#include <QImageReader>
+#include <QMimeData>
+#include <QStandardPaths>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -391,7 +402,7 @@ void AgentNoteComposer::dropPage()
     m_canvas->setImage(QImage());
     m_tools->hide();
     m_scroll->hide();
-    // The words are the note now: the field takes the room the page had.
+    // The comment takes the room the page had.
     m_comment->setMinimumHeight(m_comment->fontMetrics().lineSpacing() * 4 + 14);
     m_comment->setMaximumHeight(QWIDGETSIZE_MAX);
     m_comment->setPlaceholderText(i18n("Your note to the agent"));
@@ -502,7 +513,7 @@ void AgentNoteComposer::setUp(const QString &heading)
     tools->addStretch(1);
     if (m_isPage) {
         m_dropPage = toolButton(QStringLiteral("agentNoteDropPage"), QStringLiteral("edit-delete"), i18n("Without the Page"),
-                                i18n("Send your words alone, without the page"), this);
+                                i18n("Keep your comment and pictures without the page"), this);
         connect(m_dropPage, &QToolButton::clicked, this, &AgentNoteComposer::dropPage);
         tools->addWidget(m_dropPage);
     }
@@ -519,6 +530,15 @@ void AgentNoteComposer::setUp(const QString &heading)
     m_scroll->viewport()->installEventFilter(this);
     outer->addWidget(m_scroll, 1);
 
+    if (m_isPage) {
+        m_strip = new QWidget(this);
+        auto *row = new QHBoxLayout(m_strip);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(4);
+        row->addStretch();
+        m_strip->hide();
+        outer->addWidget(m_strip);
+    }
     m_comment = new QPlainTextEdit(this);
     m_comment->setObjectName(QStringLiteral("agentNoteComposerComment"));
     m_comment->setPlaceholderText(m_isPage ? i18n("A comment for the agent (optional with the page)") : i18n("Your reply to the agent (optional with a drawing)"));
@@ -537,6 +557,7 @@ void AgentNoteComposer::setUp(const QString &heading)
     m_send->setObjectName(QStringLiteral("agentNoteComposerSend"));
     m_send->setDefault(true);
     m_send->setToolTip(QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText));
+    if (m_isPage) setUpPictures(buttons);
     buttons->addWidget(m_status, 1);
     buttons->addWidget(close);
     buttons->addWidget(m_send);
@@ -599,9 +620,174 @@ void AgentNoteComposer::imageReady(const QImage &image)
     updateControls();
 }
 
+void AgentNoteComposer::setUpPictures(QHBoxLayout *buttons)
+{
+    setAcceptDrops(true);
+    installEventFilter(this);
+    m_comment->installEventFilter(this);
+    m_comment->viewport()->installEventFilter(this);
+    m_attach = toolButton(QStringLiteral("agentNoteAttach"), QStringLiteral("list-add"), i18n("Attach"), i18n("Add pictures, paste them, or drop them here"), this);
+    m_attach->setPopupMode(QToolButton::InstantPopup);
+    auto *menu = new QMenu(m_attach);
+    m_attach->setMenu(menu);
+    buttons->addWidget(m_attach);
+#ifdef Q_OS_MACOS
+    menu->addAction(QIcon::fromTheme(QStringLiteral("camera-photo")), i18n("Camera…"), this, [this] { pickPictures(true); });
+    menu->addAction(QIcon::fromTheme(QStringLiteral("folder-pictures")), i18n("Gallery…"), this, [this] { pickPictures(false); });
+#endif
+    if (!GlassesCamera::address().isEmpty()) {
+        menu->addAction(i18n("Glasses Camera"), this, [this] {
+            m_loadingPictures = true;
+            m_status->setText(i18n("Taking a picture with the glasses…"));
+            updateControls();
+            auto *camera = new GlassesCamera(this);
+            QPointer<AgentNoteComposer> guard(this);
+            camera->takePhoto([guard, camera](const GlassesCamera::Photo &photo, GlassesCamera::Problem problem, const QString &) {
+                if (!guard) return;
+                camera->deleteLater();
+                guard->m_loadingPictures = false;
+                guard->m_status->clear();
+                if (problem == GlassesCamera::Problem::None) guard->addPicture(photo.jpeg);
+                else guard->m_status->setText(GlassesCamera::problemText(problem));
+                guard->updateControls();
+            });
+        });
+    }
+    menu->addAction(QIcon::fromTheme(QStringLiteral("document-open")), i18n("Image Files…"), this, [this] {
+        QStringList patterns;
+        for (const QByteArray &format : QImageReader::supportedImageFormats()) patterns.append(QStringLiteral("*.") + QString::fromLatin1(format));
+        const auto files = QFileDialog::getOpenFileNames(this, i18n("Add Pictures"), QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),
+                                                       i18n("Pictures (%1)", patterns.join(QLatin1Char(' '))));
+        if (files.isEmpty()) return;
+        QList<QUrl> urls;
+        for (const QString &path : files) urls.append(QUrl::fromLocalFile(path));
+        QMimeData selection;
+        selection.setUrls(urls);
+        addPictures(&selection);
+    });
+    menu->addAction(QIcon::fromTheme(QStringLiteral("edit-paste")), i18n("Paste Picture"), this, [this] {
+        if (!addPictures(QGuiApplication::clipboard()->mimeData())) m_status->setText(i18n("No picture on the clipboard."));
+    });
+}
+
+#ifdef Q_OS_MACOS
+void AgentNoteComposer::pickPictures(bool camera)
+{
+    m_loadingPictures = true;
+    const QString waiting = camera ? i18n("Waiting for camera…") : i18n("Loading pictures…");
+    m_status->setText(waiting);
+    updateControls();
+    QPointer<AgentNoteComposer> guard(this);
+    const auto receive = [guard, waiting](const QByteArray &data, const QString &error) {
+        if (!guard) return;
+        if (!error.isEmpty()) guard->m_status->setText(error);
+        else if (!data.isEmpty()) guard->addPicture(data);
+        else {
+            guard->m_loadingPictures = false;
+            if (guard->m_status->text() == waiting) guard->m_status->clear();
+            guard->updateControls();
+        }
+    };
+    if (camera) takeNotePicture(receive);
+    else pickNotePictures(AgentNotes::Center::MaxReplyPhotos - m_pictures.size(), receive);
+}
+#endif
+
+bool AgentNoteComposer::addPictures(const QMimeData *data)
+{
+    if (!data || m_sending || m_loadingPictures) return false;
+    m_status->clear();
+    bool files = false;
+    for (const QUrl &url : data->urls()) {
+        if (!url.isLocalFile()) continue;
+        files = true;
+        QFile file(url.toLocalFile());
+        if (m_pictures.size() >= AgentNotes::Center::MaxReplyPhotos) {
+            m_status->setText(i18n("A note can have up to %1 pictures.", AgentNotes::Center::MaxReplyPhotos));
+            break;
+        }
+        if (file.size() > 200 * 1024 * 1024 || !file.open(QIODevice::ReadOnly)) {
+            m_status->setText(i18n("Cannot read %1.", url.fileName()));
+            continue;
+        }
+        addPicture(file.readAll());
+    }
+    if (files) return true;
+    if (!data->hasImage()) return false;
+    QString error;
+    const auto picture = AgentNotes::ReplyPhoto::fromImage(qvariant_cast<QImage>(data->imageData()), &error);
+    appendPicture(picture, error);
+    return true;
+}
+
+void AgentNoteComposer::addPicture(const QByteArray &data)
+{
+    QString error;
+    const auto picture = AgentNotes::ReplyPhoto::fromBytes(data, {}, &error);
+    appendPicture(picture, error);
+}
+
+void AgentNoteComposer::appendPicture(const std::optional<AgentNotes::ReplyPhoto> &picture, const QString &error)
+{
+    if (!picture) {
+        m_status->setText(error);
+        return;
+    }
+    if (m_pictures.size() >= AgentNotes::Center::MaxReplyPhotos) {
+        m_status->setText(i18n("A note can have up to %1 pictures.", AgentNotes::Center::MaxReplyPhotos));
+        return;
+    }
+    m_pictures.append(*picture);
+    rebuildPictures();
+}
+
+void AgentNoteComposer::rebuildPictures()
+{
+    auto *row = static_cast<QHBoxLayout *>(m_strip->layout());
+    while (row->count() > 1) {
+        QLayoutItem *item = row->takeAt(0);
+        item->widget()->hide();
+        item->widget()->deleteLater();
+        delete item;
+    }
+    for (int i = 0; i < m_pictures.size(); ++i) {
+        auto *thumb = new QToolButton(m_strip);
+        thumb->setObjectName(QStringLiteral("agentNoteThumbnail"));
+        thumb->setIcon(QPixmap::fromImage(m_pictures.at(i).thumbnail));
+        thumb->setIconSize(QSize(64, 56));
+        thumb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        thumb->setText(QStringLiteral("×"));
+        thumb->setAccessibleName(i18n("Remove picture %1", i + 1));
+        thumb->setToolTip(thumb->accessibleName());
+        connect(thumb, &QToolButton::clicked, this, [this, i] {
+            m_pictures.removeAt(i);
+            m_status->clear();
+            rebuildPictures();
+        });
+        row->insertWidget(i, thumb);
+    }
+    m_attach->setText(m_pictures.isEmpty() ? i18n("Attach") : i18n("Attach (%1/%2)", int(m_pictures.size()), AgentNotes::Center::MaxReplyPhotos));
+    m_strip->setVisible(!m_pictures.isEmpty());
+    updateControls();
+}
+
 bool AgentNoteComposer::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_scroll->viewport() && event->type() == QEvent::Resize) fitCanvas();
+    if (m_isPage && !m_sending && !m_loadingPictures && m_comment) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove || event->type() == QEvent::Drop) {
+            auto *drop = static_cast<QDropEvent *>(event);
+            if (AgentNotesView::holdsPictures(drop->mimeData())) {
+                drop->acceptProposedAction();
+                if (event->type() == QEvent::Drop) addPictures(drop->mimeData());
+                return true;
+            }
+        }
+        if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Paste)) {
+            const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+            if (AgentNotesView::holdsPictures(mime) && (mime->hasUrls() || !mime->hasText())) return addPictures(mime);
+        }
+    }
     return QDialog::eventFilter(watched, event);
 }
 
@@ -633,11 +819,15 @@ void AgentNoteComposer::updateControls()
     m_clear->setEnabled(ready && !drawing->isEmpty());
     const bool words = !m_comment->toPlainText().trimmed().isEmpty();
     const bool hasContent = !drawing->isEmpty() || words;
-    // A page goes as it is, words alone need words; a reply needs a drawing or a comment.
-    const bool sendable = m_isPage ? (hasPage() ? ready : words) : (ready && hasContent);
+    if (m_isPage) {
+        m_attach->setEnabled(!m_sending && !m_loadingPictures && m_pictures.size() < AgentNotes::Center::MaxReplyPhotos);
+        m_strip->setEnabled(!m_sending && !m_loadingPictures);
+        m_dropPage->setEnabled(!m_sending);
+    }
+    const bool sendable = m_isPage ? (hasPage() ? ready : words || !m_pictures.isEmpty()) : (ready && hasContent);
     // A new note always goes to one chosen agent: none available, none chosen, no Send.
     const bool addressed = !m_isPage || !m_chooseSession || m_recipient.has_value();
-    m_send->setEnabled(sendable && addressed && !m_sending);
+    m_send->setEnabled(sendable && addressed && !m_sending && !m_loadingPictures);
 }
 
 void AgentNoteComposer::send()
@@ -665,6 +855,7 @@ void AgentNoteComposer::send()
             const QString first = m_page.message.trimmed().section(QLatin1Char('\n'), 0, 0).simplified();
             m_page.title = first.size() > 80 ? first.left(79) + QChar(0x2026) : first;
         }
+        if (m_page.title.isEmpty() && !m_pictures.isEmpty()) m_page.title = i18np("Picture", "%1 pictures", int(m_pictures.size()));
         AgentNotes::Center::Page page = m_page;
         const auto session = m_recipient;
         QPointer<AgentSessionList> list = m_sessionList;
@@ -672,7 +863,7 @@ void AgentNoteComposer::send()
             AgentSessionList::preparePage(page, *session);
             if (list) list->setLastSession(*session);
         }
-        m_center->sendPage(page, [finished, page, session, list](bool ok, const QString &error) {
+        m_center->sendPageWithPictures(page, m_pictures, [finished, page, session, list](bool ok, const QString &error) {
             if (ok && session && list) list->pageSent(page, *session);
             finished(ok, error);
         });

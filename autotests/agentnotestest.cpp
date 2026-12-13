@@ -555,6 +555,7 @@ private Q_SLOTS:
     void drawnReplySendsTheComposite();
     void highlightOnTheNoteItself();
     void pageGoesToTheAgent();
+    void newNoteWithPictures();
     void newNoteWithoutAPage();
     void newNoteGoesToAnAgentRunningNow();
     void markNotesAreNeverListed();
@@ -2345,6 +2346,77 @@ void AgentNotesTest::pageGoesToTheAgent()
     QCOMPARE(center.unreadCount(), 0);
     sidebar.selectNote(page.id);
     QVERIFY(!sidebar.findChild<QWidget *>(QStringLiteral("agentNoteReplyBox"))->isVisible());
+}
+
+void AgentNotesTest::newNoteWithPictures()
+{
+    FakeServer server;
+    Client client(cachePath());
+    client.setServer(server.url(), "secret");
+    Center center(&client, statePath());
+    Center::Page page;
+    page.origin.insert(QStringLiteral("conversation_id"), ConversationA);
+    page.image = QImage(1600, 640, QImage::Format_RGB32);
+    page.image.fill(Qt::white);
+    AgentNoteComposer composer(&center, page);
+    composer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&composer));
+    auto *attach = composer.findChild<QToolButton *>(QStringLiteral("agentNoteAttach"));
+    QVERIFY(attach && attach->isVisible());
+#ifdef Q_OS_MACOS
+    QCOMPARE(attach->menu()->actions().at(0)->text(), QStringLiteral("Camera…"));
+    QCOMPARE(attach->menu()->actions().at(1)->text(), QStringLiteral("Gallery…"));
+#endif
+    auto *field = composer.findChild<QPlainTextEdit *>(QStringLiteral("agentNoteComposerComment"));
+    field->setPlainText(QStringLiteral("Compare these pictures."));
+    const qreal ratio = composer.canvas()->width() / 1600.0;
+    drag(composer.canvas(), {QPointF(100, 100) * ratio, QPointF(900, 100) * ratio});
+    QImage photo(400, 200, QImage::Format_RGB32);
+    photo.fill(Qt::red);
+    QMimeData data;
+    data.setImageData(photo);
+    QDragEnterEvent enter(QPoint(4, 4), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(field->viewport(), &enter);
+    QVERIFY(enter.isAccepted());
+    QDropEvent drop(QPointF(4, 4), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(field->viewport(), &drop);
+    QCOMPARE(composer.m_pictures.size(), 1);
+    photo.fill(Qt::blue);
+    QGuiApplication::clipboard()->setImage(photo);
+    QTest::keyClick(field, Qt::Key_V, Qt::ControlModifier);
+    QCOMPARE(composer.m_pictures.size(), 2);
+    QCOMPARE(field->toPlainText(), QStringLiteral("Compare these pictures."));
+    composer.m_send->click();
+    QVERIFY(waitFor([&] { return !composer.isVisible(); }));
+    const QJsonObject body = server.bodies.last();
+    QCOMPARE(body.value(QStringLiteral("message")).toString(), QStringLiteral("Compare these pictures."));
+    QCOMPARE(body.value(QStringLiteral("origin")).toObject().value(QStringLiteral("stroke_count")).toInt(), 1);
+    const QImage sent = QImage::fromData(QByteArray::fromBase64(body.value(QStringLiteral("image")).toObject().value(QStringLiteral("data_base64")).toString().toLatin1()));
+    QCOMPARE(sent.size(), QSize(1600, 1072));
+    QVERIFY(sent.pixelColor(500, 100).red() < 40);
+    QVERIFY(sent.pixelColor(800, 750).red() > 230 && sent.pixelColor(800, 750).blue() < 30);
+    QVERIFY(sent.pixelColor(800, 970).blue() > 230 && sent.pixelColor(800, 970).red() < 30);
+
+    AgentNoteComposer single(&center, page);
+    single.show();
+    QVERIFY(single.addPictures(&data));
+    single.dropPage();
+    QVERIFY(single.m_send->isEnabled());
+    single.findChild<QToolButton *>(QStringLiteral("agentNoteThumbnail"))->click();
+    QVERIFY(!single.m_send->isEnabled());
+    single.addPicture("not an image");
+    QVERIFY(!single.m_send->isEnabled());
+    for (int i = 0; i < Center::MaxReplyPhotos + 1; ++i) single.addPictures(&data);
+    QCOMPARE(single.m_pictures.size(), Center::MaxReplyPhotos);
+    QVERIFY(!single.m_attach->isEnabled());
+    while (single.m_pictures.size() > 1) single.m_pictures.removeLast();
+    single.rebuildPictures();
+    const QByteArray original = single.m_pictures.first().bytes;
+    single.m_send->click();
+    QVERIFY(waitFor([&] { return !single.isVisible(); }));
+    const QJsonObject alone = server.bodies.last();
+    QVERIFY(!alone.value(QStringLiteral("title")).toString().isEmpty());
+    QCOMPARE(QByteArray::fromBase64(alone.value(QStringLiteral("image")).toObject().value(QStringLiteral("data_base64")).toString().toLatin1()), original);
 }
 
 // New Note with no PDF open, or with its page left out: words alone, no picture (server

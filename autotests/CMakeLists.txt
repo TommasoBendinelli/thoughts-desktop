@@ -275,6 +275,12 @@ if(BUILD_DESKTOP)
         TEST_NAME "agentnotestest"
         LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n KF6::ConfigCore thoughtsplatform thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        enable_language(OBJCXX)
+        set_source_files_properties(../shell/agentnotepicturesmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_sources(agentnotestest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(agentnotestest "-framework AppKit" "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
 
     # The phone's Start a new study session on this computer: which pages are acted on, the
     # consent, the claude/codex command lines and their answers, and against a fake server with a
@@ -359,6 +365,10 @@ if(BUILD_DESKTOP)
         TEST_NAME "mainshelltest"
         LINK_LIBRARIES OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        target_sources(mainshelltest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(mainshelltest "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
     target_compile_definitions(mainshelltest PRIVATE OKULAR_BINARY="$<TARGET_FILE:thoughts>")
     # thoughts generates shell/ui_welcomescreen.h, which the test compiles. The
     # generators the test opens documents with (PDF, EPUB, ...) must load from
@@ -398,6 +408,10 @@ if(BUILD_DESKTOP)
         TEST_NAME "annotationtoolbartest"
         LINK_LIBRARIES OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        target_sources(annotationtoolbartest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(annotationtoolbartest "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
 
     if(APPLE)
         target_sources(annotationtoolbartest PRIVATE ../shell/readerchromemac.mm ../shell/visualstudiocodemac.mm)

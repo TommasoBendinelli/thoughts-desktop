@@ -2468,22 +2468,84 @@ void Center::finishReply(const QString &noteId, bool ok, const QString &error)
     if (auto done = m_replyCallbacks.take(noteId)) done(ok, error);
 }
 
+// New notes have a single image on every client. Keep the annotated page above the pictures,
+// in selection order, and fit the whole sheet within the server's image limits.
+static QImage noteSheet(const QImage &page, const QList<ReplyPhoto> &photos)
+{
+    const int columns = photos.size() > 2 ? 2 : 1;
+    const int gap = 16;
+    const int width = qBound(1600, qMax(page.width(), columns * 1280), 3200);
+    const int cell = (width - (columns - 1) * gap) / columns;
+    QSize pageSize = page.size();
+    if (pageSize.width() > width || pageSize.height() > 4096) pageSize.scale(width, 4096, Qt::KeepAspectRatio);
+    int height = pageSize.height();
+    QList<QRect> boxes;
+    for (int i = 0; i < photos.size(); i += columns) {
+        if (height) height += gap;
+        int rowHeight = 0;
+        for (int j = 0; j < columns && i + j < photos.size(); ++j) {
+            QSize size = photos.at(i + j).size;
+            if (size.width() > cell || size.height() > 1800) size.scale(cell, 1800, Qt::KeepAspectRatio);
+            boxes.append(QRect(QPoint(j * (cell + gap) + (cell - size.width()) / 2, height), size));
+            rowHeight = qMax(rowHeight, size.height());
+        }
+        height += rowHeight;
+    }
+    const double scale = qMin(1.0, double(ReplyPhoto::MaxSide) / height);
+    QImage sheet(qRound(width * scale), qRound(height * scale), QImage::Format_RGB32);
+    if (sheet.isNull()) return {};
+    sheet.fill(Qt::white);
+    QPainter painter(&sheet);
+    painter.scale(scale, scale);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (!page.isNull()) painter.drawImage(QRect(QPoint((width - pageSize.width()) / 2, 0), pageSize), page);
+    for (int i = 0; i < photos.size(); ++i) {
+        const QImage photo = QImage::fromData(photos.at(i).bytes);
+        if (photo.isNull()) return {};
+        painter.drawImage(boxes.at(i), photo);
+    }
+    return sheet;
+}
+
 void Center::sendPage(const Page &page, std::function<void(bool, const QString &)> done)
 {
-    // New Note with no document open: words alone (server agent_note_text_pages_v1, 29 Nov 2026).
-    const bool pictured = !page.image.isNull();
+    sendPageWithPictures(page, {}, std::move(done));
+}
+
+void Center::sendPageWithPictures(const Page &page, const QList<ReplyPhoto> &pictures, std::function<void(bool, const QString &)> done)
+{
+    const bool pictured = !page.image.isNull() || !pictures.isEmpty();
     const QString words = page.verbatim ? page.message : page.message.trimmed();
     if (!pictured && words.isEmpty()) {
         if (done) done(false, i18n("Write something to send."));
         return;
     }
-    const bool drawn = pictured && !page.drawing.isNull() && !page.drawing.isEmpty();
-    QByteArray png;
-    if (pictured) {
-        const QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
-        QBuffer buffer(&png);
-        buffer.open(QIODevice::WriteOnly);
-        image.save(&buffer, "PNG");
+    const bool drawn = !page.image.isNull() && !page.drawing.isNull() && !page.drawing.isEmpty();
+    QByteArray bytes;
+    QString type = QStringLiteral("image/png");
+    if (page.image.isNull() && pictures.size() == 1) {
+        bytes = pictures.first().bytes;
+        type = pictures.first().mediaType;
+    } else if (pictured) {
+        QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
+        if (!pictures.isEmpty()) image = noteSheet(image, pictures);
+        const auto encode = [&](const char *format, int quality) {
+            QBuffer buffer(&bytes);
+            buffer.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            return image.save(&buffer, format, quality);
+        };
+        if (pictures.isEmpty()) encode("PNG", -1);
+        else {
+            type = QStringLiteral("image/jpeg");
+            for (const int quality : {95, 85, 70}) {
+                if (encode("JPEG", quality) && bytes.size() <= ReplyPhoto::MaxBytes) break;
+                bytes.clear();
+            }
+        }
+    }
+    if (pictured && (bytes.isEmpty() || bytes.size() > ReplyPhoto::MaxBytes)) {
+        if (done) done(false, i18n("Could not prepare the picture. Try smaller images."));
+        return;
     }
     // As the phone's study mode: a note from this device, origin.kind "phone_page".
     QJsonObject origin{{QStringLiteral("kind"), QStringLiteral("phone_page")},
@@ -2502,7 +2564,7 @@ void Center::sendPage(const Page &page, std::function<void(bool, const QString &
                      {QStringLiteral("origin"), origin}};
     if (pictured)
         body.insert(QStringLiteral("image"),
-                    QJsonObject{{QStringLiteral("media_type"), QStringLiteral("image/png")}, {QStringLiteral("data_base64"), QString::fromLatin1(png.toBase64())}});
+                    QJsonObject{{QStringLiteral("media_type"), type}, {QStringLiteral("data_base64"), QString::fromLatin1(bytes.toBase64())}});
     if (!words.isEmpty()) body.insert(QStringLiteral("message"), words);
     if (!page.documentId.isEmpty()) body.insert(QStringLiteral("document_id"), page.documentId);
     if (!page.documentFilename.isEmpty()) body.insert(QStringLiteral("document_filename"), page.documentFilename);

@@ -107,6 +107,8 @@ class AgentNotesView : public QWidget
     friend class ::MainShellTest;
 
 public:
+    // Whether @p mime holds pictures (image data, or files that are pictures).
+    static bool holdsPictures(const QMimeData *mime);
     struct DocumentLink {
         QString path;  // empty: not on this Mac
         QString title;
@@ -204,8 +206,6 @@ private:
     void rebuildReplies(const AgentNotes::Note &note);
     void loadImage(AgentNoteImageView *view, const QString &url, const QString &sha256, const QString &mediaType);
     // Pictures for the reply: dropped, pasted (⌘V), chosen with Picture…, or taken with Glasses.
-    // Whether @p mime holds pictures (image data, or files that are pictures).
-    static bool holdsPictures(const QMimeData *mime);
     // Adds the pictures of @p mime to the shown note's reply draft; false when it holds none.
     bool addPictures(const QMimeData *mime);
     void addPictureBytes(const QByteArray &bytes, const QString &capture);

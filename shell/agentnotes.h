@@ -836,6 +836,7 @@ public:
         // The message goes exactly as it is (Send to Agent: Copy for agent's text), not trimmed.
         bool verbatim = false;
     };
+    void sendPageWithPictures(const Page &page, const QList<ReplyPhoto> &pictures, std::function<void(bool ok, const QString &error)> done);
     void sendPage(const Page &page, std::function<void(bool ok, const QString &error)> done = {});
 
     // Deletes the note on the server (for every device) and here.
