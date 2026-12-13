@@ -338,6 +338,9 @@ public:
     QString ownWordsPath(bool create = false) const;
     // Opens the user's own words to edit; saving shows them on the page at once.
     void editOwnWords();
+    // How many cards were reviewed after a time: the page asks for a Refresh when cards were studied since it was
+    // written.
+    void setReviewedSince(std::function<int(const QDateTime &)> count);
 
 Q_SIGNALS:
     // A cited card was clicked: show it in Browse cards.
@@ -355,6 +358,7 @@ private:
     // A Library note path (docs-root relative) by its file name, from library-projects.json.
     QString libraryNotePath(const QString &name) const;
     QDateTime m_loaded;
+    std::function<int(const QDateTime &)> m_reviewedSince;
     QPointer<QProcess> m_writer; // While Refresh writes the document.
 };
 
