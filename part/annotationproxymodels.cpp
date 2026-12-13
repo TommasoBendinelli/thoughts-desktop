@@ -436,9 +436,12 @@ void PageGroupProxyModel::groupByPage(bool value)
         return;
     }
 
+    // The reset is announced while the old mapping still holds: whoever maps a row then (a view,
+    // Reviews::saveTreeState) must not read the other mode's list, left from an earlier grouping and
+    // possibly pointing into a filter mapping freed since.
+    aboutToRebuild();
     mGroupByPage = value;
-
-    rebuildIndexes();
+    rebuild();
 }
 
 class AuthorGroupItem
@@ -769,9 +772,10 @@ void AuthorGroupProxyModel::groupByAuthor(bool value)
         return;
     }
 
+    // Announced before the switch, as PageGroupProxyModel::groupByPage.
+    aboutToRebuild();
     d->mGroupByAuthor = value;
-
-    rebuildIndexes();
+    rebuild();
 }
 
 void AuthorGroupProxyModel::doRebuildIndexes()
