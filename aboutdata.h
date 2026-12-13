@@ -10,6 +10,7 @@
 #include <KAboutData>
 
 #include "core/version.h"
+#include "part/thoughtsplatform.h"
 
 #include <KLocalizedString>
 
@@ -29,7 +30,7 @@ inline KAboutData okularAboutData()
                      i18n("Thoughts was originally built on top of Okular, KDE's universal document viewer "
                           "(https://invent.kde.org/graphics/okular). We are very grateful to the Okular developers "
                           "and the KDE community."),
-                     QStringLiteral("https://github.com/TommasoBendinelli/thoughts-desktop"));
+                     Thoughts::Platform::applicationHomepage());
 
     about.addAuthor(i18n("Tommaso Bendinelli"), i18n("Author"), QString(), QStringLiteral("https://github.com/TommasoBendinelli"));
     about.addCredit(i18n("The Okular developers and the KDE community"),

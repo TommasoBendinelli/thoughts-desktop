@@ -23,6 +23,13 @@ namespace Thoughts::Platform
 // alone ignores HOME there), so a private HOME isolates Thoughts' state.
 QString applicationDataRoot();
 QString thoughtsDataRoot();
+// The app's homepage. KAboutData (aboutdata.h) takes the organization domain of the app's QSettings from it
+// (github.com, not Okular's kde.org), so a tool that reads those settings, such as thoughtsctl, derives the
+// same domain from it.
+inline QString applicationHomepage()
+{
+    return QStringLiteral("https://github.com/TommasoBendinelli/thoughts-desktop");
+}
 // The home folder of the user account from the password database, whatever
 // HOME says; empty on Windows.
 QString accountHomeDirectory();

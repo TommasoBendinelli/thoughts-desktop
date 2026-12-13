@@ -11,6 +11,8 @@
 #include "part/thoughtsplatform.h"
 #include "part/thoughtsserveraddress.h"
 
+#include <KAboutData>
+
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -182,11 +184,15 @@ QJsonObject requestFullSync(bool launchIfNeeded, int timeoutSeconds, QString *er
     }
 }
 
-// The server capabilities the app last read (FedoraRepository keeps them in its
-// settings, those of its KAboutData identity: domain kde.org, application thoughts).
+// The server capabilities the app last read. FedoraRepository keeps them in the app's settings, those of
+// its KAboutData identity (aboutdata.h): application thoughts, and the organization domain KAboutData takes
+// from the homepage, github.com since the fork. Reading Okular's kde.org found nothing, so move-card-passage
+// said the server lacked review_card_move_pairs_v1 when it had it (29 Nov 2026).
 QStringList appServerCapabilities()
 {
-    const QSettings settings(QStringLiteral("kde.org"), QStringLiteral("thoughts"));
+    const KAboutData identity(QStringLiteral("thoughts"), QString(), QString(), QString(), KAboutLicense::Unknown, QString(), QString(),
+                              Thoughts::Platform::applicationHomepage());
+    const QSettings settings(identity.organizationDomain(), identity.componentName());
     return settings.value(QStringLiteral("thoughts-server/capabilities")).toStringList();
 }
 
