@@ -27,6 +27,7 @@
 #include "reviewfeedbackeditor.h"
 #include "reviewfeedbackoverlay.h"
 #include "settings.h"
+#include "shifttap.h"
 #include "side_reviews.h"
 #include "thoughtsplatform.h"
 
@@ -47,6 +48,7 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLocale>
 #include <QMenu>
 #include <QMetaMethod>
@@ -65,6 +67,35 @@
 
 namespace
 {
+// Escape while a drawing is on the page and Thoughts, not the page, has the keys (the page's own
+// Escape is draw.js's): it drops the drawing, as Cancel. Ahead of the application's shortcuts.
+class PageDrawingEscape : public QObject
+{
+public:
+    PageDrawingEscape(QObject *parent, std::function<bool()> drawing, std::function<void()> drop)
+        : QObject(parent)
+        , m_drawing(std::move(drawing))
+        , m_drop(std::move(drop))
+    {
+    }
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+            const auto *key = static_cast<const QKeyEvent *>(event);
+            if (key->key() == Qt::Key_Escape && (key->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier && m_drawing()) {
+                event->accept();
+                if (event->type() == QEvent::KeyPress) m_drop();
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<bool()> m_drawing;
+    std::function<void()> m_drop;
+};
+
 QString str(const QJsonObject &object, const QString &key)
 {
     return object.value(key).toString();
@@ -169,7 +200,6 @@ void Part::setupHtmlAttachmentView()
         updateViewActions();
         // A drawing of this page whose row was opened.
         showPendingPageDrawing();
-        installPageDrawingStandby();
     });
     connect(m_attachmentView, &Thoughts::HtmlDocumentView::liveLoadFailed, this, [this](const QString &error) {
         if (!m_attachmentReader->isLive()) return;
@@ -190,7 +220,6 @@ void Part::setupHtmlAttachmentView()
         // A new document (the page reloaded itself): what was drawn on the one before went with it.
         if (m_pageDrawing.active && m_pageDrawing.ready) endPageDrawing(i18n("The page changed: the drawing was not saved."));
         showPendingPageDrawing();
-        installPageDrawingStandby();
     });
     connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::selectionChanged, this, &Part::updateAttachmentSelectionAction);
     connect(m_attachmentReader, &Thoughts::HtmlAttachmentReader::reviewMaskChanged, this, &Part::updateAttachmentSelectionAction);
@@ -246,6 +275,17 @@ void Part::setupHtmlAttachmentView()
     Thoughts::setHtmlAttachmentHandler(m_document, this, [this](const QUrl &link) { openHtmlAttachmentLink(link); });
     // The pencil on the page draws on it, where it is shown (document-feedback.md 10.1).
     m_pageView->setHtmlPagePencil([this] { drawOnAttachmentPage(); });
+    // Shift taps: those Qt hears, anywhere in the application, and those the page shown here hears.
+    connect(Thoughts::ShiftTap::instance(), &Thoughts::ShiftTap::tapped, this, [this](QWidget *window) {
+        if (widget() && window == widget()->window()) shiftTapped();
+    });
+    m_pageShiftTaps = new QTimer(this);
+    m_pageShiftTaps->setInterval(120);
+    connect(m_pageShiftTaps, &QTimer::timeout, this, &Part::askPageForShiftTaps);
+    m_attachmentView->installEventFilter(new PageDrawingEscape(
+        this,
+        [this] { return m_pageDrawing.active && m_pageDrawing.ready && !m_pageDrawing.saving; },
+        [this] { endPageDrawing(); }));
     // A newer version of the shown page (Sync): shown in its place, once the writes settled.
     m_attachmentWatcher = new KDirWatch(this);
     m_attachmentFollowTimer = new QTimer(this);
@@ -840,6 +880,11 @@ void Part::hideHtmlAttachment()
 void Part::updateToolsForShownView()
 {
     if (!m_pageView) return;
+    // A page shown here is asked for the Shift taps it hears (askPageForShiftTaps).
+    if (m_pageShiftTaps) {
+        if (!m_attachmentShown) m_pageShiftTaps->stop();
+        else if (!m_pageShiftTaps->isActive()) m_pageShiftTaps->start();
+    }
     m_pageView->setShownInstead(m_attachmentShown ? PageView::ShownInstead::HtmlPage
                                     : htmlViewActive() ? PageView::ShownInstead::HtmlEdition
                                                        : PageView::ShownInstead::Nothing);
@@ -1345,7 +1390,9 @@ void Part::drawOnAttachmentPage()
         const QString sha256 = m_pageDrawing.sha256;
         m_attachmentView->drawingCall(QStringLiteral("state"), {}, [self, sha256](const QJsonObject &state) {
             if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256 || self->m_pageDrawing.saving) return;
-            if (!state.value(QStringLiteral("ok")).toBool()) self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
+            // Escape in the page dropped it.
+            if (state.value(QStringLiteral("dropped")).toBool()) self->endPageDrawing();
+            else if (!state.value(QStringLiteral("ok")).toBool()) self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
             else if (state.value(QStringLiteral("count")).toInt() > 0 && state.value(QStringLiteral("changed")).toBool()) self->savePageDrawing();
             else self->endPageDrawing();
         });
@@ -1383,94 +1430,59 @@ void Part::drawOnAttachmentPage()
     });
 }
 
+void Part::shiftTapped()
+{
+    // The document in front (its tab shown; the window that had the keys, for those Qt heard), with
+    // no dialog or menu open and no button held (a stroke or a selection under way). Not "the active
+    // window": while a web view has the keys, Qt may count none as active (Windows).
+    if (!m_pageView || !widget() || !widget()->isVisible() || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+        || QGuiApplication::mouseButtons() != Qt::NoButton)
+        return;
+    if (!m_attachmentShown || !m_attachmentReader || !m_attachmentReader->isOpen()) {
+        // The PDF's pages: the pencil's button.
+        m_pageView->shiftTapPencil();
+        return;
+    }
+    // The page: the pencil's button there. The next tap saves the drawing, or with nothing new drawn
+    // ends it; not while it starts or is saved. A drawing that could not be saved stays, with its
+    // bar, and the next tap tries again.
+    if (m_pageDrawing.active) {
+        if (m_pageDrawing.ready && !m_pageDrawing.saving) drawOnAttachmentPage();
+        return;
+    }
+    // Where the pencil would say why it does not draw, Shift is just Shift.
+    const bool live = m_attachmentReader->isLive();
+    if (!m_pageView->documentFeedback()->hasDocument() || !m_attachmentReader->reviewCardId().isEmpty()
+        || (live ? m_liveState != LiveLoaded : !m_attachmentReader->isReady()))
+        return;
+    drawOnAttachmentPage();
+}
+
+void Part::askPageForShiftTaps()
+{
+    if (!m_attachmentShown || !m_attachmentReader || !m_attachmentReader->isOpen()) {
+        m_pageShiftTaps->stop();
+        return;
+    }
+    // Only a page that may have the keyboard: the document in front, in the active application.
+    if (m_askingPageForShiftTaps || QGuiApplication::applicationState() != Qt::ApplicationActive || !widget() || !widget()->isVisible()) return;
+    if (m_attachmentReader->isLive() ? m_liveState != LiveLoaded : !m_attachmentReader->isReady()) return;
+    m_askingPageForShiftTaps = true;
+    QPointer<Part> self(this);
+    m_attachmentView->drawingCall(QStringLiteral("taps"), {}, [self](const QJsonObject &answer) {
+        if (!self) return;
+        self->m_askingPageForShiftTaps = false;
+        // Two taps heard between two looks undo each other.
+        if (answer.value(QStringLiteral("taps")).toInt() % 2) self->shiftTapped();
+    });
+}
+
 QJsonObject Part::pageDrawingPen() const
 {
     const QString colour = Thoughts::DocumentFeedback::strokeColour(Okular::Settings::pencilColor());
     // The pencil's own blue as on a light page: pages are drawn as their authors made them.
     const QString shown = colour.isEmpty() ? Thoughts::ReviewFeedbackOverlay::colour(Thoughts::ReviewCardFeedback::neutral(), false).name() : colour;
     return {{QStringLiteral("colour"), colour}, {QStringLiteral("shown"), shown}, {QStringLiteral("eraser"), m_pageDrawing.eraser}};
-}
-
-void Part::installPageDrawingStandby()
-{
-    // Where the pencil may draw: a Library document's page shown, not during a review.
-    if (!m_attachmentReader || !m_attachmentReader->isOpen() || !m_attachmentShown || !m_pageView->documentFeedback()->hasDocument()
-        || !m_attachmentReader->reviewCardId().isEmpty())
-        return;
-    QJsonObject pen = pageDrawingPen();
-    pen.remove(QStringLiteral("eraser"));
-    m_attachmentView->drawingCall(QStringLiteral("standby"),
-                                  {{QStringLiteral("pen"), pen},
-                                   {QStringLiteral("maximumStrokes"), Thoughts::DocumentFeedback::maximumStrokes},
-                                   {QStringLiteral("maximumPoints"), Thoughts::DocumentFeedback::maximumStrokePoints}},
-                                  [](const QJsonObject &) { });
-    if (!m_pageDrawingWatch) {
-        m_pageDrawingWatch = new QTimer(this);
-        m_pageDrawingWatch->setInterval(150);
-        connect(m_pageDrawingWatch, &QTimer::timeout, this, &Part::watchPageDrawing);
-    }
-    m_pageDrawingWatch->start();
-}
-
-void Part::watchPageDrawing()
-{
-    if (!m_attachmentReader || !m_attachmentReader->isOpen() || !m_attachmentShown) {
-        m_pageDrawingWatch->stop();
-        return;
-    }
-    if (m_pageDrawing.active || m_pageDrawingPeeking || QGuiApplication::applicationState() != Qt::ApplicationActive) return;
-    // Every look while Shift is down and for a while after (a stroke may end after it is let go);
-    // else every half second, for a web view whose keys this app does not see.
-    if (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier) m_shiftSeen.start();
-    const bool recent = m_shiftSeen.isValid() && m_shiftSeen.elapsed() < 2000;
-    if (!recent && ++m_pageDrawingWatchTicks % 3) return;
-    peekPageDrawing();
-}
-
-void Part::peekPageDrawing()
-{
-    if (m_pageDrawing.active || m_pageDrawingPeeking || !m_attachmentReader || !m_attachmentShown) return;
-    m_pageDrawingPeeking = true;
-    QPointer<Part> self(this);
-    const QString sha256 = m_attachmentReader->target().sha256;
-    m_attachmentView->drawingCall(QStringLiteral("peek"), {}, [self, sha256](const QJsonObject &state) {
-        if (!self) return;
-        self->m_pageDrawingPeeking = false;
-        if (!state.value(QStringLiteral("ok")).toBool() || !state.value(QStringLiteral("layer")).toBool() || !state.value(QStringLiteral("held")).toBool()
-            || state.value(QStringLiteral("count")).toInt() <= 0)
-            return;
-        if (self->m_pageDrawing.active || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != sha256) return;
-        self->adoptShiftDrawing();
-    });
-}
-
-void Part::adoptShiftDrawing()
-{
-    // A drawing Shift began on the page: this drawing, saved once Shift is let go. Where drawings
-    // are not kept (any more), it goes.
-    if (!m_pageView->documentFeedback()->hasDocument() || !m_attachmentReader->reviewCardId().isEmpty()) {
-        m_attachmentView->drawingCall(QStringLiteral("stop"), {}, [](const QJsonObject &) { });
-        return;
-    }
-    QPointer<Part> self(this);
-    const QString sha256 = m_attachmentReader->target().sha256;
-    const auto start = [self, sha256](const QJsonObject &state) {
-        if (!self || !self->m_attachmentShown || self->m_attachmentReader->target().sha256 != sha256 || self->m_pageDrawing.active) return;
-        self->m_pageDrawing = {};
-        self->m_pageDrawing.pageState = state;
-        self->startPageDrawing(QString(), {{QStringLiteral("keep"), true}}, QRectF(), false);
-    };
-    if (m_attachmentReader->isLive()) {
-        start(QJsonObject());
-        return;
-    }
-    // The page state now (its tab), as for the pencil; no other look meanwhile.
-    m_pageDrawingPeeking = true;
-    m_attachmentView->call(QStringLiteral("getPageState"), {}, [self, start](bool ok, const QJsonValue &result, const QString &) {
-        if (!self) return;
-        self->m_pageDrawingPeeking = false;
-        start(ok && result.isObject() ? result.toObject() : self->m_attachmentReader->pageState());
-    });
 }
 
 void Part::startPageDrawing(const QString &feedbackId, const QJsonObject &args, const QRectF &placed, bool onPicture)
@@ -1511,45 +1523,29 @@ void Part::startPageDrawing(const QString &feedbackId, const QJsonObject &args, 
     m_pageDrawing.pageState = pageState;
     m_pageDrawing.placed = placed;
     m_pageDrawing.onPicture = onPicture;
-    m_pageDrawing.held = args.value(QStringLiteral("keep")).toBool();
     QJsonObject start = args;
     start.insert(QStringLiteral("pen"), pageDrawingPen());
     start.insert(QStringLiteral("maximumStrokes"), Thoughts::DocumentFeedback::maximumStrokes);
     start.insert(QStringLiteral("maximumPoints"), Thoughts::DocumentFeedback::maximumStrokePoints);
-    // What Shift draws needs no pencil and no bar: it is saved when Shift is let go.
-    if (!m_pageDrawing.held) m_pageView->setHtmlPageDrawing(true);
+    m_pageView->setHtmlPageDrawing(true);
     QPointer<Part> self(this);
     m_attachmentView->drawingCall(QStringLiteral("start"), start, [self, sha256](const QJsonObject &answer) {
         if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256) return;
         if (!answer.value(QStringLiteral("ok")).toBool()) {
-            // What Shift drew went meanwhile (Escape).
-            if (self->m_pageDrawing.held) self->endPageDrawing();
-            else self->endPageDrawing(i18n("Could not draw on this page: %1", str(answer, QStringLiteral("error"))));
+            self->endPageDrawing(i18n("Could not draw on this page: %1", str(answer, QStringLiteral("error"))));
             return;
         }
         auto &drawing = self->m_pageDrawing;
         drawing.ready = true;
-        if (drawing.held) {
-            self->m_shiftUpSeen.invalidate();
-            self->m_pageDrawingPoll->start(150);
-            self->pollPageDrawing();
-            return;
-        }
-        self->showPageDrawingBar();
+        const QString text = drawing.onPicture ? i18n("This drawing was made on an earlier version of the page: it shows on its picture.")
+            : drawing.feedbackId.isEmpty()     ? i18n("Draw anywhere on the page; it scrolls as usual.")
+                                               : i18n("Add to the drawing, erase strokes, or delete it.");
+        self->m_attachmentView->setDrawingBar(true, !drawing.feedbackId.isEmpty(), text);
+        self->m_attachmentView->setDrawingPen(Thoughts::DocumentFeedback::strokeColour(Okular::Settings::pencilColor()), drawing.eraser);
+        self->m_attachmentView->setDrawingButtons(false, false, false, false);
+        self->m_pageDrawingPoll->start();
         self->pollPageDrawing();
     });
-}
-
-void Part::showPageDrawingBar()
-{
-    const auto &drawing = m_pageDrawing;
-    const QString text = drawing.onPicture ? i18n("This drawing was made on an earlier version of the page: it shows on its picture.")
-        : drawing.feedbackId.isEmpty()     ? i18n("Draw anywhere on the page; it scrolls as usual.")
-                                           : i18n("Add to the drawing, erase strokes, or delete it.");
-    m_attachmentView->setDrawingBar(true, !drawing.feedbackId.isEmpty(), text);
-    m_attachmentView->setDrawingPen(Thoughts::DocumentFeedback::strokeColour(Okular::Settings::pencilColor()), drawing.eraser);
-    m_attachmentView->setDrawingButtons(false, false, false, false);
-    m_pageDrawingPoll->start(250);
 }
 
 void Part::choosePageDrawingPen(const QString &colour, bool eraser)
@@ -1573,33 +1569,19 @@ void Part::pollPageDrawing()
     const QString sha256 = m_pageDrawing.sha256;
     m_attachmentView->drawingCall(QStringLiteral("state"), {}, [self, sha256](const QJsonObject &state) {
         if (!self || !self->m_pageDrawing.active || self->m_pageDrawing.sha256 != sha256 || self->m_pageDrawing.saving) return;
-        auto &drawing = self->m_pageDrawing;
-        const bool ok = state.value(QStringLiteral("ok")).toBool();
-        // No layer: Escape dropped what Shift drew, or the page went (it reloaded or left), and so
-        // did what was drawn on it.
-        if (ok && !state.value(QStringLiteral("layer")).toBool(true)) {
-            if (drawing.held) self->endPageDrawing();
-            else self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
+        // Escape in the page dropped it, as Cancel does.
+        if (state.value(QStringLiteral("dropped")).toBool()) {
+            self->endPageDrawing();
             return;
         }
-        if (!ok) {
-            if (str(state, QStringLiteral("error")) == QLatin1String("no drawing in this page") || ++drawing.failures >= 8)
+        if (!state.value(QStringLiteral("ok")).toBool()) {
+            // The page went (it reloaded or left): so did what was drawn on it.
+            if (str(state, QStringLiteral("error")) == QLatin1String("no drawing in this page") || ++self->m_pageDrawing.failures >= 8)
                 self->endPageDrawing(i18n("The page changed: the drawing was not saved."));
             return;
         }
-        drawing.failures = 0;
+        self->m_pageDrawing.failures = 0;
         const int count = state.value(QStringLiteral("count")).toInt();
-        if (drawing.held) {
-            // Shift let go, nothing under way: saved. As the page heard it (its keys, or a move without
-            // Shift), else as this app has seen it for a second (keys that went elsewhere; a web view's
-            // keys may not show here at once).
-            bool letGo = !state.value(QStringLiteral("shift")).toBool();
-            if (letGo || (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier)) self->m_shiftUpSeen.invalidate();
-            else if (!self->m_shiftUpSeen.isValid()) self->m_shiftUpSeen.start();
-            else letGo = self->m_shiftUpSeen.elapsed() >= 1000;
-            if (count > 0 && letGo && !state.value(QStringLiteral("busy")).toBool()) self->savePageDrawing();
-            return;
-        }
         self->m_attachmentView->setDrawingButtons(state.value(QStringLiteral("undo")).toBool(), count > 0, count > 0 && state.value(QStringLiteral("changed")).toBool(),
                                                   state.value(QStringLiteral("full")).toBool());
     });
@@ -1649,19 +1631,10 @@ void Part::savePageDrawing()
     m_attachmentView->setDrawingButtons(false, false, false, false);
     QPointer<Part> self(this);
     const QString sha256 = m_pageDrawing.sha256;
-    // What Shift drew takes no more strokes while it is saved (a drawing of its own comes next).
-    if (m_pageDrawing.held) m_attachmentView->drawingCall(QStringLiteral("seal"), {{QStringLiteral("sealed"), true}}, [](const QJsonObject &) { });
     const auto failed = [self](const QString &error) {
         if (!self) return;
         self->m_pageDrawing.saving = false;
         self->displayInfoMessage(i18n("The drawing could not be saved: %1", error), KMessageWidget::Error, 5000);
-        // What Shift drew stays, as the pencil's drawing: its bar's Save tries again.
-        if (self->m_pageDrawing.held) {
-            self->m_pageDrawing.held = false;
-            self->m_attachmentView->drawingCall(QStringLiteral("seal"), {{QStringLiteral("sealed"), false}, {QStringLiteral("held"), false}}, [](const QJsonObject &) { });
-            self->m_pageView->setHtmlPageDrawing(true);
-            self->showPageDrawingBar();
-        }
         self->pollPageDrawing();
     };
     m_attachmentView->drawingCall(QStringLiteral("strokes"), {}, [self, sha256, failed](const QJsonObject &answer) {

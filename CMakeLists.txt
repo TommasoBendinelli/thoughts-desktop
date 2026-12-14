@@ -747,6 +747,7 @@ if(BUILD_DESKTOP)
     part/htmlattachmentreader.cpp
     part/parthtml.cpp
     part/partattachment.cpp
+    part/shifttap.cpp
     part/html-viewer/html-viewer.qrc
     part/html-live/html-live.qrc
     part/magnifierview.cpp

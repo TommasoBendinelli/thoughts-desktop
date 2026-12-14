@@ -52,6 +52,7 @@
 #include "../part/findbar.h"
 #include "../part/frozenpublicationbundle.h"
 #include "../part/pageview.h"
+#include "../part/shifttap.h"
 #include "../part/linkoverridestore.h"
 #include "../part/reviewcardfeedback.h"
 #include "../part/documentfeedback.h"
@@ -117,6 +118,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QLabel>
 #include <QPointer>
@@ -851,7 +853,7 @@ private Q_SLOTS:
     void testTextDragOverNoTextGivesAreaFeedback();
     void testFeedbackInAnnotations();
     void testDrawingWithThePencil();
-    void testShiftDrawsWithAnyTool();
+    void testShiftTapTogglesThePencil();
     void testPencilColoursAndEraser();
     void testTextBoxTool();
     void testFeedbackEditorKeepsWhatWasWritten();
@@ -22816,16 +22818,45 @@ void PartTest::testDrawingWithThePencil()
     Okular::Settings::setMouseMode(savedMode);
 }
 
-void PartTest::testShiftDrawsWithAnyTool()
+void PartTest::testShiftTapTogglesThePencil()
 {
-    // 14 Dec 2026: Shift held draws as the pencil does, whatever the tool, so a drawing needs no
-    // trip to the pencil's button. A drag with Shift is a stroke from where it was pressed; a click
-    // with Shift is what it was before; the strokes until Shift is let go are one drawing a page.
+    // 14 Dec 2026: Shift held to draw was awkward (a browser may take the keys while Shift is down),
+    // so a Shift tap is the pencil's button instead: one tap takes the pencil, the next puts it down
+    // (what it drew is written as it is drawn). A tap is Shift pressed and let go on its own within
+    // 800 ms, with no other key, click or wheel turn meanwhile; Shift held, or with a click or a key,
+    // stays plain Shift. Not in a text field, with a dialog open, or where drawings are not kept.
+    auto *taps = Thoughts::ShiftTap::instance();
+    QVERIFY(taps);
+    QSignalSpy tapped(taps, &Thoughts::ShiftTap::tapped);
+    // The rule: up to 800 ms, pressed where it counts, nothing between.
+    QWidget somewhere;
+    taps->shiftDown(1000, true);
+    QVERIFY(taps->shiftUp(1000 + Thoughts::ShiftTap::tapMilliseconds, &somewhere));
+    QTRY_COMPARE(tapped.size(), 1);
+    QCOMPARE(tapped.constLast().constFirst().value<QWidget *>(), &somewhere);
+    taps->shiftDown(1000, true);
+    QVERIFY(!taps->shiftUp(1001 + Thoughts::ShiftTap::tapMilliseconds, &somewhere));
+    taps->shiftDown(1000, false);
+    QVERIFY(!taps->shiftUp(1100, &somewhere));
+    taps->shiftDown(1000, true);
+    taps->cancel();
+    QVERIFY(!taps->shiftUp(1100, &somewhere));
+    QVERIFY(!taps->shiftUp(1200, &somewhere));
+    QTest::qWait(20);
+    QCOMPARE(tapped.size(), 1);
+    QLineEdit field;
+    QVERIFY(Thoughts::ShiftTap::isTextField(&field));
+    field.setReadOnly(true);
+    QVERIFY(!Thoughts::ShiftTap::isTextField(&field));
+    QVERIFY(!Thoughts::ShiftTap::isTextField(nullptr));
+
     Okular::Part part(nullptr, {});
     QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")));
     part.widget()->resize(900, 800);
     part.widget()->show();
     QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.widget()->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(part.widget()));
     QCoreApplication::processEvents();
     const QSignalBlocker quietRepository(part.m_fedoraRepository);
     auto *feedback = part.m_pageView->documentFeedback();
@@ -22838,116 +22869,167 @@ void PartTest::testShiftDrawsWithAnyTool()
     feedback->setDocument(kDocumentFeedbackDocument, sha);
     feedback->setReviewVersion({{QStringLiteral("pdf_sha256"), sha}, {QStringLiteral("source_built"), false}});
     part.chooseSidebarDisplay(nullptr);
-    Okular::Settings::setPencilColor(QStringLiteral("#d32f2f"));
-    Okular::Settings::setPencilEraser(false);
-    const auto plainPencil = qScopeGuard([] {
-        Okular::Settings::setPencilColor(QString());
-        Okular::Settings::self()->save();
-    });
 
     QAction *pencil = part.actionCollection()->action(QStringLiteral("mouse_draw"));
     QAction *text = part.actionCollection()->action(QStringLiteral("mouse_textselect"));
     QAction *area = part.actionCollection()->action(QStringLiteral("mouse_select"));
-    QAction *textBox = part.actionCollection()->action(QStringLiteral("mouse_text_box"));
-    QVERIFY(pencil && text && area && textBox);
+    QVERIFY(pencil && text && area);
     text->trigger();
     QVERIFY(text->isChecked());
+    part.m_pageView->setFocus();
+    QTRY_VERIFY(part.m_pageView->hasFocus());
 
+    QWidget *pages = part.m_pageView;
     QWidget *viewport = part.m_pageView->viewport();
     const QPoint centre = viewport->rect().center();
-    const auto drag = [viewport](const QPoint &from, const QPoint &to, Qt::KeyboardModifiers modifiers) {
+    const auto key = [](QWidget *to, QEvent::Type type, Qt::Key code, Qt::KeyboardModifiers modifiers, bool repeat = false) {
+        QKeyEvent event(type, code, modifiers, QString(), repeat);
+        QApplication::sendEvent(to, &event);
+    };
+    // Each sent to the widget with the keys, as the window gives them.
+    const auto tap = [&key, &tapped](QWidget *to) {
+        const qsizetype before = tapped.size();
+        key(to, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+        key(to, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+        // Heard after the release has gone where it goes.
+        QTRY_COMPARE_WITH_TIMEOUT(tapped.size(), before + 1, 1000);
+    };
+    const auto noTap = [&tapped](qsizetype before) {
+        QTest::qWait(30);
+        return tapped.size() == before;
+    };
+    const auto drag = [viewport](const QPoint &from, const QPoint &to) {
         QTest::mouseMove(viewport, from);
-        QTest::mousePress(viewport, Qt::LeftButton, modifiers, from);
-        for (int step = 1; step <= 8; ++step) {
-            QMouseEvent move(QEvent::MouseMove, QPointF(from + (to - from) * step / 8), viewport->mapToGlobal(QPointF(from + (to - from) * step / 8)), Qt::NoButton,
-                             Qt::LeftButton, modifiers);
-            QCoreApplication::sendEvent(viewport, &move);
-        }
-        QTest::mouseRelease(viewport, Qt::LeftButton, modifiers, to);
-    };
-    const auto letGoOfShift = [&part] {
-        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
-        QCoreApplication::sendEvent(part.m_pageView, &release);
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+        for (int step = 1; step <= 8; ++step) QTest::mouseMove(viewport, from + (to - from) * step / 8);
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
     };
 
-    // With the text tool: a stroke in the pencil's colour, from where Shift was pressed; the tool
-    // stays the text tool.
-    drag(centre + QPoint(-120, -40), centre + QPoint(120, -40), Qt::ShiftModifier);
+    // A tap: the pencil, as its button.
+    tap(pages);
+    QTRY_VERIFY(pencil->isChecked());
+    QVERIFY(!text->isChecked());
+    drag(centre + QPoint(-120, -40), centre + QPoint(120, -40));
     QCOMPARE(written.size(), 1);
-    const QJsonObject first = written.constLast();
-    const QString id = first.value(QStringLiteral("feedback_id")).toString();
-    QVERIFY(Thoughts::DocumentFeedback::isDrawing(first));
-    QCOMPARE(Thoughts::DocumentFeedback::validationError(first), QString());
-    auto strokes = Thoughts::DocumentFeedback::strokesOf(first);
-    QCOMPARE(strokes.size(), 1);
-    QCOMPARE(strokes.constFirst().colour, QStringLiteral("#d32f2f"));
-    QVERIFY(strokes.constFirst().points.size() >= 8);
-    QVERIFY(strokes.constFirst().points.constFirst().x() < strokes.constFirst().points.constLast().x());
-    const QPointF pressedAt = part.m_pageView->reviewFeedbackRect(1, QRectF(strokes.constFirst().points.constFirst(), QSizeF())).topLeft()
-        - QPointF(part.m_pageView->horizontalScrollBar()->value(), part.m_pageView->verticalScrollBar()->value());
-    QVERIFY2(QLineF(pressedAt, QPointF(centre + QPoint(-120, -40))).length() < 3.0, qPrintable(QStringLiteral("%1,%2").arg(pressedAt.x()).arg(pressedAt.y())));
-    QVERIFY(text->isChecked());
-    QVERIFY(!pencil->isChecked());
-    // No text was selected by the drag.
-    QVERIFY(part.m_pageView->textSelectionLines().isEmpty());
-
-    // Shift still held: the same drawing.
-    drag(centre + QPoint(-120, 40), centre + QPoint(120, 80), Qt::ShiftModifier);
-    QCOMPARE(written.size(), 2);
-    QCOMPARE(written.constLast().value(QStringLiteral("feedback_id")).toString(), id);
-    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 2);
-
-    // Shift let go: the next stroke is a drawing of its own.
-    letGoOfShift();
-    drag(centre + QPoint(-120, 120), centre + QPoint(120, 120), Qt::ShiftModifier);
-    QCOMPARE(written.size(), 3);
-    const QString second = written.constLast().value(QStringLiteral("feedback_id")).toString();
-    QVERIFY(second != id);
-    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 1);
-
-    // A press without Shift ends it too.
-    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, centre + QPoint(0, 200));
-    drag(centre + QPoint(-120, 160), centre + QPoint(120, 160), Qt::ShiftModifier);
-    QCOMPARE(written.size(), 4);
-    QVERIFY(written.constLast().value(QStringLiteral("feedback_id")).toString() != second);
-    letGoOfShift();
-
-    // A click with Shift, no drag: nothing is drawn.
-    QTest::mouseClick(viewport, Qt::LeftButton, Qt::ShiftModifier, centre + QPoint(30, -100));
-    QCOMPARE(written.size(), 4);
-    letGoOfShift();
-
-    // With the area tool too.
-    area->trigger();
-    QVERIFY(area->isChecked());
-    drag(centre + QPoint(-100, -140), centre + QPoint(100, -100), Qt::ShiftModifier);
-    QCOMPARE(written.size(), 5);
+    const QString id = written.constLast().value(QStringLiteral("feedback_id")).toString();
     QVERIFY(Thoughts::DocumentFeedback::isDrawing(written.constLast()));
-    QVERIFY(area->isChecked());
-    letGoOfShift();
+    // The next tap: put down, back to the tool it replaced; what it drew was written as drawn.
+    tap(pages);
+    QTRY_VERIFY(text->isChecked());
+    QVERIFY(!pencil->isChecked());
+    QCOMPARE(written.size(), 1);
+    // A tap again: a new drawing.
+    tap(pages);
+    QTRY_VERIFY(pencil->isChecked());
+    drag(centre + QPoint(-120, 40), centre + QPoint(120, 40));
+    QCOMPARE(written.size(), 2);
+    QVERIFY(written.constLast().value(QStringLiteral("feedback_id")).toString() != id);
+    tap(pages);
+    QTRY_VERIFY(text->isChecked());
 
-    // Not with the text box (Shift there is the text's) nor with another modifier as well.
-    textBox->trigger();
-    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier));
-    text->trigger();
-    QVERIFY(part.m_pageView->shiftDraws(Qt::ShiftModifier));
-    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier | Qt::ControlModifier));
-    QVERIFY(!part.m_pageView->shiftDraws(Qt::NoModifier));
+    // Held past 800 ms (Windows repeats the press meanwhile): plain Shift.
+    qsizetype before = tapped.size();
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    QTest::qWait(Thoughts::ShiftTap::tapMilliseconds / 2);
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier, true);
+    QTest::qWait(Thoughts::ShiftTap::tapMilliseconds / 2 + 100);
+    key(pages, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    QVERIFY(noTap(before));
+    QVERIFY(text->isChecked());
+    // With another key.
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    key(pages, QEvent::KeyPress, Qt::Key_A, Qt::ShiftModifier);
+    key(pages, QEvent::KeyRelease, Qt::Key_A, Qt::ShiftModifier);
+    key(pages, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    QVERIFY(noTap(before));
+    // With Command or Control.
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier | Qt::ControlModifier);
+    key(pages, QEvent::KeyRelease, Qt::Key_Shift, Qt::ControlModifier);
+    QVERIFY(noTap(before));
+    // With a click: the click is Shift's as before (nothing is drawn).
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::ShiftModifier, centre + QPoint(30, -100));
+    key(pages, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    QVERIFY(noTap(before));
+    QVERIFY(text->isChecked());
+    QCOMPARE(written.size(), 2);
+    // With a wheel turn.
+    key(pages, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    QWheelEvent wheel(QPointF(centre), viewport->mapToGlobal(QPointF(centre)), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::ShiftModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(viewport, &wheel);
+    key(pages, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    QVERIFY(noTap(before));
 
-    // The pencil's Undo takes back a stroke drawn with Shift.
-    QAction *undo = part.actionCollection()->action(QStringLiteral("edit_undo"));
-    QVERIFY(undo);
-    drag(centre + QPoint(-120, 200), centre + QPoint(120, 200), Qt::ShiftModifier);
-    drag(centre + QPoint(-120, 220), centre + QPoint(120, 220), Qt::ShiftModifier);
-    letGoOfShift();
-    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 2);
-    QVERIFY(undo->isEnabled());
-    undo->trigger();
-    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 1);
+    // In a text field: the text's.
+    auto *typing = new QLineEdit(part.widget());
+    typing->show();
+    typing->setFocus();
+    QTRY_VERIFY(typing->hasFocus());
+    key(typing, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    key(typing, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    QVERIFY(noTap(before));
+    delete typing;
+    part.m_pageView->setFocus();
+    QTRY_VERIFY(part.m_pageView->hasFocus());
 
-    // Where drawings are not kept (no Library document), Shift is the tool's own.
+    // With a dialog open: neither heard nor taken.
+    {
+        QDialog dialog(part.widget());
+        dialog.setModal(true);
+        dialog.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+        QTRY_VERIFY(QApplication::activeModalWidget() == &dialog);
+        key(&dialog, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+        key(&dialog, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+        QVERIFY(noTap(before));
+        // A tap heard elsewhere (a page): not taken while the dialog is open.
+        Q_EMIT taps->tapped(part.widget()->window());
+        QTest::qWait(30);
+        QVERIFY(text->isChecked());
+    }
+    part.widget()->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(part.widget()));
+    part.m_pageView->setFocus();
+    QTRY_VERIFY(part.m_pageView->hasFocus());
+
+    // A tap in another window is that window's.
+    {
+        QWidget other;
+        other.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&other));
+        Q_EMIT taps->tapped(&other);
+        QTest::qWait(30);
+        QVERIFY(text->isChecked());
+        Q_EMIT taps->tapped(part.widget()->window());
+        QTRY_VERIFY(pencil->isChecked());
+        Q_EMIT taps->tapped(part.widget()->window());
+        QTRY_VERIFY(text->isChecked());
+    }
+    part.widget()->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(part.widget()));
+    part.m_pageView->setFocus();
+    QTRY_VERIFY(part.m_pageView->hasFocus());
+
+    // From another tool, the tool it replaced comes back.
+    area->trigger();
+    tap(pages);
+    QTRY_VERIFY(pencil->isChecked());
+    tap(pages);
+    QTRY_VERIFY(area->isChecked());
+    // Escape puts the pencil down too.
+    tap(pages);
+    QTRY_VERIFY(pencil->isChecked());
+    QTest::keyClick(pages, Qt::Key_Escape);
+    QTRY_VERIFY(area->isChecked());
+
+    // Where drawings are not kept (not a Library document): plain Shift.
     feedback->setDocument(QString(), QString());
-    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier));
+    QVERIFY(!feedback->hasDocument());
+    tap(pages);
+    QTest::qWait(30);
+    QVERIFY(area->isChecked());
+    QVERIFY(!pencil->isChecked());
+    text->trigger();
 }
 
 void PartTest::testPencilColoursAndEraser()

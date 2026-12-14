@@ -295,9 +295,10 @@ public Q_SLOTS:
     QString reviewSessionCardId() const;
     // The text selection as one rectangle per line (1-based page, normalized), in reading order.
     OKULARPART_EXPORT QList<QPair<int, QRectF>> textSelectionLines() const;
-    // Whether Shift held with @p modifiers draws as the pencil does: with a tool other than the
-    // pencil and the text box, on the PDF's pages, where drawings are kept.
-    OKULARPART_EXPORT bool shiftDraws(Qt::KeyboardModifiers modifiers) const;
+    // A Shift tap (Thoughts::ShiftTap; Part::shiftTapped) on the PDF's pages: the pencil's button,
+    // where the pencil draws on them and its drawings are kept, so the next tap puts the pencil down
+    // (what it drew is written as it is drawn). False where it does nothing.
+    OKULARPART_EXPORT bool shiftTapPencil();
     // What feedback is about: the text selection, or a rectangle while its menu is open.
     QList<QPair<int, QRectF>> feedbackLines() const;
     void addAgentNoteFromPageAction(QMenu *menu);
@@ -554,8 +555,6 @@ private:
     // the tool stays on, and Annotations on the last drawing when it goes off.
     // Drawings show whatever "Visible markup" hides: that choice is about highlights.
     bool drawingsVisible() const;
-    // Shift let go: the strokes it drew are one drawing a page (shiftDraws).
-    void endShiftDrawing();
     void beginDrawingStroke(const QPoint &eventPos);
     void extendDrawingStroke(const QPoint &eventPos);
     void finishDrawingStroke();

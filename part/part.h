@@ -1140,24 +1140,20 @@ private:
         QRectF placed;
         // Drawn on its earlier picture, laid on the page, and not on the page itself.
         bool onPicture = false;
-        // Begun with Shift held, without the pencil: saved once Shift is let go.
-        bool held = false;
         int failures = 0;
     } m_pageDrawing;
     QTimer *m_pageDrawingPoll = nullptr;
-    // Shift held draws on the page too (draw.js "standby", installed as each page shows): looked at
-    // often while Shift is down, now and then otherwise, for a drawing it began.
-    void installPageDrawingStandby();
-    void showPageDrawingBar();
-    void watchPageDrawing();
-    void peekPageDrawing();
-    void adoptShiftDrawing();
-    QTimer *m_pageDrawingWatch = nullptr;
-    bool m_pageDrawingPeeking = false;
-    int m_pageDrawingWatchTicks = 0;
-    QElapsedTimer m_shiftSeen;
-    // Since when this app has seen Shift up while the page still has it down (a drawing Shift began).
-    QElapsedTimer m_shiftUpSeen;
+    // Shift taps (14 Dec 2026, in place of Shift held; Thoughts::ShiftTap): on the PDF's pages or an
+    // HTML page shown here, a tap is the pencil's button, and so is the next one, which saves what
+    // was drawn on a page (or, with nothing new drawn, just stops); Escape drops it, in the page or
+    // with the keys in Thoughts (PageDrawingEscape in partattachment.cpp). Only in the
+    // document in front, never in a text field or with a dialog or menu open, and on a page only where
+    // its drawings are kept. An HTML page with the keyboard hears its own taps
+    // (part/html-live/shift-tap.js): it is asked for them often while it is shown.
+    void shiftTapped();
+    void askPageForShiftTaps();
+    QTimer *m_pageShiftTaps = nullptr;
+    bool m_askingPageForShiftTaps = false;
     // A drawing to show once its page is ready (its row was opened).
     QString m_pendingPageDrawing;
     // The PDF's tools for what is shown: greyed out on an HTML page or the HTML edition.

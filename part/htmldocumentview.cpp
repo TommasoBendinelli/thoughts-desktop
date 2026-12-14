@@ -66,13 +66,20 @@ QString drawScript()
     return text;
 }
 
-// A look at the drawing state (the call "peek"): what "state" answers, without all of draw.js, for
-// the many looks at a page where Shift may draw (Part::watchPageDrawing).
-QString peekScript()
+// The Shift taps the page heard (part/html-live/shift-tap.js; the call "taps"), asked for often: a
+// script of its own, short, rather than all of draw.js.
+QString shiftTapScript()
 {
-    return QStringLiteral("const drawing = globalThis.__thoughtsPageDrawing;\n"
-                          "if (!drawing || !drawing.standing()) return JSON.stringify({ok: false, error: 'no drawing in this page'});\n"
-                          "return JSON.stringify(Object.assign({ok: true}, drawing.state()));");
+    static const QString text = [] {
+        QFile file(QStringLiteral(":/thoughts/html-live/shift-tap.js"));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    }();
+    return text;
+}
+
+QString drawingScript(const QString &name)
+{
+    return name == QLatin1String("taps") ? shiftTapScript() : drawScript();
 }
 
 QJsonObject drawingAnswer(bool ok, const QString &text, const QString &error)
@@ -369,7 +376,7 @@ void HtmlDocumentView::drawingCall(const QString &name, const QJsonObject &args,
             done(drawingAnswer(false, QString(), tr("no live page is shown")));
             return;
         }
-        m_liveWeb->callAsync(name == QLatin1String("peek") ? peekScript() : drawScript(), request, [done](bool ok, const QString &result, const QString &error) {
+        m_liveWeb->callAsync(drawingScript(name), request, [done](bool ok, const QString &result, const QString &error) {
             done(drawingAnswer(ok, result, error));
         });
         return;
@@ -377,8 +384,7 @@ void HtmlDocumentView::drawingCall(const QString &name, const QJsonObject &args,
 #if THOUGHTS_PAGE_VIEW
     if (m_web && m_attachment) {
         const QString json = QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact));
-        const QString script = QStringLiteral("(function (argsJson) {\n") + (name == QLatin1String("peek") ? peekScript() : drawScript()) + QStringLiteral("\n})(")
-            + jsString(json) + QStringLiteral(")");
+        const QString script = QStringLiteral("(function (argsJson) {\n") + drawingScript(name) + QStringLiteral("\n})(") + jsString(json) + QStringLiteral(")");
         QPointer<HtmlDocumentView> self(this);
         const int generation = m_loadGeneration;
         asWebView(m_web)->runJavaScript(script, [self, generation, done](const QVariant &result) {

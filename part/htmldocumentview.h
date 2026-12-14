@@ -142,6 +142,7 @@ public:
     // Drawing on the page shown, where it is (document-feedback.md 10.1): part/html-live/draw.js in
     // the page (a live page's isolated script world, else next to the viewer) does @p name with
     // @p args; @p done gets its answer ({"ok": false, "error"} when the page could not be asked).
+    // The call "taps" runs part/html-live/shift-tap.js instead: the Shift taps the page heard.
     void drawingCall(const QString &name, const QJsonObject &args, std::function<void(const QJsonObject &answer)> done);
     // A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too)
     // at @p scale pixels per CSS pixel: WebKit's rendering of the page (macOS), the DevTools
