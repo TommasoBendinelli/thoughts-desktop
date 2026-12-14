@@ -125,6 +125,7 @@ private Q_SLOTS:
     void attachmentFeedbackFromASelection();
     void pageDrawingRegionCoversTheStrokes();
     void attachmentDrawingOnThePage();
+    void attachmentShiftDrawing();
     void attachmentCardReviewWithoutPageShowsStoredAnswer();
     void webViewAttachmentCardsAndReview();
     void webViewAttachmentFeedback();
@@ -1063,6 +1064,13 @@ public:
     QJsonArray picture;
     bool active = false;
     bool hidden = false;
+    // Shift (standby): installed; the layer is one Shift opened; it takes no strokes; Shift is down.
+    bool standing = false;
+    bool held = false;
+    bool sealed = false;
+    bool shift = false;
+    // The next pictures cannot be taken.
+    bool failCapture = false;
     int revision = 0;
     QList<QPair<QRectF, qreal>> captures;
     QSizeF page{1200.0, 3000.0};
@@ -1080,6 +1088,22 @@ public:
             if (calls.at(index).first == name) return calls.at(index).second;
         return {};
     }
+    // The reader drags with Shift held through @p points: a layer of its own if there is none.
+    void shiftDraw(const QList<QPointF> &points)
+    {
+        if (!active) {
+            active = true;
+            held = true;
+            sealed = false;
+            strokes = {};
+            initial = {};
+            history.clear();
+            picture = {};
+            revision = 1;
+        }
+        shift = true;
+        draw(points);
+    }
     // The reader draws a stroke through @p points (CSS pixels of the document).
     void draw(const QList<QPointF> &points, const QString &colour = QString())
     {
@@ -1094,8 +1118,26 @@ public:
     {
         calls.append({name, args});
         QJsonObject ok{{QStringLiteral("ok"), true}};
+        const QJsonObject refused{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("no drawing in this page")}};
+        if (name == QLatin1String("standby")) {
+            standing = true;
+            return ok;
+        }
+        if (name == QLatin1String("start") && args.value(QStringLiteral("keep")).toBool()) {
+            if (!active || !held) return refused;
+            return ok;
+        }
+        if ((name == QLatin1String("peek") || name == QLatin1String("state")) && !active) {
+            if (!standing) return refused;
+            ok.insert(QStringLiteral("count"), 0);
+            ok.insert(QStringLiteral("layer"), false);
+            ok.insert(QStringLiteral("held"), false);
+            return ok;
+        }
         if (name == QLatin1String("start")) {
             active = true;
+            held = false;
+            sealed = false;
             hidden = false;
             history.clear();
             picture = {};
@@ -1122,7 +1164,7 @@ public:
             revision = 1;
             return ok;
         }
-        if (!active) return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("no drawing in this page")}};
+        if (!active) return refused;
         if (name == QLatin1String("undo") && !history.isEmpty()) {
             strokes = history.takeLast();
             ++revision;
@@ -1133,6 +1175,11 @@ public:
             hidden = args.value(QStringLiteral("hidden")).toBool();
         } else if (name == QLatin1String("stop")) {
             active = false;
+            held = false;
+            sealed = false;
+        } else if (name == QLatin1String("seal")) {
+            sealed = args.value(QStringLiteral("sealed")).toBool();
+            if (args.contains(QStringLiteral("held")) && !args.value(QStringLiteral("held")).toBool()) held = false;
         } else if (name == QLatin1String("strokes")) {
             ok.insert(QStringLiteral("strokes"), strokes);
             ok.insert(QStringLiteral("page"), QJsonArray{page.width(), page.height()});
@@ -1145,12 +1192,17 @@ public:
         ok.insert(QStringLiteral("undo"), !history.isEmpty());
         ok.insert(QStringLiteral("changed"), strokes != initial);
         ok.insert(QStringLiteral("full"), false);
+        ok.insert(QStringLiteral("layer"), active);
+        ok.insert(QStringLiteral("held"), held);
+        ok.insert(QStringLiteral("shift"), shift);
+        ok.insert(QStringLiteral("busy"), false);
         return ok;
     }
 
     QImage capture(const QRectF &region, qreal scale) override
     {
         captures.append({region, scale});
+        if (failCapture) return {};
         QImage image((region.size() * scale).toSize(), QImage::Format_RGB32);
         // The page without the layer; with it the picture would show the strokes twice.
         image.fill(hidden ? QColor(QStringLiteral("#fafafa")) : QColor(Qt::red));
@@ -1268,8 +1320,10 @@ void HtmlViewTest::attachmentDrawingOnThePage()
     part.chooseSidebarDisplay(nullptr);
     pencil->trigger();
     QTRY_VERIFY(view->drawingBarShown());
-    QCOMPARE(page.calls.constFirst().first, QStringLiteral("start"));
-    const QJsonObject started = page.calls.constFirst().second;
+    // The page shown, Shift draws there too (attachmentShiftDrawing), then the pencil's drawing starts.
+    QCOMPARE(page.calls.constFirst().first, QStringLiteral("standby"));
+    QVERIFY(page.names().contains(QStringLiteral("start")));
+    const QJsonObject started = page.last(QStringLiteral("start"));
     QVERIFY(started.value(QStringLiteral("strokes")).toArray().isEmpty());
     QVERIFY(!started.contains(QStringLiteral("picture")));
     QCOMPARE(started.value(QStringLiteral("maximumStrokes")).toInt(), Thoughts::DocumentFeedback::maximumStrokes);
@@ -1533,6 +1587,148 @@ void HtmlViewTest::attachmentDrawingOnThePage()
     part.closeHtmlAttachment();
 }
 
+
+void HtmlViewTest::attachmentShiftDrawing()
+{
+    // 14 Dec 2026: Shift held draws on an HTML page as on the PDF, without the pencil: draw.js's
+    // standby opens a layer for it, and what Shift drew is saved once it is let go, as one drawing
+    // (Thoughts looks at the page for it). Offscreen a fake page answers as draw.js does.
+    if (Thoughts::HtmlDocumentView::webViewAvailable()) QSKIP("drives a fake page: offscreen only (draw.js itself runs in the app's web views)");
+    const QString path = addLibraryPdf(QStringLiteral("ideas"), QStringLiteral("source_linked"), {});
+    const auto target = addAttachment(path);
+    QVERIFY(target.isValid());
+    Part part(nullptr, {});
+    part.openDocument(path);
+    QVERIFY(part.m_document->isOpened());
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    QTRY_VERIFY_WITH_TIMEOUT(!part.m_docsPdfIdentityWatcher || part.m_docsPdfIdentityWatcher->isFinished(), 20000);
+    QTest::qWait(50);
+    auto *overlay = part.m_pageView->documentFeedback();
+    overlay->clear();
+    QList<QJsonObject> written;
+    overlay->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString pdfSha = sha(readFile(path));
+    overlay->setDocument(DocumentId, pdfSha);
+    overlay->setReviewVersion({{QStringLiteral("pdf_sha256"), pdfSha}, {QStringLiteral("source_built"), false}});
+    Okular::Settings::setPencilColor(QString());
+    Okular::Settings::setPencilEraser(false);
+    FakeDrawingPage page;
+    Thoughts::HtmlDocumentView::setPageForTesting(&page);
+    const auto noFakePage = qScopeGuard([] { Thoughts::HtmlDocumentView::setPageForTesting(nullptr); });
+    Thoughts::HtmlDocumentView *view = part.m_attachmentView;
+    QAction *pencil = part.actionCollection()->action(QStringLiteral("mouse_draw"));
+    QAction *textSelect = part.actionCollection()->action(QStringLiteral("mouse_textselect"));
+    QVERIFY(pencil && textSelect);
+    textSelect->trigger();
+
+    QString error;
+    QVERIFY(part.showHtmlAttachment(target, false, &error));
+    // Not before the page shows.
+    QVERIFY(!page.standing);
+    Q_EMIT view->ready({});
+    Q_EMIT view->viewerMessage({{QStringLiteral("type"), QStringLiteral("state")}, {QStringLiteral("page_state"), QJsonObject{{QStringLiteral("hash"), QStringLiteral("#simulator")}}}});
+    part.chooseSidebarDisplay(nullptr);
+    // The page shown: Shift draws there, in the pencil's colour.
+    QTRY_VERIFY(page.standing);
+    const QJsonObject standby = page.last(QStringLiteral("standby"));
+    QCOMPARE(standby.value(QStringLiteral("pen")).toObject().value(QStringLiteral("colour")).toString(), QString());
+    QCOMPARE(standby.value(QStringLiteral("pen")).toObject().value(QStringLiteral("shown")).toString(),
+             Thoughts::ReviewFeedbackOverlay::colour(Thoughts::ReviewCardFeedback::neutral(), false).name());
+    QVERIFY(!standby.value(QStringLiteral("pen")).toObject().contains(QStringLiteral("eraser")));
+    QCOMPARE(standby.value(QStringLiteral("maximumStrokes")).toInt(), Thoughts::DocumentFeedback::maximumStrokes);
+    QVERIFY(part.m_pageDrawingWatch && part.m_pageDrawingWatch->isActive());
+
+    // Nothing drawn: a look finds nothing to keep.
+    part.peekPageDrawing();
+    QTRY_VERIFY(!part.m_pageDrawingPeeking);
+    QVERIFY(!part.m_pageDrawing.active);
+    QVERIFY(!page.names().contains(QStringLiteral("start")));
+
+    // A drag with Shift on the page, then Shift let go: the drawing is this one, saved as the
+    // pencil's Save saves (a picture of where it is, the page state), with no bar and no pencil.
+    page.shiftDraw({QPointF(100.0, 1600.0), QPointF(200.0, 1650.0), QPointF(300.0, 1700.0)});
+    part.peekPageDrawing();
+    QTRY_VERIFY(page.names().contains(QStringLiteral("start")));
+    QVERIFY(page.last(QStringLiteral("start")).value(QStringLiteral("keep")).toBool());
+    QVERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+    QVERIFY(textSelect->isChecked());
+    page.shift = false;
+    QTRY_COMPARE(written.size(), 1);
+    // It took no more strokes while it was saved.
+    QVERIFY(page.names().indexOf(QStringLiteral("seal")) < page.names().indexOf(QStringLiteral("strokes")));
+    QCOMPARE(page.captures.size(), 1);
+    QCOMPARE(page.captures.constFirst().first, QRectF(0.0, 1250.0, 1200.0, 800.0));
+    const QJsonObject drawn = written.constLast();
+    QVERIFY2(Thoughts::DocumentFeedback::validationError(drawn).isEmpty(), qPrintable(Thoughts::DocumentFeedback::validationError(drawn)));
+    QVERIFY(Thoughts::DocumentFeedback::isAttachmentDrawing(drawn));
+    QCOMPARE(drawn.value(QStringLiteral("anchor")).toObject().value(QStringLiteral("page_state")).toObject().value(QStringLiteral("hash")).toString(),
+             QStringLiteral("#simulator"));
+    QCOMPARE(pageRectOf(drawn), QRectF(0.0, 1250.0, 1200.0, 800.0));
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(drawn).size(), 1);
+    QVERIFY(near(Thoughts::DocumentFeedback::strokesOf(drawn).constFirst().points.constFirst(), QPointF(100.0 / 1200.0, 350.0 / 800.0), 0.001));
+    QTRY_VERIFY(!page.active);
+    QVERIFY(!part.m_pageDrawing.active);
+    QVERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+    QVERIFY(textSelect->isChecked());
+    // In the Feedback list, as the pencil's drawings.
+    auto *rows = part.m_reviewsWidget->findChild<QTreeView *>();
+    QVERIFY(rows);
+    QCOMPARE(rows->currentIndex().data(AnnotationModel::ItemIdRole).toString(), drawn.value(QStringLiteral("feedback_id")).toString());
+    // Shift draws again: a drawing of its own.
+    QVERIFY(page.standing);
+    page.shiftDraw({QPointF(400.0, 1800.0), QPointF(450.0, 1850.0)});
+    page.shift = false;
+    part.peekPageDrawing();
+    QTRY_COMPARE(written.size(), 2);
+    QVERIFY(written.constLast().value(QStringLiteral("feedback_id")) != drawn.value(QStringLiteral("feedback_id")));
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 1);
+    QTRY_VERIFY(!page.active);
+
+    // Shift let go where the page did not hear it (its keys went elsewhere): saved once this app has
+    // seen it up for a second.
+    page.shiftDraw({QPointF(600.0, 1700.0), QPointF(650.0, 1750.0)});
+    part.peekPageDrawing();
+    QTRY_VERIFY(part.m_pageDrawing.active && part.m_pageDrawing.ready);
+    QTest::qWait(400);
+    QCOMPARE(written.size(), 2);
+    QTRY_COMPARE(written.size(), 3);
+    QTRY_VERIFY(!page.active);
+
+    // A picture that cannot be taken: what Shift drew stays, as the pencil's drawing, and its bar's
+    // Save tries again.
+    page.failCapture = true;
+    page.shiftDraw({QPointF(500.0, 1900.0), QPointF(520.0, 1920.0)});
+    page.shift = false;
+    part.peekPageDrawing();
+    QTRY_VERIFY(view->drawingBarShown());
+    QVERIFY(pencil->isChecked());
+    QVERIFY(!page.held);
+    QVERIFY(!page.sealed);
+    QCOMPARE(written.size(), 3);
+    auto *save = view->findChild<QToolButton *>(QStringLiteral("thoughtsHtmlDrawingSave"));
+    QVERIFY(save);
+    QTRY_VERIFY(save->isEnabled());
+    page.failCapture = false;
+    save->click();
+    QTRY_COMPARE(written.size(), 4);
+    QTRY_VERIFY(!view->drawingBarShown());
+    QVERIFY(!pencil->isChecked());
+
+    // Where drawings are not kept, what Shift drew goes.
+    overlay->setDocument(QString(), QString());
+    page.shiftDraw({QPointF(100.0, 1600.0), QPointF(120.0, 1620.0)});
+    page.shift = false;
+    part.peekPageDrawing();
+    QTRY_VERIFY(!page.active);
+    QTest::qWait(50);
+    QCOMPARE(written.size(), 4);
+    QVERIFY(!part.m_pageDrawing.active);
+}
 void HtmlViewTest::attachmentCardReviewWithoutPageShowsStoredAnswer()
 {
     if (Thoughts::HtmlDocumentView::webViewAvailable()) {

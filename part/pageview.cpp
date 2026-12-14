@@ -421,6 +421,14 @@ public:
     int strokePage = 0;
     Thoughts::DocumentFeedback::Stroke stroke;
     QStringList drawings;
+    // Shift held draws as the pencil does, whatever the tool (shiftDraws): a press with Shift waits to
+    // see whether it drags (a stroke) or not (a click, which then goes its usual way, shiftReplay:
+    // with Shift that is a source reference).
+    bool shiftPressed = false;
+    bool shiftStroking = false;
+    bool shiftReplay = false;
+    QPointF shiftPressLocal;
+    QPointF shiftPressGlobal;
     // The pencil's menu (its colours, then the eraser) and, during an eraser drag, where the pointer
     // was and each drawing it changed: as it was before, and the revision the eraser wrote last.
     QMenu *pencilMenu = nullptr;
@@ -4275,6 +4283,21 @@ bool PageView::drawingsVisible() const
     return d->documentFeedback->hasDocument();
 }
 
+bool PageView::shiftDraws(Qt::KeyboardModifiers modifiers) const
+{
+    // Shift alone, on the PDF's pages, with a tool other than the pencil and the text box, where
+    // drawings are kept.
+    return (modifiers & ~Qt::KeypadModifier) == Qt::ShiftModifier && d->mouseMode != Okular::Settings::EnumMouseMode::Draw
+        && d->mouseMode != Okular::Settings::EnumMouseMode::TextBox && d->shownInstead == ShownInstead::Nothing && !d->passageChange
+        && !(d->annotator && d->annotator->active()) && !d->items.isEmpty() && drawingsVisible();
+}
+
+void PageView::endShiftDrawing()
+{
+    // Shift let go: what it drew is one drawing a page, as with the pencil until it is put down.
+    if (d->mouseMode != Okular::Settings::EnumMouseMode::Draw && !d->shiftPressed && !d->drawings.isEmpty()) endDrawing();
+}
+
 namespace
 {
 // How far from the pointer the eraser reaches, on screen at every zoom.
@@ -6990,6 +7013,8 @@ void PageView::resizeEvent(QResizeEvent *e)
 
 void PageView::keyPressEvent(QKeyEvent *e)
 {
+    // Shift held: the pencil's cursor (shiftDraws).
+    if (e->key() == Qt::Key_Shift) updateCursor();
     if (d->passageChange && e->key() == Qt::Key_Escape) {
         cancelPassageChange();
         e->accept();
@@ -7136,6 +7161,11 @@ void PageView::keyReleaseEvent(QKeyEvent *e)
 {
     e->accept();
 
+    if (e->key() == Qt::Key_Shift) {
+        endShiftDrawing();
+        updateCursor();
+    }
+
     if (d->annotator && d->annotator->active()) {
         if (d->annotator->routeKeyEvent(e)) {
             return;
@@ -7232,6 +7262,20 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
 
     // don't perform any mouse action when no document is shown
     if (d->items.isEmpty()) {
+        return;
+    }
+
+    // A press with Shift: past the drag distance it is a stroke of the pencil, from where it began.
+    if (d->shiftPressed) {
+        const QPoint eventPos = contentAreaPoint(e->pos());
+        if (d->shiftStroking) {
+            if (d->strokePage > 0) extendDrawingStroke(eventPos);
+        } else if ((e->globalPosition() - d->shiftPressGlobal).manhattanLength() >= QApplication::startDragDistance()) {
+            d->shiftStroking = true;
+            beginDrawingStroke(contentAreaPoint(d->shiftPressLocal.toPoint()));
+            if (d->strokePage > 0) extendDrawingStroke(eventPos);
+        }
+        e->accept();
         return;
     }
 
@@ -7451,6 +7495,20 @@ void PageView::mousePressEvent(QMouseEvent *e)
         d->annotator->routeMouseEvent(e, pageItem);
         return;
     }
+
+    // Shift held: the pencil, whatever the tool. A drag draws (mouseMoveEvent); a click without one
+    // is what it was before (mouseReleaseEvent).
+    if (!d->shiftReplay && e->button() == Qt::LeftButton && shiftDraws(e->modifiers()) && pickItemOnPoint(eventPos.x(), eventPos.y())) {
+        d->scroller->stop();
+        d->shiftPressed = true;
+        d->shiftStroking = false;
+        d->shiftPressLocal = e->position();
+        d->shiftPressGlobal = e->globalPosition();
+        e->accept();
+        return;
+    }
+    // A press without Shift after drawing with it: that drawing is done.
+    if (!d->shiftReplay && !(e->modifiers() & Qt::ShiftModifier)) endShiftDrawing();
 
     if (d->mouseMode == Okular::Settings::EnumMouseMode::Draw) {
         if (e->button() == Qt::LeftButton) {
@@ -7744,6 +7802,23 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
     }
 
     const QPoint eventPos = contentAreaPoint(e->pos());
+
+    if (d->shiftPressed && leftButton) {
+        d->shiftPressed = false;
+        if (std::exchange(d->shiftStroking, false)) {
+            finishDrawingStroke();
+            // Shift let go before the button: the drawing is done.
+            if (!(e->modifiers() & Qt::ShiftModifier)) endShiftDrawing();
+            updateCursor(eventPos);
+            e->accept();
+            return;
+        }
+        // A click with Shift, not a drag: it goes its usual way, pressed where it was.
+        QMouseEvent press(QEvent::MouseButtonPress, d->shiftPressLocal, d->shiftPressGlobal, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+        d->shiftReplay = true;
+        mousePressEvent(&press);
+        d->shiftReplay = false;
+    }
 
     if (rightButton && d->m_reviewMaskStyle == ReviewMaskStyle::SidebarHighlight && !(d->annotator && d->annotator->active())) {
         const auto *item = pickItemOnPoint(eventPos.x(), eventPos.y());
@@ -9728,6 +9803,9 @@ void PageView::updateCursor(const QPoint p)
         setCursor(Qt::PointingHandCursor);
     } else if (bool marker = false; !readingOverlayMarkAt(p, &marker).isEmpty() && marker) {
         setCursor(Qt::PointingHandCursor);
+    } else if (pageItem && (d->shiftPressed || shiftDraws(QGuiApplication::queryKeyboardModifiers()))) {
+        // Shift held draws.
+        setCursor(Qt::CrossCursor);
     } else if (pageItem) {
         double nX = pageItem->absToPageX(p.x());
         double nY = pageItem->absToPageY(p.y());

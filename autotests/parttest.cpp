@@ -851,6 +851,7 @@ private Q_SLOTS:
     void testTextDragOverNoTextGivesAreaFeedback();
     void testFeedbackInAnnotations();
     void testDrawingWithThePencil();
+    void testShiftDrawsWithAnyTool();
     void testPencilColoursAndEraser();
     void testTextBoxTool();
     void testFeedbackEditorKeepsWhatWasWritten();
@@ -22813,6 +22814,140 @@ void PartTest::testDrawingWithThePencil()
     QCOMPARE(written.size(), before);
     pencil->trigger();
     Okular::Settings::setMouseMode(savedMode);
+}
+
+void PartTest::testShiftDrawsWithAnyTool()
+{
+    // 14 Dec 2026: Shift held draws as the pencil does, whatever the tool, so a drawing needs no
+    // trip to the pencil's button. A drag with Shift is a stroke from where it was pressed; a click
+    // with Shift is what it was before; the strokes until Shift is let go are one drawing a page.
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")));
+    part.widget()->resize(900, 800);
+    part.widget()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    QCoreApplication::processEvents();
+    const QSignalBlocker quietRepository(part.m_fedoraRepository);
+    auto *feedback = part.m_pageView->documentFeedback();
+    QList<QJsonObject> written;
+    feedback->setWriter([&written](const QJsonObject &record, QString *) {
+        written.append(record);
+        return true;
+    });
+    const QString sha = Thoughts::FeedbackVersion::cachedFileSha256(part.localFilePath());
+    feedback->setDocument(kDocumentFeedbackDocument, sha);
+    feedback->setReviewVersion({{QStringLiteral("pdf_sha256"), sha}, {QStringLiteral("source_built"), false}});
+    part.chooseSidebarDisplay(nullptr);
+    Okular::Settings::setPencilColor(QStringLiteral("#d32f2f"));
+    Okular::Settings::setPencilEraser(false);
+    const auto plainPencil = qScopeGuard([] {
+        Okular::Settings::setPencilColor(QString());
+        Okular::Settings::self()->save();
+    });
+
+    QAction *pencil = part.actionCollection()->action(QStringLiteral("mouse_draw"));
+    QAction *text = part.actionCollection()->action(QStringLiteral("mouse_textselect"));
+    QAction *area = part.actionCollection()->action(QStringLiteral("mouse_select"));
+    QAction *textBox = part.actionCollection()->action(QStringLiteral("mouse_text_box"));
+    QVERIFY(pencil && text && area && textBox);
+    text->trigger();
+    QVERIFY(text->isChecked());
+
+    QWidget *viewport = part.m_pageView->viewport();
+    const QPoint centre = viewport->rect().center();
+    const auto drag = [viewport](const QPoint &from, const QPoint &to, Qt::KeyboardModifiers modifiers) {
+        QTest::mouseMove(viewport, from);
+        QTest::mousePress(viewport, Qt::LeftButton, modifiers, from);
+        for (int step = 1; step <= 8; ++step) {
+            QMouseEvent move(QEvent::MouseMove, QPointF(from + (to - from) * step / 8), viewport->mapToGlobal(QPointF(from + (to - from) * step / 8)), Qt::NoButton,
+                             Qt::LeftButton, modifiers);
+            QCoreApplication::sendEvent(viewport, &move);
+        }
+        QTest::mouseRelease(viewport, Qt::LeftButton, modifiers, to);
+    };
+    const auto letGoOfShift = [&part] {
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+        QCoreApplication::sendEvent(part.m_pageView, &release);
+    };
+
+    // With the text tool: a stroke in the pencil's colour, from where Shift was pressed; the tool
+    // stays the text tool.
+    drag(centre + QPoint(-120, -40), centre + QPoint(120, -40), Qt::ShiftModifier);
+    QCOMPARE(written.size(), 1);
+    const QJsonObject first = written.constLast();
+    const QString id = first.value(QStringLiteral("feedback_id")).toString();
+    QVERIFY(Thoughts::DocumentFeedback::isDrawing(first));
+    QCOMPARE(Thoughts::DocumentFeedback::validationError(first), QString());
+    auto strokes = Thoughts::DocumentFeedback::strokesOf(first);
+    QCOMPARE(strokes.size(), 1);
+    QCOMPARE(strokes.constFirst().colour, QStringLiteral("#d32f2f"));
+    QVERIFY(strokes.constFirst().points.size() >= 8);
+    QVERIFY(strokes.constFirst().points.constFirst().x() < strokes.constFirst().points.constLast().x());
+    const QPointF pressedAt = part.m_pageView->reviewFeedbackRect(1, QRectF(strokes.constFirst().points.constFirst(), QSizeF())).topLeft()
+        - QPointF(part.m_pageView->horizontalScrollBar()->value(), part.m_pageView->verticalScrollBar()->value());
+    QVERIFY2(QLineF(pressedAt, QPointF(centre + QPoint(-120, -40))).length() < 3.0, qPrintable(QStringLiteral("%1,%2").arg(pressedAt.x()).arg(pressedAt.y())));
+    QVERIFY(text->isChecked());
+    QVERIFY(!pencil->isChecked());
+    // No text was selected by the drag.
+    QVERIFY(part.m_pageView->textSelectionLines().isEmpty());
+
+    // Shift still held: the same drawing.
+    drag(centre + QPoint(-120, 40), centre + QPoint(120, 80), Qt::ShiftModifier);
+    QCOMPARE(written.size(), 2);
+    QCOMPARE(written.constLast().value(QStringLiteral("feedback_id")).toString(), id);
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 2);
+
+    // Shift let go: the next stroke is a drawing of its own.
+    letGoOfShift();
+    drag(centre + QPoint(-120, 120), centre + QPoint(120, 120), Qt::ShiftModifier);
+    QCOMPARE(written.size(), 3);
+    const QString second = written.constLast().value(QStringLiteral("feedback_id")).toString();
+    QVERIFY(second != id);
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 1);
+
+    // A press without Shift ends it too.
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, centre + QPoint(0, 200));
+    drag(centre + QPoint(-120, 160), centre + QPoint(120, 160), Qt::ShiftModifier);
+    QCOMPARE(written.size(), 4);
+    QVERIFY(written.constLast().value(QStringLiteral("feedback_id")).toString() != second);
+    letGoOfShift();
+
+    // A click with Shift, no drag: nothing is drawn.
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::ShiftModifier, centre + QPoint(30, -100));
+    QCOMPARE(written.size(), 4);
+    letGoOfShift();
+
+    // With the area tool too.
+    area->trigger();
+    QVERIFY(area->isChecked());
+    drag(centre + QPoint(-100, -140), centre + QPoint(100, -100), Qt::ShiftModifier);
+    QCOMPARE(written.size(), 5);
+    QVERIFY(Thoughts::DocumentFeedback::isDrawing(written.constLast()));
+    QVERIFY(area->isChecked());
+    letGoOfShift();
+
+    // Not with the text box (Shift there is the text's) nor with another modifier as well.
+    textBox->trigger();
+    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier));
+    text->trigger();
+    QVERIFY(part.m_pageView->shiftDraws(Qt::ShiftModifier));
+    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier | Qt::ControlModifier));
+    QVERIFY(!part.m_pageView->shiftDraws(Qt::NoModifier));
+
+    // The pencil's Undo takes back a stroke drawn with Shift.
+    QAction *undo = part.actionCollection()->action(QStringLiteral("edit_undo"));
+    QVERIFY(undo);
+    drag(centre + QPoint(-120, 200), centre + QPoint(120, 200), Qt::ShiftModifier);
+    drag(centre + QPoint(-120, 220), centre + QPoint(120, 220), Qt::ShiftModifier);
+    letGoOfShift();
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 2);
+    QVERIFY(undo->isEnabled());
+    undo->trigger();
+    QCOMPARE(Thoughts::DocumentFeedback::strokesOf(written.constLast()).size(), 1);
+
+    // Where drawings are not kept (no Library document), Shift is the tool's own.
+    feedback->setDocument(QString(), QString());
+    QVERIFY(!part.m_pageView->shiftDraws(Qt::ShiftModifier));
 }
 
 void PartTest::testPencilColoursAndEraser()

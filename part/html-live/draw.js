@@ -14,16 +14,28 @@
 // ⌘Z or Ctrl+Z takes back the last change. The page's scripts see only the layer's element: what is
 // in it is in a closed shadow root.
 //
+// Shift held draws too, without the pencil (standby): a drag with Shift opens the layer if there is
+// none and draws on it; a click with Shift and no drag extends the selection as the page would. A
+// layer Shift opened ("held") takes the pointer only while Shift is down, so the page works as usual
+// in between, and its strokes stay until Thoughts saves them (once Shift is let go) or stops them.
+// Escape drops them.
+//
 // Calls:
+//   standby {pen: {colour, shown}, maximumStrokes, maximumPoints}: Shift draws from now on, until the
+//     page goes ("stop" keeps it)
 //   start {strokes: [{points: [[x, y], …], colour, shown}], pen: {colour, shown, eraser},
-//          maximumStrokes, maximumPoints, scrollTo: [x, y],
+//          maximumStrokes, maximumPoints, scrollTo: [x, y], keep,
 //          picture: {png: base64, pixels: [width, height], place: [x, y, width, height]}}
+//     With keep: the layer Shift opened, as it is (an error without one).
 //     With a picture (a drawing made on an earlier version of the page, or before its place was
 //     kept), the picture is laid on the page at its place (else where the page is scrolled to, as
 //     large as it was on screen), the strokes' points are 0..1 of the picture, and new strokes
 //     stay on it.
 //   pen {colour ("#rrggbb", empty for the pencil's own), shown (the colour drawn), eraser}
-//   state -> {revision, count, undo, changed, full}
+//   state -> {revision, count, undo, changed, full, held, layer, shift (held down), busy (a press or a
+//            stroke under way)}: also with no layer, after standby
+//   seal {sealed, held}: a layer Shift opened takes no more strokes (while it is saved); with held
+//     false it is the pencil's from now on
 //   undo, clear
 //   strokes -> {strokes: [{points, colour}], page: [width, height], view: [x, y, width, height], ratio,
 //               picture: [x, y, width, height] where the picture lies, with one}
@@ -62,6 +74,17 @@ const make = () => {
         timer: 0,
         frame: 0,
         listeners: [],
+        // Shift (standby): the pen and limits of a layer it opens, its own listeners, whether Shift is
+        // down, whether the layer is one it opened, and a press with Shift until it drags.
+        standby: false,
+        standbyPen: {colour: '', shown: '#1565c0'},
+        standbyLimits: [200, 5000],
+        standbyListeners: [],
+        shift: false,
+        held: false,
+        press: null,
+        quietUntil: 0,
+        sealed: false,
     };
     const important = (element, styles) => {
         for (const [name, value] of Object.entries(styles)) element.style.setProperty(name, value, 'important');
@@ -69,6 +92,10 @@ const make = () => {
     const listen = (target, type, handler, options) => {
         target.addEventListener(type, handler, options);
         s.listeners.push(() => target.removeEventListener(type, handler, options));
+    };
+    // A layer Shift opened takes the pointer only while Shift is down or it draws.
+    const capture = () => {
+        if (s.host) important(s.host, {'pointer-events': !s.held || ((s.shift || s.pointer !== null || s.press) && !s.sealed) ? 'auto' : 'none'});
     };
     const width = () => Math.max(1.5, (doc.documentElement.clientWidth || 800) * 0.0025);
     const round = (value) => Math.round(value * 100) / 100;
@@ -202,7 +229,7 @@ const make = () => {
         if (event.button !== 0 || s.pointer !== null) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!onPicture(event)) return;
+        if (!onPicture(event) || s.sealed) return;
         if (s.pen.eraser) {
             s.pointer = event.pointerId;
             s.beforeErasing = s.strokes.slice();
@@ -250,6 +277,7 @@ const make = () => {
             }
             s.beforeErasing = null;
             s.eraserAt = null;
+            capture();
             return;
         }
         const stroke = s.current;
@@ -264,6 +292,9 @@ const make = () => {
         render();
         changedNow();
         measureSoon();
+        // The click that ends a drag is not the page's.
+        s.quietUntil = Date.now() + 400;
+        capture();
     };
     const swallow = (event) => {
         if (!s.host) return;
@@ -277,6 +308,150 @@ const make = () => {
         event.stopPropagation();
         api.undo();
     };
+    // --- Shift ----------------------------------------------------------------------------------
+    const editable = (element) => !!element && element.nodeType === 1
+        && (element.isContentEditable || /^(input|textarea|select)$/i.test(element.localName || '') || !!element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+    const setShift = (down) => {
+        s.shift = down;
+        if (down && !s.host) {
+            // A layer of its own, empty, with the pencil's colour.
+            open();
+            s.held = true;
+            s.maximumStrokes = s.standbyLimits[0];
+            s.maximumPoints = s.standbyLimits[1];
+            s.strokes = [];
+            s.initial = '[]';
+            s.history = [];
+            s.full = false;
+            s.revision = 1;
+            s.changed = false;
+            s.changedAt = 1;
+            s.pointer = null;
+            s.current = null;
+            api.pen({colour: s.standbyPen.colour, shown: s.standbyPen.shown, eraser: false});
+            measure();
+            render();
+        } else if (!down && s.host && s.held && !s.strokes.length && s.pointer === null && !s.press) {
+            // Nothing drawn: no layer.
+            api.stop();
+            return;
+        }
+        capture();
+    };
+    const shiftKey = (event) => {
+        if (event.key === 'Escape' && event.type === 'keydown' && s.host && s.held && !s.sealed) {
+            // What Shift drew is dropped.
+            event.preventDefault();
+            event.stopPropagation();
+            api.stop();
+            return;
+        }
+        if (event.key !== 'Shift') return;
+        if (event.type === 'keyup') setShift(false);
+        else if (!event.ctrlKey && !event.altKey && !event.metaKey && !editable(doc.activeElement) && (!s.host || s.held)) setShift(true);
+    };
+    const takesShift = (event) => s.standby && event.shiftKey && event.button === 0 && !event.ctrlKey && !event.altKey && !event.metaKey
+        && s.pointer === null && !s.press && (!s.host || (s.held && !s.sealed)) && event.pointerType !== 'touch' && !editable(event.target);
+    const shiftDown = (event) => {
+        if (!takesShift(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        s.press = {id: event.pointerId, x: event.clientX, y: event.clientY};
+        setShift(true);
+        try {
+            s.host.setPointerCapture(event.pointerId);
+        } catch (e) {
+            // A pointer the page no longer has.
+        }
+    };
+    const shiftMove = (event) => {
+        // Shift let go where the page did not hear it (its keys went elsewhere).
+        if (s.shift && !event.shiftKey && !s.press) setShift(false);
+        const press = s.press;
+        if (!press || event.pointerId !== press.id) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // A drag: a stroke from where the press was.
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 4) return;
+        s.press = null;
+        down({button: 0, pointerId: press.id, clientX: press.x, clientY: press.y, preventDefault() {}, stopPropagation() {}});
+        move(event);
+    };
+    const shiftUp = (event) => {
+        const press = s.press;
+        if (!press || event.pointerId !== press.id) return;
+        event.preventDefault();
+        event.stopPropagation();
+        s.press = null;
+        try {
+            if (s.host) s.host.releasePointerCapture(press.id);
+        } catch (e) {
+            // Gone already.
+        }
+        // A click with Shift, not a drag: the selection goes to there, as the page would make it.
+        if (event.type === 'pointerup') {
+            if (s.host) important(s.host, {'pointer-events': 'none'});
+            let node = null;
+            let offset = 0;
+            if (typeof doc.caretRangeFromPoint === 'function') {
+                const range = doc.caretRangeFromPoint(press.x, press.y);
+                if (range) [node, offset] = [range.startContainer, range.startOffset];
+            } else if (typeof doc.caretPositionFromPoint === 'function') {
+                const position = doc.caretPositionFromPoint(press.x, press.y);
+                if (position) [node, offset] = [position.offsetNode, position.offset];
+            }
+            const selection = window.getSelection();
+            if (node && selection) {
+                if (selection.rangeCount) selection.extend(node, offset);
+                else selection.collapse(node, offset);
+            }
+        }
+        setShift(event.shiftKey);
+    };
+    const quiet = (event) => {
+        if (Date.now() < s.quietUntil) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    };
+
+    // --- The layer -----------------------------------------------------------------------------
+    const open = () => {
+        const host = doc.createElement('thoughts-drawing');
+        important(host, {
+            position: 'absolute', left: '0px', top: '0px', width: '0px', height: '0px', margin: '0px', padding: '0px', border: '0px',
+            display: 'block', 'z-index': '2147483647', 'pointer-events': 'auto', background: 'transparent', opacity: '1',
+            visibility: 'visible', transform: 'none', 'touch-action': 'none', 'user-select': 'none', '-webkit-user-select': 'none',
+            overflow: 'visible', 'box-sizing': 'content-box',
+        });
+        const root = host.attachShadow({mode: 'closed'});
+        const svg = doc.createElementNS(svgNS, 'svg');
+        svg.style.setProperty('position', 'absolute');
+        svg.style.setProperty('left', '0px');
+        svg.style.setProperty('top', '0px');
+        svg.style.setProperty('overflow', 'visible');
+        svg.style.setProperty('pointer-events', 'none');
+        root.appendChild(svg);
+        s.host = host;
+        s.svg = svg;
+        s.root = root;
+        doc.documentElement.appendChild(host);
+        listen(host, 'pointerdown', down, true);
+        listen(host, 'pointermove', move, true);
+        listen(host, 'pointerup', up, true);
+        listen(host, 'pointercancel', up, true);
+        for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup', 'contextmenu', 'dragstart', 'selectstart']) listen(host, type, swallow, true);
+        listen(window, 'keydown', key, true);
+        listen(window, 'resize', measureSoon, false);
+        if (typeof ResizeObserver === 'function') {
+            s.observer = new ResizeObserver(measureSoon);
+            s.observer.observe(doc.documentElement);
+            if (doc.body) s.observer.observe(doc.body);
+        }
+        // Content that grows without changing the size of the body (a page that loads more).
+        s.timer = setInterval(measure, 1500);
+    };
+
     const cursor = () => {
         if (!s.pen.eraser) return 'crosshair';
         const ring = "<svg xmlns='http://www.w3.org/2000/svg' width='22' height='22'><circle cx='11' cy='11' r='8' fill='none' stroke='white' stroke-width='3'/>"
@@ -286,23 +461,15 @@ const make = () => {
 
     const api = {
         start(args) {
+            if (args.keep) {
+                // The drawing Shift began, as it is (its strokes, still held: Shift draws on it).
+                if (!s.host || !s.held) throw new Error('no drawing in this page');
+                return {page: s.page, view: api.view()};
+            }
             api.stop();
-            const host = doc.createElement('thoughts-drawing');
-            important(host, {
-                position: 'absolute', left: '0px', top: '0px', width: '0px', height: '0px', margin: '0px', padding: '0px', border: '0px',
-                display: 'block', 'z-index': '2147483647', 'pointer-events': 'auto', background: 'transparent', opacity: '1',
-                visibility: 'visible', transform: 'none', 'touch-action': 'none', 'user-select': 'none', '-webkit-user-select': 'none',
-                overflow: 'visible', 'box-sizing': 'content-box',
-            });
-            const root = host.attachShadow({mode: 'closed'});
-            const svg = doc.createElementNS(svgNS, 'svg');
-            svg.style.setProperty('position', 'absolute');
-            svg.style.setProperty('left', '0px');
-            svg.style.setProperty('top', '0px');
-            svg.style.setProperty('overflow', 'visible');
-            svg.style.setProperty('pointer-events', 'none');
-            s.host = host;
-            s.svg = svg;
+            open();
+            const root = s.root;
+            const svg = s.svg;
             s.maximumStrokes = Number(args.maximumStrokes) > 0 ? Number(args.maximumStrokes) : 200;
             s.maximumPoints = Number(args.maximumPoints) > 0 ? Number(args.maximumPoints) : 5000;
             const picture = args.picture;
@@ -320,7 +487,7 @@ const make = () => {
                 canvas.style.setProperty('pointer-events', 'none');
                 canvas.style.setProperty('background', 'white');
                 s.picture = {canvas, at: {x: place[0], y: place[1], width: place[2], height: place[3]}};
-                root.appendChild(canvas);
+                root.insertBefore(canvas, svg);
                 // Its bytes, never an address: the page's rules for images do not apply.
                 const bytes = Uint8Array.from(atob(picture.png), (c) => c.charCodeAt(0));
                 createImageBitmap(new Blob([bytes], {type: 'image/png'})).then((bitmap) => {
@@ -347,23 +514,9 @@ const make = () => {
             s.changedAt = 1;
             s.pointer = null;
             s.current = null;
+            s.held = false;
             api.pen(args.pen || {});
-            root.appendChild(svg);
-            doc.documentElement.appendChild(host);
-            listen(host, 'pointerdown', down, true);
-            listen(host, 'pointermove', move, true);
-            listen(host, 'pointerup', up, true);
-            listen(host, 'pointercancel', up, true);
-            for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup', 'contextmenu', 'dragstart', 'selectstart']) listen(host, type, swallow, true);
-            listen(window, 'keydown', key, true);
-            listen(window, 'resize', measureSoon, false);
-            if (typeof ResizeObserver === 'function') {
-                s.observer = new ResizeObserver(measureSoon);
-                s.observer.observe(doc.documentElement);
-                if (doc.body) s.observer.observe(doc.body);
-            }
-            // Content that grows without changing the size of the body (a page that loads more).
-            s.timer = setInterval(measure, 1500);
+            capture();
             measure();
             render();
             if (Array.isArray(args.scrollTo)) window.scrollTo({left: Number(args.scrollTo[0]) || 0, top: Number(args.scrollTo[1]) || 0, behavior: 'instant'});
@@ -371,7 +524,29 @@ const make = () => {
         },
         pen(args) {
             s.pen = {colour: args.colour || '', shown: args.shown || s.pen.shown || '#1565c0', eraser: !!args.eraser};
+            // The next layer Shift opens draws in the colour chosen last.
+            if (!s.pen.eraser) s.standbyPen = {colour: s.pen.colour, shown: s.pen.shown};
             if (s.host) important(s.host, {cursor: cursor()});
+            return {};
+        },
+        standby(args) {
+            const pen = args.pen || {};
+            s.standbyPen = {colour: pen.colour || '', shown: pen.shown || '#1565c0'};
+            s.standbyLimits = [Number(args.maximumStrokes) > 0 ? Number(args.maximumStrokes) : 200, Number(args.maximumPoints) > 0 ? Number(args.maximumPoints) : 5000];
+            if (s.standby) return {};
+            s.standby = true;
+            const on = (target, type, handler, options) => {
+                target.addEventListener(type, handler, options);
+                s.standbyListeners.push(() => target.removeEventListener(type, handler, options));
+            };
+            on(window, 'keydown', shiftKey, true);
+            on(window, 'keyup', shiftKey, true);
+            on(window, 'blur', () => setShift(false), false);
+            on(window, 'pointerdown', shiftDown, true);
+            on(window, 'pointermove', shiftMove, true);
+            on(window, 'pointerup', shiftUp, true);
+            on(window, 'pointercancel', shiftUp, true);
+            on(window, 'click', quiet, true);
             return {};
         },
         view() {
@@ -383,7 +558,15 @@ const make = () => {
                 s.changed = JSON.stringify(plain(s.strokes)) !== s.initial;
                 s.changedAt = s.revision;
             }
-            return {revision: s.revision, count: s.strokes.length, undo: s.history.length > 0, changed: s.changed, full: s.full};
+            return {revision: s.revision, count: s.strokes.length, undo: s.history.length > 0, changed: s.changed, full: s.full, held: s.held, layer: !!s.host,
+                    shift: s.shift, busy: s.pointer !== null || !!s.press};
+        },
+        seal(args) {
+            s.sealed = !!args.sealed;
+            // No longer Shift's: the pencil's drawing (it was not saved).
+            if (args.held === false) s.held = false;
+            capture();
+            return {};
         },
         undo() {
             if (!s.history.length || s.pointer !== null) return api.state();
@@ -423,13 +606,23 @@ const make = () => {
             if (s.host) s.host.remove();
             s.host = null;
             s.svg = null;
+            s.root = null;
             s.picture = null;
             s.current = null;
             s.pointer = null;
+            s.press = null;
+            s.held = false;
+            s.sealed = false;
+            // Without a layer there is nothing to take back or to keep (Shift opens a new one).
+            s.strokes = [];
+            s.history = [];
             return {};
         },
         active() {
             return !!s.host && s.host.isConnected;
+        },
+        standing() {
+            return s.standby;
         },
     };
     return api;
@@ -437,8 +630,9 @@ const make = () => {
 
 const drawing = globalThis[KEY] || (globalThis[KEY] = make());
 const name = String(request.name || '');
-if (name !== 'start' && name !== 'stop' && !drawing.active()) return JSON.stringify({ok: false, error: 'no drawing in this page'});
-if (!['start', 'pen', 'state', 'undo', 'clear', 'strokes', 'hide', 'stop'].includes(name)) return JSON.stringify({ok: false, error: 'unknown call ' + name});
+const always = name === 'start' || name === 'stop' || name === 'standby' || (name === 'state' && drawing.standing());
+if (!always && !drawing.active()) return JSON.stringify({ok: false, error: 'no drawing in this page'});
+if (!['standby', 'start', 'pen', 'state', 'seal', 'undo', 'clear', 'strokes', 'hide', 'stop'].includes(name)) return JSON.stringify({ok: false, error: 'unknown call ' + name});
 try {
     return JSON.stringify(Object.assign({ok: true}, drawing[name](request.args || {})));
 } catch (error) {
