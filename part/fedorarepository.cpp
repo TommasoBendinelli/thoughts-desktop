@@ -7589,10 +7589,15 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
     // folders missing here are part of what it last checked (18 Nov: the math Project's folder).
     const QJsonArray missingFolders = QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot));
     const bool sameMissingFolders = authoringFrontier.metadata.value(QStringLiteral("materialized_missing_folders")).toArray() == missingFolders;
-    const qint64 materialized = checkedManifestMatches && sameMissingFolders ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) : -1;
+    // An installation under an older rule left files on the server that this one installs.
+    const bool sameInstallerRules = authoringFrontier.metadata.value(QStringLiteral("materialized_installer_rules")).toInteger(-1) == Thoughts::Publisher::sourceInstallerRules;
+    const qint64 materialized = checkedManifestMatches && sameMissingFolders && sameInstallerRules
+        ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1)
+        : -1;
     const bool sourceInventoryReady = sourceInventoryCoversLibrary(m_docsRoot, m_sourceManifestPath, m_syncCoordinator.isDocument() ? m_syncCoordinator.target : QString())
         && (checkedManifestMatches || sourceManifestPathIsProjectScoped(m_sourceManifestPath, &trackerError));
-    if (sourceInventoryReady && (m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier || !sameMissingFolders) && materialized < sourceFrontier) {
+    if (sourceInventoryReady && (m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier || !sameMissingFolders || !sameInstallerRules)
+        && materialized < sourceFrontier) {
         startManualAuthoringReconciliation(sourceFrontier);
         return true;
     }
@@ -7993,6 +7998,7 @@ void FedoraRepository::startManualAuthoringReconciliation(qint64 through)
             }
             frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), manifest);
             frontier.metadata.insert(QStringLiteral("materialized_source_frontier"), checked);
+            frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
             // As this installation leaves them: one it installed is here now.
             frontier.metadata.insert(QStringLiteral("materialized_missing_folders"),
                                      QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot)));
@@ -8034,6 +8040,7 @@ void FedoraRepository::noteVerifiedSourcePublication(const QJsonObject &publicat
     const QJsonObject materializedManifest = frontier.metadata.value(QStringLiteral("materialized_source_manifest")).toObject();
     const QJsonObject manifest = sourceManifestFileIdentity(m_sourceManifestPath, true, &error);
     if (!error.isEmpty() || frontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) != from
+        || frontier.metadata.value(QStringLiteral("materialized_installer_rules")).toInteger(-1) != Thoughts::Publisher::sourceInstallerRules
         || !manifest.value(QStringLiteral("exists")).toBool() || manifest.value(QStringLiteral("sha256")).toString().isEmpty()
         || manifest.value(QStringLiteral("sha256")) != materializedManifest.value(QStringLiteral("sha256"))) {
         return;

@@ -23,6 +23,14 @@ std::optional<bool> isManagedLibrarySource(const QString &docsRoot, const QStrin
 // manifest would list them under that folder. Empty when discovery fails.
 std::optional<QStringList> discoveredFolderSources(const QString &docsRoot, const QString &owner);
 
+// The version of the installer's rule for which server files it installs,
+// recorded with each complete installation. Raise it when a change makes the
+// installer take files it used to leave on the server: a Library installed
+// under an older rule runs the installer once at its next Sync, although
+// nothing changed on the server. 2: Markdown notes anywhere in a connected
+// folder (isAuthoredSourcePath).
+inline constexpr int sourceInstallerRules = 2;
+
 // Drops the proposal decision claims stored in `database` that no
 // publication can carry, by the publisher's own rule: the file is not a
 // managed source (neither in the manifest at `manifestPath` nor managed by

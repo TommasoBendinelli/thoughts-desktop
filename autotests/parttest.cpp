@@ -652,6 +652,8 @@ private Q_SLOTS:
     void testManualRenderCheckPreservesExactAttentionFailure();
     void testManualServerStateFastPathAndSafeFallback();
     void testManualSourceCheckpointRequiresInstallation();
+    void testManualSourceCheckpointOfOlderInstallerRules_data();
+    void testManualSourceCheckpointOfOlderInstallerRules();
     void testManualSourceAcknowledgementPreservesObservations_data();
     void testManualSourceAcknowledgementPreservesObservations();
     void testUnchangedGlobalSyncChecksRenderBeforeFinishing();
@@ -7482,6 +7484,110 @@ void PartTest::testManualSourceCheckpointRequiresInstallation()
     QCOMPARE(repository->m_desktopSyncStore->frontier(&error).metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(), 7);
 }
 
+void PartTest::testManualSourceCheckpointOfOlderInstallerRules_data()
+{
+    QTest::addColumn<bool>("currentRules");
+    QTest::newRow("older-rules-install-again") << false;
+    QTest::newRow("current-rules-skip-installer") << true;
+}
+
+// A complete installation recorded under an older installer rule left files on
+// the server that the current rule installs (a Markdown note at the top of a
+// connected folder), so the next Sync runs the installer although the server's
+// source frontier has not moved. One under the current rule does not.
+void PartTest::testManualSourceCheckpointOfOlderInstallerRules()
+{
+    QFETCH(bool, currentRules);
+    const QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    Part part(nullptr, QVariantList());
+    FedoraRepository *const repository = part.m_fedoraRepository;
+    const QString originalProgram = repository->m_sourceReconciliationProgram;
+    const QByteArray originalSourceToken = repository->m_cachedSourcePublisherToken;
+    const QString originalDocsRoot = repository->m_docsRoot;
+    const QString originalStateRoot = repository->m_stateRoot;
+    const QString originalOutboxPath = repository->m_outboxPath;
+    const QString originalSourceManifestPath = repository->m_sourceManifestPath;
+    const QString originalDesktopSyncStorePath = repository->m_desktopSyncStorePath;
+    const bool originalOutboxReady = repository->m_outboxReady;
+    FedoraRepository::SyncCoordinator originalCoordinator = std::move(repository->m_syncCoordinator);
+    auto originalOutbox = std::move(repository->m_outbox);
+    auto originalDesktopSyncStore = std::move(repository->m_desktopSyncStore);
+    const auto cleanup = qScopeGuard([&] {
+        repository->m_sourceReconciliationProgram = originalProgram;
+        repository->m_cachedSourcePublisherToken = originalSourceToken;
+        repository->m_desktopSyncStore.reset();
+        repository->m_outbox.reset();
+        repository->m_docsRoot = originalDocsRoot;
+        repository->m_stateRoot = originalStateRoot;
+        repository->m_outboxPath = originalOutboxPath;
+        repository->m_sourceManifestPath = originalSourceManifestPath;
+        repository->m_desktopSyncStorePath = originalDesktopSyncStorePath;
+        repository->m_outbox = std::move(originalOutbox);
+        repository->m_desktopSyncStore = std::move(originalDesktopSyncStore);
+        repository->m_outboxReady = originalOutboxReady;
+        repository->m_syncCoordinator = std::move(originalCoordinator);
+        repository->m_cachedRepositoryStateValid = false;
+    });
+    repository->m_docsRoot = temporary.path();
+    repository->m_stateRoot = temporary.path();
+    repository->m_sourceManifestPath = QDir(temporary.path()).filePath(QStringLiteral("manifest.json"));
+    const QByteArray manifestBytes = QByteArrayLiteral("{\"schema_version\":3,\"projects\":[],\"shared_files\":[]}");
+    QFile manifest(repository->m_sourceManifestPath);
+    QVERIFY(manifest.open(QIODevice::WriteOnly));
+    QCOMPARE(manifest.write(manifestBytes), manifestBytes.size());
+    manifest.close();
+    QVERIFY(QDir().mkpath(temporary.filePath(QStringLiteral("current_pdfs"))));
+    QVERIFY(writeLibraryCatalogue(temporary.path()));
+    repository->m_outboxPath = QDir(temporary.path()).filePath(QStringLiteral("outbox.json"));
+    repository->m_outbox = testSyncOutbox(temporary.path());
+    repository->m_outboxReady = false;
+    repository->m_cachedRepositoryStateValid = false;
+
+    repository->m_desktopSyncStorePath = QDir(temporary.path()).filePath(QStringLiteral("desktop-sync.sqlite"));
+    repository->m_desktopSyncStore = std::make_unique<Thoughts::DesktopSyncStore>(repository->m_desktopSyncStorePath);
+    QString error;
+    QVERIFY(repository->m_desktopSyncStore->open(&error));
+    // Installed through the server's current frontier, for this very manifest.
+    Thoughts::DesktopSyncFrontier frontier;
+    frontier.sourceFrontier = 8;
+    frontier.metadata.insert(QStringLiteral("materialized_source_frontier"), 8);
+    const QFileInfo manifestInfo(repository->m_sourceManifestPath);
+    frontier.metadata.insert(QStringLiteral("materialized_source_manifest"),
+                             QJsonObject {{QStringLiteral("exists"), true},
+                                          {QStringLiteral("size_bytes"), manifestInfo.size()},
+                                          {QStringLiteral("modified_at_ms"), manifestInfo.lastModified().toMSecsSinceEpoch()},
+                                          {QStringLiteral("metadata_changed_at_ms"), manifestInfo.metadataChangeTime().toMSecsSinceEpoch()},
+                                          {QStringLiteral("created_at_ms"), manifestInfo.birthTime().toMSecsSinceEpoch()},
+                                          {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(manifestBytes, QCryptographicHash::Sha256).toHex())},
+                                          {QStringLiteral("project_sources_v1"), true}});
+    frontier.metadata.insert(QStringLiteral("materialized_missing_folders"), QJsonArray());
+    if (currentRules) frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
+    QVERIFY(repository->m_desktopSyncStore->setFrontier(frontier, &error));
+    // The installer cannot start, so a Sync that runs it fails.
+    repository->m_cachedSourcePublisherToken = QByteArrayLiteral("isolated-test-token");
+    repository->m_sourceReconciliationProgram = QDir(temporary.path()).filePath(QStringLiteral("not-installed-python"));
+    repository->m_syncCoordinator.begin(QString(), true, QString());
+    const QJsonObject serverState {{QStringLiteral("contract_version"), 2}, {QStringLiteral("latest_server_sequence"), 0},
+                                   {QStringLiteral("library_revision"), QString(64, QLatin1Char('a'))}, {QStringLiteral("source_frontier"), 8}};
+    bool applied = false;
+    QVERIFY(QMetaObject::invokeMethod(repository, "applyManualServerState", Qt::DirectConnection, Q_RETURN_ARG(bool, applied), Q_ARG(QJsonObject, serverState)));
+    QVERIFY(applied);
+    if (currentRules) {
+        QVERIFY(repository->m_syncCoordinator.phase != FedoraRepository::ManualSyncPhase::AuthoringReconciliation);
+        QCOMPARE(repository->m_syncCoordinator.authoringCheckedSourceFrontier, 8);
+        QVERIFY(repository->m_syncCoordinator.state != FedoraRepository::ManualSyncState::Failed);
+    } else {
+#ifndef Q_OS_WIN
+        QCOMPARE(repository->m_syncCoordinator.phase, FedoraRepository::ManualSyncPhase::AuthoringReconciliation);
+#endif
+        QCOMPARE(repository->m_syncCoordinator.authoringCheckedSourceFrontier, -1);
+        QTRY_VERIFY(repository->m_syncCoordinator.state == FedoraRepository::ManualSyncState::Failed);
+    }
+    repository->m_syncCoordinator.state = FedoraRepository::ManualSyncState::Idle;
+    repository->m_syncCoordinator.phase = FedoraRepository::ManualSyncPhase::None;
+}
+
 void PartTest::testManualSourceAcknowledgementPreservesObservations_data()
 {
     QTest::addColumn<QString>("scenario");
@@ -7728,6 +7834,7 @@ void PartTest::testManualServerStateFastPathAndSafeFallback()
                                           {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(manifestBytes, QCryptographicHash::Sha256).toHex())},
                                           {QStringLiteral("project_sources_v1"), true}});
     frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), frontier.metadata.value(QStringLiteral("source_manifest")));
+    frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
     QVERIFY2(store->setFrontier(frontier, &trackerError), qPrintable(trackerError));
     QVERIFY(repository->m_outbox->advanceCursor(0, 4));
 
@@ -7995,6 +8102,7 @@ void PartTest::testSyncWithoutUploadsDropsClaimsNoUploadCanCarry()
                                           {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(manifestBytes, QCryptographicHash::Sha256).toHex())},
                                           {QStringLiteral("project_sources_v1"), true}});
     frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), frontier.metadata.value(QStringLiteral("source_manifest")));
+    frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
     QVERIFY2(store->setFrontier(frontier, &trackerError), qPrintable(trackerError));
     QVERIFY(repository->m_outbox->advanceCursor(0, 4));
     QFile localState(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));
@@ -8184,6 +8292,7 @@ void PartTest::testUnchangedGlobalSyncChecksRenderBeforeFinishing()
                                           {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(manifestBytes, QCryptographicHash::Sha256).toHex())},
                                           {QStringLiteral("project_sources_v1"), true}});
     frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), frontier.metadata.value(QStringLiteral("source_manifest")));
+    frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
     QVERIFY2(store->setFrontier(frontier, &storeError), qPrintable(storeError));
     QVERIFY(repository->m_outbox->advanceCursor(0, 4));
 
