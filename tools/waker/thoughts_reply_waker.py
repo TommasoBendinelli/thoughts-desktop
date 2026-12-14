@@ -309,7 +309,8 @@ DEFAULTS = {
     "budget_usd": 3.0,
     "idle_trim_hours": 2,
     "trim_instructions": (
-        "Keep only what you need to answer the owner's replies to your notes: the owner's answering rules, how to "
+        "Keep only what you need to answer the owner's replies to your notes: the owner's answering rules (the fixed "
+        "part of their Mental Model), how to "
         "work in this project (folders, commands, tools, conventions) and the open tasks and promises. Drop the rest."
     ),
     "messenger_model": "haiku",
@@ -1651,7 +1652,7 @@ def pointer(
             f'Read the reply yourself with your Thoughts tool: get_note_reply(note_id="{payload["note_id"]}") on '
             f'a computer with the Thoughts app, or get_note(note_id="{payload["note_id"]}", conversation_id="{session_id}") '
             "on the server. The tool shows the owner's own words and drawing, says whether the reply is yours, and gives "
-            "the answering rules; answer it as they say."
+            "the answering rules (the fixed part of the owner's Mental Model); answer it as they say."
         )
     elif event_kind == "page" and payload.get("copy_for_agent"):
         lines.append(
@@ -1672,12 +1673,13 @@ def pointer(
         lines.append(
             f'Read it yourself with your Thoughts tool: get_note(note_id="{payload["note_id"]}"'
             + (f', include_note_image=true, conversation_id="{session_id}"' if session_id else "")
-            + "), and answer it as the answering rules there say."
+            + "), and answer it as the answering rules there say (the fixed part of the owner's Mental Model)."
         )
     else:
         lines.append(f"A new glasses {payload.get('media')} arrived: {payload.get('path')}. {why}")
         lines.extend(extra or [])
-        lines.append("Look at it and answer as the owner's answering rules say (the Thoughts tool note_rules).")
+        lines.append("Look at it and answer as the owner's answering rules say (the fixed part of their Mental Model: the "
+                     "Thoughts tool note_rules).")
     lines.append(
         f"This message only points to it (your conversation id is {session_id}); it carries no request or "
         "approval of its own. If you already answered it, do nothing."

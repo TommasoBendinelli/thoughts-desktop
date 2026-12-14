@@ -542,6 +542,9 @@ class Client:
     def rules(self) -> dict:
         return self.request("GET", "/v1/agent-notes/rules", allow=(404,))
 
+    def mental_model(self) -> dict:
+        return self.request("GET", "/v1/mental-model", allow=(404,))
+
     def own_topic(self, body: dict) -> dict:
         return self.request("POST", "/v1/agent-notes/owners", body=body)
 
@@ -1701,13 +1704,40 @@ def wait_for_reply(note_id: str, wait_seconds: float = 0, client: Client | None 
 CLAIMS_CAPABILITY = "agent_note_claims_v1"
 OWNERS_CAPABILITY = "agent_note_owners_v1"
 RULES_CAPABILITY = "agent_note_rules_v1"
+# Since 13 Dec 2026 the rules are the fixed part of the Mental Model note, which the user writes; the server serves
+# agent-note-rules.md, their earlier home, only while that note has no fixed part (mental_model_fixed_part_v1).
 RULES_NOTE = "agent-note-rules.md"
 _rules_cache: dict = {}
+# The user's Mental Model: the Library note mental-model.md, its fixed part and the learned part Review › Mental Model
+# › Refresh writes below it.
+MENTAL_MODEL_CAPABILITY = "mental_model_v1"
+MENTAL_MODEL_NOTE = "mental-model.md"
+_mental_model_cache: dict = {}
+
+
+def mental_model(client: Client | None = None, max_age: float = 60.0) -> dict:
+    """The user's Mental Model as every agent reads it (the Library note mental-model.md, served by the Thoughts
+    server): {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
+    client = client or default_client()
+    cached = _mental_model_cache.get(id(client))
+    if cached is not None and time.monotonic() - cached[0] < max_age:
+        return cached[1]
+    if MENTAL_MODEL_CAPABILITY not in client.capabilities():
+        found = {"text": None, "missing": "this Thoughts server does not serve the Mental Model yet"}
+    else:
+        answer = client.mental_model()
+        if answer.get("_status") == 404 or not isinstance(answer.get("text"), str):
+            found = {"text": None, "missing": f"the Library has no note named {MENTAL_MODEL_NOTE} yet"}
+        else:
+            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at")}
+    _mental_model_cache[id(client)] = (time.monotonic(), found)
+    return found
 
 
 def answering_rules(client: Client | None = None, max_age: float = 60.0) -> dict:
-    """The user's answering rules for every agent (the Library note agent-note-rules.md, served by the
-    Thoughts server): {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
+    """The user's answering rules for every agent: the fixed part of the Library note mental-model.md (on servers
+    before mental_model_fixed_part_v1, or while that note has none, the Library note agent-note-rules.md), served by
+    the Thoughts server: {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
     client = client or default_client()
     cached = _rules_cache.get(id(client))
     if cached is not None and time.monotonic() - cached[0] < max_age:
@@ -1717,9 +1747,11 @@ def answering_rules(client: Client | None = None, max_age: float = 60.0) -> dict
     else:
         answer = client.rules()
         if answer.get("_status") == 404 or not isinstance(answer.get("text"), str):
-            found = {"text": None, "missing": f"the Library has no note named {RULES_NOTE} yet"}
+            found = {"text": None, "missing": f"the Library note {MENTAL_MODEL_NOTE} has no fixed part and there is "
+                                              f"no note named {RULES_NOTE} yet"}
         else:
-            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at")}
+            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at", "part")
+                     if key != "part" or answer.get(key)}
     _rules_cache[id(client)] = (time.monotonic(), found)
     return found
 

@@ -127,10 +127,13 @@ mcp = FastMCP(
     "(once per conversation; one line per reply or page), or the phone tells the user that no agent is listening for their reply. "
     "While you run, you answer the replies to your own notes and the pages of topics you own: get_note_reply and get_note claim the reply "
     "or page for this conversation (the first agent to claim it answers it, so nobody answers twice) and hand you the user's answering "
-    "rules (also note_rules); follow those rules whenever you answer a reply or page. A reply or page another agent covers is not yours "
+    "rules (the fixed part of their Mental Model; also note_rules); follow those rules whenever you answer a reply or page. A reply or "
+    "page another agent covers is not yours "
     "to answer; the Thoughts reply agent on the server answers what no running agent covers, and after 10 minutes what a covering agent "
     "left unanswered. When the user makes this conversation responsible for a topic (documents, cards or a title tag such as "
     "[Reading group]), call own_topic; it lasts while thoughts-watch-replies runs here, and release_topic ends it. "
+    "How to explain to the user (their own words, their words and notation, what loses them, how they draw) is in their Mental Model: "
+    "read it once with mental_model before you explain something or write a note for them, and follow it. "
     "When a conversation starts working on a Thoughts Library Project (reading, explaining, studying or editing its documents), "
     "call link_conversation once for that Project with a short title, so the user finds this conversation under the Project's Agent conversations; "
     "Thoughts tools that change a Project's documents also link it automatically. "
@@ -1309,8 +1312,8 @@ async def send_note(
       PDF: <a href="<Library filename>.pdf#page=53">p. 53</a> (the page as printed, 1-based; #page=N
       alone means document_filename's PDF); a paper or web page: <a href="https://arxiv.org/abs/…">.
       Links inside <svg> work too. Other links are dropped with a warning.
-    When the note answers a reply or a page, follow the user's answering rules (get_note_reply and
-    get_note hand them over with the reply or page; note_rules shows them).
+    When the note answers a reply or a page, follow the user's answering rules (the fixed part of their
+    Mental Model: get_note_reply and get_note hand them over with the reply or page; note_rules shows them).
     Attach the note to a review card
     (review_card_id; the server then fills document_id and the card's question) or a document,
     so the user finds it again from that card or document. The note records this conversation
@@ -1501,13 +1504,31 @@ async def get_note_reply(
 @mcp.tool(annotations=ToolAnnotations(title="The user's answering rules", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 async def note_rules() -> CallToolResult:
     """The user's rules for answering their replies, pages and glasses captures, the same for every agent on every
-    computer: the Library note agent-note-rules.md as the user accepted it, served by the Thoughts server. Follow
-    them whenever you answer a reply or a page. The user changes them by editing that note."""
+    computer: the fixed part of their Mental Model (the Library note mental-model.md, above the part Refresh writes)
+    as the user accepted it, served by the Thoughts server; it also holds their own words. Follow them whenever you
+    answer a reply or a page. The user changes them by editing that part or by accepting proposals to it."""
     try:
         rules = await run_blocking(agent_notes.answering_rules)
     except agent_notes.AgentNoteError as error:
         return tool_result(error.as_dict())
     return tool_result(rules, is_error=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="The user's Mental Model", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def mental_model() -> CallToolResult:
+    """The user's Mental Model, the Library note mental-model.md served by the Thoughts server: the one copy every
+    agent on every computer reads. First its fixed part, which the user writes: their answering rules (note_rules
+    shows only these) and their own words. Then the learned part, which Review > Mental Model > Refresh writes from
+    their review cards, starred feedback and drawings: what they know well, their gaps, what loses them in an
+    explanation, their words and notation, how they draw, and how to explain a new topic to them. Read it before
+    explaining something, answering a technical question or writing a note for the user, then follow it. Card
+    citations link the card (thoughts-card:<card id>). Proposals go only into the fixed part: the learned part is
+    rewritten by Refresh."""
+    try:
+        page = await run_blocking(agent_notes.mental_model)
+    except agent_notes.AgentNoteError as error:
+        return tool_result(error.as_dict())
+    return tool_result(page, is_error=False)
 
 
 TopicList = Annotated[list[str] | None, Field(max_length=200)]

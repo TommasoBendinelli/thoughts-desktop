@@ -1118,17 +1118,23 @@ class WhoAnswersFake:
         self.fake, self.claims, self.owners, self.pages = fake, {}, {}, []
         self.rules = {'text': '# Answering rules\nAnswer in plain words.\n', 'sha256': 'r1',
                       'source_path': 'docs-notes/agent-note-rules.md', 'revision': 3, 'updated_at': now_iso()}
+        self.model = None
         self.covering = set()  # item ids this Mac's conversation covers
         original = fake.route
 
         def route(method, path, query, body):
             if path == '/v1/health':
                 return 200, {'capabilities': ['agent_notes_v1', 'agent_note_claims_v1', 'agent_note_owners_v1',
-                                              'agent_note_rules_v1']}, 'application/json'
+                                              'agent_note_rules_v1', 'mental_model_v1',
+                                              'mental_model_fixed_part_v1']}, 'application/json'
             if path == '/v1/agent-notes/rules':
                 if self.rules is None:
                     return 404, {'detail': 'none', 'error_code': 'agent_note_not_found'}, 'application/json'
                 return 200, {**self.rules, 'others': []}, 'application/json'
+            if path == '/v1/mental-model':
+                if self.model is None:
+                    return 404, {'detail': 'none', 'error_code': 'agent_note_not_found'}, 'application/json'
+                return 200, {**self.model, 'others': []}, 'application/json'
             claim = re.fullmatch(r'/v1/agent-notes/handling/([0-9a-f-]{36})/claim', path)
             if claim and method == 'POST':
                 item = claim.group(1)
@@ -1191,13 +1197,28 @@ class WhoAnswersTest(FakeServerCase):
         self.assertEqual(handling['state'], 'not_yours')
         self.assertNotIn(other['reply_id'], self.extra.claims)
 
+    def test_the_rules_are_the_fixed_part_of_the_mental_model(self):
+        self.extra.rules = {'text': '# Mental Model\n\n# Fixed part\n\nAnswer in plain words.\n', 'sha256': 'f1',
+                            'source_path': 'docs-notes/mental-model.md', 'revision': 4, 'updated_at': now_iso(),
+                            'part': 'fixed'}
+        self.extra.model = {'text': '# Mental Model\n\n# Fixed part\n\nAnswer in plain words.\n\n# Learned part\n\nKL.\n',
+                            'sha256': 'm1', 'source_path': 'docs-notes/mental-model.md', 'revision': 4,
+                            'updated_at': now_iso()}
+        rules = agent_notes.answering_rules(self.client)
+        self.assertEqual((rules['source_path'], rules['part']), ('docs-notes/mental-model.md', 'fixed'))
+        self.assertNotIn('Learned part', rules['text'])
+        model = agent_notes.mental_model(self.client)
+        self.assertTrue(model['text'].startswith(rules['text'].rstrip()) and 'Learned part' in model['text'])
+
     def test_missing_rules_and_older_servers_are_said(self):
         self.extra.rules = None
         self.assertIn('agent-note-rules.md', agent_notes.answering_rules(self.client)['missing'])
+        self.assertIn('mental-model.md', agent_notes.mental_model(self.client)['missing'])
         older = agent_notes.Client(agent_notes.Config(self.fake.url, TOKEN))
         older._capabilities = (time.monotonic(), set())
         self.assertEqual(agent_notes.claim_item(str(uuid.uuid4()), CONVERSATION, client=older)['state'], 'unknown')
         self.assertIn('does not serve', agent_notes.answering_rules(older)['missing'])
+        self.assertIn('does not serve', agent_notes.mental_model(older)['missing'])
 
     def test_an_existing_reply_to_another_devices_note_comes_from_the_note(self):
         note = self.fake.add_note(title='[Reading group] Variant B', sender='server')
