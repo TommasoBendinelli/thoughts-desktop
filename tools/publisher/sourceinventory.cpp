@@ -155,7 +155,8 @@ bool isAuthoredSourcePath(const Py::Path &project, const QString &relative)
         return true;
     }
     QList<QStringList> trees{{QStringLiteral("markdown")}};
-    for (const Py::Path &root : projectTexRoots(project)) {
+    const QList<Py::Path> texRoots = projectTexRoots(project);
+    for (const Py::Path &root : texRoots) {
         trees.append(root.relativeTo(project)->split(QLatin1Char('/')));
     }
     static const QStringList roots{QStringLiteral("source"), QStringLiteral("fragments"), QStringLiteral("support")};
@@ -163,6 +164,19 @@ bool isAuthoredSourcePath(const Py::Path &project, const QString &relative)
         const QStringList inner = parts.mid(tree.size());
         if (parts.mid(0, tree.size()) == tree && inner.size() >= 2 && roots.contains(inner.first())) {
             return authoredSourceExtensions.contains(suffix) || markdownTextSuffixes.contains(suffix);
+        }
+    }
+    // Discovery lists a connected folder's Markdown documents and their text
+    // inputs anywhere in it too (markdownInputFiles in authoredSourceEntries),
+    // so a note another device added to the top of the folder installs here
+    // (a meeting note published from a Mac never reached a Windows computer).
+    // A tex/ tree keeps its own rule: tex/generated/ is not a source.
+    if (markdownTextSuffixes.contains(suffix)) {
+        const bool inTexTree = std::any_of(texRoots.cbegin(), texRoots.cend(), [&project, &relative](const Py::Path &tree) {
+            return relative.startsWith(*tree.relativeTo(project) + QLatin1Char('/'));
+        });
+        if (!inTexTree) {
+            return true;
         }
     }
     return authoredSourceExtensions.contains(suffix) && latexFolderInput(project, relative);
