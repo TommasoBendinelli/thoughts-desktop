@@ -9,6 +9,8 @@
 #include "../part/pdfversions.h"
 #include "../part/reviewcardfeedback.h"
 #include "../part/thoughtsserveraddress.h"
+#include "agentdocumentdescription.h"
+#include "thoughtspagelinkurl.h"
 #include "../part/sourceannotationindex.h"
 #include "../part/verifiedartifactcache.h"
 #include "../part/fileidentitycache.h"
@@ -9448,11 +9450,32 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
             open->setObjectName(QStringLiteral("libraryOpenWebPageAction"));
             open->setEnabled(!pdf.isEmpty());
             connect(open, &QAction::triggered, this, [this, webPage, pdf, pdfs] { openLibraryWebPage(webPage, pdf, pdfs); });
-            const QString address = item->data(0, LibraryLivePageAddressRole).toString();
+            const QUrl address(item->data(0, LibraryLivePageAddressRole).toString());
             if (!address.isEmpty()) {
-                auto *copy = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Address"));
-                copy->setObjectName(QStringLiteral("libraryCopyLivePageAddressAction"));
-                connect(copy, &QAction::triggered, this, [address] { QApplication::clipboard()->setText(QUrl(address).toString()); });
+                // Copy > Thoughts URL, URL, For agent (15 Dec 2026; until then Copy Address): the page
+                // inside Thoughts Web, the site's own address, and what an agent needs to work on the
+                // site: where it runs and how to change it without overwriting anyone's work.
+                auto *copyMenu = menu.addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+                copyMenu->setObjectName(QStringLiteral("libraryCopyLivePageMenu"));
+                copyMenu->menuAction()->setObjectName(QStringLiteral("libraryCopyLivePageAction"));
+                const QString thoughtsLink = Thoughts::thoughtsWebPageLink(Thoughts::ServerAddress::configured(), address).toString(QUrl::FullyEncoded);
+                auto *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
+                copyThoughtsUrl->setObjectName(QStringLiteral("libraryCopyLivePageThoughtsUrlAction"));
+                copyThoughtsUrl->setEnabled(!thoughtsLink.isEmpty());
+                copyThoughtsUrl->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a configured Thoughts server")
+                                                                   : i18n("A link that opens this page inside Thoughts Web, in any browser"));
+                connect(copyThoughtsUrl, &QAction::triggered, this, [thoughtsLink] { QApplication::clipboard()->setText(thoughtsLink); });
+                auto *copyUrl = copyMenu->addAction(i18n("URL"));
+                copyUrl->setObjectName(QStringLiteral("libraryCopyLivePageAddressAction"));
+                copyUrl->setToolTip(i18n("The site's own address"));
+                const QString shown = address.toString();
+                connect(copyUrl, &QAction::triggered, this, [shown] { QApplication::clipboard()->setText(shown); });
+                auto *copyForAgent = copyMenu->addAction(i18n("For agent"));
+                copyForAgent->setObjectName(QStringLiteral("libraryCopyLivePageForAgentAction"));
+                copyForAgent->setToolTip(i18n("Where the site runs and how to build on it without overwriting other agents' work"));
+                const QString brief = Thoughts::agentLivePageWorkBrief(item->text(0), address, thoughtsLink, QDir(m_docsRoot).filePath(webPage),
+                                                                       project.value(QStringLiteral("name")).toString());
+                connect(copyForAgent, &QAction::triggered, this, [brief] { QApplication::clipboard()->setText(brief); });
             }
             menu.addSeparator();
         }

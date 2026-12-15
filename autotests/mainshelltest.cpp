@@ -19632,13 +19632,24 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
         QMenu menu;
         shell->addTabContextMenuActions(&menu, 1);
         QCOMPARE(menuNames(&menu),
-                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyUrlAction"),
-                              QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"),
-                              QStringLiteral("closeOtherTabsAction")}));
+                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyAction"),
+                              QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"), QStringLiteral("closeOtherTabsAction")}));
+        // Copy > Thoughts URL, URL, For agent (15 Dec 2026), as the Library's page row has them.
+        QMenu *copyMenu = menu.findChild<QMenu *>(QStringLiteral("htmlPageCopyMenu"));
+        QVERIFY(copyMenu);
+        QCOMPARE(menuNames(copyMenu),
+                 QStringList({QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageCopyUrlAction"), QStringLiteral("htmlPageCopyForAgentLiveAction")}));
         QApplication::clipboard()->clear();
-        menu.actions().at(2)->trigger();
+        copyMenu->actions().at(1)->trigger();
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("http://localhost:18770/"));
-        menu.actions().at(3)->trigger();
+        copyMenu->actions().at(2)->trigger();
+        const QString brief = QApplication::clipboard()->text();
+        QVERIFY2(brief.startsWith(QStringLiteral("Live web page in my Thoughts Library: \"Training curves\"\n")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("\nAddress: http://localhost:18770/\n")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("\nLibrary entry: ")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("port 18770")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("- Never overwrite, revert or delete work you did not make.")), qPrintable(brief));
+        copyMenu->actions().at(0)->trigger();
         // The page inside Thoughts Web, a link any browser opens (html-live-pages.md §6.4).
         QString server = Thoughts::ServerAddress::configured();
         while (server.endsWith(QLatin1Char('/'))) server.chop(1);
@@ -19663,7 +19674,10 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
         // A web tab offers the same two.
         QMenu webMenu;
         shell->addTabContextMenuActions(&webMenu, webTab);
-        QVERIFY(menuNames(&webMenu).contains(QStringLiteral("htmlPageCopyThoughtsUrlAction")));
+        QMenu *webCopy = webMenu.findChild<QMenu *>(QStringLiteral("htmlPageCopyMenu"));
+        QVERIFY(webCopy);
+        // A web tab is no Library page: no For agent of a live page.
+        QCOMPARE(menuNames(webCopy), QStringList({QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageCopyUrlAction")}));
         QVERIFY(!menuNames(&webMenu).contains(QStringLiteral("htmlPageCopyNameAction")));
         shell->closeTab(webTab);
         QCOMPARE(shell->m_tabs.size(), 2);

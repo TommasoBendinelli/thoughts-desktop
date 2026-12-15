@@ -4411,20 +4411,41 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
         });
     }
     if (live) {
-        // A live page is its site (12 Dec 2026): its address, and that address as a link any
-        // browser opens inside Thoughts Web (<server>/app/?url=), in place of its name and Copy for agent.
-        const QString address = siteAddress.toString(QUrl::FullyEncoded);
-        QAction *copyUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy URL"));
-        copyUrl->setObjectName(QStringLiteral("htmlPageCopyUrlAction"));
-        copyUrl->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
-        connect(copyUrl, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
+        // A live page is its site (12 Dec 2026): Copy > Thoughts URL (the address as a link any browser
+        // opens inside Thoughts Web, <server>/app/?url=), URL (the address), and on a Library page For
+        // agent (15 Dec 2026): where the site runs and how to build on it without overwriting other
+        // agents' work, as the Library's page row copies it. In place of its name and Copy for agent.
+        QMenu *copyMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+        copyMenu->setObjectName(QStringLiteral("htmlPageCopyMenu"));
+        copyMenu->menuAction()->setObjectName(QStringLiteral("htmlPageCopyAction"));
         const QUrl thoughtsLink = Thoughts::thoughtsWebPageLink(Thoughts::ServerAddress::configured(), siteAddress);
-        QAction *copyThoughtsUrl = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Thoughts URL"));
+        const QString link = thoughtsLink.toString(QUrl::FullyEncoded);
+        QAction *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
         copyThoughtsUrl->setObjectName(QStringLiteral("htmlPageCopyThoughtsUrlAction"));
         copyThoughtsUrl->setToolTip(i18n("A link that opens this page inside Thoughts Web, in any browser"));
         copyThoughtsUrl->setEnabled(thoughtsLink.isValid());
-        const QString link = thoughtsLink.toString(QUrl::FullyEncoded);
         connect(copyThoughtsUrl, &QAction::triggered, this, [link]() { QApplication::clipboard()->setText(link); });
+        const QString address = siteAddress.toString(QUrl::FullyEncoded);
+        QAction *copyUrl = copyMenu->addAction(i18n("URL"));
+        copyUrl->setObjectName(QStringLiteral("htmlPageCopyUrlAction"));
+        copyUrl->setToolTip(i18n("The site's own address"));
+        copyUrl->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
+        connect(copyUrl, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
+        if (!web) {
+            QAction *copyForAgent = copyMenu->addAction(i18n("For agent"));
+            copyForAgent->setObjectName(QStringLiteral("htmlPageCopyForAgentLiveAction"));
+            copyForAgent->setToolTip(i18n("Where the site runs and how to build on it without overwriting other agents' work"));
+            copyForAgent->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
+            const QString title = shownPage.value(QStringLiteral("title")).toString();
+            const QString page = shownPage.value(QStringLiteral("path")).toString();
+            const QString pdfName = pdf.fileName();
+            connect(copyForAgent, &QAction::triggered, this, [title, siteAddress, link, page, pdfName]() {
+                const QString root = ShellUtils::docsRoot();
+                const QJsonObject project = Thoughts::agentProjectDocument(Thoughts::LibraryProjectStore(root).projects(false), pdfName).first;
+                QApplication::clipboard()->setText(Thoughts::agentLivePageWorkBrief(title, siteAddress, link, page.isEmpty() ? QString() : QDir(root).filePath(page),
+                                                                                    project.value(QStringLiteral("name")).toString()));
+            });
+        }
     } else {
         const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
         QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));

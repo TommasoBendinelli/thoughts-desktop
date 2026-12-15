@@ -14566,9 +14566,40 @@ void CommentsOverviewTest::testLibraryAddLivePage()
     };
     // The group: only what belongs to it.
     QCOMPARE(menuOf(group()), QStringList {QStringLiteral("Add Live Page…")});
-    // A live page: open it, copy its address, add another; a saved copy has no address.
+    // A live page: open it, copy it, add another; a saved copy has no address.
     QCOMPARE(menuOf(row(QStringLiteral("Training curves"))),
-             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy Address"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+    // Copy > Thoughts URL, URL, For agent (15 Dec 2026; until then Copy Address).
+    const auto copyOf = [&](QTreeWidgetItem *item, const QString &entry) {
+        QStringList entries;
+        QApplication::clipboard()->clear();
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            QMenu *copy = nullptr;
+            for (auto *action : menu->actions())
+                if (action->text() == QLatin1String("Copy")) copy = action->menu();
+            for (auto *action : copy ? copy->actions() : QList<QAction *> {}) {
+                entries.append(action->text());
+                if (action->text() == entry) action->trigger();
+            }
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(item, tree, {}, true);
+        return QPair<QStringList, QString> {entries, QApplication::clipboard()->text()};
+    };
+    const auto url = copyOf(row(QStringLiteral("Training curves")), QStringLiteral("URL"));
+    QCOMPARE(url.first, (QStringList {QStringLiteral("Thoughts URL"), QStringLiteral("URL"), QStringLiteral("For agent")}));
+    QCOMPARE(url.second, QStringLiteral("http://127.0.0.1:9/curves"));
+    // Where the site runs and the rules for building on it, with the Library entry and Project.
+    const QString brief = copyOf(row(QStringLiteral("Training curves")), QStringLiteral("For agent")).second;
+    QVERIFY2(brief.startsWith(QStringLiteral("Live web page in my Thoughts Library: \"Training curves\"\nProject: Pages\nAddress: http://127.0.0.1:9/curves\n")),
+             qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("Library entry: %1 (a stub").arg(QDir(temporary.path()).filePath(html + QStringLiteral("curves.html")))), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("Where the site runs: the computer this was copied on (")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("port 9: `lsof -nP -iTCP:9 -sTCP:LISTEN`")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("- Build on the site as it is now")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("- Never overwrite, revert or delete work you did not make.")), qPrintable(brief));
     QCOMPARE(menuOf(row(QStringLiteral("Results table"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
     // The Project, which has no Web pages group while it has no page.
     QVERIFY(menuOf(tree->topLevelItem(0)).contains(QStringLiteral("Add Live Page…")));
