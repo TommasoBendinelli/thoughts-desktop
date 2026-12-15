@@ -4157,25 +4157,25 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         m_librarySearch->setScope(LibrarySearchField::scopeFromKey(searchGroup.readEntry("Scope", QString())));
     }
     const auto updateLibrarySearchPlaceholder = [this] {
-        const QString shortcut = QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText);
+        // The shortcut is in the tooltip: in the placeholder it cut the words off where the toolbar is narrow.
         switch (m_librarySearch->scope()) {
         case LibrarySearchScope::SourceDocuments:
-            m_librarySearch->setPlaceholderText(i18n("Search documents built from a source (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search documents built from a source"));
             break;
         case LibrarySearchScope::NotLinkedDocuments:
-            m_librarySearch->setPlaceholderText(i18n("Search documents linked to no source (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search documents linked to no source"));
             break;
         case LibrarySearchScope::ReviewCards:
-            m_librarySearch->setPlaceholderText(i18n("Search review cards (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search review cards"));
             break;
         case LibrarySearchScope::Sources:
-            m_librarySearch->setPlaceholderText(i18n("Search source files and their text (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search source files and their text"));
             break;
         case LibrarySearchScope::All:
-            m_librarySearch->setPlaceholderText(i18n("Search documents, review cards and sources (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search documents, review cards and sources"));
             break;
         case LibrarySearchScope::Documents:
-            m_librarySearch->setPlaceholderText(i18n("Search PDFs, comments and review cards (%1)", shortcut));
+            m_librarySearch->setPlaceholderText(i18n("Search PDFs, comments and review cards"));
             break;
         }
     };
@@ -4188,6 +4188,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         DeveloperLog::record(QStringLiteral("library.search.scope"), QJsonObject{{QStringLiteral("scope"), LibrarySearchField::scopeKey(scope)}});
         if (scope == LibrarySearchScope::Sources || scope == LibrarySearchScope::All) scheduleLibrarySourceSearchUpdate(true);
     });
+    m_librarySearch->setToolTip(i18n("Search the Library (%1)", QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText)));
     m_librarySearch->setMinimumWidth(300);
     m_librarySearch->setMaximumWidth(560);
     headingLayout->addWidget(m_librarySearch, 3);
