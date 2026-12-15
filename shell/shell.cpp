@@ -41,6 +41,7 @@
 #include <QtConcurrentRun>
 #include "developerlog.h"
 #include "developerlogdialog.h"
+#include "documentshare.h"
 #include "problemreportdialog.h"
 #include "sessionstarter.h"
 #include "wakersupervisor.h"
@@ -4246,6 +4247,42 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
             QApplication::clipboard()->setText(sourceLink.toString());
         });
     }
+
+    // Share: the PDF itself through the system's share UI, or a Thoughts link to it for people
+    // with an account on the server (documentshare.h).
+    QMenu *shareMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share"));
+    shareMenu->setObjectName(QStringLiteral("tabShareMenu"));
+    shareMenu->menuAction()->setObjectName(QStringLiteral("tabShareAction"));
+    const QString localPdf = url.isLocalFile() ? url.toLocalFile() : QString();
+    QAction *shareAsPdf = shareMenu->addAction(i18n("As PDF…"));
+    shareAsPdf->setObjectName(QStringLiteral("shareAsPdfAction"));
+    shareAsPdf->setData(localPdf);
+    shareAsPdf->setEnabled(!localPdf.isEmpty() && QFileInfo(localPdf).isFile());
+    connect(shareAsPdf, &QAction::triggered, this, [this, tabPage, localPdf, documentName]() {
+        // Once the menu has closed: the Mac's picker is a menu of its own.
+        QTimer::singleShot(0, this, [this, tabPage, localPdf, documentName] {
+            // At the tab it was asked from, else at the pointer.
+            QRect anchor;
+            const int index = tabPage ? m_tabWidget->indexOf(tabPage) : -1;
+            QTabBar *bar = m_tabWidget->tabBar();
+            if (index >= 0 && bar->isVisible() && bar->tabRect(index).isValid()) {
+                const QRect tabRect = bar->tabRect(index);
+                anchor = QRect(bar->mapTo(this, tabRect.topLeft()), tabRect.size());
+            } else {
+                anchor = QRect(mapFromGlobal(QCursor::pos()), QSize(1, 1));
+            }
+            Thoughts::DocumentShare::shareFile(this, localPdf, documentName, anchor);
+        });
+    });
+    // As Copy › Thoughts URL: a Library PDF, with a Thoughts server configured.
+    QAction *shareAsLink = shareMenu->addAction(i18n("As Thoughts Link"));
+    shareAsLink->setObjectName(QStringLiteral("shareAsThoughtsLinkAction"));
+    shareAsLink->setEnabled(!thoughtsLink.isEmpty());
+    shareAsLink->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a Library PDF and a configured Thoughts server")
+                                                   : i18n("A link that opens the newest version for people with an account on the server"));
+    connect(shareAsLink, &QAction::triggered, this, [this, filename = url.fileName(), documentName]() {
+        Thoughts::DocumentShare::shareAsThoughtsLink(this, filename, documentName);
+    });
 
     // The same, with the page on screen, straight to a session (Send Page's composer, with "To:").
     // The same, sent at once with the page on screen to the session clicked.

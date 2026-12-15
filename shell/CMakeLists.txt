@@ -19,6 +19,7 @@ set(okular_SRCS
    main.cpp
    developerlog.cpp
    developerlogdialog.cpp
+   documentshare.cpp
    okular_main.cpp
    buildterminallauncher.cpp
    commentcodexlauncher.cpp
@@ -98,9 +99,13 @@ list(APPEND okular_SRCS "${CMAKE_CURRENT_BINARY_DIR}/mental-model.qrc")
 if(APPLE)
     enable_language(OBJCXX)
     set_source_files_properties(agentnotepicturesmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    list(APPEND okular_SRCS agentnotepicturesmac.mm macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm)
+    list(APPEND okular_SRCS agentnotepicturesmac.mm macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm documentsharemac.mm)
 else()
     list(APPEND okular_SRCS readerchrome.cpp)
+endif()
+# Share › As PDF… in Windows' share panel (the Mac's picker is documentsharemac.mm).
+if(WIN32)
+    list(APPEND okular_SRCS documentsharewin.cpp)
 endif()
 
 add_executable(thoughts ${okular_SRCS})
@@ -114,6 +119,9 @@ if(APPLE)
 endif()
 if (HAVE_X11)
     target_link_libraries(thoughts Qt6::GuiPrivate)
+endif()
+if(WIN32)
+    target_link_libraries(thoughts runtimeobject ole32 user32)
 endif()
 
 # Release builds (tools/windows/cross, tools/macos/release.py) name their version and

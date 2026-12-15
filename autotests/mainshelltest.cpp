@@ -56,6 +56,8 @@
 #include <QDBusConnectionInterface>
 #endif // HAVE_DBUS
 #include <QClipboard>
+#include <QMessageBox>
+#include <QMimeData>
 #include <QComboBox>
 #include "../shell/reviewcardeditor.h"
 #include <QCryptographicHash>
@@ -159,6 +161,7 @@
 #include "../shell/commentsoverview.h"
 #include "../shell/updatecheck.h"
 #include "../shell/developerlog.h"
+#include "../shell/documentshare.h"
 #include "../shell/documentsyncpresentation.h"
 #include "../shell/okular_main.h"
 #include "../shell/reviewoverview.h"
@@ -577,6 +580,8 @@ private Q_SLOTS:
     void testTabRevealInFinderAction();
     void testKeptEarlierVersionInCopyForAgentAndHistory();
     void testTabCopyDocumentNameAction();
+    void testTabShareMenu();
+    void testTabShareThoughtsLink();
     void testLibraryProjectNameForPdf();
     void testAgentDocumentDescription();
     void testTabCloseOtherTabsAction();
@@ -2622,7 +2627,11 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
         if (action->objectName() == QStringLiteral("sendToAgentAction")) tabSend = action;
     QVERIFY(tabSend && tabSend->menu());
     QCOMPARE(tabSend->text(), QStringLiteral("Send to Agent"));
-    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(copyMenu->menuAction()) + 1);
+    // Copy, Share, then Send to Agent.
+    QMenu *shareMenu = menu.findChild<QMenu *>(QStringLiteral("tabShareMenu"));
+    QVERIFY(shareMenu);
+    QCOMPARE(menu.actions().indexOf(shareMenu->menuAction()), menu.actions().indexOf(copyMenu->menuAction()) + 1);
+    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(shareMenu->menuAction()) + 1);
     struct NotesServer {
         QTcpServer server;
         QHash<QTcpSocket *, QByteArray> buffers;
@@ -2833,9 +2842,9 @@ void MainShellTest::testTabRevealInFinderAction()
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 1);
 
-    QCOMPARE(menu.actions().size(), 8);
-    QCOMPARE(menu.actions().at(7)->objectName(), QStringLiteral("documentViewTabAction"));
-    QCOMPARE(menu.actions().at(7)->text(), QStringLiteral("Show as HTML"));
+    QCOMPARE(menu.actions().size(), 9);
+    QCOMPARE(menu.actions().at(8)->objectName(), QStringLiteral("documentViewTabAction"));
+    QCOMPARE(menu.actions().at(8)->text(), QStringLiteral("Show as HTML"));
     QAction *revealInFinderAction = menu.actions().constFirst();
     QCOMPARE(revealInFinderAction->objectName(), QStringLiteral("revealInFinderAction"));
 #ifdef Q_OS_WIN
@@ -2865,17 +2874,20 @@ void MainShellTest::testTabRevealInFinderAction()
     QVERIFY(copyForAgentAction->isEnabled());
     // Whole-document review cards are gone: a document note in a card's Tags window replaces them.
     QVERIFY(!menu.findChild<QAction *>(QStringLiteral("wholeDocumentReviewCardAction")));
-    QAction *sendToAgentAction = menu.actions().at(2);
+    // Share, after Copy (testTabShareMenu).
+    QCOMPARE(menu.actions().at(2)->objectName(), QStringLiteral("tabShareAction"));
+    QCOMPARE(menu.actions().at(2)->text(), QStringLiteral("Share"));
+    QAction *sendToAgentAction = menu.actions().at(3);
     QCOMPARE(sendToAgentAction->objectName(), QStringLiteral("sendToAgentAction"));
     QCOMPARE(sendToAgentAction->text(), QStringLiteral("Send to Agent"));
     QVERIFY(sendToAgentAction->menu());
     QVERIFY(sendToAgentAction->isEnabled());
-    QVERIFY(menu.actions().at(3)->isSeparator());
-    QAction *moveTabToNewWindowAction = menu.actions().at(4);
+    QVERIFY(menu.actions().at(4)->isSeparator());
+    QAction *moveTabToNewWindowAction = menu.actions().at(5);
     QCOMPARE(moveTabToNewWindowAction->objectName(), QStringLiteral("moveTabToNewWindowAction"));
     QCOMPARE(moveTabToNewWindowAction->text(), QStringLiteral("Move Tab to New Window"));
     QVERIFY(moveTabToNewWindowAction->isEnabled());
-    QAction *closeOtherTabsAction = menu.actions().at(5);
+    QAction *closeOtherTabsAction = menu.actions().at(6);
     QCOMPARE(closeOtherTabsAction->objectName(), QStringLiteral("closeOtherTabsAction"));
     QCOMPARE(closeOtherTabsAction->text(), QStringLiteral("Close Other Tabs"));
     QVERIFY(closeOtherTabsAction->isEnabled());
@@ -2895,7 +2907,7 @@ void MainShellTest::testTabRevealInFinderAction()
     QVERIFY(Thoughts::LibraryProjectStore::recordSourceLink(library.path(), QStringLiteral("file2.pdf"), link));
     QMenu linkedMenu;
     shell->addTabContextMenuActions(&linkedMenu, 1);
-    QCOMPARE(linkedMenu.actions().size(), 8);
+    QCOMPARE(linkedMenu.actions().size(), 9);
     QAction *copyLinkAction = linkedMenu.findChild<QAction *>(QStringLiteral("copyLinkAction"));
     QVERIFY(copyLinkAction);
     QCOMPARE(copyLinkAction->objectName(), QStringLiteral("copyLinkAction"));
@@ -3243,6 +3255,317 @@ void MainShellTest::testTabCopyDocumentNameAction()
     copyDocumentNameAction = mnemonicMenu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
     QVERIFY(copyDocumentNameAction);
     QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
+}
+
+// Share › As PDF… and As Thoughts Link, right after Copy: the PDF for the system's share UI
+// (replaced here: the Mac's picker cannot be driven offscreen), a link only for a Library PDF
+// with a Thoughts server configured.
+void MainShellTest::testTabShareMenu()
+{
+    const QUrl outsideUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/shared paper.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setFileSharerForTesting({});
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+    const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    Okular::Settings::self()->setShellOpenFileInTabs(true);
+    QCOMPARE(Okular::main({outsideUrl.toLocalFile(), file}, serializedOptions), Okular::Success);
+    Shell *shell = findShell();
+    QVERIFY(shell);
+    QCOMPARE(shell->m_tabs.size(), 2);
+    shell->setActiveTab(0);
+    shell->m_tabWidget->setTabText(1, QStringLiteral("Shared paper"));
+
+    QMenu menu;
+    shell->addTabContextMenuActions(&menu, 1);
+    const QList<QAction *> items = menu.actions();
+    const auto at = [&items](const QString &name) {
+        return std::find_if(items.cbegin(), items.cend(), [&name](const QAction *action) { return action->objectName() == name; }) - items.cbegin();
+    };
+    // Right after Copy, before Send to Agent.
+    QCOMPARE(at(QStringLiteral("tabShareAction")), at(QStringLiteral("tabCopyAction")) + 1);
+    QCOMPARE(at(QStringLiteral("sendToAgentAction")), at(QStringLiteral("tabShareAction")) + 1);
+    QAction *share = items.at(at(QStringLiteral("tabShareAction")));
+    QCOMPARE(share->text(), QStringLiteral("Share"));
+    QVERIFY(share->isEnabled());
+    QMenu *shareMenu = share->menu();
+    QVERIFY(shareMenu);
+    QCOMPARE(shareMenu->objectName(), QStringLiteral("tabShareMenu"));
+    QCOMPARE(shareMenu->actions().size(), 2);
+    QAction *asPdf = shareMenu->actions().at(0);
+    QCOMPARE(asPdf->objectName(), QStringLiteral("shareAsPdfAction"));
+    QCOMPARE(asPdf->text(), QStringLiteral("As PDF…"));
+    QVERIFY(asPdf->isEnabled());
+    QAction *asLink = shareMenu->actions().at(1);
+    QCOMPARE(asLink->objectName(), QStringLiteral("shareAsThoughtsLinkAction"));
+    QCOMPARE(asLink->text(), QStringLiteral("As Thoughts Link"));
+    QVERIFY(asLink->isEnabled());
+
+    // As PDF… gives the system the tab's file (the clicked tab, not the active one) and its name.
+    struct Shared {
+        QWidget *window = nullptr;
+        QString path;
+        QString title;
+        QRect anchor;
+    };
+    QList<Shared> shared;
+    Thoughts::DocumentShare::setFileSharerForTesting([&shared](QWidget *window, const QString &path, const QString &title, const QRect &anchor) {
+        shared.append({window, path, title, anchor});
+        return Thoughts::DocumentShare::FileShared::Shown;
+    });
+    asPdf->trigger();
+    QTRY_COMPARE(shared.size(), 1);
+    QCOMPARE(shared.at(0).window, shell);
+    QCOMPARE(shared.at(0).path, file);
+    QCOMPARE(shared.at(0).title, QStringLiteral("Shared paper"));
+    QVERIFY(!shared.at(0).anchor.isEmpty());
+    QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
+
+    // A PDF outside the Library: As PDF… only.
+    QMenu outsideMenu;
+    shell->addTabContextMenuActions(&outsideMenu, 0);
+    QAction *outsidePdf = outsideMenu.findChild<QAction *>(QStringLiteral("shareAsPdfAction"));
+    QAction *outsideLink = outsideMenu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+    QVERIFY(outsidePdf && outsideLink);
+    QVERIFY(outsidePdf->isEnabled());
+    QVERIFY(!outsideLink->isEnabled());
+    QCOMPARE(outsideLink->toolTip(), QStringLiteral("Requires a Library PDF and a configured Thoughts server"));
+    outsidePdf->trigger();
+    QTRY_COMPARE(shared.size(), 2);
+    QCOMPARE(shared.at(1).path, outsideUrl.toLocalFile());
+
+    // No Thoughts server: no link either.
+    qputenv("THOUGHTS_SERVER_URL", "");
+    QMenu noServerMenu;
+    shell->addTabContextMenuActions(&noServerMenu, 1);
+    QAction *noServerLink = noServerMenu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+    QVERIFY(noServerLink);
+    QVERIFY(!noServerLink->isEnabled());
+    QVERIFY(noServerMenu.findChild<QAction *>(QStringLiteral("shareAsPdfAction"))->isEnabled());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+
+    // Where the system has no share UI (Linux, a Windows without its panel): the file on the
+    // clipboard, to paste as an attachment or a copy, and a word saying so.
+    Thoughts::DocumentShare::setFileSharerForTesting({});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    Thoughts::DocumentShare::copyFileToClipboard(file);
+    const QMimeData *copied = QApplication::clipboard()->mimeData();
+    QVERIFY(copied);
+    QCOMPARE(copied->urls(), QList<QUrl>{QUrl::fromLocalFile(file)});
+    QCOMPARE(Thoughts::DocumentShare::copiedFileMessage(), QStringLiteral("PDF copied. Paste it into an email, chat or folder."));
+    // A file that is gone is not shared.
+    QCOMPARE(Thoughts::DocumentShare::shareFile(shell, library.filePath(QStringLiteral("current_pdfs/gone.pdf")), QString(), {}),
+             Thoughts::DocumentShare::FileShared::Failed);
+}
+
+// As Thoughts Link: POST /v1/document-shares without blocking the reader, the link on the
+// clipboard and in its dialog, Stop Sharing… as DELETE, and what each refusal says.
+void MainShellTest::testTabShareThoughtsLink()
+{
+    struct ShareServer {
+        struct Request {
+            QByteArray method;
+            QByteArray path;
+            QByteArray authorization;
+            QByteArray body;
+        };
+        QTcpServer server;
+        QList<Request> requests;
+        QList<QPair<int, QByteArray>> answers;
+    } fake;
+    QVERIFY(fake.server.listen(QHostAddress::LocalHost));
+    QObject::connect(&fake.server, &QTcpServer::newConnection, &fake.server, [&fake] {
+        while (QTcpSocket *socket = fake.server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&fake, socket] {
+                const QByteArray all = socket->peek(socket->bytesAvailable());
+                const qsizetype end = all.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                const QList<QByteArray> lines = all.left(end).split('\n');
+                ShareServer::Request request;
+                const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+                request.method = first.value(0);
+                request.path = first.value(1);
+                qsizetype length = 0;
+                for (const QByteArray &line : lines) {
+                    const QByteArray lower = line.trimmed().toLower();
+                    if (lower.startsWith("content-length:")) length = lower.mid(15).trimmed().toLongLong();
+                    if (lower.startsWith("authorization:")) request.authorization = line.trimmed().mid(14).trimmed();
+                }
+                if (all.size() < end + 4 + length) return;
+                socket->readAll();
+                request.body = all.mid(end + 4, length);
+                fake.requests.append(request);
+                const QPair<int, QByteArray> answer = fake.answers.isEmpty() ? qMakePair(500, QByteArray("{}")) : fake.answers.takeFirst();
+                socket->write("HTTP/1.1 " + QByteArray::number(answer.first) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(answer.second.size()) + "\r\nConnection: close\r\n\r\n" + answer.second);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/shared paper.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setServerForTesting({}, {});
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(fake.server.serverPort())), "secret");
+    const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    Okular::Settings::self()->setShellOpenFileInTabs(true);
+    QCOMPARE(Okular::main({QStringLiteral(KDESRCDIR "data/file1.pdf"), file}, serializedOptions), Okular::Success);
+    Shell *shell = findShell();
+    QVERIFY(shell);
+    QCOMPARE(shell->m_tabs.size(), 2);
+    shell->m_tabWidget->setTabText(1, QStringLiteral("Shared paper"));
+    const auto shareLink = [shell] {
+        QMenu menu;
+        shell->addTabContextMenuActions(&menu, 1);
+        QAction *asLink = menu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+        QVERIFY(asLink && asLink->isEnabled());
+        asLink->trigger();
+    };
+    const auto errorText = [shell]() -> QString {
+        auto *box = shell->findChild<QMessageBox *>(QStringLiteral("thoughtsLinkError"));
+        return box ? box->text() : QString();
+    };
+    const auto closeError = [shell] {
+        delete shell->findChild<QMessageBox *>(QStringLiteral("thoughtsLinkError"));
+    };
+
+    const QByteArray link = "https://test.example.org/prefix/app/#/shared/Ab-12_x";
+    fake.answers.append({200,
+                         R"({"share_id":"Ab-12_x","link":")" + link
+                             + R"(","filename":"shared paper.pdf","title":"Shared paper","shared_by":"alex","created_at":"2026-12-15T12:00:00Z"})"});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    shareLink();
+    // Nothing waits for the server: the menu returned before it answered.
+    QVERIFY(fake.requests.isEmpty());
+    QTRY_VERIFY(shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+    auto *dialog = shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog"));
+    QCOMPARE(fake.requests.size(), 1);
+    QCOMPARE(fake.requests.at(0).method, QByteArray("POST"));
+    QCOMPARE(fake.requests.at(0).path, QByteArray("/v1/document-shares"));
+    QCOMPARE(fake.requests.at(0).authorization, QByteArray("Bearer secret"));
+    const QJsonObject sent = QJsonDocument::fromJson(fake.requests.at(0).body).object();
+    QCOMPARE(sent, (QJsonObject {{QStringLiteral("filename"), QStringLiteral("shared paper.pdf")}, {QStringLiteral("title"), QStringLiteral("Shared paper")}}));
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(link));
+    QCOMPARE(dialog->windowTitle(), QStringLiteral("Thoughts Link Copied"));
+    auto *text = dialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"));
+    QVERIFY(text);
+    QCOMPARE(text->text(), QStringLiteral("People with an account on test.example.org can open “Shared paper” with this link. It always shows the newest version."));
+    auto *field = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsLinkField"));
+    QVERIFY(field);
+    QCOMPARE(field->text(), QString::fromLatin1(link));
+    QVERIFY(field->isReadOnly());
+    auto *copyButton = dialog->findChild<QPushButton *>(QStringLiteral("copyThoughtsLinkButton"));
+    auto *stopButton = dialog->findChild<QPushButton *>(QStringLiteral("stopSharingButton"));
+    auto *doneButton = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsLinkDoneButton"));
+    QVERIFY(copyButton && stopButton && doneButton);
+    // (KDE's accelerator manager may have given them mnemonics.)
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(copyButton->text()), QStringLiteral("Copy Link"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(stopButton->text()), QStringLiteral("Stop Sharing…"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(doneButton->text()), QStringLiteral("Done"));
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    copyButton->click();
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(link));
+
+    // Stop Sharing… asks first; Cancel sends nothing.
+    stopButton->click();
+    QTRY_VERIFY(dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    auto *confirmation = dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"));
+    confirmation->button(QMessageBox::Cancel)->click();
+    QTest::qWait(200);
+    QCOMPARE(fake.requests.size(), 1);
+    QTRY_VERIFY(!dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    stopButton->click();
+    QTRY_VERIFY(dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    confirmation = dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"));
+    auto *confirm = confirmation->findChild<QPushButton *>(QStringLiteral("confirmStopSharingButton"));
+    QVERIFY(confirm);
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(confirm->text()), QStringLiteral("Stop Sharing"));
+    fake.answers.append({204, QByteArray()});
+    confirm->click();
+    QTRY_COMPARE(text->text(), QStringLiteral("This link no longer opens anything."));
+    QCOMPARE(fake.requests.size(), 2);
+    QCOMPARE(fake.requests.at(1).method, QByteArray("DELETE"));
+    QCOMPARE(fake.requests.at(1).path, QByteArray("/v1/document-shares/Ab-12_x"));
+    QCOMPARE(fake.requests.at(1).authorization, QByteArray("Bearer secret"));
+    QVERIFY(!copyButton->isEnabled());
+    // The stopped link is not left on the clipboard.
+    QVERIFY(QApplication::clipboard()->text() != QString::fromLatin1(link));
+    doneButton->click();
+    QTRY_VERIFY(!shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+
+    // Refusals, each in a message box; the clipboard keeps what it had.
+    const struct {
+        int status;
+        QByteArray body;
+        QString text;
+    } refusals[] = {
+        {404, R"({"detail":"This PDF is not in the Library"})", QStringLiteral("This PDF is not on the Thoughts server yet. Sync, then try again.")},
+        {404, R"({"detail":"Not Found"})", QStringLiteral("The Thoughts server is too old for Thoughts links. Ask the person who runs it to update it.")},
+        {405, R"({"detail":"Method Not Allowed"})", QStringLiteral("The Thoughts server is too old for Thoughts links. Ask the person who runs it to update it.")},
+        {401, R"({"detail":"Invalid token"})", QStringLiteral("The server no longer accepts this computer's token. Sign in again.")},
+    };
+    for (const auto &refusal : refusals) {
+        QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+        fake.answers.append({refusal.status, refusal.body});
+        const qsizetype before = fake.requests.size();
+        shareLink();
+        QTRY_COMPARE(errorText(), refusal.text);
+        QCOMPARE(fake.requests.size(), before + 1);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("sentinel"));
+        QVERIFY(!shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+        closeError();
+    }
+
+    // No answer at all: the server cannot be reached.
+    quint16 closedPort = 0;
+    {
+        QTcpServer gone;
+        QVERIFY(gone.listen(QHostAddress::LocalHost));
+        closedPort = gone.serverPort();
+    }
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(closedPort)), "secret");
+    shareLink();
+    QTRY_COMPARE(errorText(), QStringLiteral("Could not reach the Thoughts server. Check the connection and try again."));
+    closeError();
+
+    // The answers' wording, without a window.
+    QString error;
+    const QByteArray noSuchLink = R"({"detail":"No such link"})";
+    const QByteArray notAWebLink = R"({"share_id":"x","link":"javascript:void"})";
+    const QByteArray noShareId = R"({"link":"https://h/app/#/shared/x"})";
+    QVERIFY(Thoughts::DocumentShare::stoppedFromAnswer(204, {}, &error));
+    QVERIFY(Thoughts::DocumentShare::stoppedFromAnswer(404, noSuchLink, &error));
+    QVERIFY(!Thoughts::DocumentShare::stoppedFromAnswer(401, {}, &error));
+    QCOMPARE(error, QStringLiteral("The server no longer accepts this computer's token. Sign in again."));
+    QVERIFY(!Thoughts::DocumentShare::linkFromAnswer(notAWebLink));
+    QVERIFY(!Thoughts::DocumentShare::linkFromAnswer(noShareId));
+    QCOMPARE(Thoughts::DocumentShare::linkRequestBody(QStringLiteral("a.pdf"), QString()), (QJsonObject {{QStringLiteral("filename"), QStringLiteral("a.pdf")}}));
 }
 
 void MainShellTest::testAgentDocumentDescription()
