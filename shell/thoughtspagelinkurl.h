@@ -106,6 +106,14 @@ inline QString thoughtsWebDocumentLink(const QString &serverAddress, const QStri
     return link;
 }
 
+// Thoughts Web itself, <server>/app/ (Open Web App, 15 Dec 2026): its Library. Empty without a
+// valid server address.
+inline QString thoughtsWebAppLink(const QString &serverAddress)
+{
+    const QString server = ServerAddress::normalized(serverAddress);
+    return server.isEmpty() ? QString() : server + QStringLiteral("/app/");
+}
+
 // Whether @p url is meant as a page link (thoughts://open/...), valid or not.
 inline bool isPageLinkUrl(const QUrl &url)
 {

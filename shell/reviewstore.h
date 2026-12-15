@@ -280,6 +280,11 @@ bool askedAfter(const TagGroup &group);
 bool isTextGroup(const TagGroup &group);
 // A number row (4 Dec 2026, Completion 0-100%): a slider over every whole number of its range.
 bool isRangeGroup(const TagGroup &group);
+// A group of tags without steps (14 Dec 2026, Setup: Computer, Phone, Glasses, Voice): asked before
+// the answer, each tag is its own button and one is picked, as on the phone; no slider between them.
+bool isChoiceGroup(const TagGroup &group);
+// What the before step picks one of in @p group: its steps, or the tags of a choice group.
+QStringList beforeSteps(const TagGroup &group);
 // The tag a number row records for @p value: "37%" for 37 with unit "%".
 QString rangeTag(const TagGroup &group, int value);
 // The number @p tag stands for in the number row @p group, or nothing when it is no value of it.

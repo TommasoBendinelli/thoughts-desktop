@@ -543,6 +543,9 @@ private:
 // A tag group shown as a slider: one tick per step (weakest first) with its label and card count
 // below, "Label (count)" as on a chip. No thumb until a step is chosen; choosing the chosen step
 // again clears it. The steps are plain tags of the answer, so nothing else changes.
+// With setChoices(true) (a group of tags without steps, Setup: Computer, Phone, Glasses, Voice) the
+// same row shows each tag as its own button with no track between them: one is picked, a click on
+// it clears it, as on the phone.
 class ReviewTagScale : public QWidget
 {
 public:
@@ -558,6 +561,15 @@ public:
         updateDescription();
     }
     int value() const { return m_value; }
+    void setChoices(bool choices)
+    {
+        if (choices == m_choices) return;
+        m_choices = choices;
+        setProperty("reviewTagChoices", choices);
+        updateDescription();
+        updateGeometry();
+        update();
+    }
     // Each step's count, as a chip shows it (ReviewTagPicker::liveCountOf()); the label never hides it.
     void setCounts(const QList<int> &counts)
     {
@@ -600,6 +612,7 @@ public:
         QFont bold = font();
         bold.setBold(true);
         for (int index = 0; index < m_labels.size(); ++index) widest = std::max(widest, QFontMetrics(bold).horizontalAdvance(stepText(index)));
+        if (m_choices) return {std::max(240, int(m_labels.size()) * std::min(widest + 28, 140)), choiceHeight() + 14};
         return {std::max(240, int(m_labels.size()) * std::min(widest + 8, 120)), labelTop() + 2 * fontMetrics().lineSpacing() + 4};
     }
     QSize minimumSizeHint() const override { return {int(m_labels.size()) * 40, sizeHint().height()}; }
@@ -613,6 +626,10 @@ protected:
         if (count == 0) return;
         const QColor line = palette().color(QPalette::Mid);
         const QColor accent = palette().color(QPalette::Highlight);
+        if (m_choices) {
+            paintChoices(painter, line, accent);
+            return;
+        }
         const int y = trackY();
         painter.setPen(QPen(line, 2, Qt::SolidLine, Qt::RoundCap));
         painter.drawLine(QPointF(center(0), y), QPointF(center(count - 1), y));
@@ -668,7 +685,8 @@ protected:
     }
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (!(event->buttons() & Qt::LeftButton)) return;
+        // Separate buttons are clicked, not dragged along.
+        if (m_choices || !(event->buttons() & Qt::LeftButton)) return;
         const int index = indexAt(event->position().x());
         if (index != m_value) {
             m_dragged = true;
@@ -720,6 +738,30 @@ protected:
     }
 
 private:
+    int choiceHeight() const { return fontMetrics().lineSpacing() + 14; }
+    // One rounded button per tag, the picked one filled; no track joins them.
+    void paintChoices(QPainter &painter, const QColor &line, const QColor &accent)
+    {
+        const int focused = m_value >= 0 ? m_value : 0;
+        for (int index = 0; index < m_labels.size(); ++index) {
+            const bool picked = index == m_value || m_marked.contains(index);
+            const QRectF box(center(index) - cellWidth() / 2 + 4, 3, cellWidth() - 8, choiceHeight());
+            painter.setPen(QPen(picked ? accent : line, 1));
+            painter.setBrush(picked ? accent : palette().color(QPalette::Base));
+            painter.drawRoundedRect(box, box.height() / 2, box.height() / 2);
+            if (hasFocus() && index == focused) {
+                painter.setPen(QPen(accent, 1, Qt::DotLine));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRoundedRect(box.adjusted(-2, -2, 2, 2), box.height() / 2 + 2, box.height() / 2 + 2);
+            }
+            QFont labelFont = font();
+            labelFont.setBold(picked);
+            painter.setFont(labelFont);
+            painter.setPen(palette().color(picked ? QPalette::HighlightedText : QPalette::WindowText));
+            const QFontMetrics metrics(labelFont);
+            painter.drawText(box, Qt::AlignCenter, metrics.elidedText(stepText(index), Qt::ElideRight, std::max(0, int(box.width()) - 12)));
+        }
+    }
     qreal cellWidth() const { return m_labels.isEmpty() ? width() : qreal(width()) / m_labels.size(); }
     qreal center(int index) const { return cellWidth() * (index + 0.5); }
     int trackY() const { return 12; }
@@ -740,7 +782,8 @@ private:
         setAccessibleName(i18n("%1: %2", m_name, chosen));
         QStringList steps;
         for (int index = 0; index < m_labels.size(); ++index) steps.append(stepText(index));
-        setAccessibleDescription(i18n("Steps: %1. Arrow keys choose a step; Delete clears it.", steps.join(QStringLiteral(", "))));
+        setAccessibleDescription(m_choices ? i18n("Choices: %1. Arrow keys pick one; Delete clears it.", steps.join(QStringLiteral(", ")))
+                                           : i18n("Steps: %1. Arrow keys choose a step; Delete clears it.", steps.join(QStringLiteral(", "))));
         setToolTip(m_value >= 0 ? i18n("%1: %2. Click it again to clear.", m_name, chosen) : i18n("%1: not set", m_name));
         setProperty("reviewTagScaleValue", m_value);
     }
@@ -751,6 +794,7 @@ private:
     QList<int> m_marked; // Further steps of an old answer, until the slider is touched.
     bool m_pressChanged = false;
     bool m_dragged = false;
+    bool m_choices = false; // Separate buttons (a group of tags without steps), not a slider.
 };
 
 // Edit slider (and Show as Slider…), as on the phone: one slider is one thing, the group's tags
@@ -6888,7 +6932,7 @@ QStringList ReviewOverview::askedBeforeTags(const QStringList &tags) const
     for (const QString &tag : tags) {
         if (asked.contains(tag)) continue;
         if (std::any_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-                return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+                return ReviewTags::askedBefore(group) && (ReviewTags::beforeSteps(group).contains(tag) || ReviewTags::rangeValue(group, tag));
             }))
             asked.append(tag);
     }
@@ -8387,7 +8431,7 @@ void ReviewOverview::rebuildBeforePanel()
     // Picks of groups no longer asked before (changed here or by Sync) are not kept.
     m_before.tags.removeIf([this](const QString &tag) {
         return std::none_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-            return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+            return ReviewTags::askedBefore(group) && (ReviewTags::beforeSteps(group).contains(tag) || ReviewTags::rangeValue(group, tag));
         });
     });
     auto *list = new QWidget(m_beforeGroups);
@@ -8395,11 +8439,12 @@ void ReviewOverview::rebuildBeforePanel()
     auto *column = new QVBoxLayout(list);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(2);
-    // As in the tag sheet, groups are sliders; a group's menu chooses when it is asked.
+    // As in the tag sheet, groups are sliders, and a group of tags without steps (Setup) separate
+    // buttons, one picked, as on the phone; a group's menu chooses when it is asked.
     int asked = 0;
     for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
         const bool range = ReviewTags::isRangeGroup(group), text = ReviewTags::isTextGroup(group);
-        if (!ReviewTags::askedBefore(group) || (group.scale.isEmpty() && !range && !text)) continue;
+        if (!ReviewTags::askedBefore(group) || (ReviewTags::beforeSteps(group).isEmpty() && !range && !text)) continue;
         ++asked;
         auto *row = new QHBoxLayout;
         row->setSpacing(6);
@@ -8515,18 +8560,19 @@ void ReviewOverview::rebuildBeforePanel()
             column->addLayout(line);
             continue;
         }
+        const QStringList steps = ReviewTags::beforeSteps(group);
         QStringList labels;
-        for (const QString &step : group.scale) labels.append(reviewTagLabel(step));
+        for (const QString &step : steps) labels.append(reviewTagLabel(step));
         auto *scale = new ReviewTagScale(group.name, labels, list);
         scale->setObjectName(QStringLiteral("reviewBeforeTagScale"));
+        scale->setChoices(group.scale.isEmpty());
         scale->setProperty("reviewTagGroup", group.id);
-        scale->setProperty("reviewTagSteps", group.scale);
+        scale->setProperty("reviewTagSteps", steps);
         QList<int> chosen;
-        for (int index = 0; index < group.scale.size(); ++index) {
-            if (m_before.tags.contains(group.scale.at(index))) chosen.append(index);
+        for (int index = 0; index < steps.size(); ++index) {
+            if (m_before.tags.contains(steps.at(index))) chosen.append(index);
         }
         scale->setSelection(chosen);
-        const QStringList steps = group.scale;
         scale->onChanged = [this, steps](int value) {
             if (m_before.locked()) return;
             for (const QString &step : steps) m_before.tags.removeAll(step);
@@ -8534,7 +8580,7 @@ void ReviewOverview::rebuildBeforePanel()
             // In group order (Feeling, then Recall), as the phone records them.
             QStringList ordered;
             for (const ReviewTags::TagGroup &shown : std::as_const(m_barTagGroups)) {
-                for (const QString &step : shown.scale) {
+                for (const QString &step : ReviewTags::beforeSteps(shown)) {
                     if (m_before.tags.contains(step) && !ordered.contains(step)) ordered.append(step);
                 }
                 for (const QString &tag : std::as_const(m_before.tags)) {
@@ -8612,7 +8658,7 @@ void ReviewOverview::updateBeforePanel()
         QStringList picked;
         QStringList named;
         for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
-            for (const QString &step : group.scale) {
+            for (const QString &step : ReviewTags::beforeSteps(group)) {
                 if (!m_before.tags.contains(step) || named.contains(step)) continue;
                 named.append(step);
                 picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name,

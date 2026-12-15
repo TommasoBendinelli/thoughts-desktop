@@ -337,6 +337,11 @@ private Q_SLOTS:
     void renderLinkedPdf();
     void openLastPdfBuild();
     void showSyncOperations();
+    // Open Web App (15 Dec 2026): Thoughts Web in the browser, on what the active tab shows.
+    void openWebApp();
+    // The Library PDF of the active tab at its page, a live page or web tab as its Thoughts Web
+    // link, else Thoughts Web's Library; empty without a server address.
+    QUrl webAppUrl() const;
     void showSyncOperationLogs(const QString &operationId);
     void retrySyncOperation(const QString &operationId);
     void beginSourceConflictResolution();

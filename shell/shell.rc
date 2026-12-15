@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!DOCTYPE gui SYSTEM "kpartgui.dtd">
-<gui version="51" name="okular_shell" >
+<gui version="52" name="okular_shell" >
  <MenuBar>
   <Menu name="file" >
    <text>&amp;File</text>
@@ -16,6 +16,7 @@
    <Action name="send_to_last_agent" append="open_merge" />
    <Action name="pdf_sync_details" />
    <Action name="thoughts_storage" />
+   <Action name="thoughts_open_web_app" />
    <Action name="thoughts_logs" />
    <Action name="thoughts_developer_logs" />
    <Action name="undo-close-tab" append="open_merge" />

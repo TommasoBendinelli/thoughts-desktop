@@ -700,6 +700,7 @@ private Q_SLOTS:
     void testReviewTagsApplyCommand();
     void testReviewBarStartsWithLastAnswerTags();
     void testReviewInTwoSteps();
+    void testReviewBeforeSetupIsSeparateChoices();
     void testReviewAsksForARecallPrediction();
     void testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep();
     void testReviewBeforeStepIsLiveOnEveryDevice();
@@ -1791,7 +1792,9 @@ void MainShellTest::testApplicationUtilities()
     auto *server = shell->actionCollection()->action(QStringLiteral("thoughts_storage"));
     auto *logs = shell->actionCollection()->action(QStringLiteral("thoughts_logs"));
     auto *developerLogs = shell->actionCollection()->action(QStringLiteral("thoughts_developer_logs"));
+    auto *webApp = shell->actionCollection()->action(QStringLiteral("thoughts_open_web_app"));
     QVERIFY(developerLogs);
+    QVERIFY(webApp);
     QVERIFY(server);
     QCOMPARE(server->text(), QStringLiteral("Server…"));
     QVERIFY(logs);
@@ -1799,10 +1802,11 @@ void MainShellTest::testApplicationUtilities()
     QCOMPARE(server->menuRole(), QAction::ApplicationSpecificRole);
     QCOMPARE(logs->menuRole(), QAction::ApplicationSpecificRole);
     QCOMPARE(developerLogs->menuRole(), QAction::ApplicationSpecificRole);
+    QCOMPARE(webApp->menuRole(), QAction::ApplicationSpecificRole);
 #endif
     shell->setActiveTab(0);
     shell->setActiveTab(0);
-    for (QAction *action : {server, logs, developerLogs}) {
+    for (QAction *action : {server, logs, developerLogs, webApp}) {
         bool inMenu = false;
         for (QAction *menu : shell->menuBar()->actions()) {
             inMenu = inMenu || (menu->menu() && menu->menu()->actions().contains(action));
@@ -2364,6 +2368,10 @@ void MainShellTest::testLibraryWindowHasTheApplicationMenus()
     QVERIFY(logsEntry);
     logsEntry->trigger();
     QCOMPARE(ran.count(), 1);
+    // Open Web App is in the Library window's File menu too, right after Server….
+    QStringList fileEntries;
+    for (QAction *action : file->actions()) fileEntries << action->objectName();
+    QCOMPARE(fileEntries.indexOf(QStringLiteral("library_thoughts_open_web_app")), fileEntries.indexOf(QStringLiteral("library_thoughts_storage")) + 1);
     Q_EMIT settings->aboutToShow();
     QAction *configure = nullptr;
     for (QAction *action : settings->actions()) if (action->objectName().startsWith(QLatin1String("library_"))) configure = action;
@@ -2500,8 +2508,8 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     oldMenu.replace("  <Action name=\"view_zoom_out\"/>\n", "");
     QVERIFY(oldMenu.contains("<Action name=\"view_zoom_in\"/>"));
     oldMenu.replace("  <Action name=\"view_zoom_in\"/>\n", "");
-    QVERIFY(oldMenu.contains("<gui version=\"51\""));
-    oldMenu.replace("<gui version=\"51\"", "<gui version=\"42\"");
+    QVERIFY(oldMenu.contains("<gui version=\"52\""));
+    oldMenu.replace("<gui version=\"52\"", "<gui version=\"42\"");
     // A layout saved while "A/B testing" existed (v36-v45) has it in the toolbar and the File menu.
     QVERIFY(!oldMenu.contains("ab_testing"));
     oldMenu.replace("  <Action name=\"review_overview\"/>\n", "  <Action name=\"review_overview\"/>\n  <Action name=\"ab_testing\"/>\n");
@@ -2529,7 +2537,9 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     savedMenu.close();
     QVERIFY(migrated.contains("name=\"copy_for_agent\""));
     QVERIFY(migrated.indexOf("copy_for_agent") > migrated.indexOf("review_overview"));
-    QVERIFY(migrated.contains("version=\"51\""));
+    QVERIFY(migrated.contains("version=\"52\""));
+    // v52: Open Web App after Server… in the File menu (the Thoughts menu on the Mac).
+    QVERIFY(migrated.indexOf("\"thoughts_open_web_app\"") > migrated.indexOf("\"thoughts_storage\""));
     // v50: Zoom Out before the zoom field, Zoom In after it.
     QCOMPARE(migrated.count("name=\"view_zoom_out\""), 1);
     QCOMPARE(migrated.count("name=\"view_zoom_in\""), 1);
@@ -3173,6 +3183,17 @@ void MainShellTest::testTabCopyDocumentNameAction()
     Shell *shell = findShell();
     QVERIFY(shell);
     QCOMPARE(shell->m_tabs.size(), 2);
+    shell->setActiveTab(0);
+
+    // Open Web App: a PDF outside the Library opens Thoughts Web's Library; a Library PDF opens
+    // there itself, at its page (the browser is not opened here, only the address is checked).
+    QAction *webApp = shell->actionCollection()->action(QStringLiteral("thoughts_open_web_app"));
+    QVERIFY(webApp);
+    QCOMPARE(webApp->text(), QStringLiteral("Open Web App"));
+    QCOMPARE(shell->webAppUrl().toString(QUrl::FullyEncoded), QStringLiteral("https://test.example.org/prefix/app/"));
+    shell->setActiveTab(1);
+    QCOMPARE(shell->webAppUrl().toString(QUrl::FullyEncoded),
+             QStringLiteral("https://test.example.org/prefix/app/#/library/doc?file=A%20%26%20B%2B100%25%20%232.pdf&page=1"));
     shell->setActiveTab(0);
 
     // A narrow tab bar elides the painted label but the full document name must
@@ -15327,6 +15348,100 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
 // the step picked, and the note shortened; the pencil opens the rows again as the phone's "Before:
 // … · Tap to change" does (the answer covered again until it is shown again). The answer records
 // the changed picks with the time the answer was first shown, nothing else, as the phone does.
+// A group of tags without steps asked before the answer (Setup since 14 Dec 2026: Computer, Phone,
+// Glasses, Voice, with no slider between them) is a row of separate buttons, one picked, as on the phone;
+// before the fix the Mac left the row out, so answers given here lost their Setup.
+void MainShellTest::testReviewBeforeSetupIsSeparateChoices()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QList<Thoughts::ReviewTags::TagGroup> groups = twoStepGroups();
+    const QStringList choices{QStringLiteral("Computer"), QStringLiteral("Phone"), QStringLiteral("Glasses"), QStringLiteral("Voice")};
+    Thoughts::ReviewTags::TagGroup setup{QStringLiteral("g-s"), QStringLiteral("Setup"), choices, {}};
+    setup.phase = Thoughts::ReviewTags::beforePhase();
+    groups.insert(1, setup);
+    QVERIFY(Thoughts::ReviewTags::isChoiceGroup(setup));
+    QVERIFY(!Thoughts::ReviewTags::isChoiceGroup(groups.at(0)));
+    QCOMPARE(Thoughts::ReviewTags::beforeSteps(setup), choices);
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+    QCOMPARE(overview.m_dueCards.at(overview.m_currentReview).id(), ids.at(0));
+
+    // Feeling is a slider, Setup the four choices between Feeling and Recall, nothing picked.
+    auto *panel = overview.m_beforePanel;
+    QVERIFY(panel->isVisible());
+    auto *feeling = beforeScale(panel, QStringLiteral("g-f"));
+    auto *row = beforeScale(panel, QStringLiteral("g-s"));
+    QVERIFY(feeling && row);
+    QVERIFY(!feeling->property("reviewTagChoices").toBool());
+    QVERIFY(row->property("reviewTagChoices").toBool());
+    QCOMPARE(row->property("reviewTagSteps").toStringList(), choices);
+    QCOMPARE(row->property("reviewTagScaleValue").toInt(), -1);
+    QStringList order;
+    for (auto *scale : panel->findChildren<QWidget *>(QStringLiteral("reviewBeforeTagScale"))) {
+        if (scale->parentWidget()->objectName() == QLatin1String("reviewBeforeGroupList")) order.append(scale->property("reviewTagGroup").toString());
+    }
+    QCOMPARE(order, (QStringList{QStringLiteral("g-f"), QStringLiteral("g-s"), QStringLiteral("g-r")}));
+    QTRY_COMPARE(row->property("tickCenters").toList().size(), 4);
+    const auto clickChoice = [row](int index) {
+        QTest::mouseClick(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(index).toInt(), row->height() / 2));
+    };
+
+    // A click picks one; a click on another moves the pick; a click on the picked one clears it.
+    clickChoice(2);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Glasses")});
+    clickChoice(0);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Computer")});
+    clickChoice(0);
+    QVERIFY(overview.m_before.tags.isEmpty());
+    QCOMPARE(row->property("reviewTagScaleValue").toInt(), -1);
+    // Dragging does not move along the buttons as on a slider.
+    QTest::mousePress(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(1).toInt(), row->height() / 2));
+    QMouseEvent move(QEvent::MouseMove, QPointF(row->property("tickCenters").toList().at(3).toInt(), row->height() / 2), row->mapToGlobal(QPointF(0, 0)),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(row, &move);
+    QTest::mouseRelease(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(3).toInt(), row->height() / 2));
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Phone")});
+    // Recorded in group order with the others, and kept from another device's step.
+    QTest::keyClick(feeling, Qt::Key_Home);
+    QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Phone")}));
+    QCOMPARE(overview.askedBeforeTags({QStringLiteral("Glasses"), QStringLiteral("Lost"), QStringLiteral("Good")}),
+             (QStringList{QStringLiteral("Glasses"), QStringLiteral("Good")}));
+    clickChoice(2);
+    QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Glasses")}));
+
+    // Reveal names it on the before line; the answer keeps it, before only.
+    overview.revealAnswer();
+    QCOMPARE(overview.m_beforeSummary->text(), QStringLiteral("Feeling: Meh · Setup: Glasses"));
+    overview.m_selectedTags = {QStringLiteral("Recalled"), QStringLiteral("I get it")};
+    overview.m_nextButton->click();
+    QVERIFY(overview.m_sessionComplete);
+    Thoughts::ReviewCard card;
+    for (const auto &candidate : store.cards())
+        if (candidate.id() == ids.at(0)) card = candidate;
+    QVERIFY(!card.history.isEmpty());
+    const QJsonObject event = card.history.constLast();
+    QCOMPARE(event.value(QStringLiteral("review_tags")).toArray(),
+             (QJsonArray{QStringLiteral("Meh"), QStringLiteral("Glasses"), QStringLiteral("Recalled"), QStringLiteral("I get it")}));
+    QCOMPARE(event.value(QStringLiteral("review_phases")).toObject().value(QStringLiteral("before")).toObject().value(QStringLiteral("tags")).toArray(),
+             (QJsonArray{QStringLiteral("Meh"), QStringLiteral("Glasses")}));
+}
+
 void MainShellTest::testReviewBeforeLineAndPencil()
 {
     QTemporaryDir temporary;

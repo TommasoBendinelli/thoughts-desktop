@@ -1265,6 +1265,17 @@ bool isRangeGroup(const TagGroup &group)
     return !group.range.isEmpty() && group.scale.isEmpty();
 }
 
+bool isChoiceGroup(const TagGroup &group)
+{
+    return group.scale.isEmpty() && group.range.isEmpty() && !group.tags.isEmpty();
+}
+
+QStringList beforeSteps(const TagGroup &group)
+{
+    if (!group.scale.isEmpty()) return group.scale;
+    return isChoiceGroup(group) ? group.tags : QStringList();
+}
+
 QString rangeTag(const TagGroup &group, int value)
 {
     return QString::number(value) + group.range.value(QStringLiteral("unit")).toString();

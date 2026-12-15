@@ -4269,6 +4269,46 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     }
 }
 
+QUrl Shell::webAppUrl() const
+{
+    const QString server = Thoughts::ServerAddress::configured();
+    const QString home = Thoughts::thoughtsWebAppLink(server);
+    if (home.isEmpty()) return {};
+    const int tab = m_tabWidget ? m_tabWidget->currentIndex() : -1;
+    KParts::ReadWritePart *part = tab >= 0 && tab < m_tabs.size() ? m_tabs.at(tab).part : nullptr;
+    if (!part) return QUrl(home);
+    const QUrl pdf = part->url();
+    uint page = 0;
+    if (isHtmlAttachmentTab(tab)) {
+        // A live page or a web tab: its site inside Thoughts Web; another page: its document.
+        QVariantMap shown;
+        QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shown));
+        const bool web = isWebTab(tab);
+        if (web || shown.value(QStringLiteral("live")).toBool()) {
+            const QUrl link = Thoughts::thoughtsWebPageLink(server, QUrl(shown.value(web ? QStringLiteral("web_url") : QStringLiteral("live_url")).toString()));
+            if (link.isValid() && !link.isEmpty()) return link;
+        }
+    } else {
+        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, page));
+    }
+    // A PDF outside the Library may share a Library PDF's filename: only the Library's own opens there.
+    if (pdf.isLocalFile() && isCurrentLibraryPdf(ShellUtils::docsRoot(), QFileInfo(pdf.toLocalFile()))) {
+        const QString link = Thoughts::thoughtsWebDocumentLink(server, pdf.fileName(), page);
+        if (!link.isEmpty()) return QUrl(link);
+    }
+    return QUrl(home);
+}
+
+void Shell::openWebApp()
+{
+    const QUrl url = webAppUrl();
+    if (url.isEmpty()) {
+        KMessageBox::information(this, i18n("Thoughts Web needs the server's address: set it in Server…."), i18n("Open Web App"));
+        return;
+    }
+    QDesktopServices::openUrl(url);
+}
+
 void Shell::addTabWindowMenuActions(QMenu *menu, const QPointer<QWidget> &tabPage)
 {
     menu->addSeparator();
@@ -5053,6 +5093,15 @@ void Shell::setupActions()
         overview->showServerDetails();
     });
     connect(logsAction, &QAction::triggered, this, &Shell::showSyncOperations);
+    // Thoughts Web in the browser, on the document or page on screen (Shell::webAppUrl).
+    auto *webAppAction = actionCollection()->addAction(QStringLiteral("thoughts_open_web_app"));
+    webAppAction->setText(i18n("Open Web App"));
+    webAppAction->setIcon(QIcon::fromTheme(QStringLiteral("internet-web-browser")));
+    webAppAction->setToolTip(i18n("Open Thoughts Web in the browser, on the document shown here"));
+#ifdef Q_OS_MACOS
+    webAppAction->setMenuRole(QAction::ApplicationSpecificRole);
+#endif
+    connect(webAppAction, &QAction::triggered, this, &Shell::openWebApp);
     auto *developerLogsAction = actionCollection()->addAction(QStringLiteral("thoughts_developer_logs"));
     developerLogsAction->setText(i18n("Developer logs…"));
     developerLogsAction->setIcon(QIcon::fromTheme(QStringLiteral("utilities-terminal")));
@@ -8398,6 +8447,7 @@ void Shell::addLibraryMenuBar(Thoughts::CommentsOverview *overview)
     QMenu *file = bar->addMenu(i18n("&File"));
     file->setObjectName(QStringLiteral("libraryFileMenu"));
     add(file, QStringLiteral("thoughts_storage"), i18n("Server…"), QStringLiteral("network-server"));
+    add(file, QStringLiteral("thoughts_open_web_app"), i18n("Open Web App"), QStringLiteral("internet-web-browser"));
     add(file, QStringLiteral("thoughts_logs"), i18n("Logs…"), QStringLiteral("view-history"));
     add(file, QStringLiteral("thoughts_developer_logs"), i18n("Developer logs…"), QStringLiteral("utilities-terminal"));
     file->addSeparator();
