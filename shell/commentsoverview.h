@@ -244,9 +244,6 @@ public:
     using ReviewCardPresenter = std::function<bool(const ReviewCard &, bool, QString *)>;
     using ReviewCardReviewer = std::function<void(const QString &)>;
     using ProjectionProvider = std::function<QJsonObject()>;
-    // Stores the device token typed in Server… for an account of the secret
-    // store; unset, the system's secret store. Tests replace it.
-    using ServerTokenWriter = std::function<bool(const QString &account, const QByteArray &token, QString *error)>;
     // Asks Fedora what moving a source document would do; replies with the plan or an error.
     using SourceMovePlanner = std::function<void(const QJsonObject &request, QObject *context,
                                                  std::function<void(const QJsonObject &plan, const QString &error)> reply)>;
@@ -384,8 +381,8 @@ Q_SIGNALS:
     void reviewCorrespondenceReviewRequested(const QVariantMap &payload);
     // "Remove from Project" on an agent conversation row: @p record is the removed next revision to queue.
     void agentConversationRemoveRequested(const QVariantMap &record);
-    // This computer signed in or out, or a server address or device token was saved in the
-    // Server dialog: the app connects with what is stored now, without a restart.
+    // This computer signed in or out: the app connects with what is stored now, without a
+    // restart.
     void serverConnectionChanged();
 
 protected:
@@ -443,9 +440,8 @@ private Q_SLOTS:
     void moveLibrarySourceFolder(const QJsonObject &project, const QString &owner, const QString &name);
     void moveLibrarySourceDocument(const QJsonObject &project, const QJsonObject &document);
     void setSourceMovePlanner(SourceMovePlanner planner) { m_sourceMovePlanner = std::move(planner); }
-    void setServerTokenWriter(ServerTokenWriter writer) { m_serverTokenWriter = std::move(writer); }
     // Where Sign In and the Server dialog keep tokens and send requests (tests: a fake secret
-    // store and server). A token writer set above is used when these give none.
+    // store and server).
     void setServerAccountHooks(AppSignIn::Hooks hooks) { m_serverAccountHooks = std::move(hooks); }
     void editLibraryProject(const QJsonObject &project, const QString &action, const QJsonObject &document = {});
     // Removes several of a Project's documents after one confirmation: each entry is a document
@@ -468,7 +464,6 @@ private Q_SLOTS:
 
 private:
     SourceMovePlanner m_sourceMovePlanner;
-    ServerTokenWriter m_serverTokenWriter;
     AppSignIn::Hooks m_serverAccountHooks;
     void requestSourceMovePlan(const QJsonObject &request, QObject *context,
                                std::function<void(const QJsonObject &plan, const QString &error)> reply);

@@ -147,6 +147,26 @@ SignInDialog::SignInDialog(const AppSignIn::Hooks &hooks, QWidget *parent)
         widget->hide();
     }
 
+    // Two-factor sign-in (protocol/two-factor.md 1): asked for only once the password (or the
+    // invite) was right and the server wants a code.
+    m_codeLabel = new QLabel(i18n("Code:"), this);
+    m_code = new QLineEdit(this);
+    m_code->setObjectName(QStringLiteral("thoughtsSignInCode"));
+    m_code->setMaxLength(AppSignIn::maximumCodeLength);
+    m_code->setPlaceholderText(i18n("6-digit code from your authenticator app, or a recovery code"));
+    m_code->setAccessibleName(i18n("Two-factor code"));
+    m_code->setInputMethodHints(Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase | Qt::ImhSensitiveData);
+    m_codeLabel->setBuddy(m_code);
+    form->addRow(m_codeLabel, m_code);
+    m_codeNote = new QLabel(AppSignIn::twoFactorText(AppSignIn::TwoFactor::Required), this);
+    m_codeNote->setObjectName(QStringLiteral("thoughtsSignInCodeNote"));
+    m_codeNote->setWordWrap(true);
+    m_codeNote->setTextFormat(Qt::PlainText);
+    form->addRow(QString(), m_codeNote);
+    for (QWidget *widget : {static_cast<QWidget *>(m_codeLabel), static_cast<QWidget *>(m_code), static_cast<QWidget *>(m_codeNote)}) {
+        widget->hide();
+    }
+
     // The name this computer is listed by, small: most people keep it.
     auto *deviceLabel = new QLabel(AppSignIn::deviceNameLabel() + QLatin1Char(':'), this);
     m_deviceName = new QLineEdit(AppSignIn::defaultDeviceName(), this);
@@ -180,10 +200,6 @@ SignInDialog::SignInDialog(const AppSignIn::Hooks &hooks, QWidget *parent)
     layout->addWidget(m_error);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
-    auto *useToken = buttons->addButton(i18n("Use a Device Token…"), QDialogButtonBox::HelpRole);
-    useToken->setObjectName(QStringLiteral("thoughtsSignInUseToken"));
-    useToken->setAutoDefault(false);
-    connect(useToken, &QPushButton::clicked, this, &SignInDialog::deviceTokenRequested);
     m_signIn = buttons->addButton(i18n("Sign In"), QDialogButtonBox::AcceptRole);
     m_signIn->setObjectName(QStringLiteral("thoughtsSignInButton"));
     m_signIn->setDefault(true);
@@ -197,8 +213,12 @@ SignInDialog::SignInDialog(const AppSignIn::Hooks &hooks, QWidget *parent)
     connect(m_address, &QLineEdit::textEdited, this, [this] {
         scheduleCheck(400);
     });
-    for (QLineEdit *field : {m_username, m_password, m_newPassword, m_again, m_deviceName}) {
+    for (QLineEdit *field : {m_username, m_password, m_newPassword, m_again, m_code, m_deviceName}) {
         connect(field, &QLineEdit::textChanged, this, &SignInDialog::updateState);
+    }
+    // A code is asked for one login on one server.
+    for (QLineEdit *field : {m_address, m_username}) {
+        connect(field, &QLineEdit::textChanged, this, &SignInDialog::hideCode);
     }
 
     if (ServerAddress::overriddenByEnvironment()) {
@@ -319,7 +339,9 @@ void SignInDialog::updateState()
     } else {
         passwordReady = !m_password->text().isEmpty();
     }
-    m_signIn->setEnabled(!m_busy && !canonical.isEmpty() && !refused && !m_username->text().trimmed().isEmpty() && passwordReady
+    // Once asked for, the code goes with every try: without it the server only asks again.
+    const bool codeReady = !codeShown() || !m_code->text().trimmed().isEmpty();
+    m_signIn->setEnabled(!m_busy && !canonical.isEmpty() && !refused && !m_username->text().trimmed().isEmpty() && passwordReady && codeReady
                          && !AppSignIn::cleanDeviceName(m_deviceName->text()).isEmpty());
     // An invite already is a login; a server not found has nobody to ask.
     const bool found = m_check && m_checkedAddress == canonical && *m_check == AppSignIn::ServerCheck::Found;
@@ -351,8 +373,40 @@ void SignInDialog::setBusy(bool busy)
 {
     m_busy = busy;
     m_address->setEnabled(!busy);
-    for (QLineEdit *field : {m_username, m_password, m_newPassword, m_again, m_deviceName}) {
+    for (QLineEdit *field : {m_username, m_password, m_newPassword, m_again, m_code, m_deviceName}) {
         field->setEnabled(!busy);
+    }
+    updateState();
+}
+
+bool SignInDialog::codeShown() const
+{
+    return !m_code->isHidden();
+}
+
+void SignInDialog::showCode()
+{
+    for (QWidget *widget : {static_cast<QWidget *>(m_codeLabel), static_cast<QWidget *>(m_code), static_cast<QWidget *>(m_codeNote)}) {
+        widget->show();
+    }
+    m_code->setFocus(Qt::OtherFocusReason);
+    // A wrong code is typed over.
+    m_code->selectAll();
+    updateState();
+}
+
+void SignInDialog::hideCode()
+{
+    if (!codeShown() && m_code->text().isEmpty()) {
+        return;
+    }
+    m_code->clear();
+    for (QWidget *widget : {static_cast<QWidget *>(m_codeLabel), static_cast<QWidget *>(m_code), static_cast<QWidget *>(m_codeNote)}) {
+        widget->hide();
+    }
+    // What the server said about the code was about the earlier login.
+    if (m_error->text() == AppSignIn::twoFactorText(AppSignIn::TwoFactor::WrongCode)) {
+        showMessage(m_error, {});
     }
     updateState();
 }
@@ -370,23 +424,39 @@ void SignInDialog::signIn()
         showMessage(m_error, canonical.isEmpty() ? error : AppSignIn::errorMessage(0, {}, {}, {}));
         return;
     }
-    QJsonObject body {{QStringLiteral("username"), m_username->text().trimmed().toLower()},
-                      {QStringLiteral("device_name"), AppSignIn::cleanDeviceName(m_deviceName->text())},
-                      {QStringLiteral("platform"), AppSignIn::platform()}};
+    // The password and the code are sent, never written to a log.
+    AppSignIn::SignInRequest request;
+    request.username = m_username->text();
+    request.deviceName = m_deviceName->text();
     if (inviteMode()) {
-        body.insert(QStringLiteral("invite"), m_invite);
-        body.insert(QStringLiteral("new_password"), m_newPassword->text());
+        request.invite = m_invite;
+        request.newPassword = m_newPassword->text();
     } else {
-        body.insert(QStringLiteral("password"), m_password->text());
+        request.password = m_password->text();
     }
+    if (codeShown()) {
+        request.code = m_code->text();
+    }
+    const QJsonObject body = AppSignIn::signInBody(request);
     showMessage(m_error, i18n("Signing in…"));
     setBusy(true);
     AppSignIn::send(m_network, "POST", url, {}, &body, signInTimeoutMs, this, [this, canonical](int status, const QByteArray &answer, const QByteArray &retryAfter) {
         setBusy(false);
         QString error;
-        const std::optional<AppSignIn::SignedIn> signedIn = AppSignIn::signedInFromAnswer(status, answer, retryAfter, &error);
+        AppSignIn::TwoFactor twoFactor = AppSignIn::TwoFactor::None;
+        const std::optional<AppSignIn::SignedIn> signedIn = AppSignIn::signedInFromAnswer(status, answer, retryAfter, &error, &twoFactor);
         if (!signedIn) {
+            // The password (or invite) was right and the login has two-factor: what was typed
+            // stays, and Sign In sends it again with the code.
+            if (twoFactor == AppSignIn::TwoFactor::Required) {
+                showMessage(m_error, {});
+                showCode();
+                return;
+            }
             showMessage(m_error, error);
+            if (twoFactor == AppSignIn::TwoFactor::WrongCode) {
+                showCode();
+            }
             return;
         }
         // The server and account this computer's Library was synchronized with, before Sign In
@@ -414,10 +484,11 @@ void SignInDialog::signIn()
         } else {
             LibrarySwitch::recordOrigin(to);
         }
-        // Passwords are not kept.
+        // Passwords and codes are not kept.
         m_password->clear();
         m_newPassword->clear();
         m_again->clear();
+        m_code->clear();
         showMessage(m_error, {});
         Q_EMIT this->signedIn(canonical, signedIn->username);
         accept();

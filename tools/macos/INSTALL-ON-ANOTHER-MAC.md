@@ -62,10 +62,8 @@ Set the address first, then store the tokens: Thoughts connects to its server as
 as it starts, and it sends the tokens to whatever address is saved.
 
 1. **Server address.** A new installation starts with a placeholder address
-   (`https://thoughts.example.org`), which is no real server. Choose
-   **Thoughts › Server…**, enter your server's address (it must start with
-   `https://`), click **Save**, then quit Thoughts.
-   From Terminal you can do the same with this command:
+   (`https://thoughts.example.org`), which is no real server. With Thoughts closed,
+   save your server's address (it must start with `https://`) from Terminal:
 
    ```sh
    /Applications/Thoughts.app/Contents/MacOS/thoughtsctl set-server https://thoughts.example.org

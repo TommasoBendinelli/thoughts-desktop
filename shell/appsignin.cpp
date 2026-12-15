@@ -234,7 +234,7 @@ QString serverCheckText(ServerCheck check)
     case ServerCheck::Found:
         return i18n("Thoughts server found");
     case ServerCheck::TooOld:
-        return i18n("This server is too old for signing in; ask for a device token.");
+        return i18n("This server is too old for signing in. Ask the person who runs it to update it.");
     case ServerCheck::NotReady:
         return i18n("The server is not ready yet. Try again in a moment.");
     case ServerCheck::NotFound:
@@ -243,8 +243,57 @@ QString serverCheckText(ServerCheck check)
     return i18n("No Thoughts server at this address");
 }
 
-std::optional<SignedIn> signedInFromAnswer(int httpStatus, const QByteArray &body, const QByteArray &retryAfter, QString *error)
+QJsonObject signInBody(const SignInRequest &request)
 {
+    QJsonObject body {{QStringLiteral("username"), request.username.trimmed().toLower()},
+                      {QStringLiteral("device_name"), cleanDeviceName(request.deviceName)},
+                      {QStringLiteral("platform"), platform()}};
+    if (!request.invite.isEmpty()) {
+        body.insert(QStringLiteral("invite"), request.invite);
+        body.insert(QStringLiteral("new_password"), request.newPassword);
+    } else {
+        body.insert(QStringLiteral("password"), request.password);
+    }
+    const QString code = request.code.trimmed();
+    if (!code.isEmpty()) {
+        body.insert(QStringLiteral("code"), code.left(maximumCodeLength));
+    }
+    return body;
+}
+
+TwoFactor twoFactorFromAnswer(int httpStatus, const QByteArray &body)
+{
+    if (httpStatus != 401) {
+        return TwoFactor::None;
+    }
+    const QString twoFactor = QJsonDocument::fromJson(body).object().value(QLatin1String("two_factor")).toString();
+    if (twoFactor == QLatin1String("required")) {
+        return TwoFactor::Required;
+    }
+    if (twoFactor == QLatin1String("wrong_code")) {
+        return TwoFactor::WrongCode;
+    }
+    return TwoFactor::None;
+}
+
+QString twoFactorText(TwoFactor twoFactor)
+{
+    switch (twoFactor) {
+    case TwoFactor::Required:
+        return i18n("Two-factor sign-in is on for this account.");
+    case TwoFactor::WrongCode:
+        return i18n("Wrong code. Try the newest code.");
+    case TwoFactor::None:
+        break;
+    }
+    return {};
+}
+
+std::optional<SignedIn> signedInFromAnswer(int httpStatus, const QByteArray &body, const QByteArray &retryAfter, QString *error, TwoFactor *twoFactor)
+{
+    if (twoFactor) {
+        *twoFactor = twoFactorFromAnswer(httpStatus, body);
+    }
     const auto fail = [error](const QString &message) {
         if (error) {
             *error = message;
@@ -288,6 +337,10 @@ QString errorMessage(int httpStatus, const QByteArray &body, const QByteArray &r
     }
     const QString detail = detailText(body);
     if (httpStatus == 401) {
+        const QString twoFactor = twoFactorText(twoFactorFromAnswer(httpStatus, body));
+        if (!twoFactor.isEmpty()) {
+            return twoFactor;
+        }
         return detail.isEmpty() ? i18n("Wrong username or password") : detail;
     }
     if (httpStatus == 503) {

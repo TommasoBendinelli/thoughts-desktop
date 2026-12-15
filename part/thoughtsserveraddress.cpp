@@ -382,11 +382,15 @@ void connectionChanged()
 QString tokenWithheldMessage(const QString &account, const QString &issuedFor, const QString &address)
 {
     const QString target = origin(address);
-    QString message = QStringLiteral("The token stored on this computer (%1) was issued for %2 and is not sent to %3. "
-                                     "Store the token of %3 with: thoughtsctl store-secret --account %1 (it reads the token from standard input)")
-                          .arg(account, issuedFor, target.isEmpty() ? address : target);
-    // Server… asks for this computer's device token only.
-    message += account == Thoughts::Platform::desktopDeviceAccount() ? QStringLiteral(", or enter it in Server… (Thoughts menu on macOS, File menu elsewhere).") : QStringLiteral(".");
+    const QString server = target.isEmpty() ? address : target;
+    QString message = QStringLiteral("The token stored on this computer (%1) was issued for %2 and is not sent to %3. ").arg(account, issuedFor, server);
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    // Signing in is the only way to give this computer tokens: it stores both of them.
+    message += QStringLiteral("Choose Sign In… to sign in to %1.").arg(server);
+#else
+    // No secret store and no Sign In on this system: the token is given by hand.
+    message += QStringLiteral("Store the token of %2 with: thoughtsctl store-secret --account %1 (it reads the token from standard input).").arg(account, server);
+#endif
     return message;
 }
 

@@ -16,8 +16,10 @@ class QNetworkReply;
 class QObject;
 
 // Signing this computer in to a Thoughts server with a username and password, invite links, and
-// the list of signed-in devices (protocol/app-sign-in.md, capability app_sign_in_v1). The server
-// issues the tokens; they are kept where hand-entered device tokens are kept (thoughtsserveraddress.h).
+// the list of signed-in devices (protocol/app-sign-in.md, capability app_sign_in_v1), with the
+// code of two-factor sign-in when the login has it (protocol/two-factor.md 1). The server issues
+// the tokens; they are kept in the system's secret store (thoughtsserveraddress.h). Signing in is
+// the only way to give this computer a token: there is no place to type one.
 namespace Thoughts::AppSignIn
 {
 
@@ -71,6 +73,36 @@ QString accessContactFromAnswer(int httpStatus, const QByteArray &body);
 // "Thoughts access request" and a body naming the server and @p username (empty: left blank).
 QUrl accessRequestUrl(const QString &contact, const QString &server, const QString &username);
 
+// What POST /v1/apps/sign-in is sent: a password, or an invite with a new password, and the
+// code of two-factor sign-in once the server asked for it.
+struct SignInRequest {
+    QString username;
+    QString password;
+    QString invite;
+    QString newPassword;
+    QString deviceName;
+    QString code;
+};
+// The body: the username trimmed and in lower case, the device name cleaned, this computer's
+// platform; "invite" and "new_password" with an invite, else "password"; "code" only when one
+// was typed (trimmed; the server ignores spaces).
+QJsonObject signInBody(const SignInRequest &request);
+// A code as typed is at most this long (an authenticator code or a recovery code).
+constexpr int maximumCodeLength = 64;
+
+// What a refused sign-in says about two-factor (protocol/two-factor.md 1). The password (or
+// invite) was right in both cases; any other 401 is a wrong password or invite.
+enum class TwoFactor {
+    None,
+    // The login has two-factor and no code was sent: ask for it and send the request again.
+    Required,
+    // The code was wrong, or used before.
+    WrongCode,
+};
+TwoFactor twoFactorFromAnswer(int httpStatus, const QByteArray &body);
+// "Two-factor sign-in is on for this account." or "Wrong code. Try the newest code."; empty for None.
+QString twoFactorText(TwoFactor twoFactor);
+
 // What POST /v1/apps/sign-in gave this computer.
 struct SignedIn {
     QString username;
@@ -80,11 +112,14 @@ struct SignedIn {
     QString sourceSyncDeviceId;
     QByteArray sourceSyncToken;
 };
-// The tokens of a 200, or nothing with *error set to what to show.
-std::optional<SignedIn> signedInFromAnswer(int httpStatus, const QByteArray &body, const QByteArray &retryAfter, QString *error);
+// The tokens of a 200, or nothing with *error set to what to show and *twoFactor (when given) to
+// what the answer says about two-factor.
+std::optional<SignedIn> signedInFromAnswer(int httpStatus, const QByteArray &body, const QByteArray &retryAfter, QString *error,
+                                           TwoFactor *twoFactor = nullptr);
 
 // What to show for a refused request (0: no answer), from the server's detail: its text for a
-// 401 or 503, the time to wait for a 429, and @p fallback when there is nothing better.
+// 401 or 503 (twoFactorText for a two-factor 401), the time to wait for a 429, and @p fallback
+// when there is nothing better.
 QString errorMessage(int httpStatus, const QByteArray &body, const QByteArray &retryAfter, const QString &fallback);
 
 // One entry of GET /v1/apps/devices.

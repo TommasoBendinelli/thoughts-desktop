@@ -5672,11 +5672,7 @@ void CommentsOverview::showServerDetails()
 
 Thoughts::AppSignIn::Hooks CommentsOverview::serverAccountHooks() const
 {
-    AppSignIn::Hooks hooks = m_serverAccountHooks;
-    if (!hooks.writeToken && m_serverTokenWriter) {
-        hooks.writeToken = m_serverTokenWriter;
-    }
-    return hooks;
+    return m_serverAccountHooks;
 }
 
 void CommentsOverview::showSignIn(const std::optional<AppSignIn::ConnectLink> &link)
@@ -5702,15 +5698,6 @@ void CommentsOverview::showSignIn(const std::optional<AppSignIn::ConnectLink> &l
             // Not found again while it waits to be deleted.
             dialog->setObjectName(QString());
             dialog->deleteLater();
-        });
-        connect(dialog, &Thoughts::SignInDialog::deviceTokenRequested, this, [this, dialog] {
-            dialog->reject();
-            showServerDetails();
-            if (auto *server = findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"))) {
-                if (auto *useToken = server->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"))) {
-                    useToken->setChecked(true);
-                }
-            }
         });
         connect(dialog, &Thoughts::SignInDialog::signedIn, this, [this] {
             Q_EMIT serverConnectionChanged();
@@ -5760,7 +5747,8 @@ void CommentsOverview::showFedoraDetails()
     layout->addWidget(summary);
 
     // Signing in with a username and password (protocol/app-sign-in.md) is how this computer
-    // connects; the devices of the Library are listed here too.
+    // connects, and the only one: Sign In… chooses the server too. The devices of the Library are
+    // listed here as well.
     auto *account = new Thoughts::ServerAccountSection(serverAccountHooks(), dialog);
     layout->addWidget(account);
     connect(account, &Thoughts::ServerAccountSection::signInRequested, this, [this] {
@@ -5770,141 +5758,6 @@ void CommentsOverview::showFedoraDetails()
         Q_EMIT serverConnectionChanged();
         showSignIn();
     });
-
-    // A device token entered by hand, as before signing in existed: behind a disclosure, open
-    // by itself when the server is too old for signing in.
-    auto *useToken = new QToolButton(dialog);
-    useToken->setObjectName(QStringLiteral("thoughtsOverviewServerUseToken"));
-    useToken->setText(i18n("Use a device token instead"));
-    useToken->setCheckable(true);
-    useToken->setAutoRaise(true);
-    useToken->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    useToken->setArrowType(Qt::RightArrow);
-    layout->addWidget(useToken, 0, Qt::AlignLeft);
-    auto *tokenFields = new QWidget(dialog);
-    tokenFields->setObjectName(QStringLiteral("thoughtsOverviewServerTokenFields"));
-    auto *tokenFieldsLayout = new QVBoxLayout(tokenFields);
-    tokenFieldsLayout->setContentsMargins(0, 0, 0, 0);
-    tokenFields->hide();
-    layout->addWidget(tokenFields);
-    connect(useToken, &QToolButton::toggled, tokenFields, [useToken, tokenFields](bool open) {
-        useToken->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
-        tokenFields->setVisible(open);
-    });
-    connect(account, &Thoughts::ServerAccountSection::serverChecked, useToken, [useToken](Thoughts::AppSignIn::ServerCheck check) {
-        if (check == Thoughts::AppSignIn::ServerCheck::TooOld) {
-            useToken->setChecked(true);
-        }
-    });
-
-    // The address this computer's device token is used with. A new one is used at once.
-    auto *addressRow = new QHBoxLayout;
-    auto *addressLabel = new QLabel(i18n("Address:"), tokenFields);
-    auto *address = new QLineEdit(tokenFields);
-    address->setObjectName(QStringLiteral("thoughtsOverviewServerAddress"));
-    address->setPlaceholderText(Thoughts::ServerAddress::defaultUrl());
-    address->setText(Thoughts::ServerAddress::configured());
-    address->setAccessibleName(i18n("Server address"));
-    addressLabel->setBuddy(address);
-    auto *saveAddress = new QPushButton(i18n("Save"), tokenFields);
-    saveAddress->setObjectName(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    saveAddress->setAutoDefault(false);
-    addressRow->addWidget(addressLabel);
-    addressRow->addWidget(address, 1);
-    addressRow->addWidget(saveAddress);
-    tokenFieldsLayout->addLayout(addressRow);
-    auto *addressStatus = new QLabel(tokenFields);
-    addressStatus->setObjectName(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    addressStatus->setWordWrap(true);
-    addressStatus->setTextFormat(Qt::PlainText);
-    tokenFieldsLayout->addWidget(addressStatus);
-    // The device token belongs to the server that issued it. When the address
-    // names another server, the stored token is not sent there and the
-    // owner is asked for that server's token.
-    auto *tokenStatus = new QLabel(tokenFields);
-    tokenStatus->setObjectName(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    tokenStatus->setWordWrap(true);
-    tokenStatus->setTextFormat(Qt::PlainText);
-    tokenFieldsLayout->addWidget(tokenStatus);
-    auto *tokenRow = new QWidget(tokenFields);
-    tokenRow->setObjectName(QStringLiteral("thoughtsOverviewServerTokenRow"));
-    auto *tokenLayout = new QHBoxLayout(tokenRow);
-    tokenLayout->setContentsMargins(0, 0, 0, 0);
-    auto *tokenLabel = new QLabel(i18n("Device token:"), tokenRow);
-    auto *token = new QLineEdit(tokenRow);
-    token->setObjectName(QStringLiteral("thoughtsOverviewServerToken"));
-    token->setEchoMode(QLineEdit::Password);
-    token->setAccessibleName(i18n("Device token of the server"));
-    tokenLabel->setBuddy(token);
-    auto *storeToken = new QPushButton(i18n("Store Token"), tokenRow);
-    storeToken->setObjectName(QStringLiteral("thoughtsOverviewServerTokenStore"));
-    storeToken->setAutoDefault(false);
-    storeToken->setEnabled(false);
-    tokenLayout->addWidget(tokenLabel);
-    tokenLayout->addWidget(token, 1);
-    tokenLayout->addWidget(storeToken);
-    tokenFieldsLayout->addWidget(tokenRow);
-    const bool addressFromEnvironment = Thoughts::ServerAddress::overriddenByEnvironment();
-    const auto updateToken = [tokenStatus, tokenRow, addressFromEnvironment] {
-        const QString configured = Thoughts::ServerAddress::configured();
-        const QString issuedFor = Thoughts::ServerAddress::tokenOrigin(Thoughts::Platform::desktopDeviceAccount());
-        const QString target = Thoughts::ServerAddress::origin(configured);
-        const bool otherServer = !issuedFor.isEmpty() && !target.isEmpty() && issuedFor != target;
-        tokenStatus->setVisible(otherServer);
-        // A token for a THOUGHTS_SERVER_URL address is given with THOUGHTS_TOKEN, not stored.
-        tokenRow->setVisible(otherServer && !addressFromEnvironment);
-        if (otherServer) {
-            tokenStatus->setText(addressFromEnvironment
-                    ? i18n("This computer's device token was issued for %1 and is not sent to %2. Give the token for this session in THOUGHTS_TOKEN.", issuedFor, target)
-                    : i18n("This computer's device token was issued for %1 and is not sent to %2. Enter the device token of %2:", issuedFor, target));
-        }
-    };
-    updateToken();
-    connect(token, &QLineEdit::textChanged, storeToken, [token, storeToken] { storeToken->setEnabled(!token->text().trimmed().isEmpty()); });
-    connect(token, &QLineEdit::returnPressed, storeToken, &QPushButton::click);
-    connect(storeToken, &QPushButton::clicked, dialog, [this, token, tokenStatus, tokenRow, account] {
-        const QByteArray secret = Thoughts::Platform::cleanSecret(token->text().toUtf8());
-        const QString saved = Thoughts::ServerAddress::saved();
-        const QString deviceAccount = Thoughts::Platform::desktopDeviceAccount();
-        QString error;
-        const bool stored = !secret.isEmpty() && Thoughts::AppSignIn::writeToken(serverAccountHooks(), deviceAccount, secret, &error);
-        if (!stored || !Thoughts::ServerAddress::bindToken(deviceAccount, secret, saved, &error)) {
-            tokenStatus->setText(error.isEmpty() ? i18n("The token could not be stored.") : i18n("The token could not be stored: %1", error));
-            return;
-        }
-        token->clear();
-        tokenRow->setVisible(false);
-        tokenStatus->setText(i18n("Stored the device token of %1. Thoughts connects with it now.", Thoughts::ServerAddress::origin(saved)));
-        Q_EMIT serverConnectionChanged();
-        account->refresh();
-    });
-    if (addressFromEnvironment) {
-        address->setReadOnly(true);
-        saveAddress->setEnabled(false);
-        addressStatus->setText(i18n("THOUGHTS_SERVER_URL sets the address for this session."));
-    } else {
-        const auto updateSave = [address, saveAddress] {
-            saveAddress->setEnabled(Thoughts::ServerAddress::normalized(address->text()) != Thoughts::ServerAddress::saved());
-        };
-        updateSave();
-        connect(address, &QLineEdit::textEdited, saveAddress, updateSave);
-        connect(address, &QLineEdit::returnPressed, saveAddress, &QPushButton::click);
-        connect(saveAddress, &QPushButton::clicked, dialog, [this, address, addressStatus, saveAddress, updateToken, account] {
-            QString error;
-            if (!Thoughts::ServerAddress::save(address->text(), &error)) {
-                addressStatus->setText(error);
-                return;
-            }
-            const QString saved = Thoughts::ServerAddress::saved();
-            address->setText(saved);
-            saveAddress->setEnabled(false);
-            addressStatus->setText(i18n("Saved. Thoughts now connects to %1.", saved));
-            // Another server: ask for its token.
-            updateToken();
-            Q_EMIT serverConnectionChanged();
-            account->refresh();
-        });
-    }
 
     auto *details = new QFormLayout;
     details->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);

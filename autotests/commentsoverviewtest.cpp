@@ -715,8 +715,7 @@ private Q_SLOTS:
     void testSyncFailureKinds();
     void testPendingLibraryRemovalProjectsImmediately();
     void testFedoraDetailsDialog();
-    void testServerDialogSavesAddress();
-    void testServerDialogAsksForTheTokenOfAnotherServer();
+    void testServerDialogHasNoTokenEntry();
     void testServerDialogOffersSignIn();
     void testDocumentSyncPresentationAggregation();
     void testDocumentSyncActivityPresentation();
@@ -9306,79 +9305,7 @@ void CommentsOverviewTest::testFedoraDetailsDialog()
     dialog->close();
 }
 
-void CommentsOverviewTest::testServerDialogSavesAddress()
-{
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    const QString store = Thoughts::ServerAddress::storePath();
-    QFile::remove(store);
-    const QByteArray previousServer = qgetenv("THOUGHTS_SERVER_URL");
-    const auto restore = qScopeGuard([previousServer, store] {
-        qputenv("THOUGHTS_SERVER_URL", previousServer);
-        QFile::remove(store);
-    });
-    // An installation that synchronized with an earlier, fixed address: its
-    // first run saved that address, which the dialog shows until the owner switches.
-    const QString previous = QStringLiteral("https://server.example.ts.net");
-    QVERIFY(Thoughts::ServerAddress::save(previous));
-    qunsetenv("THOUGHTS_SERVER_URL");
-
-    Thoughts::CommentsOverview overview(temporary.path());
-    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
-    overview.showServerDetails();
-    auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
-    QVERIFY(dialog);
-    // The address and the device token wait behind "Use a device token instead".
-    auto *useToken = dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"));
-    auto *tokenFields = dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenFields"));
-    QVERIFY(useToken && tokenFields);
-    QCOMPARE(useToken->text(), QStringLiteral("Use a device token instead"));
-    QVERIFY(tokenFields->isHidden());
-    useToken->click();
-    QVERIFY(!tokenFields->isHidden());
-    auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    QVERIFY(address && save && status);
-    QVERIFY(tokenFields->isAncestorOf(address));
-    QCOMPARE(address->text(), previous);
-    QVERIFY(!address->isReadOnly());
-    QVERIFY(!save->isEnabled());
-
-    address->clear();
-    QTest::keyClicks(address, QStringLiteral("http://thoughts.example.org"));
-    QVERIFY(save->isEnabled());
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(status->text(), QStringLiteral("The server address must start with https://."));
-    QCOMPARE(Thoughts::ServerAddress::saved(), previous);
-
-    address->clear();
-    QTest::keyClicks(address, QStringLiteral("https://Thoughts.example.org/"));
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(Thoughts::ServerAddress::saved(), QStringLiteral("https://thoughts.example.org"));
-    QCOMPARE(address->text(), QStringLiteral("https://thoughts.example.org"));
-    QVERIFY(!save->isEnabled());
-    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://thoughts.example.org."));
-    // Connected at once, without quitting.
-    QCOMPARE(reconnected.size(), 1);
-    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://thoughts.example.org"));
-    dialog->close();
-    delete dialog;
-
-    // THOUGHTS_SERVER_URL wins and the saved address cannot be edited.
-    qputenv("THOUGHTS_SERVER_URL", "https://server.example.ts.net:8443");
-    overview.showServerDetails();
-    dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
-    QVERIFY(dialog);
-    address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    QCOMPARE(address->text(), QStringLiteral("https://server.example.ts.net:8443"));
-    QVERIFY(address->isReadOnly());
-    QVERIFY(!dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"))->isEnabled());
-    dialog->close();
-    delete dialog;
-}
-
-void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
+void CommentsOverviewTest::testServerDialogHasNoTokenEntry()
 {
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
@@ -9395,95 +9322,50 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
         QFile::remove(store);
     });
     qunsetenv("THOUGHTS_SERVER_URL");
+    // This computer's token was issued by the first server; the address names another now
+    // (thoughtsctl set-server, say).
     const QString first = QStringLiteral("https://first.example.org");
     const QString second = QStringLiteral("https://second.example.org");
     const QString account = Thoughts::Platform::desktopDeviceAccount();
-    // This computer's token was issued by the first server.
     QVERIFY(Thoughts::ServerAddress::save(first));
     QVERIFY(Thoughts::ServerAddress::bindToken(account, "token-one", first));
+    QVERIFY(Thoughts::ServerAddress::save(second));
 
     Thoughts::CommentsOverview overview(temporary.path());
-    QString storedAccount;
-    QByteArray storedToken;
-    bool storeSucceeds = false;
-    overview.setServerTokenWriter([&](const QString &tokenAccount, const QByteArray &token, QString *error) {
-        if (!storeSucceeds) {
-            *error = QStringLiteral("the secret store is locked");
-            return false;
-        }
-        storedAccount = tokenAccount;
-        storedToken = token;
-        return true;
-    });
-    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
     overview.showServerDetails();
     auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
-    dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"))->click();
-    auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    auto *tokenStatus = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    auto *tokenRow = dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow"));
-    auto *token = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerToken"));
-    auto *storeToken = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerTokenStore"));
-    QVERIFY(address && save && status && tokenStatus && tokenRow && token && storeToken);
-    // The token belongs to the server in use: nothing is asked.
-    QVERIFY(tokenStatus->isHidden());
-    QVERIFY(tokenRow->isHidden());
-    QCOMPARE(token->echoMode(), QLineEdit::Password);
-
-    // Another path on the same server keeps the token.
-    address->clear();
-    QTest::keyClicks(address, first + QStringLiteral("/prefix"));
-    QTest::mouseClick(save, Qt::LeftButton);
-    QVERIFY(tokenStatus->isHidden());
-    QVERIFY(tokenRow->isHidden());
-
-    // Another server: its token is asked for, and the old one is not sent there.
-    address->clear();
-    QTest::keyClicks(address, second);
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://second.example.org."));
-    QVERIFY(!tokenStatus->isHidden());
-    QVERIFY(!tokenRow->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://first.example.org and is not sent to https://second.example.org. "
-                                                 "Enter the device token of https://second.example.org:"));
+    // Signing in is the only way in: no disclosure, field or button to type a device token,
+    // and the server is chosen in Sign In.
+    for (const QString &name : {QStringLiteral("thoughtsOverviewServerUseToken"), QStringLiteral("thoughtsOverviewServerTokenFields"),
+                                QStringLiteral("thoughtsOverviewServerTokenStatus"), QStringLiteral("thoughtsOverviewServerTokenRow"),
+                                QStringLiteral("thoughtsOverviewServerToken"), QStringLiteral("thoughtsOverviewServerTokenStore"),
+                                QStringLiteral("thoughtsOverviewServerAddress"), QStringLiteral("thoughtsOverviewServerAddressSave")}) {
+        QVERIFY2(!dialog->findChild<QWidget *>(name), qPrintable(name));
+    }
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
+    for (QAbstractButton *button : dialog->findChildren<QAbstractButton *>()) {
+        QVERIFY2(!button->text().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(button->text()));
+    }
+    for (QLabel *label : dialog->findChildren<QLabel *>()) {
+        QVERIFY2(!label->text().contains(QLatin1String("device token"), Qt::CaseInsensitive), qPrintable(label->text()));
+    }
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://second.example.org"));
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountState"))->text(), QStringLiteral("Not signed in."));
+    QCOMPARE(dialog->findChild<QPushButton *>(QStringLiteral("thoughtsServerAccountSignIn"))->text(), QStringLiteral("Sign In…"));
+    // The token stays with the server that issued it.
     QVERIFY(!Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-one", second));
-    QVERIFY(!storeToken->isEnabled());
-
-    QTest::keyClicks(token, QStringLiteral(" token-two "));
-    QVERIFY(storeToken->isEnabled());
-    QTest::mouseClick(storeToken, Qt::LeftButton);
-    QCOMPARE(tokenStatus->text(), QStringLiteral("The token could not be stored: the secret store is locked"));
-    QVERIFY(!tokenRow->isHidden());
-    // A token that was not stored is not recorded either.
     QCOMPARE(Thoughts::ServerAddress::tokenOrigin(account), first);
-
-    storeSucceeds = true;
-    QTest::mouseClick(storeToken, Qt::LeftButton);
-    QCOMPARE(storedAccount, account);
-    QCOMPARE(storedToken, QByteArray("token-two"));
-    QVERIFY(tokenRow->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("Stored the device token of https://second.example.org. Thoughts connects with it now."));
-    // Two saved addresses and the stored token: each connects at once.
-    QCOMPARE(reconnected.size(), 3);
-    QVERIFY(token->text().isEmpty());
-    QVERIFY(Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", second));
-    QVERIFY(!Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", first));
     dialog->close();
     delete dialog;
 
-    // THOUGHTS_SERVER_URL naming another server: the stored token stays here and no token is stored for it.
-    qputenv("THOUGHTS_SERVER_URL", "https://third.example.org");
+    // THOUGHTS_SERVER_URL names the server of this session; the dialog only shows it.
+    qputenv("THOUGHTS_SERVER_URL", "https://server.example.ts.net:8443");
     overview.showServerDetails();
     dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
-    tokenStatus = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    QVERIFY(!tokenStatus->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://second.example.org and is not sent to https://third.example.org. "
-                                                 "Give the token for this session in THOUGHTS_TOKEN."));
-    QVERIFY(dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow"))->isHidden());
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://server.example.ts.net:8443"));
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
     dialog->close();
     delete dialog;
 }

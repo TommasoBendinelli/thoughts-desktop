@@ -450,7 +450,7 @@ int main(int argc, char **argv)
     }
     if (command == QLatin1String("set-server")) {
         // Saves the server address Thoughts uses with this computer's device
-        // token, as Server… in the app does. Thoughts reads it at startup.
+        // token, as Sign In in the app does. Thoughts reads it at startup.
         if (positional.size() != 2) {
             errors << "error: set-server takes the server address, for example " << Thoughts::ServerAddress::defaultUrl() << '\n';
             return 2;

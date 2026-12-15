@@ -162,7 +162,7 @@ All commands run in a normal (not administrator) PowerShell.
    Read-Host 'Publisher token (thoughts-windows-source-sync)' | C:\CraftRoot\bin\thoughtsctl.exe store-secret --account thoughts-source-sync
    ```
    They appear in Credential Manager as `thoughts-server/thoughts-windows` and `thoughts-server/thoughts-source-sync`.
-   Thoughts uses them with the build's default server unless you save another address under **File › Server…** or with `C:\CraftRoot\bin\thoughtsctl.exe set-server https://…`; `THOUGHTS_SERVER_URL` overrides both.
+   Thoughts uses them with the build's default server unless you save another address with `C:\CraftRoot\bin\thoughtsctl.exe set-server https://…` (or sign in to another server with **Sign In…**); `THOUGHTS_SERVER_URL` overrides both.
    With your own server, save its address now, before Thoughts first starts: Thoughts contacts its server as soon as it starts.
    ```powershell
    C:\CraftRoot\bin\thoughtsctl.exe set-server https://thoughts.example.org
@@ -235,7 +235,7 @@ To run all of `parttest` on the PC (it takes a while): `ctest -R parttest --outp
 
 ## Troubleshooting
 
-- **"This computer is not signed in to the server":** choose **Sign In…** in the Sync menu (or File → Server…) and use your Thoughts username and password. Without sign-in on the server, repeat step 3.5 for a device token.
+- **"This computer is not signed in to the server":** choose **Sign In…** in the Sync menu (or File → Server…) and use your Thoughts username and password. A server too old for signing in has to be updated first.
 - **Sync says the source publisher is unavailable:** `thoughts-publish-sources.exe` is missing next to `thoughts.exe`. Run `build.ps1` again, which checks for it.
 - **"current_pdfs is in use":** `current_pdfs` existed as an ordinary folder before the first Sync. Close the PDFs opened from it and Sync again. Thoughts sets the old folder aside as `.thoughts-library-legacy-*`; it deletes nothing.
 - **Logs:**

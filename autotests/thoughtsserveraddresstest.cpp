@@ -329,7 +329,7 @@ private Q_SLOTS:
         const QString publisher = QStringLiteral("thoughts-source-sync");
         const auto existing = [] { return true; };
         // An updated installation whose owner changes the address before any
-        // token was read: Server… and thoughtsctl set-server both save().
+        // token was read: Sign In and thoughtsctl set-server both save().
         writeOldStore(path, first);
         QVERIFY(Thoughts::ServerAddress::save(second, nullptr, path, existing));
         QCOMPARE(Thoughts::ServerAddress::saved(nullptr, path), second);
@@ -343,7 +343,14 @@ private Q_SLOTS:
         QVERIFY(Thoughts::ServerAddress::tokenMayBeSentTo(device, "token-one", first, &issuedFor, existing, path));
         const QString message = Thoughts::ServerAddress::tokenWithheldMessage(device, first, second + QStringLiteral("/prefix"));
         QVERIFY2(message.contains(QStringLiteral("was issued for https://first.example.org and is not sent to https://second.example.org.")), qPrintable(message));
+        // Signing in gives the new server's tokens; nothing asks for a token to be typed.
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+        QVERIFY2(message.endsWith(QStringLiteral("Choose Sign In… to sign in to https://second.example.org.")), qPrintable(message));
+        QVERIFY(!message.contains(QStringLiteral("store-secret")));
+#else
         QVERIFY(message.contains(QStringLiteral("thoughtsctl store-secret --account thoughts-device")));
+#endif
+        QVERIFY(!message.contains(QStringLiteral("Server…")));
 
         // The owner stores the new server's token (in any way): it differs
         // from the one seen before and belongs to the address saved now.

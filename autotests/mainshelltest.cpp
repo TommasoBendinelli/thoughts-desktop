@@ -1663,6 +1663,11 @@ void MainShellTest::testConnectLinkOpensSignIn()
     QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInServer"))->text(), QStringLiteral("https://thoughts.example.org"));
     QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInUsername"))->text(), QStringLiteral("alex"));
     QVERIFY(dialog->inviteMode());
+    // The invite (or a username and password) is the way in: nothing offers to type a device token.
+    QVERIFY(!dialog->findChild<QPushButton *>(QStringLiteral("thoughtsSignInUseToken")));
+    for (QPushButton *button : dialog->findChildren<QPushButton *>()) {
+        QVERIFY2(!button->text().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(button->text()));
+    }
     dialog->reject();
 
     // THOUGHTS_SERVER_URL chooses the server of this session: a link cannot change it, and says so.
@@ -1840,6 +1845,11 @@ void MainShellTest::testApplicationUtilities()
     for (const QString &field : {QStringLiteral("Storage"), QStringLiteral("System"), QStringLiteral("Memory"), QStringLiteral("Services"), QStringLiteral("Builds"), QStringLiteral("Backup"), QStringLiteral("Integrity")}) {
         QVERIFY(dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewFedoraDetails") + field));
     }
+    // Sign In… is the way in; no device token is typed in Server.
+    QVERIFY(dialog->findChild<QPushButton *>(QStringLiteral("thoughtsServerAccountSignIn")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerUseToken")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow")));
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
     dialog->close();
     logs->trigger();
     auto *logsDialog = shell->findChild<QDialog *>(QStringLiteral("syncOperationsDialog"));
