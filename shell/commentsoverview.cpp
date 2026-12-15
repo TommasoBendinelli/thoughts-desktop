@@ -4333,6 +4333,8 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_libraryTree->setColumnCount(LibraryColumnCount);
     m_libraryTree->setHeaderLabels({i18n("Project"), i18n("Date"), i18n("Tracked sources"), i18n("Size"), i18n("Review cards"), i18n("Pages"), i18n("Files"),
         i18n("Source pages"), i18n("PDF pages"), i18n("Due cards"), i18n("Documents")});
+    // The counts (Size to Documents) are right-aligned, so their headings are too.
+    for (int column = 3; column < LibraryColumnCount; ++column) m_libraryTree->headerItem()->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
     m_libraryTree->setRootIsDecorated(true);
     m_libraryTree->setAlternatingRowColors(false);
     m_libraryTree->setUniformRowHeights(false);
@@ -4535,6 +4537,8 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         m_documentList = new QTreeWidget;
         m_documentList->setColumnCount(4);
         m_documentList->setHeaderLabels({i18n("Project / document"), i18n("Comments"), i18n("Agent proposals"), i18n("To-dos")});
+        // The counts are right-aligned, so their headings are too.
+        for (int column = 1; column <= 3; ++column) m_documentList->headerItem()->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
         m_documentList->setRootIsDecorated(true);
         m_documentList->setUniformRowHeights(true);
         m_documentList->setIndentation(16);
@@ -13261,8 +13265,8 @@ void CommentsOverview::updateCommentSummary()
             continue;
         }
         const QString breakdown = i18n("%1 · %2", i18np("%1 comment", "%1 comments", comments), i18np("%1 agent proposal", "%1 agent proposals", proposals));
-        browser->summary->setText(visible == total ? i18n("%1 items — %2", total, breakdown)
-            : i18n("%1 of %2 items shown — %3", visible, total, breakdown));
+        browser->summary->setText(visible == total ? i18np("%1 item — %2", "%1 items — %2", total, breakdown)
+            : i18np("%2 of %1 item shown — %3", "%2 of %1 items shown — %3", total, visible, breakdown));
     }
 }
 
