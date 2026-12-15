@@ -1395,7 +1395,6 @@ QString effectiveArtifactRevision(const QJsonObject &library)
     return validSha256(artifactRevision) ? artifactRevision : library.value(QStringLiteral("library_revision")).toString();
 }
 
-QByteArray fileSha256(const QString &path);
 
 bool safeTrackedPath(const QString &path)
 {
@@ -1828,32 +1827,10 @@ void storeDeferredTargetedBuilds(QJsonObject &state, const QJsonArray &targets)
     }
 }
 
-QByteArray fileSha256(const QString &path)
-{
-    // Status refreshes check every Library PDF, often twice. Rehash a file only
-    // when its identity (inode, size, mtime, ctime) changed since it was hashed.
-    // Never destroyed: the detached Library cleanup thread may still hash a file
-    // while the app exits, after static objects are gone (crash on quit, 27 Nov 2026).
-    static QMutex &mutex = *new QMutex;
-    static QHash<QString, QByteArray> &digests = *new QHash<QString, QByteArray>;
-    const QString identity = Thoughts::artifactFileIdentity(path);
-    if (!identity.isEmpty()) {
-        QMutexLocker lock(&mutex);
-        if (const auto found = digests.constFind(identity); found != digests.constEnd()) return *found;
-    }
-    const QByteArray digest = Thoughts::artifactFileSha256(path);
-    if (!identity.isEmpty() && !digest.isEmpty() && Thoughts::artifactFileIdentity(path) == identity) {
-        QMutexLocker lock(&mutex);
-        if (digests.size() >= 16384) digests.clear();
-        digests.insert(identity, digest);
-    }
-    return digest;
-}
-
 // Parse a small state file once per version instead of once per caller.
 QJsonDocument cachedJsonFile(const QString &path)
 {
-    // Never destroyed, as fileSha256's cache: a detached worker may read while the app exits.
+    // A detached worker may read the cache while the app exits.
     static QMutex &mutex = *new QMutex;
     static QHash<QString, QPair<QString, QJsonDocument>> &documents = *new QHash<QString, QPair<QString, QJsonDocument>>;
     const QString identity = Thoughts::artifactFileIdentity(path);
@@ -2506,7 +2483,7 @@ bool activeDocumentSourceArtifactMatches(const QString &docsRoot, const QString 
         return false;
     }
     const QString currentPdf = QDir(docsRoot).filePath(QStringLiteral("current_pdfs/%1").arg(filename));
-    return fileSha256(currentPdf) == publication.value(QStringLiteral("sha256")).toString().toLatin1() && cachedDocumentSourceArtifactMatches(bundleRoot, publication);
+    return Thoughts::verifyArtifactFile(currentPdf, publication.value(QStringLiteral("sha256")).toString()) && cachedDocumentSourceArtifactMatches(bundleRoot, publication);
 }
 
 struct LibraryActivationInspection {
@@ -2705,7 +2682,7 @@ bool writeSubmissionStatus(const QString &directory, const QString &state, const
     return written;
 }
 
-bool linkOrCopyFile(const QString &source, const QString &destination)
+bool linkOrCopyFile(const QString &source, const QString &destination, const QString &pdfDigest = {})
 {
     if (!QDir().mkpath(QFileInfo(destination).absolutePath())) {
         return false;
@@ -2715,6 +2692,11 @@ bool linkOrCopyFile(const QString &source, const QString &destination)
     // previous generation instead of storing another full copy of every PDF
     // for each revision.
     if (Thoughts::Platform::cloneOrLinkFile(source, destination)) {
+#ifdef Q_OS_MACOS
+        if (!pdfDigest.isEmpty()) Thoughts::rememberVerifiedClone(source, destination, pdfDigest);
+#else
+        Q_UNUSED(pdfDigest)
+#endif
         return true;
     }
     return QFile::copy(source, destination);
@@ -2772,6 +2754,18 @@ bool swapDirectories(const QString &current, const QString &staging)
 
 bool setGenerationReadOnly(const QString &directory)
 {
+    // Even chmod to the current mode changes ctime, invalidating every
+    // verified PDF and project object on the next unchanged Sync.
+    const auto protect = [](const QString &path, bool isDirectory) {
+#ifdef Q_OS_UNIX
+        struct stat info;
+        if (::lstat(QFile::encodeName(path).constData(), &info) != 0 || S_ISLNK(info.st_mode)) return false;
+        if ((info.st_mode & 07777) == (isDirectory ? 0555 : 0444)) return true;
+#endif
+        QFileDevice::Permissions mode = QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther;
+        if (isDirectory) mode |= QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther;
+        return QFile::setPermissions(path, mode);
+    };
     QStringList directories;
     QDirIterator iterator(directory, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (iterator.hasNext()) {
@@ -2783,17 +2777,17 @@ bool setGenerationReadOnly(const QString &directory)
             directories.append(info.absoluteFilePath());
             continue;
         }
-        if (!QFile::setPermissions(info.absoluteFilePath(), QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther)) {
+        if (!protect(info.absoluteFilePath(), false)) {
             return false;
         }
     }
     std::sort(directories.begin(), directories.end(), [](const QString &left, const QString &right) { return left.size() > right.size(); });
     for (const QString &path : std::as_const(directories)) {
-        if (!QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ExeOwner | QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther)) {
+        if (!protect(path, true)) {
             return false;
         }
     }
-    return QFile::setPermissions(directory, QFileDevice::ReadOwner | QFileDevice::ExeOwner | QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther);
+    return protect(directory, true);
 }
 
 // The Library cleanup worker's stop request (FedoraRepository::stopLibraryGenerationCleanup).
@@ -3325,7 +3319,7 @@ bool Internal::verifyReaderObjectWithCache(Thoughts::DesktopSyncStore *store,
     if (contentRead) {
         *contentRead = true;
     }
-    if (fileSha256(path) != sha256.toLatin1()) {
+    if (!Thoughts::verifyArtifactFile(path, sha256)) {
         return false;
     }
     if (!store) {
@@ -5321,7 +5315,7 @@ QJsonObject FedoraRepository::agentProposalBundle() const
         const QString filename = pointer.value(QStringLiteral("filename")).toString();
         const QString pdfSha256 = pointer.value(QStringLiteral("pdf_sha256")).toString();
         if (pointer.value(QStringLiteral("schema_version")).toInt() != 1 || !safePdfFilename(filename) || !validSha256(artifactSha256) || !validSha256(pdfSha256) || QFileInfo(pointerInfo).fileName() != filename + QStringLiteral(".json") ||
-            fileSha256(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/%1").arg(filename))) != pdfSha256.toLatin1()) {
+            !Thoughts::verifyArtifactFile(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/%1").arg(filename)), pdfSha256)) {
             continue;
         }
         QFile manifestFile(bundleRoot.filePath(QStringLiteral("objects/%1").arg(artifactSha256)));
@@ -8181,7 +8175,7 @@ void FedoraRepository::checkRemoteWork(std::function<void(bool pending, const QS
     // The watch of the builds a Sync left running stops with its client or at a restart; the
     // periodic check starts it again.
     watchPendingServerBuilds();
-    evaluateRemoteWork(true, std::move(done));
+    evaluateRemoteWork(RemoteWorkCheck::Poll, std::move(done));
 }
 
 void FedoraRepository::checkSourcesCurrent(std::function<void(bool current, const QString &reason)> done)
@@ -8190,9 +8184,7 @@ void FedoraRepository::checkSourcesCurrent(std::function<void(bool current, cons
         done(false, QStringLiteral("sync_running"));
         return;
     }
-    // A build running on the server changes its Library revision, not the sources: as for the
-    // periodic check, it does not count as work to pull.
-    evaluateRemoteWork(true, [this, done = std::move(done)](bool pending, const QString &stateKey) {
+    evaluateRemoteWork(RemoteWorkCheck::Authoring, [this, done = std::move(done)](bool pending, const QString &stateKey) {
         if (m_syncCoordinator.running()) {
             done(false, QStringLiteral("sync_running"));
         } else if (stateKey.isEmpty()) {
@@ -8203,14 +8195,33 @@ void FedoraRepository::checkSourcesCurrent(std::function<void(bool current, cons
     });
 }
 
-void FedoraRepository::evaluateRemoteWork(bool whileBuildsPending, std::function<void(bool pending, const QString &stateKey)> done)
+// Use the checkpoint saved after a complete source installation. The reader can
+// be several PDF builds behind it. The writer still checks the source hash under
+// its lock, and a missing or invalid checkpoint falls back to normal Sync.
+bool FedoraRepository::hasCurrentSources(qint64 sourceFrontier)
+{
+    if (sourceFrontier < 0 || !hasProjectionSnapshot()) return false;
+    QString error;
+    auto *store = desktopSyncStore(&error);
+    if (!store || !error.isEmpty()) return false;
+    const auto metadata = store->frontier(&error).metadata;
+    if (!error.isEmpty() || metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) != sourceFrontier) return false;
+    const auto recorded = metadata.value(QStringLiteral("materialized_source_manifest")).toObject();
+    const auto manifest = sourceManifestFileIdentity(m_sourceManifestPath, false, &error);
+    if (!error.isEmpty() || !recorded.value(QStringLiteral("exists")).toBool() || !sameSourceManifestFileMetadata(recorded, manifest)) return false;
+    if (recorded.contains(QStringLiteral("file_identity")) && recorded.value(QStringLiteral("file_identity")) != manifest.value(QStringLiteral("file_identity"))) return false;
+    return metadata.value(QStringLiteral("materialized_missing_folders")).toArray()
+        == QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot));
+}
+
+void FedoraRepository::evaluateRemoteWork(RemoteWorkCheck check, std::function<void(bool pending, const QString &stateKey)> done)
 {
     if (!m_client || !m_outbox || m_syncCoordinator.running()) {
         done(false, QString());
         return;
     }
     QNetworkReply *reply = m_client->syncState();
-    connect(reply, &QNetworkReply::finished, this, [this, reply, whileBuildsPending, done = std::move(done)]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, check, done = std::move(done)]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             done(false, QString());
@@ -8230,9 +8241,13 @@ void FedoraRepository::evaluateRemoteWork(bool whileBuildsPending, std::function
             done(true, key);
             return;
         }
+        if (check == RemoteWorkCheck::Authoring) {
+            done(!hasCurrentSources(state.value(QStringLiteral("source_frontier")).toInteger(-1)), key);
+            return;
+        }
         // A running build changes the Library revision as it progresses. A Sync started for
         // that would only find the build still running; its end is announced by the watch.
-        if (whileBuildsPending && pendingServerBuildsSuppressRevisionChanges()) {
+        if (check == RemoteWorkCheck::Poll && pendingServerBuildsSuppressRevisionChanges()) {
             done(false, key);
             return;
         }
@@ -8540,7 +8555,7 @@ void FedoraRepository::announceRemoteWorkAfterPendingBuild()
         return;
     }
     m_pendingBuildAnnouncementDue = false;
-    evaluateRemoteWork(false, [this](bool pending, const QString &stateKey) {
+    evaluateRemoteWork(RemoteWorkCheck::BuildFinished, [this](bool pending, const QString &stateKey) {
         if (pending && !stateKey.isEmpty()) {
             Q_EMIT remoteWorkFound(true, stateKey);
         }
@@ -11837,7 +11852,7 @@ void FedoraRepository::refreshAgentProposalBundle(const QJsonObject &library)
         const QString digest = object.value(QStringLiteral("sha256")).toString();
         const QString path = bundleRoot.filePath(QStringLiteral("objects/") + digest);
         if (QFileInfo(path).size() != object.value(QStringLiteral("size_bytes")).toInteger(-1)
-            || fileSha256(path) != digest.toLatin1()) downloads.insert(digest);
+            || !Thoughts::verifyArtifactFile(path, digest)) downloads.insert(digest);
     }
     if (!validationError.isEmpty()) {
         Q_EMIT connectionStateChanged(false, validationError);
@@ -12289,7 +12304,7 @@ bool FedoraRepository::directoryMatchesLibraryGeneration(const QString &director
         const QString path = QDir(directory).filePath(filename);
         const QFileInfo info(path);
         if (!safePdfFilename(filename) || verifiedFilenames.contains(filename) || !validSha256(digest) || !validSha256(generationId) || size < 0 ||
-            ((target.isEmpty() || filename == target) && (!info.isFile() || info.size() != size || fileSha256(path) != digest.toLatin1()))) {
+            ((target.isEmpty() || filename == target) && (!info.isFile() || info.size() != size || !Thoughts::verifyArtifactFile(path, digest)))) {
             if (error) {
                 *error = QStringLiteral("The staged Library PDF %1 failed identity verification.").arg(filename);
             }
@@ -12650,7 +12665,7 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareLibraryGene
         const QString name = currentByContent.value(qMakePair(digest, size));
         if (name.isEmpty()) return QString();
         const QString path = QDir(current).filePath(name);
-        return QFileInfo(path).isFile() && QFileInfo(path).size() == size && QString::fromLatin1(fileSha256(path)) == digest ? path : QString();
+        return QFileInfo(path).isFile() && QFileInfo(path).size() == size && Thoughts::verifyArtifactFile(path, digest) ? path : QString();
     };
 
     for (const QJsonValue &value : library.value(QStringLiteral("publications")).toArray()) {
@@ -12670,13 +12685,13 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareLibraryGene
         const QString destination = QDir(staging).filePath(filename);
         const bool alreadyCurrent = currentIdentitiesValid && currentIdentities.value(filename) == qMakePair(digest, size) && QFileInfo(source).isFile() && QFileInfo(source).size() == size;
         if (alreadyCurrent) {
-            if (!linkOrCopyFile(source, destination)) {
+            if (!linkOrCopyFile(source, destination, digest)) {
                 prepared.error = QStringLiteral("The current Library PDF %1 could not be staged.").arg(filename);
                 QDir(staging).removeRecursively();
                 return prepared;
             }
         } else if (const QString copy = sameBytesCopy(digest, size); !copy.isEmpty()) {
-            if (!linkOrCopyFile(copy, destination)) {
+            if (!linkOrCopyFile(copy, destination, digest)) {
                 prepared.error = QStringLiteral("The current Library PDF %1 could not be staged.").arg(filename);
                 QDir(staging).removeRecursively();
                 return prepared;
@@ -12690,7 +12705,7 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareLibraryGene
 
     const QString currentSourceIndex = QDir(current).filePath(QStringLiteral(".thoughts-source-index.json"));
     const QString stagedSourceIndex = QDir(staging).filePath(QStringLiteral(".thoughts-source-index.json"));
-    if (currentManifest.value(QStringLiteral("source_index_sha256")).toString() == sourceIndexSha256 && QString::fromLatin1(fileSha256(currentSourceIndex)) == sourceIndexSha256) {
+    if (currentManifest.value(QStringLiteral("source_index_sha256")).toString() == sourceIndexSha256 && Thoughts::verifyArtifactFile(currentSourceIndex, sourceIndexSha256)) {
         if (!linkOrCopyFile(currentSourceIndex, stagedSourceIndex)) {
             prepared.error = QStringLiteral("The verified source-layout index could not be staged.");
             QDir(staging).removeRecursively();
@@ -12981,7 +12996,7 @@ void FedoraRepository::importLibraryPdf(const QString &requestId, const QString 
     }
     const QString digest = QString::fromLatin1(Thoughts::SyncClient::sha256(content));
     const QString destination = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/%1").arg(filename));
-    if (QFileInfo::exists(destination) && QString::fromLatin1(fileSha256(destination)) != digest) {
+    if (QFileInfo::exists(destination) && !Thoughts::verifyArtifactFile(destination, digest)) {
         Q_EMIT libraryImportFinished(requestId, filename, QString(), digest, false, 409, QStringLiteral("A different PDF with this filename is already in the local Library."));
         return;
     }
@@ -14159,7 +14174,7 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareTargetedLib
         const QString destination = QDir(staging).filePath(filename);
         if (filename == target) {
             if (pdfContents.isEmpty()) {
-                if (!linkOrCopyFile(QDir(current).filePath(filename), destination)) {
+                if (!linkOrCopyFile(QDir(current).filePath(filename), destination, item.value(QStringLiteral("sha256")).toString())) {
                     prepared.error = QStringLiteral("The verified target PDF could not be staged.");
                     discard();
                     return prepared;
@@ -14178,7 +14193,7 @@ FedoraRepository::PreparedLibraryGeneration FedoraRepository::prepareTargetedLib
                     return prepared;
                 }
             }
-        } else if (QFileInfo::exists(QDir(current).filePath(filename)) && !linkOrCopyFile(QDir(current).filePath(filename), destination)) {
+        } else if (QFileInfo::exists(QDir(current).filePath(filename)) && !linkOrCopyFile(QDir(current).filePath(filename), destination, item.value(QStringLiteral("sha256")).toString())) {
             prepared.error = QStringLiteral("The unrelated PDF %1 could not be retained in the next generation.").arg(filename);
             discard();
             return prepared;
@@ -14229,7 +14244,7 @@ QString FedoraRepository::localPublicationState(const QString &target, const QJs
     }
     const QDir current(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs")));
     const QFileInfo pdf(current.filePath(target));
-    if (!pdf.isFile() || pdf.size() != expectedSize || fileSha256(pdf.filePath()) != digest.toLatin1()) {
+    if (!pdf.isFile() || pdf.size() != expectedSize || !Thoughts::verifyArtifactFile(pdf.filePath(), digest)) {
         return QStringLiteral("sync_pending");
     }
 

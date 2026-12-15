@@ -10,6 +10,10 @@
 #include <QJsonArray>
 #include <QTemporaryDir>
 #include <QTest>
+#ifdef Q_OS_MACOS
+#include <fcntl.h>
+#include <sys/clonefile.h>
+#endif
 
 namespace
 {
@@ -61,6 +65,9 @@ private Q_SLOTS:
     void testVerifyingKeepsNoBytes();
     void testBytesAreBoundedAndLeastRecentlyUsedGoFirst();
     void testARewrittenFileIsVerifiedAgain();
+#ifdef Q_OS_MACOS
+    void testVerifiedCloneAcrossGenerations();
+#endif
     void testParsedArtifactsLeaveOutTheUnreadSections();
     void testParsedArtifactsAreBounded();
     void testARebuiltPdfReplacesItsArtifact();
@@ -81,6 +88,49 @@ void VerifiedArtifactCacheTest::testLimitsAreThirtyTwoMebibytes()
     QCOMPARE(empty.jsonBytesKept, 0);
     QCOMPARE(empty.verifiedIdentities, 0);
 }
+
+#ifdef Q_OS_MACOS
+void VerifiedArtifactCacheTest::testVerifiedCloneAcrossGenerations()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QDir dir(root.path());
+    const QByteArray pdf(1024 * 1024, 'a');
+    const auto digest = writeObject(dir, pdf);
+    const auto source = dir.filePath(digest);
+    const auto copy = dir.filePath(QStringLiteral("staged.pdf"));
+    if (::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(copy).constData(), CLONE_NOFOLLOW) != 0
+        || Thoughts::fileCloneId(copy).isEmpty()) QSKIP("This volume does not report APFS clones.");
+
+    // Even a genuine clone cannot inherit a hash from the manifest alone.
+    Thoughts::rememberVerifiedClone(source, copy, digest);
+    QCOMPARE(Thoughts::verifiedArtifactCacheStatistics().verifiedIdentities, 0);
+    QVERIFY(Thoughts::verifyArtifactFile(source, digest));
+    Thoughts::rememberVerifiedClone(source, copy, digest);
+    const auto before = Thoughts::fileReadCounts();
+    QVERIFY(Thoughts::verifyArtifactFile(copy, digest));
+    const auto alias = dir.filePath(QStringLiteral("active.pdf"));
+    QVERIFY(QFile::link(copy, alias));
+    QVERIFY(Thoughts::verifyArtifactFile(alias, digest));
+    const auto delta = Thoughts::fileReadCounts() - before;
+    QCOMPARE(delta.reads, 0);
+    QCOMPARE(delta.hits, 2);
+    QCOMPARE(Thoughts::verifiedArtifactCacheStatistics().bytesKept, 0);
+
+    // Same size and restored mtime are insufficient after even a one-byte edit.
+    struct stat stamp {};
+    QCOMPARE(::stat(QFile::encodeName(copy).constData(), &stamp), 0);
+    QFile file(copy);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QCOMPARE(file.write("x", 1), 1);
+    file.close();
+    const struct timespec times[2] = {stamp.st_atimespec, stamp.st_mtimespec};
+    QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(copy).constData(), times, 0), 0);
+    Thoughts::rememberVerifiedClone(source, copy, digest);
+    QVERIFY(!Thoughts::verifyArtifactFile(copy, digest));
+    QVERIFY(Thoughts::verifyArtifactFile(source, digest));
+}
+#endif
 
 void VerifiedArtifactCacheTest::testVerifyingKeepsNoBytes()
 {

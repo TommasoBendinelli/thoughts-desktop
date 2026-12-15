@@ -319,15 +319,26 @@ int deliverProposals()
 bool readRequest(QJsonObject *request, bool allowEmpty)
 {
     QFile input;
-    input.open(stdin, QIODevice::ReadOnly);
-    const QByteArray bytes = input.read(2 * 1024 * 1024 + 1);
+    if (!input.open(stdin, QIODevice::ReadOnly)) return false;
+    // A pipe can return just the first part of a large proposal batch.
+    // Read to EOF, stopping one byte over the limit even on an endless stream.
+    constexpr qint64 limit = 2 * 1024 * 1024;
+    QByteArray bytes;
+    char chunk[16384];
+    while (bytes.size() <= limit) {
+        const auto count = input.read(chunk, qMin(qint64(sizeof(chunk)), limit + 1 - qint64(bytes.size())));
+        if (count < 0) return false;
+        if (count == 0) break;
+        bytes.append(chunk, count);
+    }
+    if (bytes.size() > limit) return false;
     if (allowEmpty && bytes.trimmed().isEmpty()) {
         *request = {};
         return true;
     }
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(bytes, &parse);
-    if (bytes.size() > 2 * 1024 * 1024 || parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) return false;
+    if (parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) return false;
     *request = document.object();
     return true;
 }
@@ -380,7 +391,7 @@ int main(int argc, char **argv)
     parser.setApplicationDescription(QStringLiteral("Open PDFs, manage pending proposals, and trigger or inspect Thoughts synchronization."));
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, revise-proposals, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
                                                                            "decide-proposal accepts or rejects one whole proposal for an editor integration acting on the user's click; agents never decide proposals. resolve-source-conflict settles a recorded source conflict like the Resolve dialog: path plus keep (fedora or local) or content_file (absolute path of a finished merge). "
                                                                            "open-agent-notes brings Agent Notes to the front with one document's or project's notes: {\"document\": id, Library filename, PDF path or name} or {\"project\": id or name}, and/or {\"note_id\"} to select a note. "
                                                                            "search-review-cards, knowledge-profile and agent-context only read the review index and the Library, with or without Thoughts running. "
@@ -650,7 +661,7 @@ int main(int argc, char **argv)
         || command == QLatin1String("link-conversation") || command == QLatin1String("create-project") || command == QLatin1String("import-document")
         || command == QLatin1String("remove-project") || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")
         || command == QLatin1String("add-document") || command == QLatin1String("accept-proposals") || command == QLatin1String("open-agent-notes");
-    if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("remove-proposal")
+    if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("revise-proposals") || command == QLatin1String("remove-proposal")
         || command == QLatin1String("move-card-passage")) {
         bool proposalTimeoutOk = false;
         const int proposalTimeout = parser.value(timeoutOption).toInt(&proposalTimeoutOk);
@@ -659,16 +670,11 @@ int main(int argc, char **argv)
             errors << "error: this command takes [--json] (and for proposals [--timeout SECONDS]) and one JSON request from stdin\n";
             return 2;
         }
-        QFile input;
-        input.open(stdin, QIODevice::ReadOnly);
-        const QByteArray bytes = input.read(2 * 1024 * 1024 + 1);
-        QJsonParseError parse;
-        const auto document = QJsonDocument::fromJson(bytes, &parse);
-        if (bytes.size() > 2 * 1024 * 1024 || parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) {
+        QJsonObject request;
+        if (!readRequest(&request, false)) {
             printResult(Thoughts::syncCommandError(QStringLiteral("invalid_request"), QStringLiteral("Provide a JSON object of at most 2 MiB without a command field.")), parser.isSet(jsonOption));
             return 2;
         }
-        auto request = document.object();
         request.insert(QStringLiteral("command"), command);
         const QString root = Thoughts::thoughtsHome();
         QString error;

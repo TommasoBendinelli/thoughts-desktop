@@ -301,9 +301,8 @@ public:
     // PDF build, records from another device), from one GET /v2/sync/state; changes nothing locally.
     // @p done gets that answer and a key naming the server state it was computed for.
     OKULARPART_EXPORT void checkRemoteWork(std::function<void(bool pending, const QString &stateKey)> done);
-    // Whether this computer's sources are current: no Sync is running and the server holds nothing
-    // it has not pulled (the same answer as checkRemoteWork, which decides when the app syncs). An
-    // agent's proposal command writes at once when they are and runs a Sync first otherwise.
+    // Whether this computer has applied the server's operations and installed its source
+    // frontier. An agent can write then even if a PDF has changed since the last Sync.
     // @p reason: "current", "sync_running", "remote_changes" or "unknown" (no server answer).
     OKULARPART_EXPORT void checkSourcesCurrent(std::function<void(bool current, const QString &reason)> done);
     // The PDF builds a Sync left running on the server: each {id, target, documents}. A Sync of
@@ -689,9 +688,9 @@ private:
     void finishPendingServerBuild(const QString &buildId, const QJsonObject &build);
     void announceRemoteWorkAfterPendingBuild();
     bool pendingServerBuildsSuppressRevisionChanges() const;
-    // checkRemoteWork's question. With whileBuildsPending a Library revision that changed
-    // only because a pending build progresses is not work.
-    OKULARPART_EXPORT void evaluateRemoteWork(bool whileBuildsPending, std::function<void(bool pending, const QString &stateKey)> done);
+    enum class RemoteWorkCheck { Poll, BuildFinished, Authoring };
+    bool hasCurrentSources(qint64 sourceFrontier);
+    OKULARPART_EXPORT void evaluateRemoteWork(RemoteWorkCheck check, std::function<void(bool pending, const QString &stateKey)> done);
     Q_INVOKABLE void completeManualSync(bool skipRenderStateRefresh = false);
     Thoughts::DesktopSyncStore *desktopSyncStore(QString *error = nullptr);
     OKULARPART_EXPORT bool sourceManifestMatchesAccepted(Thoughts::DesktopSyncStore *store, bool *matches, QString *error = nullptr);

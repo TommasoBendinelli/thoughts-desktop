@@ -131,6 +131,69 @@ class ProposalAuthoringTest : public QObject {
                 {"request_id", QUuid::createUuid().toString(QUuid::WithoutBraces)}};
     }
 private Q_SLOTS:
+    void batchRevisionsAreAtomic_data() {
+        QTest::addColumn<QString>("suffix");
+        QTest::newRow("TeX") << QString("tex");
+        QTest::newRow("Markdown") << QString("md");
+    }
+
+    void batchRevisionsAreAtomic() {
+        QFETCH(QString, suffix);
+        QTemporaryDir root;
+        const QString path = root.filePath("demo." + suffix);
+        const QByteArray content("One.\nTwo.\nThree.\n");
+        put(path, content);
+        auto create = request(path);
+        create["command"] = "create-proposals";
+        create.remove("replacement");
+        create.remove("explanation");
+        create["proposals"] = QJsonArray{
+            QJsonObject{{"start_line", 1}, {"end_line", 2}, {"replacement", "First.\n"}, {"explanation", "One"}},
+            QJsonObject{{"start_line", 3}, {"end_line", 4}, {"replacement", "Third.\n"}, {"explanation", "Three"}}};
+        const auto created = Thoughts::authorProposal(root.path(), create);
+        QVERIFY2(created["accepted"].toBool(), qPrintable(created["message"].toString()));
+        const auto saved = get(path);
+        const auto ids = created["proposals"].toArray();
+        const auto first = ids[0].toObject()["proposal_id"].toString();
+        const auto last = ids[1].toObject()["proposal_id"].toString();
+        const auto uuid = [] { return QUuid::createUuid().toString(QUuid::WithoutBraces); };
+        auto revise = create;
+        revise["expected_source_sha256"] = created["source_sha256"];
+        revise["conversation_id"] = uuid();
+        revise["request_id"] = uuid();
+        revise["command"] = "revise-proposals";
+        const QJsonObject a{{"proposal_id", first}, {"replacement", "A longer first line.\nExtra.\n"}, {"explanation", "Changed one"}};
+        const QJsonObject b{{"proposal_id", last}, {"replacement", "New last.\n"}, {"explanation", "Changed three"}};
+        for (const QString &bad : {first, QString("missing")}) {
+            auto invalid = b;
+            invalid["proposal_id"] = bad;
+            revise["proposals"] = QJsonArray{a, invalid};
+            QVERIFY(!Thoughts::authorProposal(root.path(), revise)["accepted"].toBool());
+            QCOMPARE(get(path), saved);
+        }
+        revise["proposals"] = QJsonArray{b, a};
+        const auto result = Thoughts::authorProposal(root.path(), revise);
+        QVERIFY2(result["accepted"].toBool(), qPrintable(result["message"].toString()));
+        QCOMPARE(result["state"].toString(), QString("proposals_revised"));
+        QCOMPARE(result["proposals"].toArray().first().toObject()["proposal_id"].toString(), last);
+        const auto finalBytes = get(path);
+        const auto parsed = Thoughts::parseAgentProposals(path, QString::fromUtf8(finalBytes));
+        for (const auto &id : {first, last}) {
+            const auto *p = parsed.proposal(id);
+            QVERIFY(p);
+            QCOMPARE(p->conversationId, create["conversation_id"].toString());
+            QCOMPARE(p->createdAt, ids.first().toObject()["created_at"].toString());
+        }
+        QCOMPARE(decide(path, QString::fromUtf8(finalBytes), {first, last}, "reject").toUtf8(), content);
+        QCOMPARE(decide(path, QString::fromUtf8(finalBytes), {first, last}, "accept"), QString("A longer first line.\nExtra.\nTwo.\nNew last.\n"));
+        const auto replayed = Thoughts::authorProposal(root.path(), revise);
+        QVERIFY(replayed["replayed"].toBool());
+        QCOMPARE(replayed["proposals"], result["proposals"]);
+        revise["request_id"] = uuid();
+        QCOMPARE(Thoughts::authorProposal(root.path(), revise)["error_code"].toString(), QString("source_conflict"));
+        QCOMPARE(get(path), finalBytes);
+    }
+
     // 2026-10-14: the Sync before a proposal gates on sources only. A failed
     // PDF build after the sources synced is a warning; the proposal may fix it.
     void gatesOnSourceSyncNotBuilds() {

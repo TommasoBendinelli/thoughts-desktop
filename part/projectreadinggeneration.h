@@ -49,7 +49,7 @@ inline bool prepareProjectReadings(const QJsonObject &library, const QString &di
         const auto copyObject = [&](const QString &hash, qint64 size) {
             const auto destination = root.filePath(QStringLiteral("objects/") + hash);
             if (QFileInfo(destination).isFile() && (size < 0 || QFileInfo(destination).size() == size)
-                && artifactFileSha256(destination) == hash.toLatin1()) return true;
+                && verifyArtifactFile(destination, hash)) return true;
             if (!stage) return false;
             auto source = cache.filePath(hash);
             for (const auto &retained : retainedObjectDirectories) {
@@ -65,13 +65,16 @@ inline bool prepareProjectReadings(const QJsonObject &library, const QString &di
                 }
             }
             if (!QFileInfo(source).isFile() || (size >= 0 && QFileInfo(source).size() != size)
-                || artifactFileSha256(source) != hash.toLatin1()) return false;
+                || !verifyArtifactFile(source, hash)) return false;
             QFile::remove(destination);
             // These are private immutable generation objects. Never symlink a mutable path.
 #ifdef Q_OS_MACOS
             // An APFS clone shares the unchanged blocks, so each Sync no longer rewrites every
             // project document into its new generation.
-            if (::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(destination).constData(), CLONE_NOFOLLOW) == 0) return true;
+            if (::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(destination).constData(), CLONE_NOFOLLOW) == 0) {
+                rememberVerifiedClone(source, destination, hash);
+                return true;
+            }
 #endif
             return QFile::copy(source, destination);
         };

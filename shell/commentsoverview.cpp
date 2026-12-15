@@ -170,7 +170,6 @@
 #include <utility>
 
 #ifdef Q_OS_MACOS
-#include <sys/attr.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1081,32 +1080,6 @@ QByteArray rawFileContentSha256(const QString &path)
     return hash.addData(&file) ? hash.result() : QByteArray();
 }
 
-// The APFS clone ID of a file: files that are pure clones of one another share
-// it, and a write to any of them gives that file a new one (getattrlist(2),
-// ATTR_CMNEXT_CLONEID). Empty where the volume does not report it.
-QString fileCloneId(const QString &path)
-{
-#ifdef Q_OS_MACOS
-    struct Reply {
-        quint32 length;
-        attribute_set_t returned;
-        quint64 cloneId;
-    } __attribute__((aligned(4), packed));
-    attrlist request {};
-    request.bitmapcount = ATTR_BIT_MAP_COUNT;
-    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
-    request.forkattr = ATTR_CMNEXT_CLONEID;
-    Reply reply {};
-    if (::getattrlist(QFile::encodeName(path).constData(), &request, &reply, sizeof(reply), FSOPT_ATTR_CMN_EXTENDED) != 0
-        || !(reply.returned.forkattr & ATTR_CMNEXT_CLONEID) || reply.cloneId == 0)
-        return {};
-    return QString::number(reply.cloneId);
-#else
-    Q_UNUSED(path)
-    return {};
-#endif
-}
-
 namespace
 {
 // The SHA-256 of each Library PDF checked so far, by path, kept in
@@ -1159,12 +1132,7 @@ QByteArray clonedPdfDigest(const QJsonObject &entry, const QString &path)
         || Thoughts::artifactFileIdentity(verifiedFile) != entry.value(QStringLiteral("file_identity")).toString())
         return {};
 #ifdef Q_OS_MACOS
-    struct stat verified {};
-    struct stat current {};
-    if (::stat(QFile::encodeName(verifiedFile).constData(), &verified) != 0 || ::stat(QFile::encodeName(path).constData(), &current) != 0
-        || current.st_size != verified.st_size || current.st_mtimespec.tv_sec != verified.st_mtimespec.tv_sec
-        || current.st_mtimespec.tv_nsec != verified.st_mtimespec.tv_nsec || fileCloneId(verifiedFile) != cloneId || fileCloneId(path) != cloneId)
-        return {};
+    if (Thoughts::fileCloneId(verifiedFile) != cloneId || !Thoughts::sameArtifactClone(verifiedFile, path, cloneId)) return {};
     return hash;
 #else
     Q_UNUSED(path)
@@ -1180,7 +1148,7 @@ QByteArray rememberedPdfDigest(const QString &path, const QString &identity, con
     // generation) and its clone ID, for the next generation's clone of it.
     const QString file = QFileInfo(path).canonicalFilePath();
     QString fileIdentity = file.isEmpty() ? QString() : Thoughts::artifactFileIdentity(file);
-    QString cloneId = fileCloneId(path);
+    QString cloneId = Thoughts::fileCloneId(path);
     // Taken after the digest: unless the file is still exactly the one that was
     // read (the same identity), no clone may reuse its digest.
     if (fileIdentity.isEmpty() || fileIdentity.mid(file.size()) != identity.mid(path.size())) {

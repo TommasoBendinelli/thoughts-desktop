@@ -27,9 +27,11 @@ MCP provides tool discovery, argument schemas, tool results, and resource discov
 The adapter uses the official Python MCP SDK and launches `thoughtsctl` with argument arrays, without a shell or an HTTP listener.
 The app's local command socket is restricted to the current user.
 Proposal authoring runs locally in `thoughtsctl`, sharing the desktop proposal parser and transactional source/history writer.
-Each proposal command first runs a Sync through the app and waits for it (`--timeout`, default 30 minutes; the MCP adapter uses 480 seconds), waiting out another active Sync or build.
-It skips this Sync when a proposal Sync (before or delivery) succeeded in the last minute, so a burst of proposals syncs once; Syncs started in the app are not counted.
+Before writing, the app checks the server sequence and the locally installed source frontier. If both are current, PDF updates can finish in the background. Otherwise the command waits for a Sync through the app (`--timeout` defaults to 30 minutes and the MCP adapter uses 480 seconds).
+It skips the check when a proposal Sync (before or delivery) succeeded in the last minute. Syncs started in the app are excluded.
 If the Sync does not succeed, nothing is written.
+For several pending revisions in one source, call `revise_proposals` (CLI `revise-proposals`) once with the source hash, conversation and request IDs, and a `proposals` array of distinct `proposal_id`, `replacement` and `explanation` objects. One sync check and one atomic write cover the whole batch. The result preserves request order. Each proposal retains its original text, ID, creation time and conversation. An invalid entry leaves all proposals untouched.
+
 After writing, it returns `sync_after: "scheduled"` and leaves delivery to a detached `thoughtsctl deliver-proposals`: one at a time, it waits until no proposal has been written for 10 seconds, runs one Sync, and repeats if more proposals arrived meanwhile.
 Delivery never launches Thoughts; if the app is not running, the next normal Sync delivers the proposals.
 The timestamps live in `~/Library/Application Support/thoughtsctl/proposal-sync.json`.

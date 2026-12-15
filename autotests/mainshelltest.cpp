@@ -9490,10 +9490,13 @@ void MainShellTest::testAServerChangeRunsTheCheckAtOnce()
         QTest::qWait(500);
         QCOMPARE(probe.remoteWorkChecks, 1);
 
-        // Another device writes: the check runs at once, and its answer starts a Sync.
+        // Several answers during one burst start a single Sync for the latest state.
         fake.change("\"s2\"");
         QTRY_COMPARE_WITH_TIMEOUT(probe.remoteWorkChecks, 2, 3000);
         Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("301/aa/1"));
+        QTest::qWait(50);
+        QCOMPARE(probe.conditionalFullSyncs, 0);
+        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("302/aa/1"));
         QTRY_COMPARE(probe.conditionalFullSyncs, 1);
         shell->updateCommentsOverviewManualSyncState(1, QString(), QString());
         shell->updateCommentsOverviewManualSyncState(2, QString(), QString());
@@ -9502,7 +9505,7 @@ void MainShellTest::testAServerChangeRunsTheCheckAtOnce()
         QTRY_COMPARE(int(fake.held.size()), 1);
         fake.change("\"s3\"");
         QTRY_COMPARE_WITH_TIMEOUT(probe.remoteWorkChecks, 3, 3000);
-        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("301/aa/1"));
+        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("302/aa/1"));
         QTest::qWait(50);
         QCOMPARE(probe.conditionalFullSyncs, 1);
 

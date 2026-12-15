@@ -691,6 +691,7 @@ namespace
 // When Thoughts starts a Sync by itself (automaticsyncpolicy.h). One for the
 // process: the server is asked once for all windows.
 Thoughts::AutomaticSyncPolicy s_automaticSync;
+QPointer<QTimer> s_remoteChangeTimer;
 // When a change made on this computer starts one (localchangesync.h), for the
 // one outbox of the process. Its timer asks it when the Sync is due.
 Thoughts::LocalChangeSync s_localChangeSync;
@@ -10250,6 +10251,7 @@ bool Shell::setActiveManualSyncOperation(const QString &operationId, const QStri
         return false;
     }
     s_automaticSync.syncStarted(automaticSyncInitiation(initiationControl));
+    if (s_remoteChangeTimer) s_remoteChangeTimer->stop();
     // Any Sync sends what waits in the outbox.
     s_localChangeSync.syncStarted();
     if (s_localChangeSyncTimer) {
@@ -10344,6 +10346,7 @@ void Shell::refreshAutomaticSyncNotice()
 
 void Shell::resetAutomaticSyncForTesting()
 {
+    if (s_remoteChangeTimer) s_remoteChangeTimer->stop();
     s_automaticSync = Thoughts::AutomaticSyncPolicy();
     refreshAutomaticSyncNotice();
 }
@@ -10773,14 +10776,32 @@ void Shell::remoteWorkChecked(bool pending, const QString &stateKey)
     // Whether this state starts a Sync is the policy's decision: not while
     // automatic Syncs wait after failures, and not for the state a failed Sync
     // left.
-    if (s_automaticSync.stateAnswered(pending, stateKey, QDateTime::currentMSecsSinceEpoch()) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (s_automaticSync.stateAnswered(pending, stateKey, now) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
         return;
     }
     if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation() || !m_activeBuildOperationId.isEmpty()) {
         return;
     }
-    s_automaticSync.automaticSyncStartedFor(stateKey);
-    triggerFedoraSyncWithInitiationControl(QStringLiteral("remote_change"));
+    // One timer for all windows. A command, a user Sync or a finished build
+    // can still start immediately and will consume the pending batch.
+    if (!s_remoteChangeTimer) {
+        s_remoteChangeTimer = new QTimer(qApp);
+        s_remoteChangeTimer->setSingleShot(true);
+        s_remoteChangeTimer->setTimerType(Qt::PreciseTimer);
+        connect(s_remoteChangeTimer, &QTimer::timeout, qApp, [] {
+            const QString key = s_automaticSync.takeRemoteChange();
+            if (key.isEmpty()) return;
+            const auto windows = KMainWindow::memberList();
+            for (auto *window : windows) {
+                if (auto *shell = qobject_cast<Shell *>(window)) {
+                    shell->startRemoteChangeSync(key, false);
+                    return;
+                }
+            }
+        });
+    }
+    s_remoteChangeTimer->start(s_automaticSync.queueRemoteChange(stateKey, now));
 }
 
 void Shell::remoteWorkAnnounced(bool pending, const QString &stateKey)
@@ -10793,13 +10814,22 @@ void Shell::remoteWorkAnnounced(bool pending, const QString &stateKey)
     if (s_automaticSync.stateAnnounced(pending, stateKey) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
         return;
     }
+    startRemoteChangeSync(stateKey, true);
+}
+
+void Shell::startRemoteChangeSync(const QString &stateKey, bool buildFinished)
+{
     if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation() || !m_activeBuildOperationId.isEmpty()) {
-        // What runs now fetches the PDF, or the next periodic check finds it.
+        // What runs now fetches the change, or the next periodic check finds it.
         return;
     }
     if (syncJournal()->compactionRunning()) {
         // The start would wait for the rewrite of the journal.
-        QTimer::singleShot(AnnouncedWorkRetryMs, this, [this, pending, stateKey] { remoteWorkAnnounced(pending, stateKey); });
+        if (buildFinished) {
+            QTimer::singleShot(AnnouncedWorkRetryMs, this, [this, stateKey] { remoteWorkAnnounced(true, stateKey); });
+        } else {
+            QTimer::singleShot(AnnouncedWorkRetryMs, this, &Shell::checkRemoteWork);
+        }
         return;
     }
     s_automaticSync.automaticSyncStartedFor(stateKey);

@@ -42,6 +42,24 @@ class AutomaticSyncPolicyTest : public QObject
 private Q_SLOTS:
     void testWaitsDoubleUpToTenMinutes();
     void testRemoteWorkStartsOneSyncPerState();
+    void testBurstOfRemoteChanges()
+    {
+        AutomaticSyncPolicy policy;
+        QCOMPARE(policy.queueRemoteChange(QStringLiteral("a"), 100), 2500);
+        QCOMPARE(policy.queueRemoteChange(QStringLiteral("a"), 1000), 1600);
+        QCOMPARE(policy.queueRemoteChange(QStringLiteral("b"), 2100), 2500);
+        QCOMPARE(policy.queueRemoteChange(QStringLiteral("c"), 4100), 1000);
+        QCOMPARE(policy.queueRemoteChange(QStringLiteral("d"), 5100), 0);
+        QCOMPARE(policy.takeRemoteChange(), QStringLiteral("d"));
+        QVERIFY(policy.takeRemoteChange().isEmpty());
+        for (auto trigger : {Initiation::Command, Initiation::User, Initiation::Automatic}) {
+            QCOMPARE(policy.queueRemoteChange(QStringLiteral("e"), 6000), 2500);
+            QCOMPARE(policy.stateAnnounced(true, QStringLiteral("e")), Decision::Start);
+            policy.syncStarted(trigger);
+            QVERIFY(policy.takeRemoteChange().isEmpty());
+            policy.syncFinished(true, FailureKind::Unknown, 6100);
+        }
+    }
     void testAFailedSyncsOwnStateStartsNothing();
     void testFailuresInARowWaitLonger();
     void testSuccessUserSyncAndLocalChangeEndTheWait();

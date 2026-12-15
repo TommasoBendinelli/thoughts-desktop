@@ -724,6 +724,7 @@ private:
     // Writes what the caches hold to the developer log.
     static void recordCacheSizes();
     void checkRemoteWork();
+    void startRemoteChangeSync(const QString &stateKey, bool buildFinished);
     void reconcileOrphanedManualSync();
     void reloadAllXML();
     void materializeMainToolBar();

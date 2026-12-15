@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
                                                                'note_rules', 'mental_model', 'own_topic', 'release_topic',
@@ -100,7 +100,7 @@ print(json.dumps(result))
                     self.assertIn('\\PdfLink{pdfKey}{anchor}{text} finds the Library PDF pdfKey.pdf in any Project', instructions)
                     self.assertIn('every note defines \\PdfLink', instructions)
                     self.assertNotIn('reaches only a PDF of the same Project', instructions)
-                    for name in ('create_proposal', 'create_proposals', 'revise_proposal'):
+                    for name in ('create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals'):
                         self.assertIn('invalid_link', next(t for t in tools if t.name == name).description)
                     # The retired \TexLink / \CrossTexLink are not taught as link forms.
                     self.assertNotIn('TexLink', instructions + ''.join(t.description or '' for t in tools))
@@ -237,7 +237,7 @@ print(json.dumps(result))
                     # Agents never decide proposals: decide-proposal is not a tool.
                     self.assertNotIn('decide', ' '.join(t.name for t in tools))
                     self.assertNotIn('history', next(t.description for t in tools if t.name == 'remove_proposal'))
-                    for name in ('create_proposal', 'create_proposals', 'revise_proposal'):
+                    for name in ('create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals'):
                         self.assertIn('tex/generated/', next(t.description for t in tools if t.name == name))
 
     @unittest.skipUnless(os.environ.get('THOUGHTS_TEST_CLI'), 'Set THOUGHTS_TEST_CLI to the built or installed thoughtsctl')
@@ -367,6 +367,27 @@ print(json.dumps(result))
                     self.assertEqual(source.read_text().count('\\agentProposedEdit['), 2)
                     replay = await session.call_tool('create_proposals', request)
                     self.assertTrue(replay.structuredContent['replayed'])
+                    revisions = [dict(proposal_id=p['proposal_id'], replacement="New " + p['replacement'],
+                                      explanation="Adjust both.") for p in created['proposals']]
+                    payload = dict(request, proposals=revisions, expected_source_sha256=created['source_sha256'],
+                                   request_id=str(uuid.uuid4()))
+                    revised = await session.call_tool('revise_proposals', payload)
+                    self.assertFalse(revised.isError, revised.content)
+                    self.assertEqual(revised.structuredContent['state'], 'proposals_revised')
+                    self.assertEqual([p['replacement'] for p in revised.structuredContent['proposals']], ['New 3.\n', 'New 1.\n'])
+                    self.assertEqual(revised.structuredContent['source_sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
+                    replay = await session.call_tool('revise_proposals', payload)
+                    self.assertTrue(replay.structuredContent['replayed'])
+
+                    # Send more than one pipe buffer to thoughtsctl.
+                    large = 'A sentence.\n' * 8192
+                    revisions[0]['replacement'] = large
+                    large_payload = dict(payload, expected_source_sha256=revised.structuredContent['source_sha256'],
+                                         request_id=str(uuid.uuid4()))
+                    response = await session.call_tool('revise_proposals', large_payload)
+                    self.assertFalse(response.isError, response.content)
+                    self.assertEqual(response.structuredContent['proposals'][0]['replacement'], large)
+                    self.assertEqual(response.structuredContent['source_sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
 
     @unittest.skipUnless(os.environ.get('THOUGHTS_TEST_CLI'), 'Set THOUGHTS_TEST_CLI to the built or installed thoughtsctl')
     async def test_proposals_over_stdio_with_real_cli(self):

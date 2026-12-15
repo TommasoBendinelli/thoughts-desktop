@@ -66,7 +66,8 @@ inline bool rememberAgentRequests(const QString &root, const QJsonArray &events,
     for (const auto &value : events) {
         const auto event = value.toObject();
         const QString id = event.value(QStringLiteral("agent_request_id")).toString();
-        if (id.isEmpty()) continue;
+        // Batch events carry the same request ID but share one replay result.
+        if (id.isEmpty() || !event.value(QStringLiteral("agent_result")).isObject()) continue;
         requests.insert(id, QJsonObject{{QStringLiteral("sha256"), event.value(QStringLiteral("agent_request_sha256"))},
                                         {QStringLiteral("result"), event.value(QStringLiteral("agent_result"))},
                                         {QStringLiteral("at"), event.value(QStringLiteral("observed_at"))}});

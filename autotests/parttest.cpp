@@ -8270,8 +8270,7 @@ void PartTest::testUnchangedGlobalSyncChecksRenderBeforeFinishing()
         QCOMPARE(key, QStringLiteral("4/%1/7").arg(revision));
         QCOMPARE(syncRequests().size(), before + 1);
         QCOMPARE(syncRequests().constLast().target, QByteArrayLiteral("/v2/sync/state"));
-        // thoughtsctl sources-current asks the same: an agent's proposal is written at once while
-        // nothing is left to pull, and after a Sync otherwise.
+        // An agent only needs the sources and operations to be current.
         bool currentDone = false;
         bool sourcesCurrent = false;
         QString reason;
@@ -8304,6 +8303,20 @@ void PartTest::testUnchangedGlobalSyncChecksRenderBeforeFinishing()
         ask();
         QTRY_VERIFY_WITH_TIMEOUT(done, 3000);
         QVERIFY(pending);
+        // The Library has a new PDF, but the installed sources are ready for editing.
+        askCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(currentDone, 3000);
+        QVERIFY(sourcesCurrent);
+        // Source edits must be pulled even when the PDF revision has not changed.
+        advanced = current;
+        advanced.insert(QStringLiteral("source_frontier"), 8);
+        askCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(currentDone, 3000);
+        QVERIFY(!sourcesCurrent);
+        advanced.remove(QStringLiteral("source_frontier"));
+        askCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(currentDone, 3000);
+        QVERIFY(!sourcesCurrent);
     }
 
     // Make local reconciliation deliberately slow while Fedora advances. The
@@ -13791,6 +13804,25 @@ void PartTest::testLibraryGenerationGarbageCollectionAndReadOnlyActivation()
     QVERIFY(!(QFileInfo(activatedDirectory).permissions() & QFileDevice::WriteOwner));
 #endif
     QVERIFY(!(QFileInfo(QDir(activatedDirectory).filePath(QStringLiteral("paper.pdf"))).permissions() & QFileDevice::WriteOwner));
+
+#ifdef Q_OS_UNIX
+    const QString activePdf = QDir(current).filePath(QStringLiteral("paper.pdf"));
+    const auto verifiedIdentity = Thoughts::artifactFileIdentity(activePdf);
+    QVERIFY(!verifiedIdentity.isEmpty());
+    for (const bool repair : {false, true}) {
+        if (repair) QVERIFY(QFile::setPermissions(activePdf, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QVERIFY(stateFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(stateFile.write(pendingStateContents), pendingStateContents.size());
+        stateFile.close();
+        repository->m_cachedRepositoryStateValid = false;
+        activationSpy.clear();
+        QVERIFY(QMetaObject::invokeMethod(repository, "startPendingLibraryActivation", Qt::DirectConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(!activationSpy.isEmpty(), 5000);
+        QVERIFY(activationSpy.constLast().at(1).toBool());
+        if (!repair) QCOMPARE(Thoughts::artifactFileIdentity(activePdf), verifiedIdentity);
+        QVERIFY(!(QFileInfo(activePdf).permissions() & QFileDevice::WriteOwner));
+    }
+#endif
 
     const QJsonObject activePublication = next.first.value(QStringLiteral("library")).toObject().value(QStringLiteral("publications")).toArray().at(0).toObject();
     QFile reconciledStateFile(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));

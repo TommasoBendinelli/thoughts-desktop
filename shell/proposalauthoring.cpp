@@ -320,12 +320,12 @@ QJsonObject checkCardMarkerLines(const QString &source, const QString &updated, 
 QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject &request, const QString &origin, const QString &claimDatabase)
 {
     const auto command = request.value(QStringLiteral("command")).toString();
-    // create-proposals creates several proposals at once, all with line
-    // boundaries in the same source version, and writes them in one transaction.
-    const bool batch = command == QLatin1String("create-proposals");
-    const bool create = batch || command == QLatin1String("create-proposal");
+    // A batch shares one source version, lock, validation and history transaction.
+    const bool reviseBatch = command == QLatin1String("revise-proposals");
+    const bool batch = reviseBatch || command == QLatin1String("create-proposals");
+    const bool create = command == QLatin1String("create-proposals") || command == QLatin1String("create-proposal");
     const bool remove = command == QLatin1String("remove-proposal");
-    if (!create && !remove && command != QLatin1String("revise-proposal")) return error(QStringLiteral("invalid_request"), QStringLiteral("Unknown proposal operation."));
+    if (!create && !remove && !reviseBatch && command != QLatin1String("revise-proposal")) return error(QStringLiteral("invalid_request"), QStringLiteral("Unknown proposal operation."));
     QSet<QString> allowed {QStringLiteral("command"), QStringLiteral("source"), QStringLiteral("expected_source_sha256"), QStringLiteral("replacement"), QStringLiteral("explanation"), QStringLiteral("conversation_id"), QStringLiteral("request_id")};
     if (remove) allowed.remove(QStringLiteral("replacement"));
     if (batch) { allowed.remove(QStringLiteral("replacement")); allowed.remove(QStringLiteral("explanation")); allowed.insert(QStringLiteral("proposals")); }
@@ -348,10 +348,10 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
     const QString expected = request.value(QStringLiteral("expected_source_sha256")).toString();
     if (!validUuid(requestId) || !validUuid(conversation) || !QRegularExpression(QStringLiteral("^[0-9a-f]{64}$")).match(expected).hasMatch())
         return error(QStringLiteral("invalid_request"), QStringLiteral("Provide UUID request/conversation IDs and a SHA-256 source version."));
-    // A single create is a batch of one; revise and removal use the first entry's text.
+    // Keep request order for the result even when the source order differs.
     // wrapStart..wrapReplacement: where its wrapper goes and what it holds, the range [start, end) with before
     // and the replacement except beside a review card marker (layOutBesideCardMarkers).
-    struct Entry { QJsonObject fields; QString id; QString comment; QString before; int start = 0; int end = 0; int offset = 0;
+    struct Entry { QJsonObject fields; QString id; QString created; QString comment; QString before; int start = 0; int end = 0; int offset = 0;
                    int wrapStart = 0; int wrapEnd = 0; QString wrapOriginal; QString wrapReplacement; };
     QVector<Entry> entries;
     if (batch) {
@@ -360,9 +360,13 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
             return error(QStringLiteral("invalid_request"), QStringLiteral("proposals must be an array of 1 to 500 objects."));
         for (const auto &value : list.toArray()) {
             const auto fields = value.toObject();
-            if (!value.isObject() || fields.size() != 4 || !fields.value(QStringLiteral("replacement")).isString() || !fields.value(QStringLiteral("explanation")).isString()
-                || !fields.contains(QStringLiteral("start_line")) || !fields.contains(QStringLiteral("end_line")))
-                return error(QStringLiteral("invalid_request"), QStringLiteral("Each proposal takes exactly start_line, end_line, replacement and explanation."));
+            const bool target = reviseBatch
+                ? fields.size() == 3 && fields.value(QStringLiteral("proposal_id")).isString()
+                : fields.size() == 4 && fields.contains(QStringLiteral("start_line")) && fields.contains(QStringLiteral("end_line"));
+            if (!target || !fields.value(QStringLiteral("replacement")).isString() || !fields.value(QStringLiteral("explanation")).isString())
+                return error(QStringLiteral("invalid_request"), reviseBatch
+                    ? QStringLiteral("Each revision takes exactly proposal_id, replacement and explanation.")
+                    : QStringLiteral("Each proposal takes exactly start_line, end_line, replacement and explanation."));
             Entry entry;
             entry.fields = fields;
             entries.append(entry);
@@ -398,7 +402,6 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
     }
     if (root.isEmpty() || requested.contains(QChar::Null) || !fileInfo.isFile() || !path.startsWith(root + QLatin1Char('/')) || !isAgentProposalSourcePath(path))
         return error(QStringLiteral("invalid_source"), QStringLiteral("The source must be an existing .tex, .md, or .markdown file inside the Thoughts documentation workspace."));
-    const QString replacement = entries.first().fields.value(QStringLiteral("replacement")).toString();
     const QString explanation = entries.first().fields.value(QStringLiteral("explanation")).toString();
     QString detail;
     if (!QDir().mkpath(ProposalHistory::directory(root))) return error(QStringLiteral("write_failed"), QStringLiteral("Cannot create proposal history directory."));
@@ -442,11 +445,15 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
     }
     // Broken wrappers are issues of their own; they do not block other proposals (§6).
     const AgentProposalParse parsed = parseAgentProposals(path, source);
-    QString id = request.value(QStringLiteral("proposal_id")).toString();
-    if (create) for (auto &entry : entries) entry.id = QStringLiteral("agent-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    else if (!isValidAgentProposalId(id)) return error(QStringLiteral("invalid_request"), QStringLiteral("Invalid proposal ID."));
-    else entries.first().id = id;
-    id = entries.first().id;
+    QSet<QString> targets;
+    for (auto &entry : entries) {
+        entry.id = create ? QStringLiteral("agent-") + QUuid::createUuid().toString(QUuid::WithoutBraces)
+                          : entry.fields.value(QStringLiteral("proposal_id")).toString();
+        if (!isValidAgentProposalId(entry.id)) return error(QStringLiteral("invalid_request"), QStringLiteral("Invalid proposal ID."));
+        if (targets.contains(entry.id)) return error(QStringLiteral("invalid_request"), QStringLiteral("Each proposal can be revised only once per batch."));
+        targets.insert(entry.id);
+    }
+    const QString id = entries.first().id;
     // Check the entire source workspace, including hidden files and snapshots. Do
     // not follow directory symlinks, and compare canonical paths for aliases.
     QDirIterator sources(root, {QStringLiteral("*.tex"), QStringLiteral("*.md"), QStringLiteral("*.markdown")}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
@@ -538,12 +545,7 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
         if (!ProposalHistory::writeSources(root, writes, events, &detail, claims, database)) return error(QStringLiteral("write_failed"), detail);
         return result;
     }
-    QString comment = entries.first().comment;
     QString updated = source;
-    AgentProposedEdit original;
-    QString created;
-    QString before;
-    int start = 0;
     if (create) {
         QVector<int> boundaries {0};
         for (int i = 0; i < source.size(); ++i) if (source.at(i) == QLatin1Char('\n')) boundaries.append(i + 1);
@@ -574,7 +576,7 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
             if (previous.end > next.start || (previous.start == previous.end && next.start == next.end && previous.start == next.start))
                 return error(QStringLiteral("proposal_overlap"), QStringLiteral("The proposals of one request must not overlap or insert at the same line."));
         }
-        created = formatAgentProposalTimestamp(QDateTime::currentDateTimeUtc());
+        const QString created = formatAgentProposalTimestamp(QDateTime::currentDateTimeUtc());
         // A review card marker line stays alone while the proposals are pending.
         QVector<WrapperLayout> layouts;
         for (const auto &entry : std::as_const(entries)) {
@@ -599,6 +601,7 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
             auto &entry = entries[index];
             AgentProposedEdit proposal;
             proposal.id = entry.id;
+            entry.created = created;
             proposal.createdAt = created;
             proposal.conversationId = conversation.toLower();
             proposal.conversationUrl = conversationUrl;
@@ -612,52 +615,59 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
             updated.replace(entry.offset, entry.wrapEnd - entry.wrapStart, block);
             shift += block.size() - (entry.wrapEnd - entry.wrapStart);
         }
-        before = entries.first().before;
-        start = entries.first().offset;
     } else {
-        const AgentProposedEdit *found = parsed.proposal(id);
-        if (!found) return proposalError(parsed, id);
-        // A half of a move carries the card's passage verbatim; changing one half alone would break the pair (§12).
-        if (AgentProposalMove::isHalf(id))
-            return error(QStringLiteral("move_proposal"), QStringLiteral("This proposal is half of a card move and cannot be revised; withdraw it with remove_proposal "
-                                                                         "(which withdraws both halves) and move the card again."));
-        original = *found;
-        // Revisions never rewrite creation metadata, including the original conversation.
-        created = original.createdAt;
-        before = original.original;
-        start = original.offset;
-        QString written = replacement;
-        if (markdown) {
-            original.explanation = comment;
-            original.replacement = replacement;
-            QString refusal;
-            const QString block = formatMarkdownAgentProposal(original, &refusal);
-            if (block.isEmpty()) return writerError(refusal);
-            updated.replace(original.offset, original.length, block);
-        } else {
-            // Revise in place, keeping the wrapper's own layout and metadata.
-            if (const auto refusal = revisedReplacement(source, original, replacement, &written); !refusal.isEmpty()) return refusal;
-            updated.replace(original.replacementOffset, original.replacementLength, written);
-            updated.replace(original.explanationOffset, original.explanationLength, comment + QLatin1Char('\n'));
+        // All offsets belong to the original source. Assemble the revised file left to right
+        // so a longer replacement never changes the range of a later revision.
+        QVector<int> order;
+        for (int i = 0; i < entries.size(); ++i) {
+            auto &entry = entries[i];
+            const auto *found = parsed.proposal(entry.id);
+            if (!found) return proposalError(parsed, entry.id);
+            if (AgentProposalMove::isHalf(entry.id))
+                return error(QStringLiteral("move_proposal"), QStringLiteral("This proposal is half of a card move and cannot be revised; withdraw it with remove_proposal "
+                                                                             "(which withdraws both halves) and move the card again."));
+            entry.created = found->createdAt;
+            entry.before = entry.wrapOriginal = found->original;
+            entry.start = found->offset;
+            entry.end = found->offset + found->length;
+            order.append(i);
         }
-        auto &entry = entries.first();
-        entry.start = original.offset;
-        entry.end = original.offset + original.length;
-        entry.wrapOriginal = original.original;
-        entry.wrapReplacement = written;
-    }
-    if (!create) {
-        auto &entry = entries.first();
-        entry.comment = comment;
-        entry.before = before;
-        entry.offset = start;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return entries[a].start < entries[b].start; });
+        updated.clear();
+        int cursor = 0;
+        for (int i : order) {
+            auto &entry = entries[i];
+            if (entry.start < cursor) return error(QStringLiteral("proposal_overlap"), QStringLiteral("The revisions overlap."));
+            updated += QStringView(source).sliced(cursor, entry.start - cursor);
+            entry.offset = updated.size();
+            auto original = *parsed.proposal(entry.id);
+            const QString replacement = entry.fields.value(QStringLiteral("replacement")).toString();
+            entry.wrapReplacement = replacement;
+            if (markdown) {
+                original.explanation = entry.comment;
+                original.replacement = replacement;
+                QString refusal;
+                const QString block = formatMarkdownAgentProposal(original, &refusal);
+                if (block.isEmpty()) return writerError(refusal);
+                updated += block;
+            } else {
+                const auto refusal = revisedReplacement(source, original, replacement, &entry.wrapReplacement);
+                if (!refusal.isEmpty()) return refusal;
+                QString block = source.mid(entry.start, original.length);
+                block.replace(original.replacementOffset - entry.start, original.replacementLength, entry.wrapReplacement);
+                block.replace(original.explanationOffset - entry.start, original.explanationLength, entry.comment + QLatin1Char('\n'));
+                updated += block;
+            }
+            cursor = entry.end;
+        }
+        updated += QStringView(source).sliced(cursor);
     }
     const AgentProposalParse resultParse = parseAgentProposals(path, updated);
     QVector<AgentProposedEdit> written;
     for (const auto &entry : entries) {
         const AgentProposedEdit *found = resultParse.proposal(entry.id);
         if (!found || found->offset != entry.offset || found->original != entry.wrapOriginal
-            || found->replacement != entry.wrapReplacement || found->createdAt != created
+            || found->replacement != entry.wrapReplacement || found->createdAt != entry.created
             || found->explanation != (markdown ? entry.comment : entry.comment + QLatin1Char('\n')))
             return error(QStringLiteral("invalid_proposal"), markdown ? QStringLiteral("The Markdown proposal did not round-trip exactly.") : QStringLiteral("The proposed text does not round-trip as a valid TeX argument; check balanced braces and include newlines after trailing comments."));
         written.append(*found);
@@ -691,18 +701,18 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
     const QByteArray afterBytes = updated.toUtf8();
     const QString afterHash = ProposalHistory::digest(afterBytes);
     QJsonObject result {{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("terminal"), true},
-                        {QStringLiteral("state"), batch ? QStringLiteral("proposals_created") : create ? QStringLiteral("proposal_created") : QStringLiteral("proposal_revised")},
+                        {QStringLiteral("state"), reviseBatch ? QStringLiteral("proposals_revised") : batch ? QStringLiteral("proposals_created") : create ? QStringLiteral("proposal_created") : QStringLiteral("proposal_revised")},
                         {QStringLiteral("source"), path}, {QStringLiteral("source_sha256"), afterHash}, {QStringLiteral("previous_source_sha256"), actual},
                         {QStringLiteral("request_id"), requestId}, {QStringLiteral("agent_conversation_id"), conversation.toLower()}, {QStringLiteral("replayed"), false}};
     QJsonArray results;
     for (int i = 0; i < entries.size(); ++i) {
-        results.append(QJsonObject{{QStringLiteral("proposal_id"), entries[i].id}, {QStringLiteral("created_at"), created},
+        results.append(QJsonObject{{QStringLiteral("proposal_id"), entries[i].id}, {QStringLiteral("created_at"), written[i].createdAt},
                                    {QStringLiteral("original_text"), entries[i].before}, {QStringLiteral("replacement"), entries[i].fields.value(QStringLiteral("replacement"))},
                                    {QStringLiteral("explanation"), entries[i].fields.value(QStringLiteral("explanation"))}, {QStringLiteral("line"), written[i].line}});
     }
-    if (!written.first().conversationUrl.isEmpty()) result.insert(QStringLiteral("conversation_url"), written.first().conversationUrl);
+    if (!reviseBatch && !written.first().conversationUrl.isEmpty()) result.insert(QStringLiteral("conversation_url"), written.first().conversationUrl);
     if (batch) {
-        result.insert(QStringLiteral("conversation_id"), conversation.toLower());
+        if (!reviseBatch) result.insert(QStringLiteral("conversation_id"), conversation.toLower());
         result.insert(QStringLiteral("proposals"), results);
         result.insert(QStringLiteral("message"), QStringLiteral("Saved %1 pending proposals locally; not accepted or synchronized.").arg(entries.size()));
     } else {
@@ -712,12 +722,13 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
         result.insert(QStringLiteral("message"), QStringLiteral("Saved locally as a pending proposal; not accepted or synchronized."));
     }
     if (!create && !observeAgentProposalSource(root, path, bytes, &detail)) return error(QStringLiteral("history_failed"), detail);
-    // Every event carries the whole result, so a retry of the request replays it.
+    // All events share one journal. Store the replay result only on its last
+    // event so the journal stays linear in the total size of the proposals.
     QJsonArray events;
     for (int i = 0; i < entries.size(); ++i) {
         // The wrapper's own texts, as later reads of the source find them.
         const QJsonObject snapshot {{QStringLiteral("proposal_id"), entries[i].id}, {QStringLiteral("source_file"), QDir(root).relativeFilePath(path)},
-                                   {QStringLiteral("created_at"), created}, {QStringLiteral("conversation_id"), written[i].conversationId}, {QStringLiteral("comment"), written[i].explanation},
+                                   {QStringLiteral("created_at"), written[i].createdAt}, {QStringLiteral("conversation_id"), written[i].conversationId}, {QStringLiteral("comment"), written[i].explanation},
                                    {QStringLiteral("before"), written[i].original}, {QStringLiteral("after"), written[i].replacement}};
         QJsonObject linked = snapshot;
         if (!written[i].conversationUrl.isEmpty()) linked.insert(QStringLiteral("conversation_url"), written[i].conversationUrl);
@@ -725,7 +736,7 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
         event.insert(QStringLiteral("agent_conversation_id"), conversation.toLower());
         event.insert(QStringLiteral("agent_request_id"), requestId);
         event.insert(QStringLiteral("agent_request_sha256"), requestHash);
-        event.insert(QStringLiteral("agent_result"), result);
+        if (i + 1 == entries.size()) event.insert(QStringLiteral("agent_result"), result);
         events.append(event);
     }
     if (!ProposalHistory::writeSource(root, path, bytes, afterBytes, events, &detail)) return error(QStringLiteral("write_failed"), detail);

@@ -84,6 +84,7 @@ mcp = FastMCP(
     "because the Project keeps declaring them and every Sync then fails. "
     "Use create_proposal, create_proposals, revise_proposal or remove_proposal instead of hand-writing agentProposedEdit wrappers or editing the source. "
     "For several changes to one source, call create_proposals once with every range given in lines of the version you read. "
+    "To revise several pending proposals in one source, use revise_proposals once with their IDs and the same source hash. "
     "To move a review card's marked passage (between its \\ReviewCardMaskStart/End or <!-- thoughts:v1:start/end review:... --> marker lines) "
     "elsewhere, e.g. when merging notes, never cut and paste it with two proposals: call move_review_card with start_line equal to end_line, "
     "which proposes removing it here and inserting it there as one decision for the user. "
@@ -591,6 +592,33 @@ async def revise_proposal(
         source=source, expected_source_sha256=expected_source_sha256, proposal_id=proposal_id,
         replacement=replacement, explanation=explanation, conversation_id=conversation_id, request_id=request_id))),
         "revise_proposal", {"source": source}, conversation_id)
+
+
+class ProposalRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._:-]{0,127}$")]
+    replacement: Replacement
+    explanation: Explanation
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Revise several proposals in Thoughts", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def revise_proposals(
+    source: Source,
+    expected_source_sha256: SourceHash,
+    proposals: Annotated[list[ProposalRevision], Field(min_length=1, max_length=500)],
+    conversation_id: Conversation,
+    request_id: RequestId,
+) -> CallToolResult:
+    """Revise several pending proposals in one source in one transaction, preserving each ID,
+    original text, creation time and creation conversation. Provide each ID once with the entire
+    proposed replacement and explanation. All revisions use the same source hash and sync check.
+    Returns proposals in request order. A stale source, invalid_link or invalid revision leaves
+    the whole file unchanged. Generated files (tex/generated/ or the generated-artifact header)
+    cannot be revised. This never accepts proposals.
+    """
+    return linked(tool_result(await proposal_command("revise-proposals", payload=dict(
+        source=source, expected_source_sha256=expected_source_sha256, proposals=[p.model_dump() for p in proposals],
+        conversation_id=conversation_id, request_id=request_id))), "revise_proposals", {"source": source}, conversation_id)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Remove proposal in Thoughts", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
