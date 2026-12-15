@@ -769,6 +769,46 @@ private Q_SLOTS:
         QVERIFY(QFile::remove(paper));
         QVERIFY(create(root, grpo, 2, 3, "See \\PdfLink{paper_abc}{paper-title}{Chu}.\n")["accepted"].toBool());
     }
+    // 2026-12-15: a PDF imported on another device (or by the server from a URL)
+    // reaches this computer only as the Library's copy in current_pdfs/, never in
+    // its Project's folder. A \PdfLink to it from a note of the same Project was
+    // refused as pdf_unavailable although the build finds it.
+    void projectPdfsImportedElsewhereAreCheckedAgainstTheLibraryCopy() {
+        QTemporaryDir directory;
+        const QString root = QFileInfo(directory.path()).canonicalFilePath();
+        writeLinkLibrary(root);
+        const QString grpo = root + "/docs-concepts/tex/source/grpo.tex";
+        const QByteArray before = get(grpo);
+        const QString ownFolder = root + "/.thoughts/projects/" + projectHash("test:concepts") + "/documents/";
+        const QString otherFolder = root + "/.thoughts/projects/" + projectHash("test:followup") + "/documents/";
+        const QByteArray own = get(ownFolder + "own.pdf");
+        const QByteArray paper = get(otherFolder + "paper_abc.pdf");
+        QVERIFY(QFile::remove(ownFolder + "own.pdf"));
+        QVERIFY(QFile::remove(otherFolder + "paper_abc.pdf"));
+        // No copy anywhere on this computer: refused, as before.
+        auto result = create(root, grpo, 2, 3, "See \\PdfLink{own}{document-start}{x}.\n");
+        QCOMPARE(result["links"].toArray().first().toObject()["reason"].toString(), "pdf_unavailable");
+        QVERIFY2(result["message"].toString().contains("current_pdfs"), qPrintable(result["message"].toString()));
+        QCOMPARE(get(grpo), before);
+        // The Library's copy decides: its anchors are found, and a missing one is still refused.
+        QVERIFY(QDir(root).mkpath("current_pdfs"));
+        put(root + "/current_pdfs/own.pdf", own);
+        put(root + "/current_pdfs/paper_abc.pdf", paper);
+        for (const QString &link : {QStringLiteral("\\PdfLink{own}{document-start}{x}"), QStringLiteral("\\PdfLink{own}{hyp}{x}"),
+                                    QStringLiteral("\\CrossPdfLink{docs-followup/own}{hyp}{x}")}) {
+            const auto accepted = create(root, grpo, 2, 3, "See " + link + ".\n");
+            QVERIFY2(accepted["accepted"].toBool(), qPrintable(link + ": " + QJsonDocument(accepted).toJson()));
+            put(grpo, before);
+        }
+        result = create(root, grpo, 2, 3, "See \\PdfLink{own}{nope}{x}.\n");
+        QCOMPARE(result["links"].toArray().first().toObject()["reason"].toString(), "anchor_not_found");
+        QCOMPARE(result["links"].toArray().first().toObject()["suggestion"].toString(), "\\PdfLink{own}{document-start}{x}");
+        // Another Project's PDF: a named anchor is checked against the Library copy too.
+        QVERIFY(create(root, grpo, 2, 3, "See \\PdfLink{paper_abc}{intro}{x}.\n")["accepted"].toBool());
+        put(grpo, before);
+        QCOMPARE(create(root, grpo, 2, 3, "See \\PdfLink{paper_abc}{nope}{x}.\n")["links"].toArray().first().toObject()["reason"].toString(), "anchor_not_found");
+        QCOMPARE(get(grpo), before);
+    }
     // 2026-10-12: a \PdfLink to a PDF the build could not reach was accepted, and every Sync failed on it.
     void proposalLinksMustResolve() {
         QTemporaryDir directory;
