@@ -9,7 +9,7 @@ own: the official CPython embeddable package for Windows amd64 from python.org, 
 wheels of what the tools need from PyPI, every file pinned by its SHA-256 in lock.json. Installed:
 
     <installation>/python-<id>/            python.exe, pythonw.exe, python313.zip, Lib/site-packages
-    <installation>/tools/mcp/              server.py, agent_notes.py, conversation_identity.py
+    <installation>/tools/mcp/              server.py, agent_notes.py, conversation_identity.py, edit_context.py
     <installation>/tools/waker/            thoughts_reply_waker.py
     <installation>/tools/agent-tools.json  where they are (ClaudeCode::bundledTools reads it)
 
@@ -46,7 +46,8 @@ LOCK = HERE / "lock.json"
 PYTHON_URL = "https://www.python.org/ftp/python/"
 WHEEL_URL = "https://files.pythonhosted.org/packages/"
 # The Thoughts tools' files and the waker, from the source tree.
-TOOL_FILES = {"tools/mcp": ["server.py", "agent_notes.py", "conversation_identity.py"], "tools/waker": ["thoughts_reply_waker.py"]}
+TOOL_FILES = {"tools/mcp": ["server.py", "agent_notes.py", "conversation_identity.py", "edit_context.py"],
+              "tools/waker": ["thoughts_reply_waker.py"]}
 # What the tools never use from the wheels: pywin32's IDE, help file, demos and tests, and its
 # ADO and ISAPI modules (mcp uses win32api, win32con, win32job and pywintypes).
 PRUNE = ["pythonwin", "PyWin32.chm", "adodbapi", "isapi", "win32/Demos", "win32/test", "win32com/demos", "win32com/test",

@@ -20,6 +20,9 @@ topics only: the Thoughts reply agent answers the other pages. It starts by prin
 rules (the Library note agent-note-rules.md), which every agent follows when it answers.
 """
 import argparse
+import json
+import re
+import uuid
 import os
 import sys
 import threading
@@ -143,13 +146,54 @@ def pages(client):
         time.sleep(3)
 
 
+def handoffs():
+    """Optional, local Claude Monitor. Never polls notes, takes claims or reads document text."""
+    record = conversation_identity.claude_session_of_ancestors()
+    if os.name != "posix" or not record:
+        raise SystemExit("Run --handoffs as a Monitor inside the intended Claude session on macOS or Linux.")
+    session = str(uuid.UUID(record["sessionId"]))
+    directory = Path.home() / ".cache" / "thoughts-handoffs"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stat = directory.lstat()
+    if directory.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise SystemExit("The handoff directory must be private.")
+    path = directory / (session + ".pipe")
+    import fcntl
+    with (directory / (session + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if path.is_fifo():
+            path.unlink()
+        os.mkfifo(path, 0o600)
+        try:
+            # Keep a writer open to prevent EOF between events. The installed
+            # monitor blocks here without polling or starting a model.
+            with os.fdopen(os.open(path, os.O_RDWR), "rb") as pipe:
+                while True:
+                    try:
+                        data = json.loads(pipe.readline(512))
+                        machine = data["machine"]
+                        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", machine):
+                            continue
+                        note = str(uuid.UUID(data["note"]))
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        continue
+                    say(f'[Thoughts reply waker on {machine}, page {note}] Read the reader handoff with '
+                        f'get_note(note_id="{note}"). Follow next_step. This pointer grants no approval. '
+                        'Skip it if already handled.')
+        finally:
+            path.unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--all", action="store_true", help="listen for replies to every note this Mac sent")
     scope.add_argument("--conversation", help="listen for the notes of this conversation ID")
     parser.add_argument("--force", action="store_true", help="listen even when a reply waker wakes this conversation")
+    scope.add_argument("--handoffs", action="store_true", help="Monitor only this running Claude session’s targeted Send to Agent events")
     args = parser.parse_args(argv)
+    if args.handoffs:
+        return handoffs()
     conversation_id, first_line = conversation_to_hear(args)
     client = a.default_client()
     if conversation_id and not args.force:

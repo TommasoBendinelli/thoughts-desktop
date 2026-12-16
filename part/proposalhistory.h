@@ -3,6 +3,7 @@
 #define THOUGHTS_PROPOSALHISTORY_H
 
 #include "currentannotationstore.h"
+#include "agenteditbaseline.h"
 #include "thoughtsplatform.h"
 
 #include <QCryptographicHash>
@@ -246,6 +247,12 @@ inline bool writeSource(const QString &root, const QString &path, const QByteArr
         }
         if (error) *error = QStringLiteral("The proposal source could not be saved."); return false;
     }
+    for (const auto &event : events) {
+        if (event.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("accepted")) {
+            rememberAcceptedLines(root, path, after);
+            break;
+        }
+    }
     // The durable journal survives an interrupted history promotion; source success
     // must not be reported as failure after the TeX has already been committed.
     QString recoveryError;
@@ -312,6 +319,13 @@ inline bool writeSources(const QString &root, QList<SourceWrite> writes, const Q
         QFile::remove(journalPath);
         forget();
         if (error) *error = QStringLiteral("The proposal source %1 could not be saved.").arg(QFileInfo(writes[i].path).fileName()); return false;
+    }
+    // A baseline describes only a successful acceptance, never an attempted change.
+    for (const auto &event : events) {
+        if (event.toObject().value(QStringLiteral("kind")).toString() == QLatin1String("accepted")) {
+            for (const auto &write : std::as_const(writes)) rememberAcceptedLines(root, write.path, write.after);
+            break;
+        }
     }
     // Every file is written: promote the history and drop the journal while still holding the locks.
     QString promotion;

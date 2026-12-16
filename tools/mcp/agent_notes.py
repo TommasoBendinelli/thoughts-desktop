@@ -1397,26 +1397,39 @@ def new_phone_pages(client: Client, after: int) -> list[dict]:
     return sorted((n for n in notes if is_phone_page(n) and n.get("sequence", 0) > after), key=lambda n: n.get("sequence", 0))
 
 
-def get_page(note_id: str, client: Client | None = None, root: Path | None = None) -> dict:
+def get_page(note_id: str, client: Client | None = None, root: Path | None = None, *, include_note_image: bool | None = None) -> dict:
     """A page the phone sent: downloaded into the notes folder once; its metadata and image_path."""
     client = client or default_client()
     root = root or notes_root()
     note = client.get_note(note_id)
     note = note.get("note", note)
-    directory = find_note_dir(root, note_id)
+    origin = note.get("origin") if isinstance(note.get("origin"), dict) else {}
+    handoff = is_phone_page(note) and origin.get("copy_for_agent") is True
+    message = note.get("message") or ""
+    # Preserve the visual path for ink, page marks, attachments and plain pages.
+    # A text-only handoff should not pay for a picture the agent may never need.
+    visual = (origin.get("stroke_count") or re.search(
+        r"(?m)^- (?:Drawing|Text box)\b|\[\d+ pictures?:|^HTML page:|^Web page:|^On screen: an earlier version",
+        message))
+    has_text = re.search(r'(?m)^(?:Selected text: "|- (?:Liked|Disliked|Question)\b|My question \(page )', message)
+    defer = (include_note_image is False or (handoff and not note.get("image_url"))
+             or (include_note_image is None and handoff and has_text and not visual))
+    directory = None if defer else find_note_dir(root, note_id)
     image = next(directory.glob("note.*g"), None) if directory else None
-    if image is None:
+    if image is None and not defer:
         data = client.download(note["image_url"]) if note.get("image_url") else None
         with folder_lock(root):
             directory = write_note(root, note, data)
         image = next(directory.glob("note.*g"), None)
-    origin = note.get("origin") if isinstance(note.get("origin"), dict) else {}
     return {"note_id": note_id, "title": note.get("title"), "message": note.get("message"), "created_at": note.get("created_at"),
             "phone_page": is_phone_page(note), "document_id": note.get("document_id"), "document_filename": note.get("document_filename"),
             "document_name": origin.get("document_name"), "page": origin.get("page"), "pages": origin.get("pages"),
             "stroke_count": origin.get("stroke_count"), "review_card_id": note.get("review_card_id"),
             "review_question": note.get("review_question"), "media_type": note.get("media_type", "image/png"),
-            "image_path": str(image) if image else None}
+            "image_path": str(image) if image else None,
+            # Thoughts' Send to Agent: Copy for agent's text for this conversation, as the user would paste it.
+            **({"copy_for_agent": True} if handoff else {}),
+            **({"image_deferred": True} if defer and note.get("image_url") else {})}
 
 
 def reply_files(directory: Path) -> dict:

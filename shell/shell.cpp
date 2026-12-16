@@ -3671,7 +3671,7 @@ std::optional<Thoughts::AgentNotesView::PageCapture> capturePdfPage(KParts::Read
                                                                     const std::function<QString(const QString &path, const QString &documentId)> &title);
 }
 
-QString Shell::agentTextOfTab(int tab)
+QString Shell::agentTextOfTab(int tab, AgentTextMode mode)
 {
     if (tab < 0 || tab >= m_tabs.size()) return {};
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
@@ -3727,6 +3727,15 @@ QString Shell::agentTextOfTab(int tab)
         QMetaObject::invokeMethod(part, "shownFilePath", Qt::DirectConnection, Q_RETURN_ARG(QString, shownPath));
     const QString shownSha256 = earlier ? Thoughts::FeedbackVersion::cachedFileSha256(shownPath) : pdfSha256;
     if (earlier) text += QStringLiteral("On screen: an earlier version of this PDF (a newer one is ready): %1\n").arg(shownPath);
+    if (mode == AgentTextMode::Polish) {
+        if (selection.trimmed().isEmpty()) {
+            text += QStringLiteral("Polish my recent edits. Use get_edit_context with scope=my_recent_edits if the changed lines are missing. "
+                                   "Restrict this to changes since the latest local acceptance. If the scope is uncertain, ask me to select the passage. ");
+        } else {
+            text += QStringLiteral("Polish only the selected text. ");
+        }
+        return text + QStringLiteral("Make proposals for English corrections only. Preserve my meaning, math, citations and review cards.\n");
+    }
     if (!shownSha256.isEmpty() && !projections.isEmpty()) {
         const Thoughts::ReviewStore store(root, [projections] { return projections; });
         const QString stem = QFileInfo(pdfPath).completeBaseName();
@@ -3738,7 +3747,7 @@ QString Shell::agentTextOfTab(int tab)
                                        .second.value(QStringLiteral("document_id")).toString();
         const QList<QJsonObject> textFeedback = documentId.isEmpty() ? QList<QJsonObject>{} : store.documentFeedback(documentId);
         const QList<QJsonObject> answerFeedback = store.cardFeedback();
-        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), shownSha256);
+        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), shownSha256, mode == AgentTextMode::Handoff);
         if (!feedback.isEmpty()) text += feedback;
     }
     return text;
@@ -3750,7 +3759,7 @@ void Shell::copyTabForAgent(int tab)
     if (!text.isEmpty()) QApplication::clipboard()->setText(text);
 }
 
-void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done)
+void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done, AgentTextMode mode)
 {
     if (tab < 0 || tab >= m_tabs.size()) return;
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
@@ -3764,8 +3773,8 @@ void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &ses
     // A PDF's tab: the PDF page on screen. A page's tab: the HTML page as the tab shows it (below).
     const auto capture = htmlPage ? std::nullopt
                                   : capturePdfPage(part, 0, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
-    // Exactly what Copy for agent copies.
-    const QString text = agentTextOfTab(tab);
+    // Keep the selection and open feedback on the displayed version.
+    const QString text = agentTextOfTab(tab, mode);
     if ((!capture && !htmlPage) || text.isEmpty()) {
         tell(false, i18n("Not sent to %1: only a page of a PDF on this computer, or an HTML page of one, can be sent.", label));
         return;
@@ -3781,13 +3790,15 @@ void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &ses
         sendHtmlPageTabToSession(tab, session, text, tell);
         return;
     }
-    const QImage image = capture->render ? capture->render(1600) : QImage();
-    if (image.isNull()) {
+    const bool polish = mode == AgentTextMode::Polish;
+    const QImage image = !polish && capture->render ? capture->render(1600) : QImage();
+    if (!polish && image.isNull()) {
         tell(false, i18n("Not sent to %1: the page could not be drawn.", label));
         return;
     }
     Thoughts::AgentNotes::Center::Page page;
-    page.title = QStringLiteral("Copy for agent: %1 · page %2").arg(capture->documentName, QString::number(capture->page));
+    page.title = (polish ? QStringLiteral("Polish English: %1 · page %2") : QStringLiteral("Copy for agent: %1 · page %2"))
+                     .arg(capture->documentName, QString::number(capture->page));
     page.message = text;
     page.verbatim = true;
     page.documentId = capture->documentId;
@@ -4019,7 +4030,7 @@ void Shell::sendQuestionToSession(const QPointer<KParts::ReadWritePart> &part, c
     });
 }
 
-void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab)
+void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab, AgentTextMode mode)
 {
     QPointer<Shell> guard(this);
     installProposalLoader();
@@ -4027,8 +4038,8 @@ void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab)
     // the order of the proposals on the document of the tab it is for (the one in front, for File).
     Thoughts::AgentSessionList::instance()->populate(
         menu,
-        [guard, tab](const Thoughts::AgentNotes::Recipient &session) {
-            if (guard && tab) guard->sendTabToSession(tab(), session);
+        [guard, tab, mode](const Thoughts::AgentNotes::Recipient &session) {
+            if (guard && tab) guard->sendTabToSession(tab(), session, {}, mode);
         },
         false,
         [guard, tab]() {
@@ -4292,6 +4303,13 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     sendMenu->menuAction()->setObjectName(QStringLiteral("sendToAgentAction"));
     sendMenu->menuAction()->setEnabled(url.isLocalFile());
     if (url.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
+    if (url.isLocalFile() && !documentSourcesOfTab(tab).source.isEmpty()) {
+        QString selection;
+        if (part) QMetaObject::invokeMethod(part, "selectedText", Qt::DirectConnection, Q_RETURN_ARG(QString, selection));
+        QMenu *polish = menu->addMenu(selection.trimmed().isEmpty() ? i18n("Polish My Recent Edits") : i18n("Polish Selected Text"));
+        polish->setObjectName(QStringLiteral("polishEnglishMenu"));
+        fillSendToAgentMenu(polish, [tab] { return tab; }, AgentTextMode::Polish);
+    }
 
     addTabWindowMenuActions(menu, tabPage);
     // PDF | HTML for this document (thoughts-html-view-SPEC.md), remembered per document.

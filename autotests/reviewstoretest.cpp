@@ -3476,6 +3476,9 @@ void ReviewStoreTest::agentVersionFeedbackKeepsOnlyTheVersionOnScreen()
                             "- Question (page 6): \"the learning rate\" — Why 0.1?\n"
                             "A Question asks you something; it is not a request to change the text, so make no proposal for it unless I ask for one.\n"
                             "Answer my questions above with agent notes (send_note, attached to this document).\n"));
+    // A handoff keeps actionable questions, skipping resolved ones and passive review history.
+    QCOMPARE(Thoughts::agentVersionFeedback({first}, {}, {question, open}, groups, current, true),
+             Thoughts::agentVersionFeedback({}, {}, {open}, groups, current));
     // Pictures on a comment (document-feedback.md §12): counted, and the tool that shows them named.
     const QJsonObject pictured = Thoughts::DocumentFeedback::withPictures(
         feedback(QStringLiteral("t9"), {}, Thoughts::ReviewCardFeedback::negative(), QStringLiteral("the routes"), QStringLiteral("Like this"), current, 4),

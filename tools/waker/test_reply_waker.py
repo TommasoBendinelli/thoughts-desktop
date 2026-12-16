@@ -2066,3 +2066,86 @@ def test_a_working_codex_chat_is_not_resumed_and_the_pointer_is_queued_once(home
     assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
     assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
     assert [call[0][0] for call in codex_calls(home)] == ["queue"]
+
+
+def test_busy_reader_handoff_skips_wait_and_duplicate(home, monkeypatch):
+    w = make_waker(home, busy_wait_seconds=60)
+    live_session(home, STUDY, status="busy")
+    path = transcript(home, STUDY)
+    w.claude = FakeClaude(w.config, w.sessions, deliver_to=path)
+    times = []
+    w.stop.wait = lambda seconds: times.append(seconds) or False
+    monkeypatch.setattr(waker_module, "notify_monitor", lambda *args: False)
+    event = copy_row()
+    for _ in range(2):
+        entry = {"event": event["id"]}
+        result, _ = w.wake(event, json.loads(event["payload"]), Decision("deliver", STUDY, "x"), entry)
+        assert result == "done" and entry["confirmed"] == "read"
+    assert times == [] and len(w.claude.runs) == 1
+
+
+def test_direct_handoff_no_messenger_and_no_resend(home, monkeypatch):
+    w = make_waker(home)
+    live_session(home, STUDY)
+    path = transcript(home, STUDY)
+    w.claude = FakeClaude(w.config, w.sessions, deliver_to=path)
+    sent = []
+    def monitor(session, note, machine):
+        assert session == STUDY and note == PAGE
+        sent.append(note)
+        with path.open("a") as f:
+            f.write(json.dumps({"type": "queue-operation", "content": f"[Thoughts reply waker on {machine}, page {note}]"})+"\n")
+        return True
+
+    monkeypatch.setattr(waker_module, "notify_monitor", monitor)
+    event = copy_row()
+    for _ in range(2):
+        entry = {"event": event["id"]}
+        status, _ = w.wake(event, json.loads(event["payload"]), Decision("deliver", STUDY, "x"), entry)
+        assert status == "done" and entry["confirmed"] == "queued"
+    assert sent == [PAGE] and not w.claude.runs
+
+
+def test_uncertain_monitor_delivery_does_not_launch_second_sender(home, monkeypatch):
+    w = make_waker(home, confirm_seconds=0)
+    live_session(home, STUDY)
+    path = transcript(home, STUDY)
+    w.claude = FakeClaude(w.config, w.sessions, deliver_to=path)
+    monkeypatch.setattr(waker_module, "notify_monitor", lambda *args: None)
+    event = copy_row()
+    entry = {"event":event["id"]}
+    status, _ = w.wake(event, json.loads(event["payload"]), Decision("deliver", STUDY, "x"), entry)
+    assert status == "retry" and not w.claude.runs
+
+
+@pytest.mark.skipif(os.name != 'posix', reason="local session Monitor is POSIX only")
+def test_monitor_receives_only_a_note_pointer(home, monkeypatch):
+    import runpy
+    monkeypatch.setenv("HOME", str(home))
+    monitor = runpy.run_path(str(APP.parent/"mcp"/"thoughts-watch-replies"))
+    monkeypatch.setattr(monitor["conversation_identity"], "claude_session_of_ancestors", lambda: {"sessionId": STUDY})
+    lines = []
+
+    class Finished(Exception):
+        pass
+
+    def receive(line):
+        lines.append(line)
+        raise Finished
+
+    monitor["handoffs"].__globals__["say"] = receive
+    def listen():
+        with pytest.raises(Finished):
+            monitor["handoffs"]()
+    thread = threading.Thread(target=listen, daemon=True)
+    thread.start()
+    assert waker_module.notify_monitor(OWNER, PAGE, "laptop") is False
+    for _ in range(100):
+        if waker_module.notify_monitor(STUDY, PAGE, "laptop"):
+            break
+        time.sleep(0.01)
+    thread.join(2)
+    assert not thread.is_alive()
+    assert len(lines) == 1 and f'get_note(note_id="{PAGE}")' in lines[0]
+    assert f"reply waker on laptop, page {PAGE}]" in lines[0]
+    assert waker_module.notify_monitor(STUDY, PAGE, "laptop") is False

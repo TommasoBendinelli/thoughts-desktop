@@ -1242,7 +1242,10 @@ class WhoAnswersTest(FakeServerCase):
         self.assertTrue(ReplyListeningTest.wait_until(self, lambda: any(
             r['path'] == '/v1/agent-notes/pages' and r['query'].get('conversation_id') == CONVERSATION
             for r in self.fake.requests)), lines)
-        self.assertIn('RULES| Answer in plain words.', lines)
+        # Rules are intentionally emitted as one line so Monitor never buffers the last line.
+        rules = [line for line in lines if line.startswith("RULES ")]
+        self.assertEqual(len(rules), 1, lines)
+        self.assertIn("Answer in plain words.", rules[0])
         self.extra.pages.append({'note_id': str(uuid.uuid4()), 'sequence': 5, 'title': 'Not mine', 'origin': {},
                                  'owned_by': 'another-conversation'})
         mine = str(uuid.uuid4())
@@ -1319,12 +1322,6 @@ def read_lines(stream):
             lines.append(line.rstrip('\n'))
     threading.Thread(target=read, daemon=True).start()
     return lines
-
-
-def child_pids():
-    """This test process's own child processes."""
-    done = subprocess.run(['pgrep', '-P', str(os.getpid())], capture_output=True, text=True, timeout=30)
-    return {int(pid) for pid in done.stdout.split()}
 
 
 def alive(pid):
@@ -1625,14 +1622,16 @@ class ToolProcessesTest(unittest.IsolatedAsyncioTestCase):
         """An MCP server as an agent session starts it, and its process ID (a child of this process)."""
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
-        params = StdioServerParameters(command=sys.executable, args=[str(server)], env=self.env)
-        before = await asyncio.to_thread(child_pids)
+        # Record just this server's PID, including where pgrep is unavailable.
+        pid_file = self.directory / str(uuid.uuid4())
+        launch = ("import os,sys,runpy; from pathlib import Path; "
+                  "Path(sys.argv.pop(1)).write_text(str(os.getpid())); sys.argv.pop(0); "
+                  "sys.path.insert(0,str(Path(sys.argv[0]).parent)); runpy.run_path(sys.argv[0],run_name='__main__')")
+        params = StdioServerParameters(command=sys.executable, args=['-c', launch, str(pid_file), str(server)], env=self.env)
         read, write = await stack.enter_async_context(stdio_client(params, errlog=self.errors))
         session = await stack.enter_async_context(ClientSession(read, write))
         await session.initialize()
-        started = await asyncio.to_thread(child_pids) - before
-        self.assertEqual(len(started), 1, started)
-        return session, started.pop()
+        return session, int(pid_file.read_text())
 
     async def test_one_holder_every_process_sees_a_reply_and_a_killed_holder_hands_over(self):
         note = sent_note(self.fake, self.root)

@@ -3363,7 +3363,7 @@ QString agentTagLabel(const QString &tag)
 }
 
 QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonObject> &answerFeedback, const QList<QJsonObject> &textFeedback,
-                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256)
+                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256, bool actionableOnly)
 {
     if (pdfSha256.isEmpty()) return {};
     // The user's rule (10 November): likes, dislikes and questions belong to the version they were
@@ -3371,7 +3371,8 @@ QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonOb
     // this version counts, even where the reader finds an older passage again. Comments never go to
     // agents.
     const auto feedbackHere = [&](const QJsonObject &record) {
-        return DocumentFeedback::kindOf(record) != DocumentFeedback::other() && givenOnVersion(record, pdfSha256, true);
+        return DocumentFeedback::kindOf(record) != DocumentFeedback::other() && givenOnVersion(record, pdfSha256, true)
+            && !(actionableOnly && DocumentFeedback::canResolve(record) && DocumentFeedback::isResolved(record));
     };
     QStringList lines;
     QList<const ReviewCard *> reviewed;
@@ -3383,7 +3384,7 @@ QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonOb
         const bool feedback = std::any_of(answerFeedback.cbegin(), answerFeedback.cend(), [&](const QJsonObject &record) {
             return record.value(QStringLiteral("card_id")).toString() == card.id() && !record.value(QStringLiteral("deleted")).toBool() && feedbackHere(record);
         });
-        if (answered || feedback) reviewed.append(&card);
+        if ((!actionableOnly && answered) || feedback) reviewed.append(&card);
     }
     std::stable_sort(reviewed.begin(), reviewed.end(), [](const ReviewCard *a, const ReviewCard *b) { return a->page() < b->page(); });
     if (!reviewed.isEmpty()) lines.append(QStringLiteral("Cards reviewed on this PDF version:"));

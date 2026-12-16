@@ -111,7 +111,8 @@ def test_stage_builds_the_python_and_the_tools(cache, tmp_path):
     assert not (site / "pywin32-312.data").exists()  # its scripts are not needed
     for pruned in ("pythonwin", "PyWin32.chm", "win32/Demos", "mcp/__pycache__"):
         assert not (site / pruned).exists(), pruned
-    for tool in ("tools/mcp/server.py", "tools/mcp/agent_notes.py", "tools/mcp/conversation_identity.py", "tools/waker/thoughts_reply_waker.py"):
+    for tool in ("tools/mcp/server.py", "tools/mcp/agent_notes.py", "tools/mcp/conversation_identity.py", "tools/mcp/edit_context.py",
+                 "tools/waker/thoughts_reply_waker.py"):
         assert (out / tool).read_bytes() == (SOURCE / tool).read_bytes()
     assert {path.stat().st_mtime for path in out.rglob("*")} == {agent_tools.FIXED_TIME}
     # Again: the same folder, made afresh.

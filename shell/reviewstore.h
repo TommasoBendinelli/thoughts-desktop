@@ -544,7 +544,7 @@ bool rememberShown(const QList<Notice> &notices, const QDateTime &now, const QSt
 // answers given on other versions are left out; deleted records and undone answers too. Empty when
 // there is none.
 QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonObject> &answerFeedback, const QList<QJsonObject> &textFeedback,
-                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256);
+                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256, bool actionableOnly = false);
 // "Copy for agent" on an HTML page's tab: the document feedback of @p textFeedback given in the page
 // @p path (its Library path) on its version @p pageSha256, without comments, then what each kind
 // asks of the agent. Empty when there is none.

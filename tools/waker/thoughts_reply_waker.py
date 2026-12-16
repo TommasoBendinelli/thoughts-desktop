@@ -27,9 +27,9 @@ when set; else the note's own session; else a topic owner's session; else the fa
 server named for it), whose waker answers as the responder. A waker acts only on targets on its own machine:
 
   1. claim the item on the server for the target session (the first claim wins, so nobody answers twice);
-  2. if the session is live (a running process holds it): wait a little while it is busy (idle includes "shell", a
-     finished turn with background shells such as a Monitor watcher), then send it a pointer with a one-tool
-     messenger (`claude -p --tools SendMessage`), and confirm delivery by watching its transcript grow; one attempt
+  2. for live Claude sessions, a targeted reader handoff queues immediately. Use a local --handoffs Monitor
+     if one is attached. For ordinary replies wait briefly when busy. Otherwise send the pointer with a
+     one-tool messenger (`claude -p --tools SendMessage`), and confirm delivery by watching its transcript grow; one attempt
      takes at most attempt_seconds (3 minutes), and a pointer an earlier attempt sent is never sent again;
   3. if it is not live: take a per-session lock, check again, trim it with /compact when it has been idle for 2 hours
      or more, then resume it (`claude -p --resume <id>`) in its own folder with its last permission mode, model and
@@ -99,6 +99,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -319,6 +320,10 @@ DEFAULTS = {
     # busy session is messaged after busy_wait_seconds anyway: the message waits in its queue for the turn to end.
     "attempt_seconds": 180,
     "busy_wait_seconds": 60,
+    # A targeted reader handoff can join the current session's queue immediately.
+    # The policy for replies and other notifications is independent.
+    "handoff_busy_wait_seconds": 0,
+    "direct_handoffs": True,
     "messenger_timeout_seconds": 90,
     "confirm_seconds": 60,
     "resume_timeout_seconds": 1800,
@@ -1703,6 +1708,37 @@ def pointer_tag(event_kind: str, payload: dict, machine: str) -> str:
     return f"reply waker on {machine}, {event_kind} {item}]"
 
 
+def notify_monitor(session_id: str, note_id: str, machine: str) -> bool | None:
+    """Only send identifiers to an opt-in Monitor in the chosen local Claude process.
+
+    False means no data sent, so normal delivery is safe. None means a write
+    may have reached it: check for a receipt before any retry.
+    """
+    if os.name != "posix":
+        return False
+    try:
+        directory = Path.home() / ".cache" / "thoughts-handoffs"
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or not stat.S_ISDIR(info.st_mode):
+            return False
+        path = directory / (str(uuid.UUID(session_id)) + ".pipe")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", machine):
+            return False
+        packet = json.dumps({"note": str(uuid.UUID(note_id)), "machine": machine}).encode() + b"\n"
+        # O_NONBLOCK fails immediately when a Monitor is absent or stopped.
+        # Each write is below POSIX PIPE_BUF (512 bytes) and therefore atomic.
+        fd = os.open(path, os.O_NONBLOCK | os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            target = os.fstat(fd)
+            if not stat.S_ISFIFO(target.st_mode) or target.st_uid != os.getuid() or target.st_mode & 0o077:
+                return False
+            return True if os.write(fd, packet) == len(packet) else None
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError, AttributeError):
+        return False
+
+
 def messenger_prompt(name: str, message: str, started_hint: str | None) -> str:
     choose = ""
     if started_hint:
@@ -2080,6 +2116,9 @@ def grew_with(path: Path | None, offset: int, needle: str) -> str | None:
             return "read"
         if entry.get("type") == "queue-operation":
             found = "queued"
+        if (entry.get("type") == "attachment" and isinstance(entry.get("attachment"), dict)
+                and entry["attachment"].get("type") == "task_notification"):
+            found = "read"
     return found
 
 
@@ -3312,6 +3351,10 @@ class Waker:
         if info.kind == "codex":
             return self.post_codex(info, text, nonce, entry)
         if info.live is not None:
+            if (event["kind"] == "page" and payload.get("copy_for_agent")
+                    and payload.get("conversation_id") == session_id):
+                entry["targeted_handoff"] = True
+                entry["handoff_id"] = payload["note_id"]
             return self.message(info, text, nonce, entry)
         return self.resume(info, text, nonce, entry)
 
@@ -3406,7 +3449,9 @@ class Waker:
             return "failed", "the running session has no name, so it cannot be messaged"
         started = time.time()
         deadline = started + float(self.config["attempt_seconds"])
-        busy_until = min(started + float(self.config["busy_wait_seconds"]), deadline - 30)
+        handoff = entry.get("targeted_handoff", False)
+        wait_key = "handoff_busy_wait_seconds" if handoff else "busy_wait_seconds"
+        busy_until = min(started + float(self.config[wait_key]), deadline - 30)
         while live.status != "idle" and time.time() < busy_until:
             if self.stop.wait(5):
                 return "interrupted", "the waker stopped before the message was sent"
@@ -3437,6 +3482,21 @@ class Waker:
         elif key:
             self.state.put(key, offset)
         entry["offset"] = int(first) if first is not None else offset
+        entry["wait_seconds"] = round(time.time() - started, 3)
+        if handoff and self.config["direct_handoffs"]:
+            sent_direct = notify_monitor(info.session_id, entry["handoff_id"], self.config.machine)
+            if sent_direct is not False:
+                entry["method"] = "monitor"
+                # Emitting a line is not proof that Claude actually received it.
+                until = min(deadline, time.time() + float(self.config["confirm_seconds"]))
+                while True:
+                    transcript = transcript or find_transcript(self.sessions.projects_dir, info.session_id, live.cwd)
+                    seen = grew_with(transcript, entry["offset"], nonce)
+                    if seen:
+                        entry["confirmed"] = seen
+                        return "done", "reader handoff received by session monitor"
+                    if time.time() >= until or self.stop.wait(0.25):
+                        return "retry", "monitor delivery unconfirmed; check before retrying"
         remaining = deadline - time.time()
         run = self.claude.message(
             live.name,

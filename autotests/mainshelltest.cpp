@@ -2754,6 +2754,16 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     QVERIFY(!ok);
     QVERIFY2(notice.startsWith(QStringLiteral("Not sent to Thought Editor · example-server: ")), qPrintable(notice));
     notes.postStatus = 201;
+    // Proofreading uses a distinct text-only prompt and keeps the chosen session.
+    notice.clear();
+    shell->sendTabToSession(tab, session, [&](bool sent, const QString &text) {
+        ok = sent;
+        notice = text;
+    }, Shell::AgentTextMode::Polish);
+    QTRY_VERIFY(!notice.isEmpty());
+    QVERIFY(ok);
+    QVERIFY(!notes.pages.last().contains(QStringLiteral("image")));
+    QVERIFY(notes.pages.last().value(QStringLiteral("message")).toString().contains(QStringLiteral("Polish my recent edits.")));
     // File > Send to Last Agent (⌘⇧A): to the session sent to last, at once.
     const int before = int(notes.pages.size());
     fileLast->trigger();

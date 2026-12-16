@@ -468,13 +468,15 @@ private:
     // text feedback on the PDF version on screen. The tab menu and File > Copy for Agent use it.
     void copyTabForAgent(int tab);
     // What Copy for agent copies for @p tab (empty when it has no local file).
-    QString agentTextOfTab(int tab);
+    enum class AgentTextMode { Copy, Handoff, Polish };
+    QString agentTextOfTab(int tab, AgentTextMode mode = AgentTextMode::Copy);
     // Send to Agent for @p tab (its menu's Send to Agent, File > Send to Agent): at once, without a
-    // dialog, exactly what Copy for agent copies, with the page on screen as Send Page to Agent draws
+    // dialog, the actionable feedback for this version, with the page on screen as Send Page to Agent draws
     // it (an HTML page's tab: the page as its web view shows it), to @p session
     // (origin.conversation_id, copy_for_agent); remembered as the last session.
     // The reader says "Sent to <session>" (or why not) in its notice; @p done hears the same.
-    void sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done = {});
+    void sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done = {},
+                          AgentTextMode mode = AgentTextMode::Handoff);
     // sendTabToSession for an HTML page's tab: @p text with the picture its Part takes of the page.
     void sendHtmlPageTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, const QString &text,
                                   const std::function<void(bool ok, const QString &notice)> &tell, const QString &titlePrefix = QStringLiteral("Copy for agent"),
@@ -493,7 +495,7 @@ private:
     void sendTabToLastSession(int tab);
     // @p menu: the sessions (AgentSessionList), a click sending @p tab's page (asked when clicked),
     // in the order of their proposals on @p tab's document.
-    void fillSendToAgentMenu(QMenu *menu, std::function<int()> tab);
+    void fillSendToAgentMenu(QMenu *menu, std::function<int()> tab, AgentTextMode mode = AgentTextMode::Handoff);
     // @p tab's document as Send to Agent's order reads it: its source and the other documents'.
     Thoughts::AgentNotes::DocumentSources documentSourcesOfTab(int tab) const;
     // Every proposal the record store at @p storePath ever held (pending, and decided ones as they

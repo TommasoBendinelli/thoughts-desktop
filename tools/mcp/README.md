@@ -1,6 +1,17 @@
 # Thoughts MCP actions
 
-The local stdio MCP server exposes seventeen tools: the thirteen below, which go through `thoughtsctl`, and four agent-note tools (see [Agent notes to the phone](#agent-notes-to-the-phone)).
+## Reader handoffs
+
+In a PDF tab, **Send to Agent** sends the current selection, open feedback for the displayed version and the page image. The desktop skips resolved questions and review history without feedback. Copy for Agent retains the full history. A deliberate resend can include unresolved feedback again.
+
+**Polish Selected Text** asks for English corrections to the selection. With no selection the command becomes **Polish My Recent Edits**. Both use a text-only message. After accepting proposals the desktop saves one private, local fingerprint per source line in the workspace under `.runtime/agent-baselines`. The next acceptance replaces that file. The reader ignores snapshots older than seven days. Changes from sync or another editor can also appear. Ask for a selection when the intended wording is uncertain.
+
+- `get_note(note_id)` claims the handoff and includes current local source matches. For plain textual feedback it defers the image. Request `include_note_image=true` for layout or visual review. Drawings, page marks, older versions and ordinary study pages keep the visual path.
+- `get_edit_context(document, section=None, passage=None, scope="passage")` looks up a PDF by its exact local catalogue filename or ID. Use `scope="my_recent_edits"` to narrow the candidates. One-based line ranges have exclusive ends. Verify the text and preserve all protected lines. The local matcher handles literal TeX includes and simple numbered headings. It flags incomplete matches, ambiguous quotes, old PDFs and unavailable context. The authoring tool independently validates the source hash and ranges.
+- To opt into direct delivery on macOS or Linux, run `thoughts-watch-replies --handoffs` as a Monitor inside a running Claude session. Stop the Monitor to detach. The local pipe carries just note and computer identifiers. Only the chosen session receives it. The waker checks for a receipt before recording success. With no attached listener it uses the existing messenger. Set `direct_handoffs` to false or `handoff_busy_wait_seconds` to 60 in the waker configuration to restore the previous choices. Ordinary replies retain their existing wait.
+- Keep `edit_context.py` beside the local MCP server when updating an installation. The desktop bundle and the Claude plugin are separate installations.
+
+## Other local actions
 
 - `create_review_card(source, expected_source_sha256, start_line, end_line, question, due_at, request_id, kind=None)` saves an approved source-linked card locally with PDF placement pending. `kind` (`knowledge` or `project`) is the kind the card is made with; left out, the card follows its Project. The answer's `review_kind` says which kind it has.
 - `create_pdf_review_card(document, page, question, due_at, request_id, text=None, rect=None, kind=None)` saves a card on an area of a Library PDF (`thoughtsctl create-pdf-review-card`), the card Add Review Card makes on a PDF selection: for PDFs without editable source, such as an imported paper. The area is around `text` (words of that page, found once, ignoring case, spacing and line-end hyphens; one area per column), or `rect` (`[x0, y0, x1, y1]`, fractions of the page), or the page's text. On a PDF built from a source the passage is marked in the source as in the app, or the call fails with `not_linkable`. Errors also include `document_not_found`, `not_in_library`, `invalid_page`, `text_not_found`, `ambiguous_text` and `duplicate_area`.

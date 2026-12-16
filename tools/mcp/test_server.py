@@ -82,7 +82,7 @@ print(json.dumps(result))
                     tools = (await session.list_tools()).tools
                     self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
-                                                               'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'link_conversation',
+                                                               'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'get_edit_context', 'link_conversation',
                                                                'note_rules', 'mental_model', 'own_topic', 'release_topic',
                                                                'list_todos', 'add_todo', 'edit_todo'})
                     for name in ('search_review_cards', 'knowledge_profile', 'list_todos', 'mental_model'):

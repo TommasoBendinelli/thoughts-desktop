@@ -507,6 +507,11 @@ void ProposalDecisionsTest::testLocalDecisionRecordsClaimWithSource()
     QVERIFY(workspace.prepare());
     QVERIFY(workspace.decide(QStringLiteral("accept")));
     QCOMPARE(read(workspace.source()), QByteArray("Intro.\nNew line.\nOutro.\n"));
+    const auto baseline = read(QDir(workspace.root()).filePath(QStringLiteral(".runtime/agent-baselines/") + sha(Relative.toUtf8()) + QStringLiteral(".json")));
+    QVERIFY(!baseline.contains("New line."));
+    const auto fingerprints = QJsonDocument::fromJson(baseline).object();
+    QCOMPARE(fingerprints.value(QStringLiteral("sha256")).toString(), sha(read(workspace.source())));
+    QCOMPARE(fingerprints.value(QStringLiteral("lines")).toArray().at(1).toString(), sha("New line."));
     const QList<QJsonObject> claims = ProposalDecisions::storedClaims(workspace.database());
     QCOMPARE(claims.size(), 1);
     const QJsonObject claim = claims.first();
