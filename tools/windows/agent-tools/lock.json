@@ -113,6 +113,13 @@
    "sha256": "666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0"
   },
   {
+   "name": "pillow",
+   "version": "12.0.0",
+   "file": "pillow-12.0.0-cp313-cp313-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/6d/2a/dd43dcfd6dae9b6a49ee28a8eedb98c7d5ff2de94a5d834565164667b97b/pillow-12.0.0-cp313-cp313-win_amd64.whl",
+   "sha256": "4cf7fed4b4580601c4345ceb5d4cbf5a980d030fd5ad07c4d2ec589f95f09905"
+  },
+  {
    "name": "pycparser",
    "version": "3.12",
    "file": "pycparser-3.12-py3-none-any.whl",
@@ -146,6 +153,13 @@
    "file": "pyjwt-2.15.1-py3-none-any.whl",
    "url": "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl",
    "sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193"
+  },
+  {
+   "name": "pypdfium2",
+   "version": "5.0.0",
+   "file": "pypdfium2-5.0.0-py3-none-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/21/46/21de463f575a85dc8973fdf89f7a103d09da553e896161536d7cc73950fd/pypdfium2-5.0.0-py3-none-win_amd64.whl",
+   "sha256": "de2201d4e9e423779d2e3b2c2368591d6826153a009146eaa105b501a213b299"
   },
   {
    "name": "python_dotenv",

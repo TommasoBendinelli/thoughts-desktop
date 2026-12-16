@@ -84,8 +84,8 @@ print(json.dumps(result))
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'get_edit_context', 'link_conversation',
                                                                'note_rules', 'mental_model', 'own_topic', 'release_topic',
-                                                               'list_todos', 'add_todo', 'edit_todo'})
-                    for name in ('search_review_cards', 'knowledge_profile', 'list_todos', 'mental_model'):
+                                                               'list_todos', 'add_todo', 'edit_todo', 'get_drawing'})
+                    for name in ('search_review_cards', 'knowledge_profile', 'list_todos', 'mental_model', 'get_drawing'):
                         self.assertTrue(next(t for t in tools if t.name == name).annotations.readOnlyHint)
                     instructions = session_instructions(await session.initialize())
                     self.assertIn('call knowledge_profile once for that topic', instructions)

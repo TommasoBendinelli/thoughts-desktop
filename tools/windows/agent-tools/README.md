@@ -10,4 +10,4 @@ python3 -m pip download --only-binary=:all: --platform win_amd64 --python-versio
 python3 -I tools/windows/agent-tools/agent_tools.py lock wheels --python-version 3.13.17
 ```
 
-`lock` takes the SHA-256 of the embeddable package from python.org's own release record and, for each wheel, the URL PyPI gives for exactly that file's SHA-256. pip resolves with the builder's platform markers, so a dependency only Windows has (pywin32 for `mcp`) is named in `requirements-win.txt` itself. Keep `mcp` the same as in `tools/mcp/requirements.txt` (`test_agent_tools.py` checks it).
+`lock` takes the SHA-256 of the embeddable package from python.org's own release record and, for each wheel, the URL PyPI gives for exactly that file's SHA-256. pip resolves with the builder's platform markers, so a dependency only Windows has (pywin32 for `mcp`) is named in `requirements-win.txt` itself. Keep every package of `tools/mcp/requirements.txt` (`mcp`, `pillow`, `pypdfium2`) at the same version here (`test_agent_tools.py` checks it).

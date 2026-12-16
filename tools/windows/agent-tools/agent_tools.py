@@ -9,7 +9,7 @@ own: the official CPython embeddable package for Windows amd64 from python.org, 
 wheels of what the tools need from PyPI, every file pinned by its SHA-256 in lock.json. Installed:
 
     <installation>/python-<id>/            python.exe, pythonw.exe, python313.zip, Lib/site-packages
-    <installation>/tools/mcp/              server.py, agent_notes.py, conversation_identity.py, edit_context.py
+    <installation>/tools/mcp/              server.py, agent_notes.py, conversation_identity.py, edit_context.py, drawings.py
     <installation>/tools/waker/            thoughts_reply_waker.py
     <installation>/tools/agent-tools.json  where they are (ClaudeCode::bundledTools reads it)
 
@@ -46,7 +46,7 @@ LOCK = HERE / "lock.json"
 PYTHON_URL = "https://www.python.org/ftp/python/"
 WHEEL_URL = "https://files.pythonhosted.org/packages/"
 # The Thoughts tools' files and the waker, from the source tree.
-TOOL_FILES = {"tools/mcp": ["server.py", "agent_notes.py", "conversation_identity.py", "edit_context.py"],
+TOOL_FILES = {"tools/mcp": ["server.py", "agent_notes.py", "conversation_identity.py", "edit_context.py", "drawings.py"],
               "tools/waker": ["thoughts_reply_waker.py"]}
 # What the tools never use from the wheels: pywin32's IDE, help file, demos and tests, and its
 # ADO and ISAPI modules (mcp uses win32api, win32con, win32job and pywintypes).
@@ -85,7 +85,8 @@ def check_lock(lock: dict) -> None:
             raise SystemExit(f"lock.json: {name or url}: only {allowed}... may be downloaded, and the URL must end with the file name")
         if not re.fullmatch(r"[A-Za-z0-9._+-]+\.(?:zip|whl)", name) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise SystemExit(f"lock.json: {name}: a file name and a SHA-256 are needed")
-        if entry is not python and not re.search(r"-(?:py3-none-any|cp\d+-(?:cp\d+|abi3)-win_amd64)\.whl$", name):
+        # Pure Python, CPython's own, or any Python's with a DLL of its own (pypdfium2: py3-none-win_amd64).
+        if entry is not python and not re.search(r"-(?:py3-none-(?:any|win_amd64)|cp\d+-(?:cp\d+|abi3)-win_amd64)\.whl$", name):
             raise SystemExit(f"lock.json: {name} is not a wheel for Windows amd64")
 
 

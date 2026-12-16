@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 # agent_notes.py is installed next to this file (the plugin's scripts directory).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_notes  # noqa: E402
+import drawings  # noqa: E402
 import edit_context  # noqa: E402
 # conversation_identity.py too: shared with the prompt hook (tools/hooks/thoughts_card_link.py).
 from conversation_identity import (  # noqa: E402
@@ -79,6 +80,9 @@ mcp = FastMCP(
     "because a hand-made project is never created on the server and its PDFs are never uploaded. "
     "When the user tells you to apply or accept your proposals yourself, accept them with accept_proposals, quoting their words; "
     "otherwise the user decides each proposal in Thoughts. "
+    "When the user refers to a drawing (\"my drawing\", \"what I drew\", \"check my latest drawing\") or pastes a Thoughts drawing link "
+    "(…/app/#/drawing/<id>), call get_drawing before answering: its picture is the page as they saw it with their strokes on top, "
+    "and the strokes are what they mean. "
     "To make a file a document of a Project (tick it in Manage documents) call add_document. "
     "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
     "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
@@ -1638,6 +1642,25 @@ async def release_topic(
     except agent_notes.AgentNoteError as error:
         return tool_result(error.as_dict())
     return tool_result(released, is_error=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="A drawing the user made on a page", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def get_drawing(
+    drawing: Annotated[str, Field(max_length=2000, description="The drawing's link (…/app/#/drawing/<id>) or id, as the user gave it; empty for their newest drawing.")] = "",
+    count: Annotated[int, Field(ge=1, le=drawings.MAX_DRAWINGS, description="Without a drawing given: how many of the newest drawings, newest first.")] = 1,
+) -> CallToolResult:
+    """What the user drew in Thoughts: pencil strokes on a page of a PDF or of an HTML page (a live website too),
+    as a picture of the page as they saw it with their strokes on top, with the document, the page and the address
+    it showed. Call it whenever the user refers to a drawing ("my drawing", "what I drew", "check my latest
+    drawing", "the part I circled") or pastes a drawing link (…/app/#/drawing/<id>), before you answer: the
+    strokes are what they mean. Without a drawing given it returns their newest drawing in the whole Library
+    (count: the newest few). A drawing made moments ago reaches the server at the drawing device's next Sync."""
+    try:
+        text, structured, pictures, failed = await run_blocking(drawings.get_drawing, agent_notes.default_client(), drawing, count)
+    except agent_notes.AgentNoteError as error:
+        return tool_result(error.as_dict())
+    images = [ImageContent(type="image", data=base64.b64encode(png).decode("ascii"), mimeType="image/png") for png in pictures]
+    return CallToolResult(content=[TextContent(type="text", text=text), *images], structuredContent=structured, isError=failed)
 
 
 if __name__ == "__main__":

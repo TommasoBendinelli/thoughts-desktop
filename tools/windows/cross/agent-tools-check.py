@@ -3,8 +3,9 @@
 """Run by wine-smoke-test.sh with the installed Python of the Thoughts tools:
     python.exe -X utf8 -B agent-tools-check.py <installation folder>
 Checks that this Python has what the tools need, that the tools reach Windows' own APIs as they do
-on a PC (Credential Manager, processes, file locks; under Wine, Wine's), that the MCP server answers
-an MCP initialize on its standard input, and that the waker runs. Prints one line per check and
+on a PC (Credential Manager, processes, file locks; under Wine, Wine's), that get_drawing can make its
+pictures (a PDF page rendered by pypdfium2, strokes drawn by Pillow), that the MCP server answers an
+MCP initialize on its standard input, and that the waker runs. Prints one line per check and
 "agent tools: ok" at the end; exits 1 on the first failure. Prints no secret (there is none here)."""
 import json
 import os
@@ -22,16 +23,31 @@ print("python", sys.version.split()[0], "isolated", sys.flags.isolated, "utf8", 
 described = json.load(open(os.path.join(here, "tools", "agent-tools.json"), encoding="utf-8"))
 assert os.path.isfile(os.path.join(here, described["python"])) and os.path.isfile(os.path.join(here, described["pythonw"])), described
 import ctypes  # noqa: E402,F401
+import importlib.metadata  # noqa: E402
+import io  # noqa: E402
 import sqlite3  # noqa: E402,F401
 import ssl  # noqa: E402
 
 import mcp.server.fastmcp  # noqa: E402,F401  (the Thoughts tools' framework, with pydantic_core)
 import pydantic_core  # noqa: E402,F401
 import win32api  # noqa: E402,F401  (pywin32, which mcp needs on Windows)
+import pypdfium2  # noqa: E402,F401  (get_drawing's PDF pages, with its own pdfium.dll)
+from PIL import Image  # noqa: E402  (get_drawing's strokes)
 
 print("ssl", ssl.OPENSSL_VERSION, "certificates", ssl.create_default_context().cert_store_stats().get("x509_ca", 0))
 import agent_notes  # noqa: E402
+import drawings  # noqa: E402
 import thoughts_reply_waker as waker  # noqa: E402
+
+# get_drawing's picture of a drawing on a PDF: the page rendered by pypdfium2, the stroke drawn on it by Pillow.
+pdf = io.BytesIO()
+Image.new("RGB", (200, 300), "white").save(pdf, "PDF")
+picture = Image.open(io.BytesIO(drawings.drawn_pdf_page(pdf.getvalue(), 1, [{"points": [[0.1, 0.5], [0.9, 0.5]]}]))).convert("RGB")
+assert picture.width == drawings.PICTURE_WIDTH, picture.size
+assert picture.getpixel((picture.width // 2, picture.height // 2)) == (0x15, 0x65, 0xC0), "the stroke is not on the page"
+assert picture.getpixel((picture.width // 2, 10)) == (255, 255, 255), "the page is not white"
+print("drawings: pillow", importlib.metadata.version("pillow"), "pypdfium2", importlib.metadata.version("pypdfium2"),
+      "a PDF page with a stroke", picture.size)
 
 assert agent_notes.WINDOWS and waker.WINDOWS
 assert agent_notes.device_account() == "thoughts-windows"
