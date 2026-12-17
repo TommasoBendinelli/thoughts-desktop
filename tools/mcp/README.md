@@ -39,11 +39,11 @@ The adapter uses the official Python MCP SDK and launches `thoughtsctl` with arg
 The app's local command socket is restricted to the current user.
 Proposal authoring runs locally in `thoughtsctl`, sharing the desktop proposal parser and transactional source/history writer.
 Before writing, the app checks the server sequence and the locally installed source frontier. If both are current, PDF updates can finish in the background. Otherwise the command waits for a Sync through the app (`--timeout` defaults to 30 minutes and the MCP adapter uses 480 seconds).
-It skips the check when a proposal Sync (before or delivery) succeeded in the last minute. Syncs started in the app are excluded.
+It skips the check when a full proposal Sync (before or delivery) succeeded in the last minute. Syncs started in the app are excluded.
 If the Sync does not succeed, nothing is written.
 For several pending revisions in one source, call `revise_proposals` (CLI `revise-proposals`) once with the source hash, conversation and request IDs, and a `proposals` array of distinct `proposal_id`, `replacement` and `explanation` objects. One sync check and one atomic write cover the whole batch. The result preserves request order. Each proposal retains its original text, ID, creation time and conversation. An invalid entry leaves all proposals untouched.
 
-After writing, it returns `sync_after: "scheduled"` and leaves delivery to a detached `thoughtsctl deliver-proposals`: one at a time, it waits until no proposal has been written for 10 seconds, runs one Sync, and repeats if more proposals arrived meanwhile.
+After writing, it returns `sync_after: "scheduled"` and leaves delivery to a detached `thoughtsctl deliver-proposals`: one at a time, it waits one second after the last write, then syncs the affected PDF and waits for its build and reader update. Shared, unknown, and mixed targets use a full Sync. Writes during delivery trigger another pass.
 Delivery never launches Thoughts; if the app is not running, the next normal Sync delivers the proposals.
 The timestamps live in `~/Library/Application Support/thoughtsctl/proposal-sync.json`.
 `THOUGHTS_PROPOSAL_SYNC=0` skips both Syncs, so isolated tests need neither the app nor a server.

@@ -480,6 +480,7 @@ class FakeApp(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.syncs, self.fail, self.busy_first, self.lock = [], fail, busy_first, threading.Lock()
         # sources-current: None answers as an app from before the question (an unknown command).
         self.current, self.asked_current = current, 0
+        self.targets = []
         self.build_failed = build_failed or build_failed_as_failed_sync
         self.build_failed_as_failed_sync = build_failed_as_failed_sync
         self.decisions = []
@@ -514,6 +515,7 @@ class FakeApp(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 if self.busy_first:
                     self.busy_first = False
                     return dict(schema_version=1, accepted=False, state='busy', terminal=False, error_code='busy')
+                self.targets.append(request.get('target'))
                 self.syncs.append(time.monotonic())
                 return dict(schema_version=1, accepted=True, reused=False, operation_id=f'op-{len(self.syncs)}', state='syncing', terminal=False)
             if self.build_failed_as_failed_sync:
@@ -565,6 +567,67 @@ class ProposalSyncTest(unittest.TestCase):
         done = subprocess.run([os.environ['THOUGHTS_TEST_CLI'], '--json', 'create-proposal', '--timeout', '30'],
                               input=json.dumps(request), capture_output=True, text=True, env=self.env, timeout=60)
         return json.loads(done.stdout)
+
+    def source_index(self, **targets):
+        path = self.source.parent / 'current_pdfs/.thoughts-source-index.json'
+        path.parent.mkdir(exist_ok=True)
+        entries = [dict(filename=name + '.pdf', compiler_dependencies=dict(version=1, paths=paths))
+                   for name, paths in targets.items()]
+        path.write_text(json.dumps(dict(schema_version=1, pdfs=entries)))
+
+    def wait_for_targets(self, app, count):
+        deadline = time.monotonic() + 10
+        while len(app.targets) < count and time.monotonic() < deadline:
+            time.sleep(0.03)
+        self.assertEqual(len(app.targets), count)
+
+    def test_delivery_uses_one_document_and_does_not_certify_other_sources(self):
+        app = self.library(current=True)
+        self.source_index(paper=['note.tex'])
+        self.propose('Added.\n')
+        saved = time.monotonic()
+        self.wait_for_targets(app, 1)
+        self.assertLess(app.syncs[0] - saved, 4)
+        self.assertEqual(app.targets, ['paper.pdf'])
+        # The first operation is still in progress. The later write must
+        # cause another delivery, even if it is to the same PDF.
+        self.propose('Additional.\n')
+        self.wait_for_targets(app, 2)
+        self.assertEqual(app.targets, ['paper.pdf', 'paper.pdf'])
+        time.sleep(2.3)
+        state = json.loads((Path(self.env['HOME']) / 'Library/Application Support/thoughtsctl/proposal-sync.json').read_text())
+        self.assertGreater(state['delivered_through_ms'], state['last_write_ms'])
+        self.assertNotIn('last_success_ms', state)
+
+    def test_shared_source_delivery_is_global(self):
+        app = self.library(current=True)
+        self.source_index(paper=['note.tex'], book=['note.tex'])
+        self.propose('Shared.\n')
+        self.wait_for_targets(app, 1)
+        self.assertEqual(app.targets, [None])
+
+    def test_mixed_delivery_is_global(self):
+        app = self.library(current=True)
+        self.source_index(paper=['note.tex'], book=['other.tex'])
+        self.propose('First.\n')
+        self.source = self.source.with_name('other.tex')
+        self.source.write_text('Other.\n')
+        self.propose('Second.\n')
+        self.wait_for_targets(app, 1)
+        self.assertEqual(app.targets, [None])
+
+    def test_markdown_uses_active_library_entry(self):
+        app = self.library(current=True)
+        self.source = self.source.with_suffix('.md')
+        self.source.write_text('A paragraph.\n')
+        self.source_index(paper=[])
+        projects = self.source.parent / '.thoughts/library-projects.json'
+        projects.parent.mkdir(exist_ok=True)
+        doc = dict(source_file='note.md', filename='paper.pdf', included=True)
+        projects.write_text(json.dumps(dict(projects=[dict(documents=[doc])])))
+        self.propose('Another paragraph.\n')
+        self.wait_for_targets(app, 1)
+        self.assertEqual(app.targets, ['paper.pdf'])
 
     def test_burst_shares_one_sync_before_and_one_after(self):
         app = self.library(busy_first=True)
@@ -672,6 +735,10 @@ class ProposalSyncTest(unittest.TestCase):
 class DecideProposalTest(ProposalSyncTest):
     """thoughtsctl decide-proposal hands the request to the app unchanged (protocol/agent-proposals.md 10.7.3)."""
 
+    test_delivery_uses_one_document_and_does_not_certify_other_sources = None
+    test_shared_source_delivery_is_global = None
+    test_mixed_delivery_is_global = None
+    test_markdown_uses_active_library_entry = None
     test_burst_shares_one_sync_before_and_one_after = None
     test_failed_pdf_build_does_not_block_proposals = None
     test_failed_pdf_build_reported_by_an_earlier_app_does_not_block_proposals = None
@@ -708,6 +775,10 @@ class DecideProposalTest(ProposalSyncTest):
 class TodoCommandTest(ProposalSyncTest):
     """thoughtsctl hands to-do requests to the app unchanged; the app checks them (shell/todocommands.h)."""
 
+    test_delivery_uses_one_document_and_does_not_certify_other_sources = None
+    test_shared_source_delivery_is_global = None
+    test_mixed_delivery_is_global = None
+    test_markdown_uses_active_library_entry = None
     test_burst_shares_one_sync_before_and_one_after = None
     test_failed_pdf_build_does_not_block_proposals = None
     test_failed_pdf_build_reported_by_an_earlier_app_does_not_block_proposals = None

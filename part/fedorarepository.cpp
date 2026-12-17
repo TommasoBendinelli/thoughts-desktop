@@ -6316,6 +6316,9 @@ QJsonObject FedoraRepository::readerSyncPlanRequest(const QString &target)
     for (const QJsonValue &value : generation.value(QStringLiteral("publications")).toArray()) {
         const QJsonObject publication = value.toObject();
         const QString filename = publication.value(QStringLiteral("filename")).toString();
+        if (!target.isEmpty() && filename != target) {
+            continue;
+        }
         const QString digest = publication.value(QStringLiteral("sha256")).toString();
         const qint64 size = publication.value(QStringLiteral("size_bytes")).toInteger(-1);
         const QFileInfo pdf(current.filePath(filename));
@@ -6324,18 +6327,37 @@ QJsonObject FedoraRepository::readerSyncPlanRequest(const QString &target)
             pdfDeltaBases.insert(digest);
         }
     }
-    const QString sourceIndexDigest = generation.value(QStringLiteral("source_index_sha256")).toString();
-    const QString sourceIndexPath = current.filePath(QStringLiteral(".thoughts-source-index.json"));
-    const QFileInfo sourceIndexInfo(sourceIndexPath);
-    if (Internal::verifyReaderObjectWithCache(store, sourceIndexPath, sourceIndexDigest, sourceIndexInfo.isFile() ? sourceIndexInfo.size() : -1, QStringLiteral("source_index"), QStringLiteral("source_index"))) {
-        known.insert(sourceIndexDigest);
-    }
-
+    const QJsonObject state = readRepositoryState();
     const QDir bundleRoot(QDir(m_stateRoot).filePath(QStringLiteral("source-bundle")));
     const QDir objects(bundleRoot.filePath(QStringLiteral("objects")));
-    for (const QFileInfo &object : objects.entryInfoList(QDir::Files, QDir::Name)) {
+    const auto checkObject = [&](const QFileInfo &object) {
         if (Internal::verifyReaderObjectWithCache(store, object.absoluteFilePath(), object.fileName(), object.size(), QStringLiteral("source"))) {
             known.insert(object.fileName());
+        }
+    };
+    if (target.isEmpty()) {
+        const QString sourceIndexDigest = generation.value(QStringLiteral("source_index_sha256")).toString();
+        const QString sourceIndexPath = current.filePath(QStringLiteral(".thoughts-source-index.json"));
+        const QFileInfo sourceIndexInfo(sourceIndexPath);
+        if (Internal::verifyReaderObjectWithCache(store, sourceIndexPath, sourceIndexDigest, sourceIndexInfo.isFile() ? sourceIndexInfo.size() : -1, QStringLiteral("source_index"), QStringLiteral("source_index"))) {
+            known.insert(sourceIndexDigest);
+        }
+        for (const QFileInfo &object : objects.entryInfoList(QDir::Files, QDir::Name)) {
+            checkObject(object);
+        }
+    } else {
+        // The document plan covers just this publication and its transitive
+        // source objects. A changed publication still gets a complete Library
+        // plan before activation. Never advertise an unverified dependency.
+        const QJsonObject publication = currentPublicationForTarget(state, target);
+        QSet<QString> required;
+        if (sourceArtifactRequirements(bundleRoot, publication, &required, nullptr)) {
+            required.insert(publication.value(QStringLiteral("source_artifact_sha256")).toString());
+            for (const QString &digest : std::as_const(required)) {
+                if (validSha256(digest)) {
+                    checkObject(QFileInfo(objects.filePath(digest)));
+                }
+            }
         }
     }
 
@@ -6375,7 +6397,6 @@ QJsonObject FedoraRepository::readerSyncPlanRequest(const QString &target)
     if (allowPdfDelta) {
         capabilities.append(QStringLiteral("pdf_delta_v1"));
     }
-    const QJsonObject state = readRepositoryState();
     QJsonObject request {
         {QStringLiteral("contract_version"), 2},
         {QStringLiteral("source_profile"), QStringLiteral("reader-v1")},

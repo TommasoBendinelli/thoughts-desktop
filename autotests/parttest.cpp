@@ -12636,16 +12636,30 @@ void PartTest::testReaderPlanAdvertisesOnlyVerifiedPdfDeltaBases()
     QCOMPARE(generation.write(manifestBytes), manifestBytes.size());
     generation.close();
 
-    const auto planRequest = [repository]() {
+    const auto planRequest = [repository](const QString &target = QString()) {
         QJsonObject result;
         const bool invoked = QMetaObject::invokeMethod(repository,
                                                        "readerSyncPlanRequest",
                                                        Qt::DirectConnection,
                                                        Q_RETURN_ARG(QJsonObject, result),
-                                                       Q_ARG(QString, QString()));
+                                                       Q_ARG(QString, target));
         return invoked ? result : QJsonObject();
     };
+    const QByteArray unrelatedBytes = QByteArrayLiteral("unrelated cached source");
+    const QString unrelatedDigest = QString::fromLatin1(QCryptographicHash::hash(unrelatedBytes, QCryptographicHash::Sha256).toHex());
+    const QDir objects(QDir(stateRoot.path()).filePath(QStringLiteral("source-bundle/objects")));
+    QVERIFY(QDir().mkpath(objects.path()));
+    QFile unrelated(objects.filePath(unrelatedDigest));
+    QVERIFY(unrelated.open(QIODevice::WriteOnly));
+    QCOMPARE(unrelated.write(unrelatedBytes), unrelatedBytes.size());
+    unrelated.close();
+    const QJsonObject scoped = planRequest(QStringLiteral("paper.pdf"));
+    QCOMPARE(scoped.value(QStringLiteral("known_object_sha256s")).toArray(), QJsonArray {pdfSha256});
+    const QJsonObject other = planRequest(QStringLiteral("other.pdf"));
+    QCOMPARE(other.value(QStringLiteral("target_pdf_filename")).toString(), QStringLiteral("other.pdf"));
+    QVERIFY(other.value(QStringLiteral("known_object_sha256s")).toArray().isEmpty());
     const QJsonObject request = planRequest();
+    QVERIFY(request.value(QStringLiteral("known_object_sha256s")).toArray().contains(QJsonValue(unrelatedDigest)));
     if (!request.value(QStringLiteral("capabilities")).toArray().contains(QJsonValue(QStringLiteral("pdf_delta_v1")))) {
         QSKIP("This Desktop build has no zstd support.");
     }
@@ -12660,6 +12674,7 @@ void PartTest::testReaderPlanAdvertisesOnlyVerifiedPdfDeltaBases()
     const QJsonObject afterTamper = planRequest();
     QVERIFY(afterTamper.value(QStringLiteral("pdf_delta_base_sha256s")).toArray().isEmpty());
     QVERIFY(!afterTamper.value(QStringLiteral("known_object_sha256s")).toArray().contains(QJsonValue(pdfSha256)));
+    QVERIFY(planRequest(QStringLiteral("paper.pdf")).value(QStringLiteral("known_object_sha256s")).toArray().isEmpty());
 
     repository->m_libraryPdfDeltaFallbackRequested = true;
     const QJsonObject fallback = planRequest();

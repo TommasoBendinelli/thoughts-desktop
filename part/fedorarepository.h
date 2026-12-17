@@ -194,7 +194,7 @@ public:
     void captureDocument(const QString &pdfStem);
     OKULARPART_EXPORT bool captureCommentRecords(const QString &docsRoot, const QString &pdfStem, const QList<QJsonObject> &records, const QString &verifiedFallbackPdfSha256 = QString(), const QSet<QString> &createdCommentIds = {});
     OKULARPART_EXPORT void syncNow(const QString &traceId = QString(), bool conditionalRenderCheck = true);
-    void syncDocument(const QString &target, bool publishSources, const QString &traceId = QString());
+    OKULARPART_EXPORT void syncDocument(const QString &target, bool publishSources, const QString &traceId = QString());
     OKULARPART_EXPORT ManualSyncState manualSyncState() const;
     QString manualSyncTarget() const;
     QString manualSyncOperationId() const;
