@@ -50,6 +50,11 @@
 #include "projectsharedialog.h"
 #include "agentproposalparser.h"
 #include "developerlog.h"
+#include "icscalendar.h"
+#include "thoughtsicons.h"
+#include "todaycalendar.h"
+#include "todos.h"
+#include "todospage.h"
 #include "librarysearch.h"
 #include "readerdisplaytitle.h"
 #include "reviewdocumenttools.h"
@@ -4445,6 +4450,12 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         else m_mentalModelView->reload();
     });
     m_tabs->addTab(m_reviewPage, i18n("Review"));
+    // The phone's tab icons, with their names beside them, on a flat bar.
+    m_tabs->setDocumentMode(true);
+    m_tabs->setIconSize(QSize(18, 18));
+    m_tabs->tabBar()->setDrawBase(false);
+    m_tabs->tabBar()->setExpanding(false);
+    updateTabIcons();
     // Preserve the comments surface for direct callers; the application entry
     // point explicitly selects Projects before presenting Thoughts Overview.
     m_tabs->setCurrentWidget(m_commentsPage);
@@ -4605,8 +4616,32 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
             }
         }
     };
-    createBrowser(m_notesPage, true);
+    // The comment browser the To-dos tab had before the To-dos page: kept, out of sight, because
+    // the overview's selection, editor and history code still reads both browsers.
+    auto *legacyNotes = new QWidget(m_notesPage);
+    legacyNotes->setObjectName(QStringLiteral("notesOverviewLegacyBrowser"));
+    new QVBoxLayout(legacyNotes);
+    legacyNotes->hide();
+    createBrowser(legacyNotes, true);
     createBrowser(m_commentsPage, false);
+    {
+        // Tests never read the Keychain or the Mac's calendars.
+        const bool test = QStandardPaths::isTestModeEnabled();
+        auto addresses = std::make_shared<QStringList>();
+        auto *feed = test ? new CalendarAddressFeed(this, [addresses] { return *addresses; },
+                                                    [addresses](const QStringList &list, QString *) {
+                                                        *addresses = list;
+                                                        return true;
+                                                    })
+                          : new CalendarAddressFeed(this);
+        m_todosPage = new TodosPage(test ? new TodayCalendar(this) : TodayCalendar::create(this), feed, m_notesPage);
+        notesPageLayout->addWidget(m_todosPage);
+        connect(m_todosPage, &TodosPage::createRequested, this, &CommentsOverview::createTodo);
+        connect(m_todosPage, &TodosPage::changeRequested, this, &CommentsOverview::changeTodo);
+        connect(m_todosPage, &TodosPage::attachmentOpenRequested, this, [this](const QJsonObject &attachment) {
+            Q_EMIT noteAttachmentOpenRequested(attachment.toVariantMap());
+        });
+    }
     applyBrowserColumns(m_notesBrowser);
     applyBrowserColumns(m_commentsBrowser);
 
@@ -5324,15 +5359,19 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         if (m_tabs->widget(index) == m_reviewPage) {
             if (m_reviewPage->currentWidget() == m_reviewCardsWidget) m_reviewCardsWidget->ensureLoaded();
             else m_mentalModelView->reload();
-        } else if (m_tabs->widget(index) == m_commentsPage || m_tabs->widget(index) == m_notesPage) {
-            const bool notes = m_tabs->widget(index) == m_notesPage;
-            if (notes != m_notesActive) {
+        } else if (m_tabs->widget(index) == m_notesPage) {
+            m_todosPage->activate();
+        } else if (m_tabs->widget(index) == m_commentsPage) {
+            if (m_notesActive) {
                 if (m_operationPending || !resolveDirtyEditor()) {
                     const QSignalBlocker blocker(m_tabs);
-                    m_tabs->setCurrentWidget(m_notesActive ? m_notesPage : m_commentsPage);
+                    m_tabs->setCurrentWidget(m_notesPage);
                     return;
                 }
-                activateBrowser(notes ? m_notesBrowser : m_commentsBrowser);
+                activateBrowser(m_commentsBrowser);
+            } else if (!m_editorDirty && !m_operationPending) {
+                // Back from another tab: the editor shows the selected annotation as it is now.
+                loadComment(m_table->currentIndex());
             }
             m_search->setFocus(Qt::OtherFocusReason);
         } else if (m_tabs->widget(index) == m_diaryPage) {
@@ -5394,8 +5433,18 @@ QString CommentsOverview::selectedDocument() const
     return item && (kind == DocumentListEntry || kind == ComponentListEntry) ? item->data(0, Qt::UserRole).toString() : QString();
 }
 
-void CommentsOverview::setFedoraProjections(const QJsonObject &projections)
+void CommentsOverview::setFedoraProjections(const QJsonObject &received)
 {
+    // A to-do saved here and not yet in the durable queue keeps its newer revision: a snapshot taken
+    // before the save would otherwise show the old text and let the next change reuse its revision.
+    QJsonObject projections = received;
+    for (auto it = m_pendingTodoSaves.cbegin(); it != m_pendingTodoSaves.cend(); ++it) {
+        const QString key = QStringLiteral("logical_comment\ncomments\n") + it.key();
+        const QJsonObject mine = m_fedoraProjections.value(key).toObject();
+        if (!mine.isEmpty() && mine.value(QStringLiteral("revision")).toInteger() > projections.value(key).toObject().value(QStringLiteral("revision")).toInteger()) {
+            projections.insert(key, mine);
+        }
+    }
     const QJsonObject sourceLocations = Thoughts::sourceLocationIndex(m_docsRoot);
     const bool sourceLocationsChanged = sourceLocations != m_reviewSourceLocationIndex;
     m_reviewSourceLocationIndex = sourceLocations;
@@ -5420,6 +5469,7 @@ void CommentsOverview::setFedoraProjections(const QJsonObject &projections)
     const bool onlyConversations = !alreadyDisplayed && Thoughts::AgentConversations::onlyConversationChanges(previous, incoming);
     m_fedoraProjections = projections;
     ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
     if (alreadyDisplayed) {
         if (sourceLocationsChanged) reloadReviewCards();
         return;
@@ -6281,7 +6331,12 @@ bool CommentsOverview::revealComment(const QString &pdfPath, const QString &anno
             return true;
         }
     }
-    m_tabs->setCurrentWidget(note ? m_notesPage : m_commentsPage);
+    if (note) {
+        m_tabs->setCurrentWidget(m_notesPage);
+        m_todosPage->selectTodo(annotationId);
+        return true;
+    }
+    m_tabs->setCurrentWidget(m_commentsPage);
     resetBrowserFilters();
     selectComment(pdfPath, annotationId);
     if (m_currentComment.isValid() && m_currentPdfPath == pdfPath && m_currentAnnotationId == annotationId) {
@@ -6327,6 +6382,9 @@ void CommentsOverview::showEvent(QShowEvent *event)
 void CommentsOverview::changeEvent(QEvent *event)
 {
     QDialog::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange) {
+        if (m_tabs) updateTabIcons();
+    }
     if (event->type() == QEvent::WindowStateChange && m_libraryTreeDirty && libraryTreeOnScreen()) {
         m_libraryTreeDirtySince.start();
         m_libraryTreeTimer->start();
@@ -7700,6 +7758,69 @@ QJsonObject CommentsOverview::standaloneNotePayload(const QString &contents, con
         {QStringLiteral("project"), QJsonValue(QJsonValue::Null)},
         {QStringLiteral("scope"), QJsonObject {{QStringLiteral("state"), QStringLiteral("standalone")}}},
     };
+}
+
+void CommentsOverview::createTodo(const QJsonObject &values)
+{
+    const QJsonObject blank = standaloneNotePayload(values.value(QStringLiteral("contents")).toString(), QDateTime::currentDateTime());
+    const QJsonObject payload = Todos::created(blank, values, QString::fromUtf8(QTimeZone::systemTimeZoneId()));
+    const QString id = payload.value(QStringLiteral("comment_id")).toString();
+    // Shown at once; the durable queue publishes it at the next Sync.
+    m_fedoraProjections.insert(QStringLiteral("logical_comment\ncomments\n") + id, payload);
+    ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
+    ++m_pendingTodoSaves[id];
+    Q_EMIT logicalCommentMutationRequested(payload.toVariantMap(), CreateOperation, QString(), id);
+}
+
+void CommentsOverview::changeTodo(const QString &todoId, const QJsonObject &values)
+{
+    // A copy: the page passes its selection, which showing the change can move.
+    const QString id = todoId;
+    const QString key = QStringLiteral("logical_comment\ncomments\n") + id;
+    const QJsonObject previous = m_fedoraProjections.value(key).toObject();
+    const QJsonObject payload = Todos::changed(previous, values, Thoughts::Platform::desktopOriginId(), QDateTime::currentDateTime(),
+                                               QString::fromUtf8(QTimeZone::systemTimeZoneId()));
+    if (payload.isEmpty()) return;
+    m_fedoraProjections.insert(key, payload);
+    ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
+    // The comment list behind the Library's search follows: an edit at once, done and undone after a reload.
+    const bool doneOrBack = payload.value(QStringLiteral("deleted")).toBool() != previous.value(QStringLiteral("deleted")).toBool();
+    if (!doneOrBack) {
+        for (TrackedCommentDocument &document : m_documents) {
+            for (TrackedComment &comment : document.comments) {
+                if (comment.logicalComment && comment.id == id) {
+                    comment.contents = payload.value(QStringLiteral("contents")).toString();
+                    comment.logicalPayload = payload;
+                }
+            }
+        }
+    }
+    ++m_pendingTodoSaves[id];
+    if (doneOrBack) m_reloadAfterTodoSave.insert(id);
+    Q_EMIT logicalCommentMutationRequested(payload.toVariantMap(), EditOperation, QString(), id);
+}
+
+void CommentsOverview::updateTabIcons()
+{
+    const QPalette palette = m_tabs->palette();
+    const QColor text = palette.color(QPalette::WindowText);
+    const QColor muted = QColor::fromRgbF(float(text.redF() * 0.62 + palette.color(QPalette::Window).redF() * 0.38),
+                                          float(text.greenF() * 0.62 + palette.color(QPalette::Window).greenF() * 0.38),
+                                          float(text.blueF() * 0.62 + palette.color(QPalette::Window).blueF() * 0.38));
+    const QColor accent = palette.color(QPalette::Highlight);
+    const QList<QPair<QWidget *, Icons::Name>> tabs {{m_summaryPage, Icons::Name::Projects}, {m_notesPage, Icons::Name::Todos}, {m_diaryPage, Icons::Name::Diary},
+                                                     {m_commentsPage, Icons::Name::Annotations}, {m_reviewPage, Icons::Name::Review}};
+    for (const auto &[page, name] : tabs) {
+        const int index = m_tabs->indexOf(page);
+        if (index >= 0) m_tabs->setTabIcon(index, Icons::icon(name, muted, accent));
+    }
+    m_tabs->tabBar()->setStyleSheet(QStringLiteral(
+        "QTabBar::tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 6px 14px 5px 10px; margin: 0px 3px; color: %1; }"
+        "QTabBar::tab:selected { color: %2; border-bottom: 2px solid %3; }"
+        "QTabBar::tab:hover:!selected { color: %2; }")
+        .arg(muted.name(), text.name(), accent.name()));
 }
 
 void CommentsOverview::createDiaryEntry()
@@ -11258,6 +11379,18 @@ void CommentsOverview::completeOperation(Operation operation, const QString &pdf
         } else {
             // The text stays in the field, so it can be saved again.
             m_diarySummary->setText(error.isEmpty() ? i18n("The diary entry could not be saved.") : error);
+        }
+        return;
+    }
+    // To-dos are saved from the To-dos tab; the comment browsers are not involved.
+    if ((operation == CreateOperation || operation == EditOperation) && m_pendingTodoSaves.contains(annotationId)) {
+        if (--m_pendingTodoSaves[annotationId] <= 0) m_pendingTodoSaves.remove(annotationId);
+        if (!result.value(QStringLiteral("success")).toBool()) {
+            const QString error = result.value(QStringLiteral("error")).toString();
+            m_todosPage->showProblem(error.isEmpty() ? i18n("The to-do could not be saved.") : error);
+            requestReload();
+        } else if (operation == CreateOperation || m_reloadAfterTodoSave.remove(annotationId)) {
+            requestReload();
         }
         return;
     }

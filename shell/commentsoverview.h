@@ -69,6 +69,7 @@ namespace Thoughts
 struct ReviewCard;
 class ReviewCardsWidget;
 class MentalModelView;
+class TodosPage;
 class LibrarySearchField;
 struct LibrarySearchHit;
 
@@ -727,6 +728,13 @@ private:
     QLabel *m_diarySummary = nullptr;
     QString m_pendingDiaryCreateId;
     QSet<QString> m_pendingDiaryEditIds;
+    // The To-dos tab, and how many of its saves of each to-do are still on their way to the queue.
+    TodosPage *m_todosPage = nullptr;
+    QHash<QString, int> m_pendingTodoSaves;
+    QSet<QString> m_reloadAfterTodoSave; // Done or brought back: the comment list is read again.
+    void createTodo(const QJsonObject &values);
+    void changeTodo(const QString &id, const QJsonObject &values);
+    void updateTabIcons();
     QSet<QString> m_pendingDiaryDeleteIds;
     void populateDiary();
     // The comments on passages come from the projections: rebuilt whenever the rows are.

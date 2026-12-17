@@ -4,6 +4,21 @@ include_directories(
   ${CMAKE_CURRENT_BINARY_DIR}/../
 )
 
+# The To-dos tab (todospage.h): the page, the to-dos it reads, calendar addresses and the phone's
+# icons. A library, so that the tests that build the Library window link it too; the Mac's
+# calendar (todaycalendarmac.mm, EventKit) is the app's own.
+add_library(thoughtstodos STATIC
+    icscalendar.cpp
+    thoughtsicons.cpp
+    todaycalendar.cpp
+    todos.cpp
+    todospage.cpp
+)
+target_link_libraries(thoughtstodos
+    PUBLIC Qt6::Widgets Qt6::Network
+    PRIVATE Qt6::Svg KF6::ConfigCore KF6::I18n KF6::WidgetsAddons thoughtsplatform
+)
+
 # okular
 
 set(okular_SRCS
@@ -99,7 +114,8 @@ list(APPEND okular_SRCS "${CMAKE_CURRENT_BINARY_DIR}/mental-model.qrc")
 if(APPLE)
     enable_language(OBJCXX)
     set_source_files_properties(agentnotepicturesmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    list(APPEND okular_SRCS agentnotepicturesmac.mm macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm documentsharemac.mm)
+    set_source_files_properties(todaycalendarmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND okular_SRCS agentnotepicturesmac.mm macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm documentsharemac.mm todaycalendarmac.mm)
 else()
     list(APPEND okular_SRCS readerchrome.cpp)
 endif()
@@ -110,12 +126,12 @@ endif()
 
 add_executable(thoughts ${okular_SRCS})
 
-target_link_libraries(thoughts okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera OpenSSL::Crypto Poppler::Qt6 Qt6::Concurrent Qt6::Network Qt6::Sql KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui)
+target_link_libraries(thoughts okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera thoughtstodos OpenSSL::Crypto Poppler::Qt6 Qt6::Concurrent Qt6::Network Qt6::Sql KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui)
 if (TARGET Qt6::DBus)
     target_link_libraries(thoughts Qt6::DBus)
 endif()
 if(APPLE)
-    target_link_libraries(thoughts "-framework UserNotifications" "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    target_link_libraries(thoughts "-framework UserNotifications" "-framework Quartz" "-framework AVFoundation" "-framework EventKit" "-weak_framework PhotosUI")
 endif()
 if (HAVE_X11)
     target_link_libraries(thoughts Qt6::GuiPrivate)

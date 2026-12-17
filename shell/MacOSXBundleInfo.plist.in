@@ -34,6 +34,12 @@
         <key>NSAllowsArbitraryLoadsInWebContent</key>
         <true/>
     </dict>
+    <!-- The To-dos tab shows today's calendar entries and adds reminders (shell/todaycalendarmac.mm). -->
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Thoughts shows today's calendar entries beside your to-dos, and adds the reminders you create there.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Thoughts shows today's calendar entries beside your to-dos, and adds the reminders you create there.</string>
+
     <key>NSCameraUsageDescription</key>
     <string>Thoughts uses the camera when you choose Camera to attach a picture to a note.</string>
 

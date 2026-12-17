@@ -6,6 +6,7 @@
 */
 
 #include "../shell/commentsoverview.h"
+#include "../shell/todospage.h"
 #include "../part/agentconversations.h"
 #include "../core/htmllivepage.h"
 #include "../shell/addlivepagedialog.h"
@@ -90,6 +91,7 @@
 #include "../part/reviewcardfeedback.h"
 
 #include <QTest>
+#include <QListView>
 #include <QTabWidget>
 #include <QTextCursor>
 #include <QTimeZone>
@@ -654,8 +656,7 @@ private Q_SLOTS:
     void testNoteAutosaveRejectsStaleRefresh();
     void testNoteUndoPreservesCalendar();
     void testStandaloneNoteAttachmentOpen();
-    void testStandaloneNoteDeleteActions_data();
-    void testStandaloneNoteDeleteActions();
+    void testTodoDoneAndUndo();
     void testNotesNavigationCountsAndMutations();
     void testTodosHiddenUntilTheirDate();
     void testDiaryEntriesListedInDiaryNotTodos();
@@ -844,58 +845,60 @@ void CommentsOverviewTest::testNoteAutosaveRejectsStaleRefresh()
         {QStringLiteral("comment_id"), QStringLiteral("note-race")},
         {QStringLiteral("thread_root_id"), QStringLiteral("note-race")},
         {QStringLiteral("revision"), 2}, {QStringLiteral("contents"), QStringLiteral("Old text")},
+        {QStringLiteral("updated_at"), QStringLiteral("2026-09-01T10:00:00.000Z")},
         {QStringLiteral("subtype"), QStringLiteral("Note")}, {QStringLiteral("origin"), QJsonValue::Null},
+        {QStringLiteral("project_name"), QStringLiteral("Left over")},
         {QStringLiteral("scope"), QJsonObject {{QStringLiteral("state"), QStringLiteral("standalone")}}}};
     const QString key = QStringLiteral("logical_comment\ncomments\nnote-race");
     Thoughts::CommentsOverview overview(root.path());
     overview.setFedoraProjections({{key, note}});
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    QTRY_COMPARE(overview.m_table->model()->rowCount(), 1);
-    QTRY_VERIFY(!overview.m_fullReloadRunning);
-    overview.selectComment(QString(), QStringLiteral("note-race"));
-    QVERIFY(overview.m_currentComment.isValid());
-    const auto staleDocuments = overview.m_documents;
-    const auto staleGeneration = overview.m_commentGeneration;
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QVERIFY(list);
+    QVERIFY(overview.m_notesPage->isAncestorOf(list));
+    QCOMPARE(list->model()->rowCount(), 1);
     QSignalSpy mutations(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
-    QVERIFY(overview.m_noteDateFields->isVisible());
-    overview.m_noteDueDate->setText(QStringLiteral("2026-10-02"));
-    overview.m_commentEditor->setPlainText(QStringLiteral("Latest complete note"));
-    overview.saveSelectedComment();
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Latest complete note")}, {QStringLiteral("calendar_date"), QStringLiteral("2026-10-02")}});
     QCOMPARE(mutations.size(), 1);
     const auto saved = QJsonObject::fromVariantMap(mutations.first().first().toMap());
+    QCOMPARE(mutations.first().at(1).toInt(), static_cast<int>(Thoughts::CommentsOverview::EditOperation));
     QCOMPARE(saved.value(QStringLiteral("revision")).toInt(), 3);
     QCOMPARE(saved.value(QStringLiteral("calendar_date")).toString(), QStringLiteral("2026-10-02"));
+    QVERIFY(!saved.value(QStringLiteral("calendar_zone_id")).toString().isEmpty());
     QVERIFY(saved.value(QStringLiteral("project")).isNull());
-    QVERIFY(!overview.m_editorDirty);
-    const auto cursor = overview.m_commentEditor->textCursor().position();
-    overview.finishFullReload(staleDocuments, true, staleGeneration);
-    QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Latest complete note"));
-    QCOMPARE(overview.m_commentEditor->textCursor().position(), cursor);
-    QCOMPARE(overview.m_documents.first().comments.first().logicalPayload.value(QStringLiteral("revision")).toInt(), 3);
-    overview.m_reloadTimer->stop();
-    overview.m_fullReloadScheduled = false;
-    auto echo = saved;
-    echo.insert(QStringLiteral("content_updated_at"), saved.value(QStringLiteral("updated_at")));
-    overview.setFedoraProjections({{key, echo}});
-    QVERIFY(!overview.m_fullReloadRunning);
-    QVERIFY(!overview.m_fullReloadScheduled);
-    overview.m_commentEditor->setPlainText(QStringLiteral("Next edit"));
-    overview.saveSelectedComment();
+    QVERIFY(!saved.contains(QStringLiteral("project_name")));
+    // A snapshot taken before the save reached the queue keeps the newer revision.
+    overview.setFedoraProjections({{key, note}});
+    QCOMPARE(overview.m_fedoraProjections.value(key).toObject().value(QStringLiteral("revision")).toInt(), 3);
+    overview.m_todosPage->selectTodo(QStringLiteral("note-race"));
+    QCOMPARE(overview.findChild<QPlainTextEdit *>(QStringLiteral("todosDetailText"))->toPlainText(), QStringLiteral("Latest complete note"));
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Next edit")}});
     QCOMPARE(QJsonObject::fromVariantMap(mutations.last().first().toMap()).value(QStringLiteral("revision")).toInt(), 4);
-    // Historical undo content must still extend the latest revision.
-    const auto undo = overview.logicalMutationPayload(note, overview.currentEditorState(), false);
-    QCOMPARE(undo.value(QStringLiteral("revision")).toInt(), 5);
-    overview.m_noteDueDate->clear();
-    overview.saveSelectedComment();
+    // Nothing changed: nothing is sent.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Next edit")}});
+    QCOMPARE(mutations.size(), 2);
+    // Clearing the date clears its time.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("calendar_time"), QStringLiteral("09:30")}});
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("calendar_date"), QString()}});
     const auto cleared = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QCOMPARE(cleared.value(QStringLiteral("revision")).toInt(), 6);
     QVERIFY(cleared.value(QStringLiteral("calendar_date")).toString().isEmpty());
     QVERIFY(cleared.value(QStringLiteral("calendar_time")).toString().isEmpty());
-    overview.m_noteDueDate->setText(QStringLiteral("not a date"));
-    QString error;
-    overview.currentMetadataPatch(&error);
-    QVERIFY(!error.isEmpty());
-    overview.m_noteDueDate->clear();
+    // Once every save is queued, the server's answer counts again.
+    for (int i = 0; i < 4; ++i) {
+        overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-race"), {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    }
+    QVERIFY(overview.m_pendingTodoSaves.isEmpty());
+    auto echo = cleared;
+    echo.insert(QStringLiteral("content_updated_at"), cleared.value(QStringLiteral("updated_at")));
+    overview.setFedoraProjections({{key, echo}});
+    QCOMPARE(overview.m_fedoraProjections.value(key).toObject(), echo);
+    // A failed save says so on the page.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("priority"), QStringLiteral("high")}});
+    overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-race"), {{QStringLiteral("success"), false}, {QStringLiteral("error"), QStringLiteral("Queue full")}});
+    QCOMPARE(overview.findChild<KMessageWidget *>(QStringLiteral("todosNotice"))->text(), QStringLiteral("Queue full"));
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testNoteUndoPreservesCalendar()
@@ -929,22 +932,14 @@ void CommentsOverviewTest::testStandaloneNoteCreation()
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
 
-    auto *button = overview.findChild<QPushButton *>(QStringLiteral("notesOverviewAddNote"));
-    QVERIFY(button);
-    QVERIFY(button->isVisible());
-    QCOMPARE(button->text(), QStringLiteral("+"));
-    QCOMPARE(button->accessibleName(), QStringLiteral("Add To-do"));
+    auto *text = overview.findChild<QLineEdit *>(QStringLiteral("todosAddText"));
+    QVERIFY(text);
+    QVERIFY(text->isVisible());
+    QCOMPARE(text->accessibleName(), QStringLiteral("New to-do"));
 
     QSignalSpy mutationRequested(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
-    QTimer::singleShot(0, &overview, [] {
-        auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
-        QVERIFY(dialog);
-        auto *editor = dialog->findChild<QPlainTextEdit *>();
-        QVERIFY(editor);
-        editor->setPlainText(QStringLiteral("A new standalone thought."));
-        dialog->accept();
-    });
-    QTest::mouseClick(button, Qt::LeftButton);
+    text->setText(QStringLiteral("A new standalone thought."));
+    QTest::keyClick(text, Qt::Key_Return);
 
     QCOMPARE(mutationRequested.size(), 1);
     const QVariantList arguments = mutationRequested.constFirst();
@@ -960,10 +955,18 @@ void CommentsOverviewTest::testStandaloneNoteCreation()
     QVERIFY(payload.value(QStringLiteral("origin")).isNull());
     QVERIFY(payload.value(QStringLiteral("project")).isNull());
     QVERIFY(!payload.contains(QStringLiteral("linking")));
+    QVERIFY(!payload.value(QStringLiteral("deleted")).toBool());
     QCOMPARE(payload.value(QStringLiteral("scope")).toMap().value(QStringLiteral("state")).toString(), QStringLiteral("standalone"));
     QCOMPARE(arguments.at(1).toInt(), static_cast<int>(Thoughts::CommentsOverview::CreateOperation));
     QVERIFY(arguments.at(2).toString().isEmpty());
     QCOMPARE(arguments.at(3).toString(), id);
+    // Shown at once, before Sync.
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QCOMPARE(list->model()->rowCount(), 1);
+    QCOMPARE(list->model()->index(0, 0).data(Qt::UserRole + 1).toString(), id);
+    overview.completeOperation(Thoughts::CommentsOverview::CreateOperation, QString(), id, {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    QVERIFY(overview.m_pendingTodoSaves.isEmpty());
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
@@ -983,13 +986,10 @@ void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
     overview.setFedoraProjections(projections);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    auto *table = overview.findChild<QTreeView *>(QStringLiteral("notesOverviewTable"));
-    QVERIFY(table);
-    QTRY_COMPARE(table->model()->rowCount(), 1);
-    table->setCurrentIndex(table->model()->index(0, 0));
-    auto *attachments = overview.findChild<QWidget *>(QStringLiteral("commentsOverviewNoteAttachments"));
+    overview.m_todosPage->selectTodo(QStringLiteral("note-photo"));
+    auto *attachments = overview.findChild<QWidget *>(QStringLiteral("todosDetailAttachments"));
     QVERIFY(attachments);
-    QTRY_VERIFY(!attachments->isHidden());
+    QVERIFY(attachments->isVisible());
     auto buttons = attachments->findChildren<QPushButton *>();
     QCOMPARE(buttons.size(), 1);
     QVERIFY(buttons.first()->text().contains(QStringLiteral("Picture.jpg")));
@@ -999,16 +999,8 @@ void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
     QCOMPARE(QJsonObject::fromVariantMap(requested.first().first().toMap()), attachment);
 }
 
-void CommentsOverviewTest::testStandaloneNoteDeleteActions_data()
+void CommentsOverviewTest::testTodoDoneAndUndo()
 {
-    QTest::addColumn<int>("selectedCount");
-    QTest::newRow("single") << 1;
-    QTest::newRow("batch") << 2;
-}
-
-void CommentsOverviewTest::testStandaloneNoteDeleteActions()
-{
-    QFETCH(int, selectedCount);
     QTemporaryDir root;
     QVERIFY(root.isValid());
     QJsonObject projections;
@@ -1017,6 +1009,7 @@ void CommentsOverviewTest::testStandaloneNoteDeleteActions()
         projections.insert(QStringLiteral("logical_comment\ncomments\n") + id,
                            QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("comment_id"), id},
                                         {QStringLiteral("thread_root_id"), id}, {QStringLiteral("revision"), 1},
+                                        {QStringLiteral("updated_at"), QStringLiteral("2026-09-0%1T10:00:00.000Z").arg(i + 1)},
                                         {QStringLiteral("contents"), QStringLiteral("Independent note %1.").arg(i)},
                                         {QStringLiteral("subtype"), QStringLiteral("Note")}, {QStringLiteral("deleted"), false},
                                         {QStringLiteral("origin"), QJsonValue::Null},
@@ -1026,62 +1019,33 @@ void CommentsOverviewTest::testStandaloneNoteDeleteActions()
     overview.setFedoraProjections(projections);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    auto *table = overview.findChild<QTreeView *>(QStringLiteral("notesOverviewTable"));
-    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("notesOverviewDocuments"));
-    auto *button = overview.findChild<QPushButton *>(QStringLiteral("commentsOverviewDelete"));
-    QVERIFY(table);
-    QVERIFY(tree);
-    QVERIFY(button);
-    QTRY_COMPARE(table->model()->rowCount(), 3);
-    table->selectionModel()->setCurrentIndex(table->model()->index(0, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-    if (selectedCount == 2) {
-        table->selectionModel()->select(table->model()->index(1, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
-    }
-    if (selectedCount == 1) { QVERIFY(button->isEnabled()); }
-    const QString survivor = table->model()->index(2, 0).data().toString();
-    Thoughts::CommentService service([&] {
-        QList<Thoughts::CommentRecord> records;
-        for (auto it = projections.begin(); it != projections.end(); ++it) {
-            const auto payload = it.value().toObject();
-            records.append({payload.value(QStringLiteral("comment_id")).toString(), {}, payload});
-        }
-        return records;
-    }, [&](const auto &changes, QString *) {
-        for (const auto &change : changes) projections.insert(QStringLiteral("logical_comment\ncomments\n") + change.after.id, change.after.payload);
-        return true;
-    }, [] { return QStringLiteral("2026-09-12T14:00:00Z"); }, QStringLiteral("test"));
-    QSignalSpy requests(&overview, &Thoughts::CommentsOverview::commentsDeleteRequested);
-    connect(&overview, &Thoughts::CommentsOverview::commentsDeleteRequested, &overview, [&](QList<Thoughts::TrackedCommentTarget> targets) {
-        QStringList ids;
-        for (const auto &target : targets) { QVERIFY(target.pdfPath.isEmpty()); ids.append(target.annotationId); }
-        const auto result = service.deleteComments(ids);
-        QVERIFY(result.success);
-        for (auto &target : targets) target.serviceToken = result.historyToken;
-        overview.setFedoraProjections(projections);
-        overview.completeBatchDelete(targets, {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
-    });
-    const auto history = [&](const QList<Thoughts::TrackedCommentTarget> &targets, bool undo) {
-        const auto result = undo ? service.undo(targets.first().serviceToken) : service.redo(targets.first().serviceToken);
-        QVERIFY(result.success);
-        overview.setFedoraProjections(projections);
-        overview.completeBatchHistoryOperation(undo ? Thoughts::CommentsOverview::UndoOperation : Thoughts::CommentsOverview::RedoOperation, targets, {{QStringLiteral("success"), true}});
-    };
-    connect(&overview, &Thoughts::CommentsOverview::commentsUndoRequested, &overview, [&](const auto &targets) { history(targets, true); });
-    connect(&overview, &Thoughts::CommentsOverview::commentsRedoRequested, &overview, [&](const auto &targets) { history(targets, false); });
-    if (selectedCount == 2) QTimer::singleShot(0, &overview, [] {
-        auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-        if (dialog) for (auto *action : dialog->buttons()) if (dialog->buttonRole(action) == QMessageBox::DestructiveRole) { action->click(); return; }
-    });
-    QTest::mouseClick(button, Qt::LeftButton);
-    QCOMPARE(requests.size(), 1);
-    overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3 - selectedCount);
-    QCOMPARE(table->model()->index(table->model()->rowCount() - 1, 0).data().toString(), survivor);
-    overview.undoOverviewChange(); overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3);
-    overview.redoOverviewChange(); overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3 - selectedCount);
-
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QVERIFY(list);
+    QCOMPARE(list->model()->rowCount(), 3);
+    QSignalSpy mutations(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
+    overview.m_todosPage->selectTodo(QStringLiteral("note-1"));
+    overview.findChild<QPushButton *>(QStringLiteral("todosDetailDone"))->click();
+    QCOMPARE(mutations.size(), 1);
+    QCOMPARE(mutations.last().at(3).toString(), QStringLiteral("note-1"));
+    const auto done = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QVERIFY(done.value(QStringLiteral("deleted")).toBool());
+    QCOMPARE(done.value(QStringLiteral("deletion_reason")).toString(), QStringLiteral("user_deleted"));
+    QCOMPARE(done.value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(list->model()->rowCount(), 2);
+    // Done and Undo read the Library again once queued.
+    overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-1"), {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    QVERIFY(overview.m_fullReloadScheduled || overview.m_reloadTimer->isActive() || overview.m_fullReloadRunning);
+    auto *notice = overview.findChild<KMessageWidget *>(QStringLiteral("todosNotice"));
+    QAction *undo = notice->findChild<QAction *>(QStringLiteral("todosUndoDone"));
+    QVERIFY(undo);
+    undo->trigger();
+    const auto back = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QCOMPARE(mutations.last().at(3).toString(), QStringLiteral("note-1"));
+    QVERIFY(!back.value(QStringLiteral("deleted")).toBool());
+    QVERIFY(!back.contains(QStringLiteral("deletion_reason")));
+    QCOMPARE(back.value(QStringLiteral("revision")).toInt(), 3);
+    QCOMPARE(list->model()->rowCount(), 3);
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testReviewCardsRefreshWhenSourceLocationsChange()
@@ -1424,12 +1388,9 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     QPersistentModelIndex persistentCurrent(current);
     comments.table->verticalScrollBar()->setValue(20);
     const int scroll = comments.table->verticalScrollBar()->value();
+    // The To-dos tab is its own page now; the annotation browser waits behind it.
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    notes.search->setText(QStringLiteral("Entry 1"));
-    notes.documentList->setCurrentItem(notes.documentList->topLevelItem(1)->child(0));
-    notes.table->setCurrentIndex(notes.proxy->index(0, 0));
-    QPersistentModelIndex noteCurrent(notes.table->currentIndex());
-    const int noteCount = notes.proxy->rowCount();
+    QVERIFY(overview.m_todosPage->isVisible());
     const QString screenshotDirectory = qEnvironmentVariable("THOUGHTS_TAB_SCREENSHOTS");
     if (!screenshotDirectory.isEmpty()) { QVERIFY(overview.grab().save(screenshotDirectory + QStringLiteral("/notes.png"))); }
     QSignalSpy libraryResets(overview.m_libraryTree->model(), &QAbstractItemModel::modelReset);
@@ -1447,9 +1408,7 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
         QVERIFY(comments.table->isExpanded(persistentCurrent));
         QCOMPARE(comments.table->verticalScrollBar()->value(), scroll);
         overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-        QCOMPARE(notes.search->text(), QStringLiteral("Entry 1"));
-        QCOMPARE(notes.table->currentIndex(), QModelIndex(noteCurrent));
-        QCOMPARE(notes.proxy->rowCount(), noteCount);
+        QVERIFY(overview.m_todosPage->isVisible());
     }
     QCOMPARE(libraryResets.size(), 0);
     QCOMPARE(commentRemovals.size(), 0);
@@ -1466,7 +1425,6 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     QCOMPARE(commentRemovals.size(), 0);
     QCOMPARE(noteRemovals.size(), 0);
     QVERIFY(persistentCurrent.isValid());
-    QVERIFY(noteCurrent.isValid());
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Entry updated remotely"));
     QCOMPARE(overview.m_table->currentIndex(), QModelIndex(persistentCurrent));
@@ -1481,11 +1439,11 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     overview.populateComments();
     overview.loadComment(persistentCurrent);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Entry updated remotely"));
-    // Dirty edits cannot be discarded by switching while persistence is pending.
+    // A draft waiting to be saved survives a visit to the To-dos tab.
     overview.setOperationPending(true);
     overview.m_commentEditor->setPlainText(QStringLiteral("Unsaved local draft"));
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    QCOMPARE(overview.m_tabs->currentWidget(), overview.m_commentsPage);
+    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Unsaved local draft"));
     overview.m_editorDirty = false;
     overview.m_autoSaveTimer->stop();
@@ -1565,15 +1523,21 @@ void CommentsOverviewTest::testOverviewTabs()
     QCOMPARE(overview.m_tabs->tabText(3), QStringLiteral("Annotations"));
     QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review"));
     QCOMPARE(overview.m_typeFilter->itemText(4), QStringLiteral("Comments"));
+    // The phone's icons, with the names beside them.
+    for (int i = 0; i < overview.m_tabs->count(); ++i) QVERIFY2(!overview.m_tabs->tabIcon(i).isNull(), qPrintable(overview.m_tabs->tabText(i)));
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    QVERIFY(overview.m_notesPage->isAncestorOf(overview.m_table));
-    QVERIFY(overview.m_typeFilter->isHidden());
+    QVERIFY(overview.m_notesPage->isAncestorOf(overview.m_todosPage));
+    QVERIFY(!overview.m_notesPage->isAncestorOf(overview.m_table) || !overview.m_table->isVisibleTo(overview.m_notesPage));
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QVERIFY(overview.m_commentsPage->isAncestorOf(overview.m_table));
     QVERIFY(!overview.m_typeFilter->isHidden());
+    // The To-dos page shares nothing with the annotation editor: a pending save there does not hold it.
     overview.setOperationPending(true);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
+    QCOMPARE(overview.m_tabs->currentWidget(), overview.m_notesPage);
+    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_tabs->currentWidget(), overview.m_commentsPage);
+    QVERIFY(overview.m_commentsPage->isAncestorOf(overview.m_table));
     overview.setOperationPending(false);
 }
 
@@ -1804,47 +1768,11 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     QCOMPARE(none->text(3), QStringLiteral("2"));
     tree->setCurrentItem(none);
     QCOMPARE(table->model()->rowCount(), 1);
-    overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
-    QCOMPARE(table->model()->rowCount(), 2);
-    QCOMPARE(table->model()->rowCount(table->model()->index(0, 0)), 1);
-    QVERIFY(none->child(1)->isHidden());
-    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
+    // A to-do opens on the To-dos tab.
     QVERIFY(overview.revealComment(QString(), QStringLiteral("note-one")));
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     QCOMPARE(overview.m_tabs->currentWidget(), overview.m_notesPage);
-    tree->setCurrentItem(none->child(0));
-    QCOMPARE(table->model()->rowCount(), 2);
-    search->setText(QStringLiteral("Keyboard"));
-    QCOMPARE(table->model()->rowCount(), 1);
-    search->clear();
-    overview.populateDocumentList(QString());
-    overview.applyFilters();
-    QCOMPARE(tree->currentItem()->text(0), QStringLiteral("To-dos"));
-    QCOMPARE(table->model()->rowCount(), 2);
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
+    QCOMPARE(overview.m_table, table);
     none = tree->topLevelItem(1);
     projects = tree->topLevelItem(2);
     tree->setCurrentItem(none->child(1));
@@ -1852,18 +1780,8 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     QCOMPARE(table->model()->index(0, 0).data().toString(), QStringLiteral("Unassigned comment"));
     tree->setCurrentItem(projects);
     QCOMPARE(table->model()->rowCount(), 2);
-    overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
-    tree->setCurrentItem(none->child(0));
-    // The fast deletion path must update Notes, not the Comments column.
+    // The fast deletion path must update the To-dos column, not the Comments column.
     overview.removeTargetsFromModel({{QString(), QStringLiteral("note-two"), 0, 0}});
-    QCOMPARE(tree->currentItem(), none->child(0));
-    QCOMPARE(table->model()->rowCount(), 1);
     QCOMPARE(none->text(3), QStringLiteral("1"));
     QCOMPARE(none->text(1), QStringLiteral("1"));
     QCOMPARE(tree->topLevelItem(0)->text(3), QStringLiteral("1"));
@@ -1873,22 +1791,12 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     tree->setCurrentItem(tree->topLevelItem(0));
     overview.applyFilters();
     QCOMPARE(overview.commentCount(), 3);
-    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->rowCount(), 2);
     QCOMPARE(tree->topLevelItem(0)->text(2), QStringLiteral("0"));
-    QVERIFY(summary->text().contains(QStringLiteral("1 to-do")));
-    // The last note can disappear while the unassigned comment remains reachable.
-    tree->setCurrentItem(tree->topLevelItem(1)->child(0));
+    // The last to-do can disappear while the unassigned comment remains reachable.
     overview.removeTargetsFromModel({{QString(), QStringLiteral("note-one"), 0, 0}, {QString(), QStringLiteral("reply"), 0, 0}});
-    QCOMPARE(table->model()->rowCount(), 0);
     QCOMPARE(tree->topLevelItem(1)->text(1), QStringLiteral("1"));
     QCOMPARE(tree->topLevelItem(1)->text(3), QStringLiteral("0"));
-    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     tree->setCurrentItem(tree->topLevelItem(1)->child(1));
     QCOMPARE(table->model()->rowCount(), 1);
 }
