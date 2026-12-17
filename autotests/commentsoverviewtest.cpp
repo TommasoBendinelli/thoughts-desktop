@@ -1518,7 +1518,7 @@ void CommentsOverviewTest::testOverviewTabs()
     Thoughts::CommentsOverview overview(root.path());
     QCOMPARE(overview.m_tabs->count(), 5);
     QCOMPARE(overview.m_tabs->tabText(0), QStringLiteral("Projects"));
-    QCOMPARE(overview.m_tabs->tabText(1), QStringLiteral("To-dos"));
+    QCOMPARE(overview.m_tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(overview.m_tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(overview.m_tabs->tabText(3), QStringLiteral("Annotations"));
     QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review"));
@@ -8770,7 +8770,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     auto *tabs = overview.findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewTabs"));
     auto *librarySummary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewLibrarySummary"));
     auto *libraryTree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
-    auto *libraryGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
+    auto *libraryGroup = overview.findChild<QWidget *>(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
     auto *syncBuildGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewSyncBuildSummaryGroup"));
     auto *fedoraStorageGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewFedoraStorageGroup"));
     auto *syncBuildSummary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewSyncBuildSummary"));
@@ -8803,7 +8803,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     QCOMPARE(overview.windowTitle(), QStringLiteral("Thoughts"));
     QCOMPARE(tabs->count(), 5);
     QCOMPARE(tabs->tabText(0), QStringLiteral("Projects"));
-    QCOMPARE(tabs->tabText(1), QStringLiteral("To-dos"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(tabs->tabText(3), QStringLiteral("Annotations"));
     QCOMPARE(tabs->tabText(4), QStringLiteral("Review"));

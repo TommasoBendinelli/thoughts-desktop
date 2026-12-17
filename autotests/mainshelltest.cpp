@@ -4052,7 +4052,7 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     QVERIFY(overviewTabs);
     const auto overviewTabTitle = [overviewTabs](int index) { return KLocalizedString::removeAcceleratorMarker(overviewTabs->tabText(index)); };
     QCOMPARE(overviewTabTitle(0), QStringLiteral("Projects"));
-    QCOMPARE(overviewTabTitle(1), QStringLiteral("To-dos"));
+    QCOMPARE(overviewTabTitle(1), QStringLiteral("Agenda"));
     QCOMPARE(overviewTabTitle(2), QStringLiteral("Diary"));
     QCOMPARE(overviewTabTitle(3), QStringLiteral("Annotations"));
     QCOMPARE(overviewTabTitle(4), QStringLiteral("Review"));

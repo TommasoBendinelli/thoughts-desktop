@@ -4270,7 +4270,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_summaryPage = new QWidget(m_tabs);
     m_summaryPage->setObjectName(QStringLiteral("thoughtsOverviewSummaryPage"));
     auto *summaryGrid = new QGridLayout(m_summaryPage);
-    summaryGrid->setContentsMargins(8, 12, 8, 8);
+    summaryGrid->setContentsMargins(10, 8, 10, 8);
     summaryGrid->setHorizontalSpacing(12);
     summaryGrid->setVerticalSpacing(12);
     const auto summaryGroup = [this, summaryGrid](const QString &title, const QString &objectName, int row, int column) {
@@ -4288,9 +4288,12 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         return qMakePair(group, label);
     };
 
-    auto *libraryGroup = new QGroupBox(i18n("Library"), m_summaryPage);
+    // No frame or title: the tab names it, and a titled frame left an empty band above the list.
+    auto *libraryGroup = new QWidget(m_summaryPage);
     libraryGroup->setObjectName(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
     auto *libraryLayout = new QVBoxLayout(libraryGroup);
+    libraryLayout->setContentsMargins(0, 0, 0, 0);
+    libraryLayout->setSpacing(6);
     m_librarySummary = new QLabel(libraryGroup);
     m_librarySummary->setObjectName(QStringLiteral("thoughtsOverviewLibrarySummary"));
     m_librarySummary->setTextFormat(Qt::PlainText);
@@ -4433,7 +4436,8 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     connect(m_reviewCardsWidget, &ReviewCardsWidget::pdfVersionOpenRequested, this, &CommentsOverview::pdfVersionOpenRequested);
     updateReviewCardsButton(m_reviewCardsWidget->activeCardCount(), m_reviewCardsWidget->dueCardCount());
     m_tabs->addTab(m_summaryPage, i18n("Projects"));
-    m_tabs->addTab(m_notesPage, i18n("To-dos"));
+    // Today's calendar, reminders and the to-dos: more than a to-do list.
+    m_tabs->addTab(m_notesPage, i18nc("@title:tab calendar, reminders and to-dos", "Agenda"));
     m_diaryPage = new QWidget(m_tabs);
     m_diaryPage->setObjectName(QStringLiteral("thoughtsOverviewDiaryPage"));
     m_tabs->addTab(m_diaryPage, i18n("Diary"));
