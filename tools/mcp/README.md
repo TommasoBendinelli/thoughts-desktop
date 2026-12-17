@@ -8,7 +8,7 @@ In a PDF tab, **Send to Agent** sends the current selection, open feedback for t
 
 - `get_note(note_id)` claims the handoff and includes current local source matches. For plain textual feedback it defers the image. Request `include_note_image=true` for layout or visual review. Drawings, page marks, older versions and ordinary study pages keep the visual path.
 - `get_edit_context(document, section=None, passage=None, scope="passage")` looks up a PDF by its exact local catalogue filename or ID. Use `scope="my_recent_edits"` to narrow the candidates. One-based line ranges have exclusive ends. Verify the text and preserve all protected lines. The local matcher handles literal TeX includes and simple numbered headings. It flags incomplete matches, ambiguous quotes, old PDFs and unavailable context. The authoring tool independently validates the source hash and ranges.
-- To opt into direct delivery on macOS or Linux, run `thoughts-watch-replies --handoffs` as a Monitor inside a running Claude session. Stop the Monitor to detach. The local pipe carries just note and computer identifiers. Only the chosen session receives it. The waker checks for a receipt before recording success. With no attached listener it uses the existing messenger. Set `direct_handoffs` to false or `handoff_busy_wait_seconds` to 60 in the waker configuration to restore the previous choices. Ordinary replies retain their existing wait.
+- To opt into direct reader handoffs on macOS or Linux, run `thoughts-watch-replies --handoffs` as a Monitor inside a running Claude session. Stop the Monitor to detach. This channel is separate from ordinary pages and replies. Set `direct_handoffs` to false to disable it.
 - Keep `edit_context.py` beside the local MCP server when updating an installation. The desktop bundle and the Claude plugin are separate installations.
 
 ## Other local actions
@@ -96,6 +96,25 @@ The server instructions ask agents to call `knowledge_profile` once per topic be
 These go through the running app (`thoughtsctl` starts it if it is closed) and queue the change as the Add To-do button and the to-do editor do, so it shows at once and the next Sync publishes it. They do not start Sync and they do not delete: a to-do has no done state, and finishing one means deleting it.
 
 ## Agent notes to the phone
+
+For a series, preview one useful part at a time with `send_note(preview=true, ...)`.
+Inspect its picture and warnings, then use `publish_note(preview_id=...)` before writing the next part.
+It sends the reviewed bytes, source links and message with the original attachments.
+To fix a draft, preview again with the same `note_id`. Only the new `preview_id` can send it.
+Retry uncertain sends with the same preview ID. The cache belongs to the running MCP process
+and retains at most 12 entries, with a 30-minute lifetime and a 64 MiB image and source budget.
+On expiry or restart, preview again using the same note ID. A preview never sends itself.
+Direct `send_note` calls remain available to older clients.
+
+For live Claude sessions on macOS or Linux, run `thoughts-watch-replies --direct` as a Monitor.
+The ordinary watcher also takes this path when it detects the calling Claude session and its waker.
+The waker still resolves ownership and sends only identifiers to that session's private pipe.
+It checks the transcript for receipt and uses the existing messenger if no listener is attached.
+Set `direct_notes` to false to disable direct delivery. Update both the waker and the MCP scripts
+before using it. A one-shot session need not keep a listener running after answering.
+
+The [phone benchmark](agent-note-benchmark.md) describes the measured timings and how to
+measure an existing series without sending any notes.
 
 While the user studies a review card with an agent, the agent can send a picture to the phone; the user draws on it in Thoughts and sends it back.
 The contract is `protocol/agent-notes.md` in thoughts-server (branch `feature/agent-notes`).

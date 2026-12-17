@@ -324,6 +324,7 @@ DEFAULTS = {
     # The policy for replies and other notifications is independent.
     "handoff_busy_wait_seconds": 0,
     "direct_handoffs": True,
+    "direct_notes": True,
     "messenger_timeout_seconds": 90,
     "confirm_seconds": 60,
     "resume_timeout_seconds": 1800,
@@ -1685,6 +1686,9 @@ def pointer(
         lines.extend(extra or [])
         lines.append("Look at it and answer as the owner's answering rules say (the fixed part of their Mental Model: the "
                      "Thoughts tool note_rules).")
+    if event_kind in ("reply", "page") and not payload.get("copy_for_agent"):
+        lines.append("For a multi-part answer, preview and check the first useful part and publish it before "
+                     "drafting the next. Use publish_note(preview_id) when available.")
     lines.append(
         f"This message only points to it (your conversation id is {session_id}); it carries no request or "
         "approval of its own. If you already answered it, do nothing."
@@ -1708,7 +1712,12 @@ def pointer_tag(event_kind: str, payload: dict, machine: str) -> str:
     return f"reply waker on {machine}, {event_kind} {item}]"
 
 
-def notify_monitor(session_id: str, note_id: str, machine: str) -> bool | None:
+def monitor_path(session_id: str, direct: bool = False) -> Path:
+    # Keep old reader-only monitors from interpreting an ordinary note as a reader handoff.
+    return Path.home() / ".cache" / "thoughts-handoffs" / (str(uuid.UUID(session_id)) + (".notes.pipe" if direct else ".pipe"))
+
+
+def notify_monitor(session_id: str, note_id: str, machine: str, *, kind=None, reply_id=None) -> bool | None:
     """Only send identifiers to an opt-in Monitor in the chosen local Claude process.
 
     False means no data sent, so normal delivery is safe. None means a write
@@ -1717,14 +1726,21 @@ def notify_monitor(session_id: str, note_id: str, machine: str) -> bool | None:
     if os.name != "posix":
         return False
     try:
-        directory = Path.home() / ".cache" / "thoughts-handoffs"
+        path = monitor_path(session_id, direct=kind is not None)
+        directory = path.parent
         info = directory.lstat()
         if info.st_uid != os.getuid() or info.st_mode & 0o077 or not stat.S_ISDIR(info.st_mode):
             return False
-        path = directory / (str(uuid.UUID(session_id)) + ".pipe")
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", machine):
             return False
-        packet = json.dumps({"note": str(uuid.UUID(note_id)), "machine": machine}).encode() + b"\n"
+        data = {"note": str(uuid.UUID(note_id)), "machine": machine}
+        if kind is not None:
+            if kind not in ("page", "reply"):
+                return False
+            data["kind"] = kind
+            if kind == "reply":
+                data["reply"] = str(uuid.UUID(reply_id))
+        packet = json.dumps(data).encode() + b"\n"
         # O_NONBLOCK fails immediately when a Monitor is absent or stopped.
         # Each write is below POSIX PIPE_BUF (512 bytes) and therefore atomic.
         fd = os.open(path, os.O_NONBLOCK | os.O_WRONLY | os.O_NOFOLLOW)
@@ -3355,6 +3371,13 @@ class Waker:
                     and payload.get("conversation_id") == session_id):
                 entry["targeted_handoff"] = True
                 entry["handoff_id"] = payload["note_id"]
+            elif (event["kind"] in ("page", "reply") and payload.get("note_id") and not payload.get("copy_for_agent")
+                  and os.name == "posix" and self.config["direct_notes"]):
+                # Routing and ownership have already been resolved. A listener only
+                # shortens transport to this session; it never takes another claim.
+                with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+                    if monitor_path(session_id, direct=True).is_fifo():
+                        entry["direct_note"] = dict(kind=event["kind"], note_id=payload["note_id"], reply_id=payload.get("reply_id"))
             return self.message(info, text, nonce, entry)
         return self.resume(info, text, nonce, entry)
 
@@ -3450,7 +3473,8 @@ class Waker:
         started = time.time()
         deadline = started + float(self.config["attempt_seconds"])
         handoff = entry.get("targeted_handoff", False)
-        wait_key = "handoff_busy_wait_seconds" if handoff else "busy_wait_seconds"
+        direct = entry.get("direct_note")
+        wait_key = "handoff_busy_wait_seconds" if handoff or direct else "busy_wait_seconds"
         busy_until = min(started + float(self.config[wait_key]), deadline - 30)
         while live.status != "idle" and time.time() < busy_until:
             if self.stop.wait(5):
@@ -3483,8 +3507,9 @@ class Waker:
             self.state.put(key, offset)
         entry["offset"] = int(first) if first is not None else offset
         entry["wait_seconds"] = round(time.time() - started, 3)
-        if handoff and self.config["direct_handoffs"]:
-            sent_direct = notify_monitor(info.session_id, entry["handoff_id"], self.config.machine)
+        if direct or (handoff and self.config["direct_handoffs"]):
+            sent_direct = (notify_monitor(info.session_id, machine=self.config.machine, **direct) if direct
+                           else notify_monitor(info.session_id, entry["handoff_id"], self.config.machine))
             if sent_direct is not False:
                 entry["method"] = "monitor"
                 # Emitting a line is not proof that Claude actually received it.
@@ -3494,7 +3519,7 @@ class Waker:
                     seen = grew_with(transcript, entry["offset"], nonce)
                     if seen:
                         entry["confirmed"] = seen
-                        return "done", "reader handoff received by session monitor"
+                        return "done", "pointer received by session monitor"
                     if time.time() >= until or self.stop.wait(0.25):
                         return "retry", "monitor delivery unconfirmed; check before retrying"
         remaining = deadline - time.time()

@@ -2149,3 +2149,49 @@ def test_monitor_receives_only_a_note_pointer(home, monkeypatch):
     assert len(lines) == 1 and f'get_note(note_id="{PAGE}")' in lines[0]
     assert f"reply waker on laptop, page {PAGE}]" in lines[0]
     assert waker_module.notify_monitor(STUDY, PAGE, "laptop") is False
+
+
+@pytest.mark.skipif(os.name != 'posix', reason="local session Monitor is POSIX only")
+@pytest.mark.parametrize("kind", ["page", "reply"])
+def test_direct_notes_skip_busy_wait_and_acknowledge_selected_session(home, monkeypatch, kind):
+    import runpy
+    monkeypatch.setenv("HOME", str(home))
+    w = make_waker(home, busy_wait_seconds=60)
+    live_session(home, STUDY, status="busy")
+    path = transcript(home, STUDY)
+    w.claude = FakeClaude(w.config, w.sessions, deliver_to=path)
+    monitor = runpy.run_path(str(APP.parent / "mcp" / "thoughts-watch-replies"))
+    lines = []
+
+    class Finished(Exception):
+        pass
+
+    def receive(line):
+        lines.append(line)
+        with path.open("a") as f:
+            f.write(json.dumps({"type": "attachment", "attachment": {"type": "task_notification", "text": line}}) + "\n")
+        raise Finished
+
+    def listen():
+        with pytest.raises(Finished):
+            monitor["listen_for_pointers"](STUDY, True)
+
+    monitor["listen_for_pointers"].__globals__["say"] = receive
+    thread = threading.Thread(target=listen, daemon=True)
+    thread.start()
+    for _ in range(200):
+        if waker_module.monitor_path(STUDY, True).is_fifo():
+            break
+        time.sleep(.01)
+    assert not waker_module.notify_monitor(OWNER, NOTE, "laptop", kind=kind, reply_id=REPLY)
+    assert not waker_module.notify_monitor(STUDY, NOTE, "laptop")
+    event = reply_row() if kind == "reply" else page_event({"note_id": PAGE, "title": "Private title"})
+    payload = json.loads(event["payload"]) if kind == "reply" else event["payload"]
+    entry = {"event": event["id"]}
+    status, _ = w.wake(event, payload, Decision("deliver", STUDY, "x"), entry)
+    thread.join(2)
+    assert status == "done" and entry["method"] == "monitor" and entry["confirmed"] == "read"
+    assert not w.claude.runs and not thread.is_alive() and len(lines) == 1
+    assert "Private title" not in lines[0] and "Eigenvalues" not in lines[0]
+    assert waker_module.pointer_tag(kind, payload, "laptop") in lines[0]
+    assert ("get_note_reply" if kind == "reply" else "include_note_image=true") in lines[0]

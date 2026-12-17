@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import copy
 import datetime as dt
 import hashlib
 import html as html_escape
@@ -2201,21 +2202,82 @@ def retire_replaced_note(client: Client, root: Path, old: dict, new: dict) -> tu
     return old_id, []
 
 
-def preview_result(note_id: str, title: str, image: bytes, media_type: str, width: int, height: int,
+class NotePreviews:
+    """Short-lived drafts private to this stdio server. Never read a preview file back to send it."""
+
+    def __init__(self, limit=12, max_bytes=64 * 1024 * 1024, ttl=1800):
+        self.limit, self.max_bytes, self.ttl = limit, max_bytes, ttl
+        self.entries = {}
+        self.lock = threading.Lock()
+
+    def _prune(self):
+        now = time.monotonic()
+        for key, entry in list(self.entries.items()):
+            if entry["expires"] <= now and not entry["sending"]:
+                del self.entries[key]
+
+    def remember(self, draft):
+        size = len(draft["image"]) + (len(draft["source"][1].encode()) if draft["source"] else 0)
+        with self.lock:
+            self._prune()
+            for key, entry in list(self.entries.items()):
+                if entry["note_id"] == draft["note_id"]:
+                    if entry["sending"] or entry["sent"]:
+                        raise AgentNoteError("already_published", "This note is being sent or was sent. Use a new note ID for a correction.")
+                    del self.entries[key]
+            while len(self.entries) >= self.limit or sum(e["size"] for e in self.entries.values()) + size > self.max_bytes:
+                oldest = next((k for k, e in self.entries.items() if not e["sending"]), None)
+                if oldest is None:
+                    raise AgentNoteError("preview_capacity", "Cannot retain this preview. Try a smaller note or wait for delivery.")
+                del self.entries[oldest]
+            key = str(uuid.uuid4())
+            self.entries[key] = dict(note_id=draft["note_id"], draft=copy.deepcopy(draft), expires=time.monotonic() + self.ttl,
+                                     size=size, sending=False, sent=None)
+            return key
+
+    def publish(self, preview_id, *, client=None, root=None):
+        with self.lock:
+            self._prune()
+            entry = self.entries.get(preview_id)
+            if entry is None:
+                raise AgentNoteError("preview_unavailable", "Preview expired, replaced or from a different session. Preview again.")
+            if entry["sent"]:
+                return copy.deepcopy(entry["sent"])
+            if entry["sending"]:
+                raise AgentNoteError("preview_busy", "Already sending. Retry the same preview ID in a moment.")
+            entry["sending"] = True
+        try:
+            result = _publish_note(**entry["draft"], client=client, root=root)
+            result["preview_reused"] = True
+            result["next_step"] = ("If more parts remain, preview and publish the next part now. "
+                                   "Wait for replies only after the final part. " + result["next_step"])
+            with self.lock:
+                entry.update(sent=copy.deepcopy(result), draft=None, size=0)
+            return result
+        finally:
+            with self.lock:
+                entry["sending"] = False
+
+
+previews = NotePreviews()
+
+
+def preview_result(preview_id: str, note_id: str, title: str, image: bytes, media_type: str, width: int, height: int,
                    warnings: list, links: list, render_seconds: float | None) -> dict:
     """send_note(preview=True): the picture as it would be sent, written to a temporary file; nothing is sent."""
     directory = Path(tempfile.gettempdir()) / "thoughts-note-previews"
     directory.mkdir(parents=True, exist_ok=True)
-    image_file = directory / (note_id + extension(media_type))
+    image_file = directory / (preview_id + extension(media_type))
     atomic_write(image_file, image)
-    result = {"preview": True, "sent": False, "note_id": note_id, "title": title, "image_path": str(image_file),
+    result = {"preview": True, "preview_id": preview_id, "sent": False, "note_id": note_id, "title": title, "image_path": str(image_file),
               "image": {"media_type": media_type, "width": width, "height": height, "bytes": len(image)},
               "links": [{"href": link.get("href", ""), "label": link.get("label", "")} for link in links
                         if isinstance(link, dict)],
               "warnings": warnings,
               "next_step": ("Nothing was sent. Look at the picture: labels that overlap or are cut off, numbers, "
-                            "notation, the links. Fix what is wrong and preview again; when it is right, call "
-                            f"send_note with the same content and note_id=\"{note_id}\" and without preview.")}
+                            f'notation, the links. To correct it preview again with note_id="{note_id}". '
+                            f'When correct, call publish_note(preview_id="{preview_id}") immediately, before drafting '
+                            'the next part. It sends this exact preview. Do not repeat the content.')}
     if render_seconds is not None:
         result["render_seconds"] = render_seconds
     return result
@@ -2297,8 +2359,21 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
         links, link_warnings = note_links(rendered.links, rendered.css_height, document_filename)
         warnings.extend(link_warnings)
     media_type, width, height = check_image(image)
+    draft = dict(note_id=note_id, title=title, image=image, media_type=media_type, width=width, height=height,
+                 source=source, links=links, warnings=warnings, message=message, document_id=document_id, document_filename=document_filename,
+                 review_card_id=review_card_id, agent=agent, conversation=conversation,
+                 conversation_id=conversation_id, replaces_note_id=replaces_note_id)
     if preview:
-        return preview_result(note_id, title, image, media_type, width, height, warnings, links, render_seconds)
+        preview_id = previews.remember(draft)
+        return preview_result(preview_id, note_id, title, image, media_type, width, height, warnings, links, render_seconds)
+    return _publish_note(**draft, client=client, root=root, render_seconds=render_seconds)
+
+
+def _publish_note(*, note_id, title, image, media_type, width, height, source, links, warnings, message, document_filename,
+                  document_id, review_card_id, agent, conversation, conversation_id, replaces_note_id,
+                  client, root, render_seconds=None):
+    # Keep replacement checks at send time. A reply can arrive during review.
+    warnings = list(warnings)
     origin = {"agent": agent}
     if conversation:
         conversation_id = conversation.get("conversation_id") or conversation_id
@@ -2355,8 +2430,12 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
     if reply_listening.get("state") != "listening" or not ours:
         waker = waker_covering(client, conversation_id)
         if waker:
-            next_step += (f" The reply waker on {waker} wakes this conversation when the user replies, so start no "
-                          "thoughts-watch-replies watcher (one only costs this conversation a turn every 30 minutes).")
+            next_step += f" The reply waker on {waker} wakes this conversation when the user replies."
+            if not WINDOWS and (conversation or {}).get("agent") == "claude":
+                next_step += (" In an interactive session, run thoughts-watch-replies --direct as a Monitor once "
+                              "for immediate delivery. Skip this in one-shot or resumed-only sessions.")
+            else:
+                next_step += " No polling watcher is needed."
         else:
             next_step += (" Nothing in this conversation is listening for the user's reply yet, and no reply waker "
                           "can wake it. Before you end your turn, start thoughts-watch-replies as a background "

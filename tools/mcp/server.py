@@ -133,6 +133,8 @@ mcp = FastMCP(
     "When the user studies a review card with you and a picture would help (a diagram, a derivation, a sketch to annotate), "
     "send it to their phone with send_note (review_card_id from search_review_cards, list_review_cards or the user's \"Copy for agent\" text); "
     "then call get_note_reply to see what they drew on it. "
+    "For a multi-part answer, give a useful first part immediately. Use send_note(preview=true) for just one part, inspect it, "
+    "then publish_note(preview_id) before writing the next part. Do not batch previews or regenerate approved content. "
     "The user may reply after your turn ends: before you end a turn that sent a note, start thoughts-watch-replies as a background monitor "
     "(once per conversation; one line per reply or page), or the phone tells the user that no agent is listening for their reply. "
     "While you run, you answer the replies to your own notes and the pages of topics you own: get_note_reply and get_note claim the reply "
@@ -1327,7 +1329,8 @@ async def send_note(
     must not lead into hidden folders of the home directory, ~/Library or system folders.
     Check before you send, because the phone shows the note at once: call send_note with preview=true,
     which returns the picture without sending it, look at it (overlapping or cut-off labels, numbers,
-    notation, links), fix it, then send it once. Never send a second copy to fix a note: send the
+    notation, links), fix it if necessary, then call publish_note with its preview_id. For multiple parts,
+    publish each checked part immediately before drafting the next. Never send a second copy to fix a note: send the
     corrected note with replaces_note_id (the earlier note is deleted and the phone keeps only the new
     one). A note with the same title as one this conversation sent in the last 10 minutes that has no
     reply yet replaces it by itself; give a separate note a title of its own.
@@ -1356,7 +1359,7 @@ async def send_note(
     so the user finds it again from that card or document. The note records this conversation
     (its link opens from the phone's Agent notes); it does not list the conversation under the
     card's or document's Project.
-    With preview=true it returns preview, note_id, image_path, the picture, links, warnings and next_step,
+    With preview=true it returns preview, preview_id, note_id, image_path, the picture, links, warnings and next_step,
     and sends nothing. Otherwise it returns replaced_note_id (when it replaced a note), note_id, delivery.live (a phone is listening right now), listeners, deliveries (the
     phones that already stored this note; empty for a new note), reply_listening.state
     ("listening" when this conversation runs thoughts-watch-replies or waits in get_note_reply;
@@ -1382,6 +1385,17 @@ async def send_note(
         conversation_id=conversation_id, note_id=note_id, conversation=conversation, preview=preview,
         replaces_note_id=replaces_note_id)
     return tool_result(result, extra=preview_image(result))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Publish a checked note to the phone", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def publish_note(preview_id: Annotated[str, Field(pattern=UUID_PATTERN, description="The preview_id returned by send_note(preview=true) in this session.")]) -> CallToolResult:
+    """Send the exact picture, links, attachments and message you just inspected. Pass only preview_id.
+
+    Publish each checked part before composing the next. For corrections, preview again with the same
+    note_id and use the new preview_id. On an uncertain send retry with the same preview_id.
+    The local cache holds up to 12 recent previews for 30 minutes and expires on restart.
+    """
+    return tool_result(await agent_note_call(agent_notes.previews.publish, preview_id))
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List notes sent to the phone", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -1434,6 +1448,8 @@ def handling_for(item_id: str, *, need_rules: bool = True) -> dict:
     if need_rules and handling["state"] in ("yours", "unknown"):
         rules = agent_notes.answering_rules()
         added["answering_rules"] = rules.get("text") or f"(not available: {rules.get('missing')})"
+        added["delivery"] = ("For multiple parts, preview only the first useful part, check the picture, "
+                             "call publish_note(preview_id) now, then repeat for each remaining part.")
     if handling.get("next_step"):
         added["next_step"] = handling["next_step"]
     return added

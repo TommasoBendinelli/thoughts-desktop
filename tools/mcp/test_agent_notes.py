@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_notes  # noqa: E402
+from measure_note_delivery import measure  # noqa: E402
 
 TOKEN = 'test-token-0123456789'
 
@@ -337,6 +338,24 @@ class FakeServerCase(unittest.TestCase):
         args = dict(image_path=str(image), client=self.client, root=self.root)
         args.update(kwargs)
         return agent_notes.send_note(args.pop('title', 'Group mean'), **args)
+
+
+class DeliveryTimingTest(unittest.TestCase):
+    def test_requires_the_requested_phone_and_all_parts(self):
+        q = dict(note_id='q', created_at='2026-12-17T12:00:00Z')
+        first = dict(note_id='a', created_at='2026-12-17T12:00:01Z', delivered_device_id='other',
+                     delivered_at='2026-12-17T12:00:02Z')
+        last = dict(note_id='b', created_at='2026-12-17T12:00:02Z', delivered_device_id='phone',
+                    delivered_at='2026-12-17T12:00:03Z')
+        with self.assertRaisesRegex(ValueError, 'no confirmed delivery'):
+            measure(q, [first, last], 'phone')
+        first['deliveries'] = [dict(device_id='phone', delivered_at='2026-12-17T13:00:04.050+01:00')]
+        result = measure(q, [first, last], 'phone')
+        self.assertEqual(result['first_part_s'], 4.05)
+        self.assertEqual(result['first_arrival_s'], 3.0)
+        self.assertEqual(result['complete_s'], 4.05)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            measure(q, [first, first], 'phone')
 
 
 class ConfigTest(unittest.TestCase):
@@ -2275,6 +2294,16 @@ class McpToolsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([r['reply_id'] for r in replies.structuredContent['replies']], [reply['reply_id'], with_photo['reply_id']])
                     bad = await session.call_tool('get_note_reply', {'note_id': note['note_id'], 'wait_seconds': 601})
                     self.assertTrue(bad.isError)
+                    checked = await session.call_tool('send_note', {'title': 'Part 1', 'image_path': str(picture), 'preview': True})
+                    self.assertFalse(checked.isError, checked.content)
+                    key = {'preview_id': checked.structuredContent['preview_id']}
+                    sent = await session.call_tool('publish_note', key)
+                    self.assertFalse(sent.isError, sent.content)
+                    self.assertEqual(sent.structuredContent['note_id'], checked.structuredContent['note_id'])
+                    self.assertTrue(sent.structuredContent['preview_reused'])
+                    self.assertEqual((await session.call_tool('publish_note', key)).structuredContent, sent.structuredContent)
+                    missing = await session.call_tool('publish_note', {'preview_id': str(uuid.uuid4())})
+                    self.assertEqual(missing.structuredContent['error_code'], 'preview_unavailable')
                 started = time.monotonic()
             self.assertLess(time.monotonic() - started, 10, 'the server exits promptly despite a pending long-poll')
             self.assertTrue(all(r['authorization'] == 'Bearer ' + TOKEN for r in fake.requests))
@@ -2407,6 +2436,49 @@ class NoteCorrectionTest(FakeServerCase):
         sent = self.send(title='Check me', note_id=result['note_id'], conversation=self.CONVERSATION)
         self.assertEqual(sent['note_id'], result['note_id'])
         self.assertNotIn('replaced_note_id', sent)
+
+    def test_publish_uses_reviewed_bytes_metadata_and_stable_id_once(self):
+        preview = self.send(preview=True, title="Part one", conversation=self.CONVERSATION,
+                            document_filename="math.pdf", message="Look here")
+        Path(preview['image_path']).write_bytes(b'changed after preview')
+        with unittest.mock.patch.object(agent_notes, 'render', side_effect=AssertionError('rendered twice')):
+            result = agent_notes.previews.publish(preview['preview_id'], client=self.client, root=self.root)
+            again = agent_notes.previews.publish(preview['preview_id'], client=self.client, root=self.root)
+        self.assertEqual(result, again)
+        self.assertEqual(result['note_id'], preview['note_id'])
+        self.assertTrue(result['preview_reused'])
+        posts = [r['body'] for r in self.fake.requests if r['method'] == 'POST']
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(base64.b64decode(posts[0]['image']['data_base64']), png())
+        self.assertEqual(posts[0]['document_filename'], 'math.pdf')
+        self.assertEqual(posts[0]['origin']['conversation_id'], self.CONVERSATION['conversation_id'])
+
+    def test_old_preview_cannot_publish_a_different_revision(self):
+        with unittest.mock.patch.object(agent_notes, 'previews', agent_notes.NotePreviews(limit=1)):
+            one = self.send(preview=True)
+            two = self.send(preview=True, title='Revised', note_id=one['note_id'])
+            self.assertNotEqual(one['preview_id'], two['preview_id'])
+            with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                agent_notes.previews.publish(one['preview_id'], client=self.client, root=self.root)
+            three = self.send(preview=True)
+            with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                agent_notes.previews.publish(two['preview_id'], client=self.client, root=self.root)
+            with unittest.mock.patch.object(agent_notes.time, 'monotonic', return_value=time.monotonic()+2000):
+                with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                    agent_notes.previews.publish(three['preview_id'], client=self.client, root=self.root)
+        self.assertFalse(self.fake.requests)
+
+    def test_checked_markdown_keeps_its_source_and_can_retry_a_failed_publish(self):
+        picture = agent_notes.Rendered(png(), 60, [], 1.1)
+        with unittest.mock.patch.object(agent_notes, 'render', return_value=picture) as render:
+            draft = agent_notes.send_note('Ratios', markdown='One $x$', preview=True)
+            with unittest.mock.patch.object(self.client, 'create_note', side_effect=agent_notes.AgentNoteError('offline', 'Offline')):
+                with self.assertRaisesRegex(agent_notes.AgentNoteError, 'offline'):
+                    agent_notes.previews.publish(draft['preview_id'], client=self.client, root=self.root)
+            sent = agent_notes.previews.publish(draft['preview_id'], client=self.client, root=self.root)
+            render.assert_called_once()
+        self.assertEqual((Path(sent['folder']) / 'note.md').read_text(), 'One $x$')
+        self.assertEqual(sent['note_id'], draft['note_id'])
 
 
 class LinksTest(FakeServerCase):
