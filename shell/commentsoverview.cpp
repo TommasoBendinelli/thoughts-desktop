@@ -13548,8 +13548,40 @@ void CommentsOverview::removeLibraryWebPage(const QJsonObject &project, const QS
         KMessageBox::error(this, error);
         return;
     }
+    dropLibraryWebPageRows(page);
     updateLibraryTree();
     Q_EMIT syncRequested();
+}
+
+// The row of a removed page goes at once. While a Sync runs the Library list is redrawn only when it
+// ends (18 Dec 2026: removed pages stayed for the ~20 s of the Sync the first removal started, and
+// Remove Page… again said the page was not on this computer).
+void CommentsOverview::dropLibraryWebPageRows(const QString &page)
+{
+    for (QTreeWidget *tree : {m_libraryTree, m_syncLibraryTree}) {
+        if (!tree) continue;
+        QList<QTreeWidgetItem *> rows;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            if ((*it)->data(0, LibraryHtmlPageRole).toString() == page) rows.append(*it);
+        for (QTreeWidgetItem *row : std::as_const(rows)) {
+            QTreeWidgetItem *group = row->parent();
+            delete row;
+            if (!group) continue;
+            if (group->childCount() == 0) {
+                delete group;
+                continue;
+            }
+            qint64 total = 0;
+            for (int i = 0; i < group->childCount(); ++i) total += group->child(i)->data(3, LibrarySortValueRole).toLongLong();
+            group->setText(0, i18n("Web pages (%1)", group->childCount()));
+            group->setText(3, formattedDocumentBytes(total));
+            group->setData(3, LibrarySortValueRole, total);
+        }
+    }
+    if (m_librarySelectionDetails && m_libraryTree) {
+        m_librarySelectionDetails->setText(librarySelectionDetail(m_libraryTree->currentItem()));
+        m_librarySelectionDetails->setVisible(!m_librarySelectionDetails->text().isEmpty());
+    }
 }
 
 // A live page's row: the globe with a dot (green: the site answered, grey: it did not, a ring until

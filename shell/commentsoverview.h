@@ -648,6 +648,7 @@ private:
     // (@p preferredFolder first, when it has several), shows and opens it, and starts a Sync.
     void addLivePage(const QJsonObject &project, const QString &preferredFolder = {});
     void removeLibraryWebPage(const QJsonObject &project, const QString &page, const QString &title, bool live);
+    void dropLibraryWebPageRows(const QString &page);
     QHash<QString, LivePageCheck> m_livePageChecks;
     QNetworkAccessManager *m_livePageNetwork = nullptr;
     QTimer *m_libraryTreeTimer = nullptr;

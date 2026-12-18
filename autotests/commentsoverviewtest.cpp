@@ -14711,14 +14711,20 @@ void CommentsOverviewTest::testLibraryRemoveWebPage()
     QCOMPARE(group()->text(0), QStringLiteral("Web pages (1)"));
     QCOMPARE(syncs.size(), 1);
 
-    // The saved copy of a Project shared with nobody, linked by no note: a plain question.
+    // The saved copy of a Project shared with nobody, linked by no note: a plain question. It is removed
+    // while a Sync runs (the one the first removal asked for), when the Library list waits for the Sync's
+    // end to be redrawn: its row goes at once all the same (18 Dec 2026: removed pages stayed ~20 s).
     overview.m_projectLinks.clear();
+    overview.syncStarted(QDateTime::currentDateTimeUtc());
     asked = removeFromMenu(QStringLiteral("Results table"), true);
     QVERIFY2(asked.contains(QStringLiteral("Remove the saved copy “Results table” (results.html)")), qPrintable(asked));
     QVERIFY2(!asked.contains(QStringLiteral("no longer open")) && !asked.contains(QStringLiteral("shared")), qPrintable(asked));
     QCOMPARE(trashed, (QStringList {QStringLiteral("curves.html"), QStringLiteral("results.html")}));
-    QTRY_VERIFY(!group());
+    QVERIFY(!group());
     QCOMPARE(syncs.size(), 2);
+    overview.syncFinished(true, QString(), QString(), QString(), QStringLiteral("test-sync"));
+    QTRY_VERIFY(!overview.m_syncRefreshPending && !overview.m_syncLibraryTree);
+    QVERIFY(!group());
     Thoughts::LivePage::setTrashForTests({});
     QFile::remove(Thoughts::LivePage::pageRemovalsFile());
 }
