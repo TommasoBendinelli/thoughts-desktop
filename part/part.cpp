@@ -5237,7 +5237,6 @@ void Part::slotUpdateHamburgerMenu()
     menu->addAction(findActionInKPartHierarchy(KStandardAction::name(KStandardAction::Open)));
     menu->addAction(findActionInKPartHierarchy(KStandardAction::name(KStandardAction::OpenRecent)));
     menu->addSeparator();
-    menu->addAction(ac->action(QStringLiteral("mouse_drag")));
     menu->addAction(m_copy);
     menu->addAction(m_copyWithoutLineBreaks);
     menu->addAction(m_find);

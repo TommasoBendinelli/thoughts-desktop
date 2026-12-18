@@ -951,6 +951,7 @@ private Q_SLOTS:
     void testFullScreenRequest();
     void testZoomInFacingPages();
     void testLinkWithCrop();
+    void testTrimReturnsToTheToolInUse();
 
 private:
     void simulateMouseSelection(double startX, double startY, double endX, double endY, QWidget *target);
@@ -33983,6 +33984,37 @@ void PartTest::testLinkWithCrop()
 
     // Deactivate "Trim Margins"
     cropAction->trigger();
+}
+
+// Trim to Selection gives back the tool in use before it: area selection stays area selection (it used to
+// fall to Browse, which has no menu or shortcut since 18 Dec 2026).
+void PartTest::testTrimReturnsToTheToolInUse()
+{
+    QVariantList dummyArgs;
+    Okular::Part part(nullptr, dummyArgs);
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/pdf_with_internal_links.pdf")));
+    KActionMenu *cropMenu = part.m_pageView->findChild<KActionMenu *>(QStringLiteral("view_trim_mode"));
+    KToggleAction *cropAction = cropMenu->menu()->findChild<KToggleAction *>(QStringLiteral("view_trim_selection"));
+    part.widget()->resize(600, 400);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+
+    QAction *areaSelection = part.actionCollection()->action(QStringLiteral("mouse_select"));
+    areaSelection->trigger();
+    QCOMPARE(Okular::Settings::mouseMode(), static_cast<int>(Okular::Settings::EnumMouseMode::RectSelect));
+    cropAction->trigger();
+    const int width = part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->viewport()->height();
+    simulateMouseSelection(width * 0.2, height * 0.2, width * 0.8, height * 0.8, part.m_pageView->viewport());
+    QTRY_VERIFY(areaSelection->isChecked());
+    QCOMPARE(Okular::Settings::mouseMode(), static_cast<int>(Okular::Settings::EnumMouseMode::RectSelect));
+    QVERIFY(!part.actionCollection()->action(QStringLiteral("mouse_drag"))->isChecked());
+    cropAction->trigger();
+    part.actionCollection()->action(QStringLiteral("mouse_textselect"))->trigger();
 }
 
 

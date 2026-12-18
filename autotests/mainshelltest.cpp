@@ -3870,25 +3870,28 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     QVERIFY(tableSelectionAction);
     QVERIFY(!mouseModeAction->isVisible());
     QVERIFY(!mainToolBar->actions().contains(mouseModeAction));
-    QMenu *toolsMenu = nullptr;
-    QAction *magnifierAction = firstPart->actionCollection()->action(QStringLiteral("mouse_magnifier"));
+    // No Tools menu (18 Dec 2026): Text Selection, in the toolbar, is the reader's pointer; Browse, Zoom,
+    // Magnifier and Speak were left over from Okular. The old modes have no shortcut either.
+    QStringList menuTitles;
     for (QAction *menuAction : shell->menuBar()->actions()) {
+        menuTitles << KLocalizedString::removeAcceleratorMarker(menuAction->text());
         QMenu *menu = menuAction->menu();
-        if (menu && menu->actions().contains(magnifierAction)) {
-            toolsMenu = menu;
-            break;
+        if (!menu) {
+            continue;
+        }
+        for (const char *name : {"mouse_drag", "mouse_zoom", "mouse_magnifier", "mouse_textselect", "speak_document", "speak_from_current_page", "speak_current_page", "speak_stop_all", "speak_pause_resume"}) {
+            QAction *action = firstPart->actionCollection()->action(QLatin1String(name));
+            QVERIFY2(!action || !menu->actions().contains(action), qPrintable(menuAction->text() + QLatin1String(" has ") + QLatin1String(name)));
         }
     }
-    QVERIFY(toolsMenu);
-    QVERIFY(!toolsMenu->actions().contains(areaSelectionAction));
-    // Text Selection, the reader's default pointer, is in Tools right after Browse (9 Dec 2026: with
-    // only Browse, Zoom and Magnifier there, the way back to it was hard to find).
-    QAction *toolsBrowseAction = firstPart->actionCollection()->action(QStringLiteral("mouse_drag"));
-    QVERIFY(toolsBrowseAction);
-    QCOMPARE(toolsMenu->actions().count(textSelectionAction), 1);
-    QCOMPARE(toolsMenu->actions().indexOf(textSelectionAction), toolsMenu->actions().indexOf(toolsBrowseAction) + 1);
+    QVERIFY2(!menuTitles.contains(QStringLiteral("Tools")), qPrintable(menuTitles.join(QLatin1String(", "))));
+    for (const char *name : {"mouse_drag", "mouse_zoom", "mouse_magnifier"}) {
+        QAction *action = firstPart->actionCollection()->action(QLatin1String(name));
+        QVERIFY2(action, name);
+        QVERIFY2(action->shortcuts().isEmpty(), name);
+    }
     QCOMPARE(textSelectionAction->text(), QStringLiteral("&Text Selection"));
-    QVERIFY(!toolsMenu->actions().contains(tableSelectionAction));
+    QCOMPARE(textSelectionAction->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_4));
     QAction *undoAction = firstPart->actionCollection()->action(QStringLiteral("edit_undo"));
     QAction *redoAction = firstPart->actionCollection()->action(QStringLiteral("edit_redo"));
     QAction *overviewProxy = shell->m_activePartToolbar->action(QStringLiteral("comments_overview"));

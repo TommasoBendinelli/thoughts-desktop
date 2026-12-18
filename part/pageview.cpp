@@ -690,6 +690,18 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     // create and initialize private storage structure
     d = new PageViewPrivate(this);
     d->document = document;
+    // Browse, Zoom and Magnifier are no longer offered (no Tools menu, no shortcuts, 18 Dec 2026): a
+    // reader left in one of them starts in Text Selection.
+    switch (Okular::Settings::mouseMode()) {
+    case Okular::Settings::EnumMouseMode::Browse:
+    case Okular::Settings::EnumMouseMode::Zoom:
+    case Okular::Settings::EnumMouseMode::Magnifier:
+        Okular::Settings::setMouseMode(Okular::Settings::EnumMouseMode::TextSelect);
+        Okular::Settings::self()->save();
+        break;
+    default:
+        break;
+    }
     d->mouseMode = Okular::Settings::mouseMode();
     d->mouseAnnotation = new MouseAnnotation(this, document);
     d->messageWindow = new PageViewMessage(this);
@@ -1159,7 +1171,7 @@ void PageView::setupViewerActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_drag"), d->aMouseNormal);
     connect(d->aMouseNormal, &QAction::triggered, this, &PageView::slotSetMouseNormal);
     d->aMouseNormal->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseNormal, QKeySequence(Qt::CTRL | Qt::Key_1));
+    // Browse, Zoom and Magnifier stay as internal modes only: no menu and no shortcut reach them.
     d->aMouseNormal->setActionGroup(d->mouseModeActionGroup);
     d->aMouseNormal->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Browse);
 
@@ -1167,7 +1179,6 @@ void PageView::setupViewerActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_zoom"), d->aMouseZoom);
     connect(d->aMouseZoom, &QAction::triggered, this, &PageView::slotSetMouseZoom);
     d->aMouseZoom->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseZoom, QKeySequence(Qt::CTRL | Qt::Key_2));
     d->aMouseZoom->setActionGroup(d->mouseModeActionGroup);
     d->aMouseZoom->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Zoom);
 
@@ -1288,7 +1299,6 @@ void PageView::setupActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_magnifier"), d->aMouseMagnifier);
     connect(d->aMouseMagnifier, &QAction::triggered, this, &PageView::slotSetMouseMagnifier);
     d->aMouseMagnifier->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseMagnifier, Qt::CTRL | Qt::Key_6);
     d->aMouseMagnifier->setActionGroup(d->mouseModeActionGroup);
     d->aMouseMagnifier->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Magnifier);
 
@@ -8039,7 +8049,7 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
             d->aPrevAction->trigger();
             d->aPrevAction = nullptr;
         } else {
-            d->aMouseNormal->trigger();
+            d->aMouseTextSelect->trigger();
         }
 
         // with d->trimBoundingBox defined, redraw for trim to take visual effect
@@ -11131,7 +11141,10 @@ void PageView::slotTrimToSelectionToggled(bool on)
         updateTrimMode(d->aTrimToSelection->data().toInt());
 
         if (!d->aPrevAction) {
-            d->aPrevAction = d->aMouseTextSelect->isChecked() ? d->aMouseTextSelect : d->aMouseNormal;
+            // Back to the tool in use before trimming; Text Selection when there was none (Browse is no
+            // longer offered, 18 Dec 2026).
+            QAction *current = d->mouseModeActionGroup->checkedAction();
+            d->aPrevAction = current ? current : d->aMouseTextSelect;
         }
         // Change the mouse mode
         d->mouseMode = Okular::Settings::EnumMouseMode::TrimSelect;
@@ -11153,7 +11166,7 @@ void PageView::slotTrimToSelectionToggled(bool on)
                 d->aPrevAction->trigger();
                 d->aPrevAction = nullptr;
             } else {
-                d->aMouseNormal->trigger();
+                d->aMouseTextSelect->trigger();
             }
         }
 
