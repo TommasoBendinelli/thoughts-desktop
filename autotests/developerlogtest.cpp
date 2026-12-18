@@ -82,6 +82,11 @@ private Q_SLOTS:
         const QPoint point = table.visualRect(model.index(0, 0)).center();
         QTest::mouseClick(table.viewport(), Qt::LeftButton, Qt::NoModifier, point);
         QTest::mouseDClick(table.viewport(), Qt::LeftButton, Qt::NoModifier, point);
+        QWidget banner;
+        banner.setObjectName(QStringLiteral("newerVersionMessage"));
+        QPushButton button(QStringLiteral("private button text"), &banner);
+        banner.show();
+        QTest::mouseClick(&button, Qt::LeftButton);
         QLineEdit editor;
         editor.setObjectName(QStringLiteral("private object name"));
         editor.show();
@@ -93,6 +98,8 @@ private Q_SLOTS:
         QVERIFY(log.contains(QStringLiteral("pointer.release")));
         QVERIFY(log.contains(QStringLiteral("pointer.double_click")));
         QVERIFY(log.contains(QStringLiteral("commentsOverviewTable")));
+        QVERIFY(log.contains(QStringLiteral("newerVersionMessage")));
+        QVERIFY(!log.contains(QStringLiteral("private button text")));
         QVERIFY(!log.contains(QStringLiteral("private document title")));
         QVERIFY(!log.contains(QStringLiteral("private comment body")));
         QVERIFY(!log.contains(QStringLiteral("private object name")));

@@ -729,6 +729,7 @@ private Q_SLOTS:
     void testOpeningShowsNewestLibraryVersion();
     void testOutsidePdfReloadsNewVersionAtOnce();
     void testNewerVersionBarStaysDuringSync();
+    void testNewerVersionButtonRelease();
     void testKeptVersionListsCardsOfTheNewestVersion();
     void testCanceledReload();
     void testTOCReload();
@@ -14322,9 +14323,7 @@ void PartTest::testOutsidePdfReloadsNewVersionAtOnce()
     QCOMPARE(part.shownFilePath(), pdf);
 }
 
-// The bar stays while Syncs run (the Mac syncs by itself, often). Show Newest Version during a
-// Sync says it waits for the Sync, and the newest version comes when it ends, when another Sync
-// starts, or after the waiting time: it never stays waiting.
+// A published PDF opens on request even during Sync. Only a generation swap can delay it.
 void PartTest::testNewerVersionBarStaysDuringSync()
 {
     const QTemporaryDir docsRoot;
@@ -14362,47 +14361,125 @@ void PartTest::testNewerVersionBarStaysDuringSync()
     QVERIFY(!bar->isHidden());
     QCOMPARE(bar->text(), QStringLiteral("A newer version of this document is ready."));
 
-    // Show Newest Version during the Sync: the bar stays and says it waits; the Sync's end shows it.
+    // The explicit request also satisfies a watcher reload queued for the same document.
+    part.m_document->setViewportPage(1);
+    QVERIFY(part.slotAttemptReload(true));
+    QVERIFY(part.m_syncPdfReloadPending);
+    QElapsedTimer elapsed;
+    elapsed.start();
     showNewest->trigger();
-    QVERIFY(part.keepsEarlierVersion());
-    QCOMPARE(part.pages(), 2u);
-    QVERIFY(!bar->isHidden());
-    QCOMPARE(bar->text(), QStringLiteral("Showing the newest version when the Sync ends…"));
-    QVERIFY(!showNewest->isEnabled());
-    QVERIFY(part.m_newestVersionTimer->isActive());
-    QVERIFY(syncState(FedoraRepository::ManualSyncState::Succeeded));
+    qInfo() << "Show Newest Version during Sync (ms)" << elapsed.elapsed();
     QVERIFY(!part.keepsEarlierVersion());
+    QVERIFY(!part.m_syncPdfReloadPending);
     QCOMPARE(part.pages(), 40u);
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
     QVERIFY(bar->isHidden());
     QVERIFY(!part.m_newestVersionRequested);
-    QVERIFY(!part.m_newestVersionTimer->isActive());
     QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QCOMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(1));
 
-    // The Sync that is running never ends: the waiting time shows the newest version anyway.
-    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
+    // A request during the swap survives unrelated Sync state changes. Open the published
+    // generation once its identity is known and while the next Sync is still running.
     QVERIFY(activate(2));
     QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
+    showNewest->trigger();
+    QVERIFY(part.m_newestVersionRequested);
+    QVERIFY(!showNewest->isEnabled());
     QVERIFY(!bar->isHidden());
-    part.m_newestVersionTimer->setInterval(50);
-    QVERIFY(part.showNewestVersion());
+    QCOMPARE(bar->text(), QStringLiteral("Opening the newest version…"));
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Succeeded));
+    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
     QVERIFY(part.keepsEarlierVersion());
-    QVERIFY(!bar->isHidden());
-    QTRY_VERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.pages(), 40u);
+    QVERIFY(linkDirectory(library.generations.at(0), library.current));
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+    QVERIFY(!part.keepsEarlierVersion());
     QCOMPARE(part.pages(), 2u);
     QVERIFY(!part.m_newestVersionRequested);
     QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QCOMPARE(part.m_docsOpenedPdfPath, QDir(library.generations.at(0)).filePath(QStringLiteral("open.pdf")));
 
-    // Another Sync starts before this one is seen ending: the newest version is shown then.
-    part.m_newestVersionTimer->setInterval(30000);
+    // A failed swap cancels the pending request and allows another click.
     QVERIFY(activate(3));
-    QVERIFY(part.keepsEarlierVersion());
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
     QVERIFY(part.showNewestVersion());
+    QVERIFY(!showNewest->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {}), Q_ARG(bool, false)));
     QVERIFY(part.keepsEarlierVersion());
-    QVERIFY(syncState(FedoraRepository::ManualSyncState::Running));
+    QVERIFY(!part.m_newestVersionRequested);
+    QVERIFY(showNewest->isEnabled());
+    QVERIFY(!bar->isHidden());
+    showNewest->trigger();
     QVERIFY(!part.keepsEarlierVersion());
     QCOMPARE(part.pages(), 40u);
-    QVERIFY(!part.m_newestVersionRequested);
     QVERIFY(bar->isHidden());
+}
+
+void PartTest::testNewerVersionButtonRelease()
+{
+    const QTemporaryDir docsRoot;
+    QVERIFY(docsRoot.isValid());
+    const QString root = QFileInfo(docsRoot.path()).canonicalFilePath();
+    VersionedLibraryPdf library;
+    QVERIFY(makeVersionedLibraryPdf(root, {QStringLiteral(KDESRCDIR "data/file2.pdf"), QStringLiteral(KDESRCDIR "data/simple-multipage.pdf")}, &library));
+    Part part(nullptr, QVariantList());
+    part.m_docsRenderRoot = root;
+    part.widget()->resize(1100, 800);
+    part.widget()->show();
+    QVERIFY(openDocument(&part, library.pdf));
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    part.m_document->setViewportPage(1);
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationWillActivate", Qt::DirectConnection));
+    QVERIFY(linkDirectory(library.generations.at(1), library.current));
+    QVERIFY(QMetaObject::invokeMethod(part.m_fedoraRepository, "libraryGenerationActivated", Qt::DirectConnection,
+                                      Q_ARG(QStringList, QStringList {QStringLiteral("open.pdf")}), Q_ARG(bool, true)));
+    KMessageWidget *bar = part.m_newerVersionMessage;
+    QTRY_VERIFY(bar->isVisible());
+    QToolButton *button = nullptr;
+    for (auto *candidate : bar->findChildren<QToolButton *>()) {
+        if (candidate->defaultAction() == part.m_showNewestVersionAction) button = candidate;
+    }
+    QVERIFY(button);
+    QTRY_VERIFY(button->isVisible());
+    QWidget *window = button->window();
+    window->activateWindow();
+    QTRY_VERIFY(window->isActiveWindow());
+    QSignalSpy triggered(part.m_showNewestVersionAction, &QAction::triggered);
+    const auto releaseToWindow = [&](const QPoint &where) {
+        QMouseEvent release(QEvent::MouseButtonRelease, where, window->mapToGlobal(where), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(window, &release);
+    };
+
+    // A drag ending elsewhere must cancel the click, even if the window got the release.
+    QTest::mousePress(button, Qt::LeftButton);
+    QVERIFY(button->isDown());
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, QPoint(1, 1));
+    QVERIFY(!button->isDown());
+    QCOMPARE(triggered.count(), 0);
+    QVERIFY(part.keepsEarlierVersion());
+
+    // A release over the pressed button can reach the top-level window on macOS.
+    QTest::mousePress(button, Qt::LeftButton);
+    QVERIFY(button->isDown());
+    const QPoint inside = button->mapTo(window, button->rect().center());
+    QPoint releasePosition = inside;
+    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        // A native title-bar release can have a negative client Y despite the pointer
+        // still being over the button. Only move a virtual test cursor.
+        QCursor::setPos(window->mapToGlobal(inside));
+        releasePosition.setY(-1);
+    }
+    releaseToWindow(releasePosition);
+    // Any subsequent release from the window system cannot trigger a second reload.
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, inside);
+    QCOMPARE(triggered.count(), 1);
+    QVERIFY(!part.keepsEarlierVersion());
+    QCOMPARE(part.m_document->viewport().pageNumber, 1);
+    QTRY_VERIFY(part.m_docsOpenedPdfIdentityVerified);
+    QCOMPARE(part.m_docsOpenedPdfSha256, library.sha256.at(1));
 }
 
 // While an earlier version is kept, the Cards list also shows the cards placed on the newest

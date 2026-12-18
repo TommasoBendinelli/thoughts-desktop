@@ -740,8 +740,6 @@ private:
     // the file was replaced): true when this tab keeps the version on screen and shows the
     // newer-version bar, false when it should reload as before.
     bool keepShownVersion(const QString &newestPath);
-    // Show Newest Version now (also during a Sync), then the card asked for (m_cardAfterNewestVersion).
-    bool reloadNewestVersion();
     void stopKeepingShownVersion();
     void updateNewerVersionBar();
     // The Library identity of the bytes on screen (DocumentIdentityStore::forVersion).
@@ -1243,10 +1241,8 @@ private:
     QPointer<KMessageWidget> m_newerVersionMessage;
     QPointer<QAction> m_showNewestVersionAction;
     bool m_keepingShownVersion = false;
-    // Show Newest Version was chosen: the reload waits for the Sync that is running, at the latest
-    // until another Sync starts or this timer ends (reloadNewestVersion).
+    // Show Newest Version was chosen while current_pdfs was being replaced.
     bool m_newestVersionRequested = false;
-    QTimer *m_newestVersionTimer = nullptr;
     // A reload asked for by the user that a running Sync does not defer.
     bool m_reloadDuringSync = false;
     // A card of the Cards list placed on the newest version: shown there once that version is.

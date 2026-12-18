@@ -411,7 +411,8 @@ QString controlName(const QObject *object)
     if (!object) { return {}; }
     // Only these fixed, developer-owned names are safe to include literally.
     static const QStringList names {QStringLiteral("thoughtsOverviewTabs"), QStringLiteral("commentsOverviewTable"),
-        QStringLiteral("commentsOverviewDocuments"), QStringLiteral("commentsOverviewDetails"), QStringLiteral("commentsOverviewContentSplitter")};
+        QStringLiteral("commentsOverviewDocuments"), QStringLiteral("commentsOverviewDetails"), QStringLiteral("commentsOverviewContentSplitter"),
+        QStringLiteral("newerVersionMessage")};
     for (auto *parent = object; parent; parent = parent->parent()) {
         if (names.contains(parent->objectName())) { return parent->objectName(); }
     }
