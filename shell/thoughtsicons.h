@@ -17,6 +17,7 @@ enum class Name {
     Diary, // A closed diary with a ribbon and a clasp.
     Annotations, // A speech bubble.
     Review, // Stacked cards.
+    StartReview, // Stacked cards with a play triangle: go through the due cards.
     Calendar,
     Clock,
     Reminder,

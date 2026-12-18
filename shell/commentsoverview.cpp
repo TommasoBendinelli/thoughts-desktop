@@ -4217,9 +4217,10 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         }
     });
     syncAgeTimer->start();
-    m_reviewCardsButton = new QPushButton(QIcon::fromTheme(QStringLiteral("view-task")), i18n("Review cards"), this);
+    // Going through the due cards; its icon follows light and dark mode (updateTabIcons).
+    m_reviewCardsButton = new QPushButton(i18n("Start Review"), this);
     m_reviewCardsButton->setObjectName(QStringLiteral("commentsOverviewReviewCards"));
-    m_reviewCardsButton->setToolTip(i18n("Open Review cards"));
+    m_reviewCardsButton->setToolTip(i18n("Start reviewing your cards"));
     m_reviewCardsButton->setAutoDefault(false);
     m_agentNotesButton = new QPushButton(QIcon::fromTheme(QStringLiteral("mail-message")), i18n("Agent notes"), this);
     m_agentNotesButton->setObjectName(QStringLiteral("commentsOverviewAgentNotes"));
@@ -4453,7 +4454,8 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         if (m_reviewPage->currentWidget() == m_reviewCardsWidget) m_reviewCardsWidget->ensureLoaded();
         else m_mentalModelView->reload();
     });
-    m_tabs->addTab(m_reviewPage, i18n("Review"));
+    // Browsing the cards; going through the due ones is Start Review.
+    m_tabs->addTab(m_reviewPage, i18nc("@title:tab browse review cards and the Mental Model", "Review cards"));
     // The phone's tab icons, with their names beside them, on a flat bar.
     m_tabs->setDocumentMode(true);
     m_tabs->setIconSize(QSize(18, 18));
@@ -5626,10 +5628,10 @@ void CommentsOverview::updateReviewCardsButton(int activeCards, int dueCards)
     if (!m_reviewCardsButton) {
         return;
     }
-    m_reviewCardsButton->setText(dueCards > 0 ? i18n("Review cards (%1)", dueCards) : i18n("Review cards"));
+    m_reviewCardsButton->setText(dueCards > 0 ? i18n("Start Review (%1)", dueCards) : i18n("Start Review"));
     m_reviewCardsButton->setToolTip(dueCards > 0
-                                        ? i18np("Open Review cards; %1 card is due", "Open Review cards; %1 cards are due", dueCards)
-                                        : i18n("Open Review cards"));
+                                        ? i18np("Start reviewing: %1 card is due", "Start reviewing: %1 cards are due", dueCards)
+                                        : i18n("Start reviewing your cards"));
 }
 
 bool CommentsOverview::sourceMonitoringRefreshNeeded(const QString &pdfPath) const
@@ -7820,6 +7822,7 @@ void CommentsOverview::updateTabIcons()
         const int index = m_tabs->indexOf(page);
         if (index >= 0) m_tabs->setTabIcon(index, Icons::icon(name, muted, accent));
     }
+    if (m_reviewCardsButton) m_reviewCardsButton->setIcon(Icons::icon(Icons::Name::StartReview, m_reviewCardsButton->palette().color(QPalette::ButtonText)));
     m_tabs->tabBar()->setStyleSheet(QStringLiteral(
         "QTabBar::tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 6px 14px 5px 10px; margin: 0px 3px; color: %1; }"
         "QTabBar::tab:selected { color: %2; border-bottom: 2px solid %3; }"

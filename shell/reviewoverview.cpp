@@ -6432,6 +6432,12 @@ void ReviewOverview::buildUi()
         });
         m_beforeNote->installEventFilter(this);
         before->addWidget(m_beforeNote);
+        // A note written after doing the card belongs with the answer: Reveal moves it there.
+        m_beforeNoteAfterwards = new QCheckBox(i18n("Written after completing the card"), m_beforePanel);
+        m_beforeNoteAfterwards->setObjectName(QStringLiteral("reviewBeforeNoteAfterwards"));
+        m_beforeNoteAfterwards->setToolTip(
+            i18n("This note was written after doing the card, not before seeing it: Reveal moves it to the answer's Note instead of keeping it as the before note."));
+        before->addWidget(m_beforeNoteAfterwards);
         // Locked: one line with the picks, as high as its text, and the pencil that opens them again.
         m_beforeSummaryRow = new QWidget(m_beforePanel);
         m_beforeSummaryRow->setObjectName(QStringLiteral("reviewBeforeSummaryRow"));
@@ -8146,6 +8152,7 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
             const QSignalBlocker blocker(m_beforeNote);
             m_beforeNote->setPlainText(m_before.note);
         }
+        m_beforeNoteAfterwards->setChecked(false);
         rebuildBeforePanel();
         // Kept locked (its answer had been shown): the after step starts where Reveal started it.
         if (m_before.locked()) startAfterStepAtPrediction();
@@ -8649,6 +8656,7 @@ void ReviewOverview::updateBeforePanel()
     const bool locked = m_before.locked();
     m_beforeGroups->setVisible(!locked);
     m_beforeNote->setVisible(!locked);
+    m_beforeNoteAfterwards->setVisible(!locked);
     const QString note = m_before.note.simplified();
     // Locked: "Recall: Partly recalled · Feeling: OK · Setup: Mac — note…", each group with the
     // step picked, in the groups' order ("Before: not rated" without a pick).
@@ -8719,6 +8727,23 @@ void ReviewOverview::lockBeforeStep()
     // the picks may have changed since, the moment the answer was seen did not.
     if (!m_before.answerShownAt.isValid()) m_before.answerShownAt = QDateTime::currentDateTimeUtc();
     m_before.reopened = false;
+    // Written after completing the card: the note goes with the answer (its Note, after what is
+    // there), and the before step keeps none, here and on the other devices.
+    if (m_beforeNoteAfterwards->isChecked() && !m_before.note.trimmed().isEmpty()) {
+        const QString moved = m_before.note.trimmed();
+        const QString existing = m_groupNotes.value(ReviewTags::answerNoteKey()).trimmed();
+        m_groupNotes.insert(ReviewTags::answerNoteKey(), ReviewTags::cutGroupNote(existing.isEmpty() ? moved : existing + QStringLiteral("\n\n") + moved));
+        m_before.note.clear();
+        m_before.draft = BeforeStep::Draft::Unsent;
+        {
+            const QSignalBlocker blocker(m_beforeNote);
+            m_beforeNote->clear();
+        }
+        m_draftSync->setEditing(m_before.cardId);
+        m_beforeDraftTimer->start();
+        DeveloperLog::record(QStringLiteral("review.before_note.moved_to_answer"), {{QStringLiteral("card_id"), m_before.cardId}});
+    }
+    m_beforeNoteAfterwards->setChecked(false);
     keepBeforeStep();
     // Reveal writes the note typed a moment ago at once (review-drafts.md §4.1).
     if (m_beforeDraftTimer->isActive()) writeBeforeDraft();

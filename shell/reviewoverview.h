@@ -35,6 +35,7 @@ class QLineEdit;
 class QMenu;
 class QNetworkAccessManager;
 class QNetworkReply;
+class QCheckBox;
 class QPlainTextEdit;
 class QProcess;
 class QPushButton;
@@ -824,6 +825,8 @@ private:
     QWidget *m_beforePanel = nullptr;
     QWidget *m_beforeGroups = nullptr; // The groups' sliders, rebuilt with the groups.
     QPlainTextEdit *m_beforeNote = nullptr;
+    // "Written after completing the card": Reveal moves the note to the answer's Note (lockBeforeStep()).
+    QCheckBox *m_beforeNoteAfterwards = nullptr;
     // Once the answer is shown, the bar's line under the question: "Recall: Partly recalled ·
     // Feeling: OK — note…" ("Before: not rated" without picks), then the pencil.
     QWidget *m_beforeSummaryRow = nullptr;

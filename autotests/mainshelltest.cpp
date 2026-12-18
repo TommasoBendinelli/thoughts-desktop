@@ -705,6 +705,7 @@ private Q_SLOTS:
     void testReviewTagsApplyCommand();
     void testReviewBarStartsWithLastAnswerTags();
     void testReviewInTwoSteps();
+    void testBeforeNoteWrittenAfterwardsMovesToTheAnswer();
     void testReviewBeforeSetupIsSeparateChoices();
     void testReviewAsksForARecallPrediction();
     void testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep();
@@ -1612,7 +1613,7 @@ void MainShellTest::testReviewCardLinkOpensLibraryOnCard()
     QTRY_VERIFY(Shell::s_commentsOverview && Shell::s_commentsOverview->isVisible());
     auto *tabs = Shell::s_commentsOverview->findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewTabs"));
     QVERIFY(tabs);
-    QCOMPARE(KLocalizedString::removeAcceleratorMarker(tabs->tabText(tabs->currentIndex())), QStringLiteral("Review"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(tabs->tabText(tabs->currentIndex())), QStringLiteral("Review cards"));
     auto *table = Shell::s_commentsOverview->findChild<QTreeWidget *>(QStringLiteral("reviewBrowseTable"));
     QVERIFY(table);
     QCOMPARE(table->property("preferredCardId").toString(), card);
@@ -4055,7 +4056,7 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     QCOMPARE(overviewTabTitle(1), QStringLiteral("Agenda"));
     QCOMPARE(overviewTabTitle(2), QStringLiteral("Diary"));
     QCOMPARE(overviewTabTitle(3), QStringLiteral("Annotations"));
-    QCOMPARE(overviewTabTitle(4), QStringLiteral("Review"));
+    QCOMPARE(overviewTabTitle(4), QStringLiteral("Review cards"));
     QCOMPARE(overviewTabs->currentIndex(), 0);
 
     Q_EMIT Shell::s_commentsOverview->documentActivated(secondUrl.toLocalFile());
@@ -14895,6 +14896,58 @@ QWidget *beforeScale(QWidget *panel, const QString &groupId)
 // review-phases spec, section 2: before the answer the groups asked before it and a before note,
 // locked once the answer is shown; the after step leaves out the before-only groups and starts
 // the groups asked before and after at the prediction; the answer records both steps.
+// "Written after completing the card": Reveal moves the before note to the answer's Note.
+void MainShellTest::testBeforeNoteWrittenAfterwardsMovesToTheAnswer()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 2, &pdfSha256);
+    QCOMPARE(ids.size(), 2);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QVERIFY2(store.saveTagGroups(twoStepGroups(), &error), qPrintable(error));
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+
+    // The tick sits under the before note, off for every card.
+    QVERIFY(overview.m_beforeNoteAfterwards->isVisible());
+    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
+    overview.m_groupNotes.insert(QStringLiteral("note"), QStringLiteral("typed after"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("did it with help, still unsure"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("did it with help, still unsure"));
+    overview.m_beforeNoteAfterwards->setChecked(true);
+    if (const auto screenshot = qEnvironmentVariable("THOUGHTS_BEFORE_NOTE_SCREENSHOT"); !screenshot.isEmpty()) {
+        QTest::qWait(100);
+        QVERIFY(overview.m_beforePanel->grab().save(screenshot));
+    }
+
+    // Reveal: the note goes after the answer's Note; the before step keeps none, and the tick hides.
+    overview.revealAnswer();
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), QStringLiteral("typed after\n\ndid it with help, still unsure"));
+    QVERIFY(overview.m_before.note.isEmpty());
+    QVERIFY(overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(!overview.m_beforeNoteAfterwards->isVisible());
+    QVERIFY(!overview.m_beforeSummary->text().contains(QStringLiteral("did it with help")));
+
+    // Without the tick the note stays the before note.
+    overview.reviewCard(ids.at(1));
+    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
+    const QString answerNote = overview.m_groupNotes.value(QStringLiteral("note"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("expect the chain rule"));
+    overview.revealAnswer();
+    QCOMPARE(overview.m_before.note, QStringLiteral("expect the chain rule"));
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), answerNote);
+}
+
 void MainShellTest::testReviewInTwoSteps()
 {
     QTemporaryDir temporary;

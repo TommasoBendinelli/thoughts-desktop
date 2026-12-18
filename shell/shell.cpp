@@ -140,6 +140,7 @@
 #include <QAbstractButton>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPolygonF>
 #include <QParallelAnimationGroup>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -1597,7 +1598,7 @@ bool Shell::repairShellMenuLabels(QDomDocument &document)
     return repairShellMenuLabelsDocument(document);
 }
 
-// Draw the same overlapping-card outline at every display scale and in both themes.
+// Overlapping card outlines with a play triangle (start reviewing), at every display scale and in both themes.
 class ReviewToolbarIconEngine final : public QIconEngine
 {
 public:
@@ -1623,6 +1624,10 @@ public:
         back.lineTo(18, 18);
         painter->drawPath(back);
         painter->drawRoundedRect(QRectF(2, 6, 16, 16), 2, 2);
+        // Played through: the review goes card by card.
+        painter->setPen(QPen(color, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(color);
+        painter->drawPolygon(QPolygonF({QPointF(8, 10.5), QPointF(8, 17.5), QPointF(13.6, 14)}));
         painter->restore();
     }
     QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override

@@ -1521,7 +1521,7 @@ void CommentsOverviewTest::testOverviewTabs()
     QCOMPARE(overview.m_tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(overview.m_tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(overview.m_tabs->tabText(3), QStringLiteral("Annotations"));
-    QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review"));
+    QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review cards"));
     QCOMPARE(overview.m_typeFilter->itemText(4), QStringLiteral("Comments"));
     // The phone's icons, with the names beside them.
     for (int i = 0; i < overview.m_tabs->count(); ++i) QVERIFY2(!overview.m_tabs->tabIcon(i).isNull(), qPrintable(overview.m_tabs->tabText(i)));
@@ -8806,7 +8806,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     QCOMPARE(tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(tabs->tabText(3), QStringLiteral("Annotations"));
-    QCOMPARE(tabs->tabText(4), QStringLiteral("Review"));
+    QCOMPARE(tabs->tabText(4), QStringLiteral("Review cards"));
     // Review holds Browse cards and Mental Model, as on the phone.
     auto *reviewPage = overview.findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewReviewPage"));
     QVERIFY(reviewPage);
@@ -8842,7 +8842,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
         QVERIFY2(!overview.findChild<QWidget *>(name), qPrintable(name));
     }
     QVERIFY(syncButton->geometry().left() < reviewCardsButton->geometry().left());
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review"));
     QVERIFY(syncButton->toolTip().contains(QStringLiteral("only PDFs whose build inputs changed")));
 
     // Cmd+S does what the button does, and nothing while the button is disabled.
@@ -8922,10 +8922,16 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     auto *reviewCardsPage = overview.findChild<QWidget *>(QStringLiteral("thoughtsOverviewReviewCardsPage"));
     QVERIFY(reviewCardsPage);
     QVERIFY(QMetaObject::invokeMethod(reviewCardsPage, "countsChanged", Qt::DirectConnection, Q_ARG(int, 5), Q_ARG(int, 3)));
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards (3)"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review (3)"));
+    QVERIFY(!reviewCardsButton->icon().isNull());
+    if (const auto screenshot = qEnvironmentVariable("THOUGHTS_START_REVIEW_SCREENSHOT"); !screenshot.isEmpty()) {
+        overview.resize(1180, 420);
+        QTest::qWait(100);
+        QVERIFY(overview.grab().save(screenshot));
+    }
     QVERIFY(reviewCardsButton->toolTip().contains(QStringLiteral("3 cards are due")));
     QVERIFY(QMetaObject::invokeMethod(reviewCardsPage, "countsChanged", Qt::DirectConnection, Q_ARG(int, 5), Q_ARG(int, 0)));
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review"));
     QTest::mouseClick(syncButton, Qt::LeftButton);
     QCOMPARE(requested.size(), 1);
     QVERIFY(syncButton->isEnabled());
