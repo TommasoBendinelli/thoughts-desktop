@@ -15779,6 +15779,8 @@ void MainShellTest::testReviewBeforeVoiceReviewWithGiulio()
         opened.append(file);
         QFile read(file);
         texts.append(read.open(QIODevice::ReadOnly) ? QString::fromUtf8(read.readAll()) : QString());
+        // Closed first, as the app has it closed: Windows cannot remove a file that is still open.
+        read.close();
         done(appThere);
     });
     const auto restore = qScopeGuard([] { Thoughts::setGiulioOpenerForTesting({}); });
@@ -15827,7 +15829,10 @@ void MainShellTest::testReviewBeforeVoiceReviewWithGiulio()
              qPrintable(texts.at(0).left(300)));
     QVERIFY2(texts.at(0).contains(QStringLiteral("Question 1?")), qPrintable(texts.at(0)));
     QVERIFY(opened.at(0).endsWith(QLatin1String(".txt")));
+#ifndef Q_OS_WIN
+    // Windows has no group or other read bits: Qt reports the owner's for all three, so this says nothing there.
     QCOMPARE(QFileInfo(opened.at(0)).permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+#endif
     QVERIFY(QFile::exists(opened.at(0)));
     // The before step is kept as it is, not sent: it can still be filled in here.
     QCOMPARE(overview.m_before.note, QStringLiteral("Talked it through with Giulio yesterday"));
