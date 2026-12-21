@@ -12,6 +12,8 @@
 // before the operation is sent, and moved originals are removed only after
 // Fedora accepted it; a rejected move removes the copies again.
 
+#include "thoughtsplatform.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
@@ -78,14 +80,15 @@ inline bool safeFolder(const QString &folder)
 // copies and deletes files on this computer, so every path is bound to one of
 // the move's two project folders: by its text (inside `folder`, no ".."), and
 // by where it really leads. The folder must be a real folder of the Library
-// and everything below it lie inside the folder, with symbolic links
-// resolved; what does not exist yet is created below a place that was checked.
+// and everything below it lie inside the folder, with symbolic links and
+// Windows junctions resolved (QFileInfo neither resolves a junction nor calls
+// it a link); what does not exist yet is created below a place that was checked.
 inline QString boundPath(const QString &root, const QString &folder, const QString &path)
 {
     if (!safeFolder(folder) || !safeRelative(path) || !path.startsWith(folder + QLatin1Char('/'))) {
         return {};
     }
-    const QString library = QFileInfo(root).canonicalFilePath();
+    const QString library = Thoughts::Platform::resolvedFilePath(root);
     if (library.isEmpty()) {
         return {};
     }
@@ -98,13 +101,14 @@ inline QString boundPath(const QString &root, const QString &folder, const QStri
     for (qsizetype index = 0; index < parts.size(); ++index) {
         current += QLatin1Char('/') + parts.at(index);
         const QFileInfo info(current);
-        if (!info.exists() && !info.isSymLink()) {
+        const bool link = info.isSymLink() || info.isJunction();
+        if (!info.exists() && !link) {
             break;
         }
-        const QString canonical = info.canonicalFilePath();
+        const QString canonical = Thoughts::Platform::resolvedFilePath(current);
         // Empty: a link that leads nowhere, which a write would follow. The
         // project folder itself is a real folder of the Library, not a link.
-        if (canonical.isEmpty() || !inside(canonical, allowed) || (index == 0 && (canonical == library || info.isSymLink()))) {
+        if (canonical.isEmpty() || !inside(canonical, allowed) || (index == 0 && (canonical == library || link))) {
             return {};
         }
         if (index == 0) {
