@@ -91,6 +91,7 @@
 #include <QListWidget>
 #include <QLocale>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMap>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -3228,6 +3229,66 @@ QString recallAnswerText(const QString &docsRoot, const ReviewCard &card, const 
 // (Settings > Agent prompts) filled in for the card and its document.
 // @p feedback may hold other cards' records found in this card's answer (shared): their lines name
 // their card's question from @p homeQuestions.
+} // namespace
+
+// Setup Voice: Review with Giulio (reviewoverview.h).
+bool isVoiceSetupTag(const QString &tag)
+{
+    return tag.trimmed().compare(QLatin1String("Voice"), Qt::CaseInsensitive) == 0;
+}
+
+QString reviewWithGiulioText(const QString &cardId, const QString &text)
+{
+    // The phone's words (ReviewBeforePanel.kt reviewWithGiulioText), so Giulio reads both the same way.
+    return QStringLiteral("Review this card with me by voice (thoughts-review card %1); my setup is Voice. Ask me the questions before the answer, "
+                          "wait for my answer, then ask the ones after it, and record my review.\n\n%2")
+        .arg(cardId, text);
+}
+
+static GiulioOpener &giulioOpenerOverride()
+{
+    static GiulioOpener opener;
+    return opener;
+}
+
+void setGiulioOpenerForTesting(GiulioOpener opener)
+{
+    giulioOpenerOverride() = std::move(opener);
+}
+
+static GiulioOpener giulioOpener()
+{
+    if (giulioOpenerOverride()) return giulioOpenerOverride();
+    return [](const QString &file, QObject *context, std::function<void(bool)> done) {
+#ifdef Q_OS_MACOS
+        // Giulio.app (org.tbend.GiulioBar, glasses-voice mac/GiulioBar) takes a text file opened with it as
+        // Text for Giulio; `open` fails when no app has that identifier.
+        auto *process = new QProcess(context);
+        auto called = std::make_shared<bool>(false);
+        const auto finish = [process, done, called](bool opened) {
+            if (*called) return;
+            *called = true;
+            done(opened);
+            process->deleteLater();
+        };
+        QObject::connect(process, &QProcess::finished, process,
+                         [finish](int code, QProcess::ExitStatus status) { finish(status == QProcess::NormalExit && code == 0); });
+        QObject::connect(process, &QProcess::errorOccurred, process, [finish](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) finish(false);
+        });
+        process->start(QStringLiteral("/usr/bin/open"), {QStringLiteral("-b"), QStringLiteral("org.tbend.GiulioBar"), file});
+#else
+        // No Giulio app for Windows or Linux.
+        Q_UNUSED(file)
+        Q_UNUSED(context)
+        done(false);
+#endif
+    };
+}
+
+namespace
+{
+
 QString reviewCardPromptText(const QString &docsRoot, const ReviewCard &card, QString pdfPath,
                              const QList<QJsonObject> &feedback = {}, const QSet<QString> &orphaned = {}, const QHash<QString, QString> &homeQuestions = {},
                              const QString &currentReview = {})
@@ -6438,6 +6499,23 @@ void ReviewOverview::buildUi()
         m_beforeNoteAfterwards->setToolTip(
             i18n("This note was written after doing the card, not before seeing it: Reveal moves it to the answer's Note instead of keeping it as the before note."));
         before->addWidget(m_beforeNoteAfterwards);
+        // Setup Voice (21 Dec 2026, as on the phone): Giulio is one more way to fill the step in.
+        m_beforeVoiceRow = new QWidget(m_beforePanel);
+        m_beforeVoiceRow->setObjectName(QStringLiteral("reviewBeforeVoiceRow"));
+        auto *voiceRow = new QHBoxLayout(m_beforeVoiceRow);
+        voiceRow->setContentsMargins(0, 0, 0, 0);
+        voiceRow->setSpacing(6);
+        auto *voiceHint = new QLabel(i18n("Fill it in here, or Giulio asks by voice and records it."), m_beforeVoiceRow);
+        voiceHint->setObjectName(QStringLiteral("reviewBeforeVoiceHint"));
+        voiceHint->setWordWrap(true);
+        voiceRow->addWidget(voiceHint, 1);
+        auto *voiceButton = new QPushButton(i18n("Review with Giulio"), m_beforeVoiceRow);
+        voiceButton->setObjectName(QStringLiteral("reviewWithGiulioButton"));
+        voiceButton->setToolTip(i18n("Gives this card to Giulio: he asks you the questions by voice and records your review"));
+        connect(voiceButton, &QPushButton::clicked, this, &ReviewOverview::reviewWithGiulio);
+        voiceRow->addWidget(voiceButton, 0);
+        m_beforeVoiceRow->hide();
+        before->addWidget(m_beforeVoiceRow);
         // Locked: one line with the picks, as high as its text, and the pencil that opens them again.
         m_beforeSummaryRow = new QWidget(m_beforePanel);
         m_beforeSummaryRow->setObjectName(QStringLiteral("reviewBeforeSummaryRow"));
@@ -8599,6 +8677,12 @@ void ReviewOverview::rebuildBeforePanel()
             keepBeforeStep();
             // On the other devices at once (review-drafts.md §4.1), the note typed with it.
             writeBeforeDraft();
+            // Voice picked or no longer: Review with Giulio comes or goes.
+            if (m_beforeVoiceRow && m_beforeVoiceRow->isVisibleTo(m_beforePanel)
+                    != std::any_of(m_before.tags.cbegin(), m_before.tags.cend(), [](const QString &tag) { return isVoiceSetupTag(tag); })) {
+                updateBeforeVoiceRow();
+                positionSessionPanel();
+            }
         };
         column->addWidget(scale);
     }
@@ -8657,6 +8741,7 @@ void ReviewOverview::updateBeforePanel()
     m_beforeGroups->setVisible(!locked);
     m_beforeNote->setVisible(!locked);
     m_beforeNoteAfterwards->setVisible(!locked);
+    updateBeforeVoiceRow();
     const QString note = m_before.note.simplified();
     // Locked: "Recall: Partly recalled · Feeling: OK · Setup: Mac — note…", each group with the
     // step picked, in the groups' order ("Before: not rated" without a pick).
@@ -9806,6 +9891,57 @@ void ReviewOverview::copyCardForAgent()
     const QList<QJsonObject> feedback = sessionFeedback(card, false, answerFeedbackStates());
     QGuiApplication::clipboard()->setText(reviewCardPromptText(m_docsRoot, card, currentPdfPath(card), feedback, orphanedFeedback(),
                                                                questionsOf(sessionHomeCards(card, feedback)), currentReviewText(card)));
+}
+
+void ReviewOverview::updateBeforeVoiceRow()
+{
+    if (!m_beforeVoiceRow) return;
+    m_beforeVoiceRow->setVisible(!m_before.locked()
+                                 && std::any_of(m_before.tags.cbegin(), m_before.tags.cend(), [](const QString &tag) { return isVoiceSetupTag(tag); }));
+}
+
+void ReviewOverview::reviewWithGiulio()
+{
+    if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return;
+    const ReviewCard card = m_dueCards.at(m_currentReview);
+    // What is picked and typed so far stays, here and on the other devices (the phone's flushBeforeStep).
+    keepBeforeStep();
+    writeBeforeDraft();
+    const QList<QJsonObject> feedback = sessionFeedback(card, false, answerFeedbackStates());
+    const QString text = reviewWithGiulioText(card.id(), reviewCardPromptText(m_docsRoot, card, currentPdfPath(card), feedback, orphanedFeedback(),
+                                                                              questionsOf(sessionHomeCards(card, feedback)), currentReviewText(card)));
+    const QPointer<QWidget> owner(m_sessionPage ? m_sessionPage.data() : static_cast<QWidget *>(this));
+    const auto tell = [owner](const QString &message) {
+        if (!owner) return;
+        auto *box = new QMessageBox(QMessageBox::Information, i18n("Review with Giulio"), message, QMessageBox::Ok, owner);
+        box->setObjectName(QStringLiteral("reviewWithGiulioMessage"));
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->open();
+    };
+    // A file, opened with Giulio: only a program on this computer can hand Giulio a text (no giulio:// link a
+    // web page could open). Each file is kept an hour, for Giulio to read it.
+    const QDir folder(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("thoughts-review-with-giulio")));
+    if (!folder.mkpath(QStringLiteral("."))) {
+        tell(i18n("The card's text could not be written for Giulio."));
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (const QFileInfo &old : folder.entryInfoList({QStringLiteral("*.txt")}, QDir::Files)) {
+        if (old.lastModified().toUTC().secsTo(now) > 3600) QFile::remove(old.absoluteFilePath());
+    }
+    const QString path = folder.filePath(QStringLiteral("review-%1-%2.txt").arg(card.id().left(8)).arg(now.toMSecsSinceEpoch()));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(text.toUtf8()) < 0 || !file.commit()) {
+        tell(i18n("The card's text could not be written for Giulio."));
+        return;
+    }
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    giulioOpener()(path, this, [tell, path](bool opened) {
+        DeveloperLog::record(QStringLiteral("review.giulio"), {{QStringLiteral("opened"), opened}});
+        if (opened) return;
+        QFile::remove(path);
+        tell(i18n("Giulio's app is not on this computer."));
+    });
 }
 
 void ReviewOverview::showCardInfo()

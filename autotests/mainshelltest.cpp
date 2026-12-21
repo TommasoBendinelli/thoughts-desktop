@@ -707,6 +707,7 @@ private Q_SLOTS:
     void testReviewInTwoSteps();
     void testBeforeNoteWrittenAfterwardsMovesToTheAnswer();
     void testReviewBeforeSetupIsSeparateChoices();
+    void testReviewBeforeVoiceReviewWithGiulio();
     void testReviewAsksForARecallPrediction();
     void testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep();
     void testReviewBeforeStepIsLiveOnEveryDevice();
@@ -15753,6 +15754,113 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
 // A group of tags without steps asked before the answer (Setup since 14 Dec 2026: Computer, Phone,
 // Glasses, Voice, with no slider between them) is a row of separate buttons, one picked, as on the phone;
 // before the fix the Mac left the row out, so answers given here lost their Setup.
+// 21 Dec 2026 (as on the phone since 14 Dec): with Setup Voice picked the before step offers Review with
+// Giulio. The card's Copy for agent text, headed by what Giulio does, goes to Giulio's app as a file; the
+// rows and the note stay to fill in here; without Giulio's app it says so.
+void MainShellTest::testReviewBeforeVoiceReviewWithGiulio()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QList<Thoughts::ReviewTags::TagGroup> groups = twoStepGroups();
+    const QStringList choices{QStringLiteral("Computer"), QStringLiteral("Phone"), QStringLiteral("Glasses"), QStringLiteral("Voice")};
+    Thoughts::ReviewTags::TagGroup setup{QStringLiteral("g-s"), QStringLiteral("Setup"), choices, {}};
+    setup.phase = Thoughts::ReviewTags::beforePhase();
+    groups.insert(1, setup);
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+    QStringList opened;
+    QStringList texts;
+    bool appThere = true;
+    Thoughts::setGiulioOpenerForTesting([&](const QString &file, QObject *, std::function<void(bool)> done) {
+        opened.append(file);
+        QFile read(file);
+        texts.append(read.open(QIODevice::ReadOnly) ? QString::fromUtf8(read.readAll()) : QString());
+        done(appThere);
+    });
+    const auto restore = qScopeGuard([] { Thoughts::setGiulioOpenerForTesting({}); });
+
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+    auto *panel = overview.m_beforePanel;
+    QVERIFY(panel->isVisible());
+    auto *row = beforeScale(panel, QStringLiteral("g-s"));
+    QVERIFY(row);
+    QTRY_COMPARE(row->property("tickCenters").toList().size(), 4);
+    const auto clickChoice = [row](int index) {
+        QTest::mouseClick(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(index).toInt(), row->height() / 2));
+    };
+    auto *voiceRow = panel->findChild<QWidget *>(QStringLiteral("reviewBeforeVoiceRow"));
+    QVERIFY(voiceRow);
+    QVERIFY(!voiceRow->isVisible());
+
+    // Voice: the row comes, under the rows and the note, which stay.
+    clickChoice(3);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Voice")});
+    QVERIFY(voiceRow->isVisible());
+    QVERIFY(overview.m_beforeNote->isVisible());
+    QVERIFY(row->isVisible());
+    QCOMPARE(voiceRow->findChild<QLabel *>(QStringLiteral("reviewBeforeVoiceHint"))->text(),
+             QStringLiteral("Fill it in here, or Giulio asks by voice and records it."));
+    auto *button = voiceRow->findChild<QPushButton *>(QStringLiteral("reviewWithGiulioButton"));
+    QVERIFY(button);
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(button->text()), QStringLiteral("Review with Giulio"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("Talked it through with Giulio yesterday"));
+
+    // Review with Giulio: the card's text in a file only this user reads, opened with Giulio's app.
+    button->click();
+    QCOMPARE(opened.size(), 1);
+    QVERIFY2(texts.at(0).startsWith(QStringLiteral("Review this card with me by voice (thoughts-review card %1); my setup is Voice. Ask me the questions "
+                                                   "before the answer, wait for my answer, then ask the ones after it, and record my review.\n\n")
+                                        .arg(ids.at(0))),
+             qPrintable(texts.at(0).left(300)));
+    QVERIFY2(texts.at(0).contains(QStringLiteral("Question 1?")), qPrintable(texts.at(0)));
+    QVERIFY(opened.at(0).endsWith(QLatin1String(".txt")));
+    QCOMPARE(QFileInfo(opened.at(0)).permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+    QVERIFY(QFile::exists(opened.at(0)));
+    // The before step is kept as it is, not sent: it can still be filled in here.
+    QCOMPARE(overview.m_before.note, QStringLiteral("Talked it through with Giulio yesterday"));
+    QVERIFY(!overview.m_before.locked());
+    QVERIFY(voiceRow->isVisible());
+    const auto message = []() -> QMessageBox * {
+        for (QWidget *widget : QApplication::allWidgets())
+            if (widget->objectName() == QLatin1String("reviewWithGiulioMessage")) return qobject_cast<QMessageBox *>(widget);
+        return nullptr;
+    };
+    QVERIFY(!message());
+
+    // Without Giulio's app: it says so, and its file goes.
+    appThere = false;
+    button->click();
+    QCOMPARE(opened.size(), 2);
+    QTRY_VERIFY(message());
+    QCOMPARE(message()->text(), QStringLiteral("Giulio's app is not on this computer."));
+    QVERIFY(!QFile::exists(opened.at(1)));
+    delete message();
+
+    // Another setup: the row goes; Voice again brings it; the answer shown, it goes.
+    clickChoice(0);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Computer")});
+    QVERIFY(!voiceRow->isVisible());
+    clickChoice(3);
+    QVERIFY(voiceRow->isVisible());
+    overview.revealAnswer();
+    QVERIFY(!voiceRow->isVisible());
+    QCOMPARE(overview.m_beforeSummary->text().section(QStringLiteral(" — "), 0, 0), QStringLiteral("Setup: Voice"));
+    QFile::remove(opened.at(0));
+}
+
 void MainShellTest::testReviewBeforeSetupIsSeparateChoices()
 {
     QTemporaryDir temporary;

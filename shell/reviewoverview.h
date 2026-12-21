@@ -102,6 +102,17 @@ QJsonObject recallPredictionRequest(const ReviewCard &card, const QList<ReviewCa
 // its question and @p noteName (the note its passage left); several name the first three questions.
 QString autoRetireNoticeText(const QList<ReviewAutoRetire::Notice> &notices, const QString &noteName = {});
 
+// Setup Voice (21 Dec 2026, as on the phone since 14 Dec): a before step with the Voice choice picked
+// offers Review with Giulio, which hands the card to Giulio's Mac app; he asks the rest by voice and
+// records the review (thoughts-review), so nothing more is recorded here.
+bool isVoiceSetupTag(const QString &tag);
+// What Review with Giulio gives him: what to do, then the card's Copy for agent @p text.
+QString reviewWithGiulioText(const QString &cardId, const QString &text);
+// Opens @p file (the text) with Giulio's app; @p done says whether it opened. On the Mac
+// `open -b org.tbend.GiulioBar`; elsewhere there is no Giulio app.
+using GiulioOpener = std::function<void(const QString &file, QObject *context, std::function<void(bool opened)> done)>;
+void setGiulioOpenerForTesting(GiulioOpener opener);
+
 class ReviewCardsWidget : public QWidget
 {
     Q_OBJECT
@@ -491,6 +502,10 @@ private Q_SLOTS:
     void setCurrentCardKind(const QString &kind);
     void showCardInfo();
     void copyCardForAgent();
+    // Review with Giulio (Setup Voice): the card's text to Giulio's app, the before step kept first.
+    void reviewWithGiulio();
+    // The Review with Giulio row: shown while Voice is picked and the answer is not shown.
+    void updateBeforeVoiceRow();
     QString currentReviewText(const ReviewCard &card) const;
     void editCurrentCard();
     void previousQuestion();
@@ -827,6 +842,8 @@ private:
     QPlainTextEdit *m_beforeNote = nullptr;
     // "Written after completing the card": Reveal moves the note to the answer's Note (lockBeforeStep()).
     QCheckBox *m_beforeNoteAfterwards = nullptr;
+    // "Fill it in here, or Giulio asks by voice and records it." and Review with Giulio (Setup Voice).
+    QWidget *m_beforeVoiceRow = nullptr;
     // Once the answer is shown, the bar's line under the question: "Recall: Partly recalled ·
     // Feeling: OK — note…" ("Before: not rated" without picks), then the pencil.
     QWidget *m_beforeSummaryRow = nullptr;
