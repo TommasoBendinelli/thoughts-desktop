@@ -464,6 +464,29 @@ DEFINE_SYNCTEX_TREE_GETSET(target)
 #include <zlib.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+/*  Okular passes UTF-8 file names on Windows (Okular::Document, synctexOutputName): open them as
+ *  wide strings, so a folder whose name falls outside the ANSI code page works. */
+static gzFile _synctex_gzopen_utf8(const char *path, const char *mode)
+{
+    gzFile file = NULL;
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = size > 0 ? (wchar_t *)malloc(size * sizeof(wchar_t)) : NULL;
+    if (!wide || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, size)) {
+        free(wide);
+        return gzopen(path, mode);
+    }
+    file = gzopen_w(wide, mode);
+    free(wide);
+    return file;
+}
+#define gzopen _synctex_gzopen_utf8
+#endif
+
 #ifdef SYNCTEX_NOTHING
 #pragma mark -
 #pragma mark STATUS
