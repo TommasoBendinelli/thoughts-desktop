@@ -23,8 +23,10 @@ namespace Thoughts
 
 // Sign In (protocol/app-sign-in.md section 4): the server address, checked as it is typed, a
 // username and a password, or with an invite a new password twice, and the name this computer is
-// listed by. Signing in stores the tokens the server issues, saves the address and announces
-// signedIn; the app then connects without a restart.
+// listed by. A login with two-factor (protocol/two-factor.md 1) then asks for its code, and the
+// same request goes again with it. Signing in stores the tokens the server issues, saves the
+// address and announces signedIn; the app then connects without a restart. It is the only way in:
+// no token is typed anywhere.
 class SignInDialog : public QDialog
 {
     Q_OBJECT
@@ -44,8 +46,6 @@ public:
 Q_SIGNALS:
     // The tokens are stored and recorded for @p address, which is the saved server now.
     void signedIn(const QString &address, const QString &username);
-    // "Use a Device Token…": the person has a device token, or the server is too old for signing in.
-    void deviceTokenRequested();
 
 private:
     void scheduleCheck(int delayMs);
@@ -53,6 +53,11 @@ private:
     void updateState();
     void signIn();
     void setBusy(bool busy);
+    // The server asked for the code of two-factor sign-in: the Code field and its note show.
+    void showCode();
+    // Another username or server: the code asked for belongs to the earlier one.
+    void hideCode();
+    bool codeShown() const;
     // After Sign In to another server or account: the Library here is set aside at the next start.
     void explainLibrarySwitch(const LibrarySwitch::Holder &held, const LibrarySwitch::Holder &to);
     // "Request access": an email to the server's access contact (protocol/app-sign-in.md 5).
@@ -72,6 +77,10 @@ private:
     QLabel *m_againLabel;
     QLineEdit *m_again;
     QLabel *m_passwordHint;
+    // Two-factor sign-in: hidden until the server asks for a code.
+    QLabel *m_codeLabel;
+    QLineEdit *m_code;
+    QLabel *m_codeNote;
     QLineEdit *m_deviceName;
     QLabel *m_error;
     // No account: where to ask for one, shown once the server has answered.
@@ -107,7 +116,7 @@ public:
 
 Q_SIGNALS:
     void signInRequested();
-    // The server answered /v1/ready; TooOld means a device token is the only way in.
+    // The server answered /v1/ready; TooOld means nobody can sign in to it until it is updated.
     void serverChecked(Thoughts::AppSignIn::ServerCheck check);
     // This computer signed out and its tokens are removed.
     void signedOut();

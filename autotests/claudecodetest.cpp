@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -104,6 +105,8 @@ private Q_SLOTS:
 
     void findsTheInstallationsTools();
     void refusesToolsOutsideTheInstallation();
+    void findsTheMacAppsWaker();
+    void knowsWhetherClaudeCodeHasTheTools();
     void registrationCommandLine();
     void batchFilesAndWords();
     void settingsFollowSetUp();
@@ -120,6 +123,7 @@ private Q_SLOTS:
     void waker_anotherOneRunning();
     void waker_newSignInStartsItAgain();
     void waker_oneThatDoesNotStopIsEnded();
+    void waker_takesOverOneInstalledByHand();
 
 private:
     ClaudeCode::BundledTools makeInstallation(const QString &name = QStringLiteral("inst"));
@@ -214,6 +218,50 @@ void ClaudeCodeTest::refusesToolsOutsideTheInstallation()
     QVERIFY(tools.python.isEmpty());
     QVERIFY(tools.mcpServer.isEmpty());
     QVERIFY(!tools.hasTools());
+}
+
+void ClaudeCodeTest::findsTheMacAppsWaker()
+{
+    // The macOS app: Contents/Resources/tools has the waker and its sign-in, no agent-tools.json, no Python.
+    const QDir contents(QDir(m_dir->path()).filePath(QStringLiteral("Thoughts.app/Contents")));
+    writeFile(contents.filePath(QStringLiteral("Resources/tools/waker/thoughts_reply_waker.py")), "# the waker\n");
+    writeFile(contents.filePath(QStringLiteral("Resources/tools/mcp/agent_notes.py")), "# its sign-in\n");
+    writeExecutable(contents.filePath(QStringLiteral("MacOS/thoughtsctl")), "#!/bin/sh\n");
+    const QString python = QDir(m_dir->path()).filePath(QStringLiteral("mac-python/python3"));
+    writeExecutable(python, "#!/bin/sh\n");
+    qputenv("THOUGHTS_PYTHON", python.toUtf8());
+    const auto restore = qScopeGuard([] { qunsetenv("THOUGHTS_PYTHON"); });
+    ClaudeCode::BundledTools tools = ClaudeCode::bundledTools(contents.filePath(QStringLiteral("MacOS")));
+    QCOMPARE(tools.waker, contents.filePath(QStringLiteral("Resources/tools/waker/thoughts_reply_waker.py")));
+    QCOMPARE(tools.agentNotes, contents.filePath(QStringLiteral("Resources/tools/mcp/agent_notes.py")));
+    QCOMPARE(tools.python, QFileInfo(python).absoluteFilePath());
+    QCOMPARE(tools.pythonw, tools.python);
+    QCOMPARE(tools.thoughtsctl, contents.filePath(QStringLiteral("MacOS/thoughtsctl")));
+    QVERIFY(tools.hasWaker());
+    // No tools to register for Claude Code: Settings offers no Set up Claude Code there.
+    QVERIFY(!tools.hasTools());
+    QVERIFY(!ClaudeCode::needsRegisteringAgain(QStringLiteral("python\nserver"), tools));
+    // Without a Python the waker cannot run, and Settings says so.
+    qputenv("THOUGHTS_PYTHON", QDir(m_dir->path()).filePath(QStringLiteral("no-python/python3")).toUtf8());
+    tools = ClaudeCode::bundledTools(contents.filePath(QStringLiteral("MacOS")));
+    QVERIFY(tools.python.isEmpty());
+    QVERIFY(!tools.waker.isEmpty());
+    QVERIFY(!tools.hasWaker());
+}
+
+void ClaudeCodeTest::knowsWhetherClaudeCodeHasTheTools()
+{
+    const QDir config(QDir(m_dir->path()).filePath(QStringLiteral("claude-config")));
+    QVERIFY(config.mkpath(QStringLiteral(".")));
+    qputenv("CLAUDE_CONFIG_DIR", config.absolutePath().toUtf8());
+    const auto restore = qScopeGuard([] { qunsetenv("CLAUDE_CONFIG_DIR"); });
+    writeFile(config.filePath(QStringLiteral(".claude.json")), R"({"mcpServers": {"other": {"command": "x"}}, "projects": {}})");
+    QVERIFY(!ClaudeCode::thoughtsToolsRegistered());
+    const QDir withTools(QDir(m_dir->path()).filePath(QStringLiteral("claude-config-2")));
+    QVERIFY(withTools.mkpath(QStringLiteral(".")));
+    writeFile(withTools.filePath(QStringLiteral(".claude.json")), R"({"mcpServers": {"thoughts": {"command": "/venv/bin/python", "args": ["server.py"]}}})");
+    qputenv("CLAUDE_CONFIG_DIR", withTools.absolutePath().toUtf8());
+    QVERIFY(ClaudeCode::thoughtsToolsRegistered());
 }
 
 void ClaudeCodeTest::registrationCommandLine()
@@ -528,4 +576,60 @@ void ClaudeCodeTest::waker_oneThatDoesNotStopIsEnded()
 }
 
 QTEST_MAIN(ClaudeCodeTest)
+void ClaudeCodeTest::waker_takesOverOneInstalledByHand()
+{
+#ifdef Q_OS_WIN
+    QSKIP("The fake Python is a shell script.");
+#endif
+    // A waker installed by hand (the Thoughts connectors' LaunchAgent on a Mac), with its home.
+    const QDir base(m_dir->path());
+    const QString plist = base.filePath(QStringLiteral("LaunchAgents/local.thoughts.reply-waker.plist"));
+    writeFile(plist, "<plist/>\n");
+    const QDir old(base.filePath(QStringLiteral("thoughts-reply-waker")));
+    writeFile(old.filePath(QStringLiteral("state.db")), "the database");
+    writeFile(old.filePath(QStringLiteral("state.db-wal")), "its log");
+    writeFile(old.filePath(QStringLiteral("config.json")), R"({"machine": "mac", "claude": "auto"})");
+    const auto restore = qScopeGuard([] { AgentSessions::setWakerMachine(QString()); });
+    QStringList stopped;
+    const auto make = [&] {
+        WakerSupervisor::Options options;
+        options.tools = makeInstallation();
+        options.home = base.filePath(QStringLiteral("app-data/reply-waker"));
+        options.claudeExecutable = m_claude;
+        options.wanted = [] { return true; };
+        options.signedIn = [] { return true; };
+        options.connection = [] { return quint64(1); };
+        options.checkIntervalMs = 100;
+        options.stopWaitMs = 2000;
+        options.registerAgain = false;
+        options.installedLaunchAgent = plist;
+        options.installedHome = old.absolutePath();
+        options.stopLaunchAgent = [&stopped](const QString &label) { stopped << label; };
+        return std::make_unique<WakerSupervisor>(options, nullptr);
+    };
+    auto waker = make();
+    waker->start();
+    QTRY_VERIFY_WITH_TIMEOUT(waker->isRunning(), 10000);
+    // Stopped and set aside, so it does not start at the next login either.
+    QCOMPARE(stopped, QStringList {QStringLiteral("local.thoughts.reply-waker")});
+    QVERIFY(!QFileInfo::exists(plist));
+    QVERIFY(QFileInfo::exists(plist + QStringLiteral(".replaced-by-thoughts")));
+    // Its state and computer name carried over.
+    const QDir home(waker->home());
+    QCOMPARE(lines(home.filePath(QStringLiteral("state.db"))), QStringList {QStringLiteral("the database")});
+    QCOMPARE(lines(home.filePath(QStringLiteral("state.db-wal"))), QStringList {QStringLiteral("its log")});
+    QFile config(home.filePath(QStringLiteral("config.json")));
+    QVERIFY(config.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(config.readAll()).object().value(QStringLiteral("machine")).toString(), QStringLiteral("mac"));
+    waker->stop();
+    // Once: the next start finds nothing to take over and keeps its own state.
+    writeFile(home.filePath(QStringLiteral("state.db")), "its own now");
+    waker = make();
+    waker->start();
+    QTRY_VERIFY_WITH_TIMEOUT(waker->isRunning(), 10000);
+    QCOMPARE(stopped.size(), 1);
+    QCOMPARE(lines(home.filePath(QStringLiteral("state.db"))), QStringList {QStringLiteral("its own now")});
+    waker->stop();
+}
+
 #include "claudecodetest.moc"

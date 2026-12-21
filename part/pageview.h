@@ -120,7 +120,7 @@ public:
     void setupActionsPostGUIActivated();
     OKULARPART_EXPORT void updateActionState(bool docHasPages, bool docHasFormWidgets);
     // What the reader shows instead of the PDF's pages: an HTML attachment page, where the pencil
-    // draws on a snapshot of the page (setHtmlPagePencil, instead of its mode) and the PDF's other
+    // draws on the page where it is shown (setHtmlPagePencil, instead of its mode) and the PDF's other
     // tools do nothing, or the HTML edition, where none of them does. Those tools are greyed out
     // meanwhile, with "Works on PDF pages"; the mode in use stays for the PDF.
     enum class ShownInstead {
@@ -131,6 +131,8 @@ public:
     OKULARPART_EXPORT void setShownInstead(ShownInstead shown);
     OKULARPART_EXPORT ShownInstead shownInstead() const;
     OKULARPART_EXPORT void setHtmlPagePencil(std::function<void()> drawOnPage);
+    // The pencil shows pressed while the reader draws on the HTML page; the PDF keeps its tool.
+    OKULARPART_EXPORT void setHtmlPageDrawing(bool drawing);
 
     // misc methods (from RMB menu/children)
     bool canFitPageWidth() const;
@@ -293,6 +295,10 @@ public Q_SLOTS:
     QString reviewSessionCardId() const;
     // The text selection as one rectangle per line (1-based page, normalized), in reading order.
     OKULARPART_EXPORT QList<QPair<int, QRectF>> textSelectionLines() const;
+    // A Shift tap (Thoughts::ShiftTap; Part::shiftTapped) on the PDF's pages: the pencil's button,
+    // where the pencil draws on them and its drawings are kept, so the next tap puts the pencil down
+    // (what it drew is written as it is drawn). False where it does nothing.
+    OKULARPART_EXPORT bool shiftTapPencil();
     // What feedback is about: the text selection, or a rectangle while its menu is open.
     QList<QPair<int, QRectF>> feedbackLines() const;
     void addAgentNoteFromPageAction(QMenu *menu);
@@ -533,6 +539,11 @@ private:
     // Ends a passage change whose highlight, card or answer is gone.
     void endPassageChangeIfStale();
     void showPassageChangeBanner();
+    // A banner over the bottom of the visible pages, centred. Banners are children of the page view, not of
+    // its viewport: the viewport scrolls by copying its pixels (scrollContentsBy), which left copies of a
+    // banner travelling with the page, all over it.
+    QFrame *newBottomBanner(const QString &objectName);
+    void placeBottomBanners();
     void paintDocumentFeedback(QPainter *painter, const QRect &contentsRect) const;
     // The reading overlays of the PDF (under the user's own markup) and the mark being flashed.
     void paintReadingOverlays(QPainter *painter, const QRect &contentsRect) const;
@@ -575,7 +586,6 @@ private:
     void selectTextBox(const QString &feedbackId);
     // Opens the editor of the box @p feedbackId, or of a new box at @p eventPos when it is empty.
     bool editTextBox(const QString &feedbackId, const QPoint &eventPos = QPoint());
-    void addTextBoxAt(const QPoint &eventPos);
     // Keeps what was typed: a new box, the next revision, or the box deleted when it was emptied.
     // The box that is there afterwards, or empty.
     QString finishTextBoxEditor();

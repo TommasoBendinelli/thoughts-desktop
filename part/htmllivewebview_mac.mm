@@ -441,6 +441,16 @@ void HtmlLiveWebView::snapshot(std::function<void(const QImage &)> done)
     HtmlMacNative::snapshotView(state->web, std::move(done));
 }
 
+void HtmlLiveWebView::captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    Native *state = native(m_native);
+    if (!state) {
+        done(QImage());
+        return;
+    }
+    HtmlMacNative::captureRegionOfView(state->web, region, scale, std::move(done));
+}
+
 void HtmlLiveWebView::copySelection()
 {
     Native *state = native(m_native);

@@ -364,6 +364,12 @@ if(BUILD_DESKTOP)
     set_target_properties(thoughtsclaudecode PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(thoughtsclaudecode PUBLIC Qt6::Core PRIVATE KF6::I18n)
 
+    # The glasses camera of an agent note's reply (Mentra Live glasses' camera server, as the
+    # phone's Send with picture), and its address in Settings > Agents.
+    add_library(thoughtsglassescamera STATIC part/glassescamera.cpp)
+    set_target_properties(thoughtsglassescamera PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(thoughtsglassescamera PUBLIC Qt6::Core Qt6::Network PRIVATE KF6::I18n)
+
     # Import sources › From Git repository clones with libgit2, so no installed Git
     # is needed (GPL-2.0 with the linking exception). 1.7 adds server timeouts.
     find_package(LibGit2 1.7 REQUIRED)
@@ -677,12 +683,11 @@ if(BUILD_DESKTOP)
     part/preferencesdialog.cpp
     part/dlgaccessibility.cpp
     part/dlgagentprompts.cpp
+    part/dlgagents.cpp
     part/dlgreadaloud.cpp
     part/dlgdebug.cpp
-    part/dlgeditor.cpp
     part/dlggeneral.cpp
     part/dlgannotations.cpp
-    part/dlgperformance.cpp
     part/dlgpresentation.cpp
     part/editannottooldialog.cpp
     part/editdrawingtooldialog.cpp
@@ -742,7 +747,7 @@ if(BUILD_DESKTOP)
     part/htmlattachmentreader.cpp
     part/parthtml.cpp
     part/partattachment.cpp
-    part/snapshotdrawingdialog.cpp
+    part/shifttap.cpp
     part/html-viewer/html-viewer.qrc
     part/html-live/html-live.qrc
     part/magnifierview.cpp
@@ -783,7 +788,7 @@ kconfig_add_kcfg_files(okularpart_SRCS GENERATE_MOC conf/settings.kcfgc)
 add_library(okularpart SHARED ${okularpart_SRCS})
 generate_export_header(okularpart BASE_NAME okularpart)
 
-target_link_libraries(okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsreadaloud thoughtshtmlview thoughtsclaudecode
+target_link_libraries(okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsreadaloud thoughtshtmlview thoughtsclaudecode thoughtsglassescamera
     ${MATH_LIB}
     Qt6::Svg
     KF6::Archive

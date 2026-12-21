@@ -1,6 +1,17 @@
 # Thoughts MCP actions
 
-The local stdio MCP server exposes seventeen tools: the thirteen below, which go through `thoughtsctl`, and four agent-note tools (see [Agent notes to the phone](#agent-notes-to-the-phone)).
+## Reader handoffs
+
+In a PDF tab, **Send to Agent** sends the current selection, open feedback for the displayed version and the page image. The desktop skips resolved questions and review history without feedback. Copy for Agent retains the full history. A deliberate resend can include unresolved feedback again.
+
+**Polish Selected Text** asks for English corrections to the selection. With no selection the command becomes **Polish My Recent Edits**. Both use a text-only message. After accepting proposals the desktop saves one private, local fingerprint per source line in the workspace under `.runtime/agent-baselines`. The next acceptance replaces that file. The reader ignores snapshots older than seven days. Changes from sync or another editor can also appear. Ask for a selection when the intended wording is uncertain.
+
+- `get_note(note_id)` claims the handoff and includes current local source matches. For plain textual feedback it defers the image. Request `include_note_image=true` for layout or visual review. Drawings, page marks, older versions and ordinary study pages keep the visual path.
+- `get_edit_context(document, section=None, passage=None, scope="passage")` looks up a PDF by its exact local catalogue filename or ID. Use `scope="my_recent_edits"` to narrow the candidates. One-based line ranges have exclusive ends. Verify the text and preserve all protected lines. The local matcher handles literal TeX includes and simple numbered headings. It flags incomplete matches, ambiguous quotes, old PDFs and unavailable context. The authoring tool independently validates the source hash and ranges.
+- To opt into direct reader handoffs on macOS or Linux, run `thoughts-watch-replies --handoffs` as a Monitor inside a running Claude session. Stop the Monitor to detach. This channel is separate from ordinary pages and replies. Set `direct_handoffs` to false to disable it.
+- Keep `edit_context.py` beside the local MCP server when updating an installation. The desktop bundle and the Claude plugin are separate installations.
+
+## Other local actions
 
 - `create_review_card(source, expected_source_sha256, start_line, end_line, question, due_at, request_id, kind=None)` saves an approved source-linked card locally with PDF placement pending. `kind` (`knowledge` or `project`) is the kind the card is made with; left out, the card follows its Project. The answer's `review_kind` says which kind it has.
 - `create_pdf_review_card(document, page, question, due_at, request_id, text=None, rect=None, kind=None)` saves a card on an area of a Library PDF (`thoughtsctl create-pdf-review-card`), the card Add Review Card makes on a PDF selection: for PDFs without editable source, such as an imported paper. The area is around `text` (words of that page, found once, ignoring case, spacing and line-end hyphens; one area per column), or `rect` (`[x0, y0, x1, y1]`, fractions of the page), or the page's text. On a PDF built from a source the passage is marked in the source as in the app, or the call fails with `not_linkable`. Errors also include `document_not_found`, `not_in_library`, `invalid_page`, `text_not_found`, `ambiguous_text` and `duplicate_area`.
@@ -27,10 +38,12 @@ MCP provides tool discovery, argument schemas, tool results, and resource discov
 The adapter uses the official Python MCP SDK and launches `thoughtsctl` with argument arrays, without a shell or an HTTP listener.
 The app's local command socket is restricted to the current user.
 Proposal authoring runs locally in `thoughtsctl`, sharing the desktop proposal parser and transactional source/history writer.
-Each proposal command first runs a Sync through the app and waits for it (`--timeout`, default 30 minutes; the MCP adapter uses 480 seconds), waiting out another active Sync or build.
-It skips this Sync when a proposal Sync (before or delivery) succeeded in the last minute, so a burst of proposals syncs once; Syncs started in the app are not counted.
+Before writing, the app checks the server sequence and the locally installed source frontier. If both are current, PDF updates can finish in the background. Otherwise the command waits for a Sync through the app (`--timeout` defaults to 30 minutes and the MCP adapter uses 480 seconds).
+It skips the check when a full proposal Sync (before or delivery) succeeded in the last minute. Syncs started in the app are excluded.
 If the Sync does not succeed, nothing is written.
-After writing, it returns `sync_after: "scheduled"` and leaves delivery to a detached `thoughtsctl deliver-proposals`: one at a time, it waits until no proposal has been written for 10 seconds, runs one Sync, and repeats if more proposals arrived meanwhile.
+For several pending revisions in one source, call `revise_proposals` (CLI `revise-proposals`) once with the source hash, conversation and request IDs, and a `proposals` array of distinct `proposal_id`, `replacement` and `explanation` objects. One sync check and one atomic write cover the whole batch. The result preserves request order. Each proposal retains its original text, ID, creation time and conversation. An invalid entry leaves all proposals untouched.
+
+After writing, it returns `sync_after: "scheduled"` and leaves delivery to a detached `thoughtsctl deliver-proposals`: one at a time, it waits one second after the last write, then syncs the affected PDF and waits for its build and reader update. Shared, unknown, and mixed targets use a full Sync. Writes during delivery trigger another pass.
 Delivery never launches Thoughts; if the app is not running, the next normal Sync delivers the proposals.
 The timestamps live in `~/Library/Application Support/thoughtsctl/proposal-sync.json`.
 `THOUGHTS_PROPOSAL_SYNC=0` skips both Syncs, so isolated tests need neither the app nor a server.
@@ -83,6 +96,25 @@ The server instructions ask agents to call `knowledge_profile` once per topic be
 These go through the running app (`thoughtsctl` starts it if it is closed) and queue the change as the Add To-do button and the to-do editor do, so it shows at once and the next Sync publishes it. They do not start Sync and they do not delete: a to-do has no done state, and finishing one means deleting it.
 
 ## Agent notes to the phone
+
+For a series, preview one useful part at a time with `send_note(preview=true, ...)`.
+Inspect its picture and warnings, then use `publish_note(preview_id=...)` before writing the next part.
+It sends the reviewed bytes, source links and message with the original attachments.
+To fix a draft, preview again with the same `note_id`. Only the new `preview_id` can send it.
+Retry uncertain sends with the same preview ID. The cache belongs to the running MCP process
+and retains at most 12 entries, with a 30-minute lifetime and a 64 MiB image and source budget.
+On expiry or restart, preview again using the same note ID. A preview never sends itself.
+Direct `send_note` calls remain available to older clients.
+
+For live Claude sessions on macOS or Linux, run `thoughts-watch-replies --direct` as a Monitor.
+The ordinary watcher also takes this path when it detects the calling Claude session and its waker.
+The waker still resolves ownership and sends only identifiers to that session's private pipe.
+It checks the transcript for receipt and uses the existing messenger if no listener is attached.
+Set `direct_notes` to false to disable direct delivery. Update both the waker and the MCP scripts
+before using it. A one-shot session need not keep a listener running after answering.
+
+The [phone benchmark](agent-note-benchmark.md) describes the measured timings and how to
+measure an existing series without sending any notes.
 
 While the user studies a review card with an agent, the agent can send a picture to the phone; the user draws on it in Thoughts and sends it back.
 The contract is `protocol/agent-notes.md` in thoughts-server (branch `feature/agent-notes`).
@@ -179,7 +211,7 @@ Reusing the ID with different arguments is rejected.
 Creation and revision success mean **saved locally as a pending proposal**.
 Removal success means **withdrawn locally with the original text restored**.
 None of these operations accepts a proposal.
-If the Sync before writing changes the source, the request fails as stale; reread the source and send a new request.
+A proposal is written at once when the running app already has every change the server holds (`sync_before: "skipped_current"`); otherwise a Sync runs first. If that Sync changes the source, the request fails as stale; reread the source and send a new request.
 
 The Thoughts documents root is `$THOUGHTS_HOME`, defaulting to `~/Thoughts/docs` (`%USERPROFILE%\Thoughts\docs` on Windows); the app and the CLI read the same variable. It is a trusted process-level setting for an alternate workspace or isolated tests, not a tool argument.
 
@@ -207,7 +239,7 @@ The agent-note tests use a fake Thoughts server on 127.0.0.1, a temporary notes 
 It exercises real MCP initialization, discovery, tool calls and resource reads against a temporary command stub, including strict page validation, filenames containing shell syntax, asynchronous Sync status and application errors.
 It does not open the real app or perform synchronization.
 Set `THOUGHTS_TEST_CLI` to the built or installed helper to additionally exercise real MCP creation/revision/removal in a temporary documentation root, including exact original preservation, retries, stale reads, and malformed proposals.
-The same variable enables the proposal Sync tests, which run `thoughtsctl` against a fake app socket in a private HOME: one Sync before and one after a burst, waiting out a busy app, and no write when the first Sync fails.
+The same variable enables the proposal Sync tests, which run `thoughtsctl` against a fake app socket in a private HOME: one Sync before and one after a burst, waiting out a busy app, no write when the first Sync fails, and no Sync before when the app says its sources are current.
 Run `proposalauthoringtest` for the C++ mutation and parser tests.
 The shell regression `testOpenDocumentCommand` verifies real PDF navigation, tab reuse, page bounds and invalid document inputs with isolated application settings.
 

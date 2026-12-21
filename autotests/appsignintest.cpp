@@ -84,6 +84,8 @@ public:
     QString username = QStringLiteral("alex");
     QString password = QStringLiteral("correct horse battery");
     QString invite;
+    // Two-factor sign-in (protocol/two-factor.md 1): the one code that works; empty: the login has none.
+    QString twoFactorCode;
     int signInStatus = 0;  // set: the answer, whatever is sent
     QByteArray signInBody;
     QByteArray retryAfter;
@@ -153,6 +155,18 @@ private:
             if (body.value(QStringLiteral("username")).toString() != username || (!withInvite && body.value(QStringLiteral("password")).toString() != password)) {
                 reply(socket, 401, R"({"detail":"Wrong username or password"})");
                 return;
+            }
+            // Only after the password (or invite) was right; the invite is used up only with the right code.
+            if (!twoFactorCode.isEmpty()) {
+                const QString code = body.value(QStringLiteral("code")).toString().remove(QLatin1Char(' '));
+                if (code.isEmpty()) {
+                    reply(socket, 401, R"({"detail":"Enter the code from your authenticator app","two_factor":"required"})");
+                    return;
+                }
+                if (code != twoFactorCode) {
+                    reply(socket, 401, R"({"detail":"Wrong code","two_factor":"wrong_code"})");
+                    return;
+                }
             }
             if (withInvite) {
                 password = body.value(QStringLiteral("new_password")).toString();
@@ -289,6 +303,8 @@ private Q_SLOTS:
     void projectShareSeveral();
     void problemReports();
     void signInAnswers();
+    void signInBodies();
+    void twoFactorAnswers();
     void devicesAnswer();
     void deviceNames();
     void nothingLeavesInTestModeWithoutHooks();
@@ -299,6 +315,9 @@ private Q_SLOTS:
     void signInStoresBothTokens();
     void signInToAnotherServerSetsTheLibraryAside();
     void wrongPasswordIsShown();
+    void twoFactorAsksForTheCode();
+    void anotherLoginHidesTheCode();
+    void inviteWithTwoFactor();
     void unstoredTokensAreSignedOutAgain();
     void inviteChoosesAPassword();
     void linkFillsTheDialog();
@@ -416,7 +435,7 @@ void AppSignInTest::serverChecks()
     QCOMPARE(AppSignIn::serverCheckFromAnswer(0, {}), AppSignIn::ServerCheck::NotFound);
     QCOMPARE(AppSignIn::serverCheckText(AppSignIn::ServerCheck::Found), QStringLiteral("Thoughts server found"));
     QCOMPARE(AppSignIn::serverCheckText(AppSignIn::ServerCheck::NotFound), QStringLiteral("No Thoughts server at this address"));
-    QCOMPARE(AppSignIn::serverCheckText(AppSignIn::ServerCheck::TooOld), QStringLiteral("This server is too old for signing in; ask for a device token."));
+    QCOMPARE(AppSignIn::serverCheckText(AppSignIn::ServerCheck::TooOld), QStringLiteral("This server is too old for signing in. Ask the person who runs it to update it."));
 }
 
 void AppSignInTest::signInAnswers()
@@ -454,12 +473,91 @@ void AppSignInTest::signInAnswers()
     QVERIFY(!AppSignIn::signedInFromAnswer(422, R"({"detail":[{"loc":["body","device_name"],"msg":"String should have at most 64 characters"}]})", {}, &error));
     QCOMPARE(error, QStringLiteral("String should have at most 64 characters"));
     QVERIFY(!AppSignIn::signedInFromAnswer(404, R"({"detail":"Not Found"})", {}, &error));
-    QCOMPARE(error, QStringLiteral("This server is too old for signing in; ask for a device token."));
+    QCOMPARE(error, QStringLiteral("This server is too old for signing in. Ask the person who runs it to update it."));
     QVERIFY(!AppSignIn::signedInFromAnswer(0, {}, {}, &error));
     QCOMPARE(error, QStringLiteral("The server did not answer. Check the address and the connection."));
     // The detail is shown as plain text of one line.
     QVERIFY(!AppSignIn::signedInFromAnswer(401, "{\"detail\":\"<b>bold</b>\\nsecond\"}", {}, &error));
     QCOMPARE(error, QStringLiteral("<b>bold</b> second"));
+}
+
+void AppSignInTest::signInBodies()
+{
+    AppSignIn::SignInRequest request;
+    request.username = QStringLiteral(" Alex ");
+    request.password = QStringLiteral("correct horse battery");
+    request.deviceName = QStringLiteral(" Alex's Mac\n");
+    // Before the server asks for a code, none is sent.
+    QJsonObject body = AppSignIn::signInBody(request);
+    QCOMPARE(body,
+             (QJsonObject {{QStringLiteral("username"), QStringLiteral("alex")},
+                           {QStringLiteral("password"), QStringLiteral("correct horse battery")},
+                           {QStringLiteral("device_name"), QStringLiteral("Alex's Mac")},
+                           {QStringLiteral("platform"), AppSignIn::platform()}}));
+    // Spaces alone are no code either.
+    request.code = QStringLiteral("   ");
+    QVERIFY(!AppSignIn::signInBody(request).contains(QStringLiteral("code")));
+
+    // The same request again with the code, as typed (the server ignores spaces).
+    request.code = QStringLiteral(" 123 456 ");
+    body = AppSignIn::signInBody(request);
+    QCOMPARE(body.value(QStringLiteral("code")).toString(), QStringLiteral("123 456"));
+    QCOMPARE(body.value(QStringLiteral("password")).toString(), QStringLiteral("correct horse battery"));
+    QCOMPARE(body.value(QStringLiteral("username")).toString(), QStringLiteral("alex"));
+    QCOMPARE(body.size(), 5);
+    request.code = QStringLiteral("ABCD-efgh");
+    QCOMPARE(AppSignIn::signInBody(request).value(QStringLiteral("code")).toString(), QStringLiteral("ABCD-efgh"));
+
+    // An invite chooses a password, with a code too when the login has two-factor.
+    AppSignIn::SignInRequest invite;
+    invite.username = QStringLiteral("sam");
+    invite.invite = QStringLiteral("aW52aXRl");
+    invite.newPassword = QStringLiteral("a long new password");
+    invite.deviceName = QStringLiteral("Sam's PC");
+    body = AppSignIn::signInBody(invite);
+    QCOMPARE(body.value(QStringLiteral("invite")).toString(), QStringLiteral("aW52aXRl"));
+    QCOMPARE(body.value(QStringLiteral("new_password")).toString(), QStringLiteral("a long new password"));
+    QVERIFY(!body.contains(QStringLiteral("password")));
+    QVERIFY(!body.contains(QStringLiteral("code")));
+    invite.code = QStringLiteral("654321");
+    QCOMPARE(AppSignIn::signInBody(invite).value(QStringLiteral("code")).toString(), QStringLiteral("654321"));
+}
+
+void AppSignInTest::twoFactorAnswers()
+{
+    const QByteArray required = R"({"detail":"Enter the code from your authenticator app","two_factor":"required"})";
+    const QByteArray wrongCode = R"({"detail":"Wrong code","two_factor":"wrong_code"})";
+    const QByteArray wrongPassword = R"({"detail":"Wrong username or password"})";
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(401, required), AppSignIn::TwoFactor::Required);
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(401, wrongCode), AppSignIn::TwoFactor::WrongCode);
+    // A 401 without two_factor is a wrong password or invite, as before.
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(401, wrongPassword), AppSignIn::TwoFactor::None);
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(401, {}), AppSignIn::TwoFactor::None);
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(401, R"({"detail":"x","two_factor":"something new"})"), AppSignIn::TwoFactor::None);
+    // two_factor counts only in a 401.
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(429, required), AppSignIn::TwoFactor::None);
+    QCOMPARE(AppSignIn::twoFactorFromAnswer(200, required), AppSignIn::TwoFactor::None);
+
+    QString error;
+    AppSignIn::TwoFactor twoFactor = AppSignIn::TwoFactor::WrongCode;
+    QVERIFY(!AppSignIn::signedInFromAnswer(401, required, {}, &error, &twoFactor));
+    QCOMPARE(twoFactor, AppSignIn::TwoFactor::Required);
+    QCOMPARE(error, QStringLiteral("Two-factor sign-in is on for this account."));
+    QVERIFY(!AppSignIn::signedInFromAnswer(401, wrongCode, {}, &error, &twoFactor));
+    QCOMPARE(twoFactor, AppSignIn::TwoFactor::WrongCode);
+    QCOMPARE(error, QStringLiteral("Wrong code. Try the newest code."));
+    QVERIFY(!AppSignIn::signedInFromAnswer(401, wrongPassword, {}, &error, &twoFactor));
+    QCOMPARE(twoFactor, AppSignIn::TwoFactor::None);
+    QCOMPARE(error, QStringLiteral("Wrong username or password"));
+    // Too many wrong codes are too many failed sign-ins.
+    QVERIFY(!AppSignIn::signedInFromAnswer(429, R"({"detail":"Too many failed authentication attempts"})", "60", &error, &twoFactor));
+    QCOMPARE(twoFactor, AppSignIn::TwoFactor::None);
+    QCOMPARE(error, QStringLiteral("Too many failed sign-ins. Try again in 60 seconds."));
+    const QByteArray good = R"({"username":"alex","devices":{"app":{"device_id":"macos-1","token":"t1"}}})";
+    QVERIFY(AppSignIn::signedInFromAnswer(200, good, {}, &error, &twoFactor));
+    QCOMPARE(twoFactor, AppSignIn::TwoFactor::None);
+    QCOMPARE(AppSignIn::errorMessage(401, wrongCode, {}, {}), QStringLiteral("Wrong code. Try the newest code."));
+    QVERIFY(AppSignIn::twoFactorText(AppSignIn::TwoFactor::None).isEmpty());
 }
 
 void AppSignInTest::devicesAnswer()
@@ -565,7 +663,7 @@ void AppSignInTest::dialogChecksTheAddressAsTyped()
     server.capabilities = {QStringLiteral("sync_state_v2")};
     address->clear();
     QTest::keyClicks(address, QStringLiteral("old.example.org"));
-    QTRY_COMPARE(status->text(), QStringLiteral("This server is too old for signing in; ask for a device token."));
+    QTRY_COMPARE(status->text(), QStringLiteral("This server is too old for signing in. Ask the person who runs it to update it."));
     QCOMPARE(server.requests.count(QStringLiteral("GET /v1/ready")), 2);
 
     server.readyStatus = 404;
@@ -649,6 +747,21 @@ void AppSignInTest::dialogNeedsEverything()
     QTRY_COMPARE(status->text(), QStringLiteral("Thoughts server found"));
     QCOMPARE(password->echoMode(), QLineEdit::Password);
     QVERIFY(!child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInNewPassword"))->isVisible());
+    // A username and a password are the way in: no button or field for a device token.
+    QVERIFY(!child<QPushButton>(dialog, QStringLiteral("thoughtsSignInUseToken")));
+    QStringList buttons;
+    for (QPushButton *button : dialog.findChildren<QPushButton *>()) {
+        buttons.append(button->text().remove(QLatin1Char('&')));
+        QVERIFY2(!button->text().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(button->text()));
+    }
+    buttons.sort();
+    QCOMPARE(buttons, (QStringList {QStringLiteral("Cancel"), QStringLiteral("Sign In")}));
+    for (QLineEdit *field : dialog.findChildren<QLineEdit *>()) {
+        QVERIFY2(!field->accessibleName().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(field->accessibleName()));
+    }
+    // The code of two-factor sign-in waits until the server asks for it.
+    QVERIFY(child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInCode"))->isHidden());
+    QVERIFY(child<QLabel>(dialog, QStringLiteral("thoughtsSignInCodeNote"))->isHidden());
     // The computer's own name, which the person may change.
     QCOMPARE(deviceName->text(), AppSignIn::defaultDeviceName());
     QVERIFY(!signIn->isEnabled());
@@ -813,6 +926,168 @@ void AppSignInTest::wrongPasswordIsShown()
     signIn->click();
     QTRY_COMPARE(error->text(), QStringLiteral("Too many sign-ins at once; try again shortly"));
     QVERIFY(secrets.tokens.isEmpty());
+}
+
+void AppSignInTest::twoFactorAsksForTheCode()
+{
+    FakeServer server;
+    server.twoFactorCode = QStringLiteral("123456");
+    Secrets secrets;
+    SignInDialog dialog(secrets.hooks(server));
+    QSignalSpy signedIn(&dialog, &SignInDialog::signedIn);
+    dialog.show();
+    auto *password = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInPassword"));
+    auto *code = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInCode"));
+    auto *note = child<QLabel>(dialog, QStringLiteral("thoughtsSignInCodeNote"));
+    auto *signIn = child<QPushButton>(dialog, QStringLiteral("thoughtsSignInButton"));
+    auto *error = child<QLabel>(dialog, QStringLiteral("thoughtsSignInError"));
+    QVERIFY(password && code && note && signIn && error);
+    QVERIFY(code->isHidden());
+    QTest::keyClicks(child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInUsername")), QStringLiteral("alex"));
+    QTest::keyClicks(password, server.password);
+    QTRY_VERIFY(signIn->isEnabled());
+    signIn->click();
+    QTRY_VERIFY(!code->isHidden());
+    QCOMPARE(server.requests.count(QStringLiteral("POST /v1/apps/sign-in")), 1);
+    QVERIFY(!server.bodies.constLast().contains(QStringLiteral("code")));
+
+    // The password was right: the code is asked for, with what was typed kept.
+    QVERIFY(code->isVisible());
+    QVERIFY(note->isVisible());
+    QCOMPARE(note->text(), QStringLiteral("Two-factor sign-in is on for this account."));
+    QCOMPARE(code->placeholderText(), QStringLiteral("6-digit code from your authenticator app, or a recovery code"));
+    const auto label = [&dialog, code] {
+        for (QLabel *candidate : dialog.findChildren<QLabel *>()) {
+            if (candidate->buddy() == code) {
+                return candidate->text();
+            }
+        }
+        return QString();
+    };
+    QCOMPARE(label(), QStringLiteral("Code:"));
+    QCOMPARE(dialog.focusWidget(), code);
+    QVERIFY(error->isHidden());
+    QCOMPARE(password->text(), server.password);
+    QCOMPARE(signedIn.size(), 0);
+    QVERIFY(secrets.tokens.isEmpty());
+    // Without a code the server would only ask again.
+    QVERIFY(!signIn->isEnabled());
+
+    // A wrong code says so; the field stays.
+    QTest::keyClicks(code, QStringLiteral("000000"));
+    QVERIFY(signIn->isEnabled());
+    signIn->click();
+    QTRY_COMPARE(error->text(), QStringLiteral("Wrong code. Try the newest code."));
+    QVERIFY(error->isVisible());
+    QVERIFY(code->isVisible());
+    QVERIFY(note->isVisible());
+    QCOMPARE(dialog.focusWidget(), code);
+    QCOMPARE(server.bodies.constLast().value(QStringLiteral("code")).toString(), QStringLiteral("000000"));
+    QCOMPARE(server.bodies.constLast().value(QStringLiteral("password")).toString(), server.password);
+    QCOMPARE(signedIn.size(), 0);
+    QVERIFY(secrets.tokens.isEmpty());
+
+    // The right code signs in, sent with the same request as before.
+    code->setText(QStringLiteral("123 456"));
+    signIn->click();
+    QTRY_COMPARE(signedIn.size(), 1);
+    const QJsonObject body = server.bodies.constLast();
+    QCOMPARE(body.value(QStringLiteral("username")).toString(), QStringLiteral("alex"));
+    QCOMPARE(body.value(QStringLiteral("password")).toString(), server.password);
+    QCOMPARE(body.value(QStringLiteral("code")).toString(), QStringLiteral("123 456"));
+    QCOMPARE(body.value(QStringLiteral("device_name")).toString(), AppSignIn::defaultDeviceName());
+    QCOMPARE(server.requests.count(QStringLiteral("POST /v1/apps/sign-in")), 3);
+    QCOMPARE(secrets.tokens.value(Platform::desktopDeviceAccount()), QByteArray("app-token"));
+    QCOMPARE(dialog.result(), int(QDialog::Accepted));
+    // Neither the password nor the code is kept.
+    QVERIFY(password->text().isEmpty());
+    QVERIFY(code->text().isEmpty());
+}
+
+void AppSignInTest::anotherLoginHidesTheCode()
+{
+    FakeServer server;
+    server.twoFactorCode = QStringLiteral("123456");
+    Secrets secrets;
+    SignInDialog dialog(secrets.hooks(server));
+    dialog.show();
+    auto *username = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInUsername"));
+    auto *code = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInCode"));
+    auto *note = child<QLabel>(dialog, QStringLiteral("thoughtsSignInCodeNote"));
+    auto *signIn = child<QPushButton>(dialog, QStringLiteral("thoughtsSignInButton"));
+    auto *error = child<QLabel>(dialog, QStringLiteral("thoughtsSignInError"));
+    QTest::keyClicks(username, QStringLiteral("alex"));
+    QTest::keyClicks(child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInPassword")), server.password);
+    QTRY_VERIFY(signIn->isEnabled());
+    signIn->click();
+    QTRY_VERIFY(code->isVisible());
+    QTest::keyClicks(code, QStringLiteral("999999"));
+    signIn->click();
+    QTRY_COMPARE(error->text(), QStringLiteral("Wrong code. Try the newest code."));
+
+    // Another username: the code was asked for the other login.
+    QTest::keyClicks(username, QStringLiteral("x"));
+    QVERIFY(code->isHidden());
+    QVERIFY(note->isHidden());
+    QVERIFY(code->text().isEmpty());
+    QVERIFY(error->isHidden());
+    QVERIFY(signIn->isEnabled());
+    // A plain 401 (here: no such login) shows no code field.
+    signIn->click();
+    QTRY_COMPARE(error->text(), QStringLiteral("Wrong username or password"));
+    QVERIFY(code->isHidden());
+    QCOMPARE(server.requests.count(QStringLiteral("POST /v1/apps/sign-in")), 3);
+    QVERIFY(!server.bodies.constLast().contains(QStringLiteral("code")));
+
+    // Back to the login with two-factor: asked again, then another server hides it too.
+    QTest::keyClick(username, Qt::Key_Backspace);
+    QCOMPARE(username->text(), QStringLiteral("alex"));
+    signIn->click();
+    QTRY_VERIFY(code->isVisible());
+    QTest::keyClicks(code, QStringLiteral("123456"));
+    auto *address = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInServer"));
+    address->clear();
+    QTest::keyClicks(address, QStringLiteral("other.example.org"));
+    QVERIFY(code->isHidden());
+    QVERIFY(note->isHidden());
+    QVERIFY(code->text().isEmpty());
+    QTRY_COMPARE(child<QLabel>(dialog, QStringLiteral("thoughtsSignInServerStatus"))->text(), QStringLiteral("Thoughts server found"));
+    QVERIFY(signIn->isEnabled());
+    QVERIFY(secrets.tokens.isEmpty());
+}
+
+void AppSignInTest::inviteWithTwoFactor()
+{
+    // An invite of a login with two-factor needs the code too, and is used up only with the right one.
+    FakeServer server;
+    server.invite = QStringLiteral("Ab-_9xYz0123456789abcdefABCDEF0123456789abc");
+    server.twoFactorCode = QStringLiteral("abcd-efgh");
+    Secrets secrets;
+    SignInDialog dialog(secrets.hooks(server));
+    QSignalSpy signedIn(&dialog, &SignInDialog::signedIn);
+    dialog.fill({QStringLiteral("https://thoughts.example.org"), QStringLiteral("alex"), server.invite});
+    dialog.show();
+    auto *newPassword = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInNewPassword"));
+    auto *again = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInNewPasswordAgain"));
+    auto *code = child<QLineEdit>(dialog, QStringLiteral("thoughtsSignInCode"));
+    auto *signIn = child<QPushButton>(dialog, QStringLiteral("thoughtsSignInButton"));
+    newPassword->setText(QStringLiteral("a long new password"));
+    again->setText(QStringLiteral("a long new password"));
+    QTRY_VERIFY(signIn->isEnabled());
+    signIn->click();
+    QTRY_VERIFY(code->isVisible());
+    QCOMPARE(dialog.focusWidget(), code);
+    QCOMPARE(newPassword->text(), QStringLiteral("a long new password"));
+    QCOMPARE(again->text(), QStringLiteral("a long new password"));
+    QCOMPARE(server.password, QStringLiteral("correct horse battery"));
+    QTest::keyClicks(code, QStringLiteral("abcd-efgh"));
+    signIn->click();
+    QTRY_COMPARE(signedIn.size(), 1);
+    const QJsonObject body = server.bodies.constLast();
+    QCOMPARE(body.value(QStringLiteral("invite")).toString(), server.invite);
+    QCOMPARE(body.value(QStringLiteral("new_password")).toString(), QStringLiteral("a long new password"));
+    QCOMPARE(body.value(QStringLiteral("code")).toString(), QStringLiteral("abcd-efgh"));
+    QCOMPARE(server.password, QStringLiteral("a long new password"));
 }
 
 void AppSignInTest::unstoredTokensAreSignedOutAgain()
@@ -1362,13 +1637,15 @@ void AppSignInTest::oldServerHasNoDevices()
     QTest::qWait(200);
     QVERIFY(!child<QWidget>(window, QStringLiteral("thoughtsServerAccountDevices"))->isVisible());
     QCOMPARE(server.requests.count(QStringLiteral("GET /v1/apps/devices")), 0);
-    // A token entered by hand still connects: it is "signed in" without a list.
+    // A token stored before (an earlier sign-in, or one typed by hand in an older version) still
+    // connects: it is "signed in" without a list.
     QCOMPARE(child<QLabel>(window, QStringLiteral("thoughtsServerAccountState"))->text(), QStringLiteral("Signed in."));
 
-    // Without a token: a device token is the way in.
+    // Without a token there is no way in until the server is updated, and nothing offers to type one.
     secrets.tokens.clear();
     section->refresh();
-    QTRY_COMPARE(child<QLabel>(window, QStringLiteral("thoughtsServerAccountState"))->text(), QStringLiteral("This server is too old for signing in; ask for a device token."));
+    QTRY_COMPARE(child<QLabel>(window, QStringLiteral("thoughtsServerAccountState"))->text(), QStringLiteral("This server is too old for signing in. Ask the person who runs it to update it."));
+    QVERIFY(window.findChildren<QLineEdit *>().isEmpty());
 }
 
 QTEST_MAIN(AppSignInTest)

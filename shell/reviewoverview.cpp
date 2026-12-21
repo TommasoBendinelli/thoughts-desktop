@@ -91,6 +91,7 @@
 #include <QListWidget>
 #include <QLocale>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMap>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -543,6 +544,9 @@ private:
 // A tag group shown as a slider: one tick per step (weakest first) with its label and card count
 // below, "Label (count)" as on a chip. No thumb until a step is chosen; choosing the chosen step
 // again clears it. The steps are plain tags of the answer, so nothing else changes.
+// With setChoices(true) (a group of tags without steps, Setup: Computer, Phone, Glasses, Voice) the
+// same row shows each tag as its own button with no track between them: one is picked, a click on
+// it clears it, as on the phone.
 class ReviewTagScale : public QWidget
 {
 public:
@@ -558,6 +562,15 @@ public:
         updateDescription();
     }
     int value() const { return m_value; }
+    void setChoices(bool choices)
+    {
+        if (choices == m_choices) return;
+        m_choices = choices;
+        setProperty("reviewTagChoices", choices);
+        updateDescription();
+        updateGeometry();
+        update();
+    }
     // Each step's count, as a chip shows it (ReviewTagPicker::liveCountOf()); the label never hides it.
     void setCounts(const QList<int> &counts)
     {
@@ -600,6 +613,7 @@ public:
         QFont bold = font();
         bold.setBold(true);
         for (int index = 0; index < m_labels.size(); ++index) widest = std::max(widest, QFontMetrics(bold).horizontalAdvance(stepText(index)));
+        if (m_choices) return {std::max(240, int(m_labels.size()) * std::min(widest + 28, 140)), choiceHeight() + 14};
         return {std::max(240, int(m_labels.size()) * std::min(widest + 8, 120)), labelTop() + 2 * fontMetrics().lineSpacing() + 4};
     }
     QSize minimumSizeHint() const override { return {int(m_labels.size()) * 40, sizeHint().height()}; }
@@ -613,6 +627,10 @@ protected:
         if (count == 0) return;
         const QColor line = palette().color(QPalette::Mid);
         const QColor accent = palette().color(QPalette::Highlight);
+        if (m_choices) {
+            paintChoices(painter, line, accent);
+            return;
+        }
         const int y = trackY();
         painter.setPen(QPen(line, 2, Qt::SolidLine, Qt::RoundCap));
         painter.drawLine(QPointF(center(0), y), QPointF(center(count - 1), y));
@@ -668,7 +686,8 @@ protected:
     }
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (!(event->buttons() & Qt::LeftButton)) return;
+        // Separate buttons are clicked, not dragged along.
+        if (m_choices || !(event->buttons() & Qt::LeftButton)) return;
         const int index = indexAt(event->position().x());
         if (index != m_value) {
             m_dragged = true;
@@ -720,6 +739,30 @@ protected:
     }
 
 private:
+    int choiceHeight() const { return fontMetrics().lineSpacing() + 14; }
+    // One rounded button per tag, the picked one filled; no track joins them.
+    void paintChoices(QPainter &painter, const QColor &line, const QColor &accent)
+    {
+        const int focused = m_value >= 0 ? m_value : 0;
+        for (int index = 0; index < m_labels.size(); ++index) {
+            const bool picked = index == m_value || m_marked.contains(index);
+            const QRectF box(center(index) - cellWidth() / 2 + 4, 3, cellWidth() - 8, choiceHeight());
+            painter.setPen(QPen(picked ? accent : line, 1));
+            painter.setBrush(picked ? accent : palette().color(QPalette::Base));
+            painter.drawRoundedRect(box, box.height() / 2, box.height() / 2);
+            if (hasFocus() && index == focused) {
+                painter.setPen(QPen(accent, 1, Qt::DotLine));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRoundedRect(box.adjusted(-2, -2, 2, 2), box.height() / 2 + 2, box.height() / 2 + 2);
+            }
+            QFont labelFont = font();
+            labelFont.setBold(picked);
+            painter.setFont(labelFont);
+            painter.setPen(palette().color(picked ? QPalette::HighlightedText : QPalette::WindowText));
+            const QFontMetrics metrics(labelFont);
+            painter.drawText(box, Qt::AlignCenter, metrics.elidedText(stepText(index), Qt::ElideRight, std::max(0, int(box.width()) - 12)));
+        }
+    }
     qreal cellWidth() const { return m_labels.isEmpty() ? width() : qreal(width()) / m_labels.size(); }
     qreal center(int index) const { return cellWidth() * (index + 0.5); }
     int trackY() const { return 12; }
@@ -740,7 +783,8 @@ private:
         setAccessibleName(i18n("%1: %2", m_name, chosen));
         QStringList steps;
         for (int index = 0; index < m_labels.size(); ++index) steps.append(stepText(index));
-        setAccessibleDescription(i18n("Steps: %1. Arrow keys choose a step; Delete clears it.", steps.join(QStringLiteral(", "))));
+        setAccessibleDescription(m_choices ? i18n("Choices: %1. Arrow keys pick one; Delete clears it.", steps.join(QStringLiteral(", ")))
+                                           : i18n("Steps: %1. Arrow keys choose a step; Delete clears it.", steps.join(QStringLiteral(", "))));
         setToolTip(m_value >= 0 ? i18n("%1: %2. Click it again to clear.", m_name, chosen) : i18n("%1: not set", m_name));
         setProperty("reviewTagScaleValue", m_value);
     }
@@ -751,6 +795,7 @@ private:
     QList<int> m_marked; // Further steps of an old answer, until the slider is touched.
     bool m_pressChanged = false;
     bool m_dragged = false;
+    bool m_choices = false; // Separate buttons (a group of tags without steps), not a slider.
 };
 
 // Edit slider (and Show as Slider…), as on the phone: one slider is one thing, the group's tags
@@ -3184,6 +3229,66 @@ QString recallAnswerText(const QString &docsRoot, const ReviewCard &card, const 
 // (Settings > Agent prompts) filled in for the card and its document.
 // @p feedback may hold other cards' records found in this card's answer (shared): their lines name
 // their card's question from @p homeQuestions.
+} // namespace
+
+// Setup Voice: Review with Giulio (reviewoverview.h).
+bool isVoiceSetupTag(const QString &tag)
+{
+    return tag.trimmed().compare(QLatin1String("Voice"), Qt::CaseInsensitive) == 0;
+}
+
+QString reviewWithGiulioText(const QString &cardId, const QString &text)
+{
+    // The phone's words (ReviewBeforePanel.kt reviewWithGiulioText), so Giulio reads both the same way.
+    return QStringLiteral("Review this card with me by voice (thoughts-review card %1); my setup is Voice. Ask me the questions before the answer, "
+                          "wait for my answer, then ask the ones after it, and record my review.\n\n%2")
+        .arg(cardId, text);
+}
+
+static GiulioOpener &giulioOpenerOverride()
+{
+    static GiulioOpener opener;
+    return opener;
+}
+
+void setGiulioOpenerForTesting(GiulioOpener opener)
+{
+    giulioOpenerOverride() = std::move(opener);
+}
+
+static GiulioOpener giulioOpener()
+{
+    if (giulioOpenerOverride()) return giulioOpenerOverride();
+    return [](const QString &file, QObject *context, std::function<void(bool)> done) {
+#ifdef Q_OS_MACOS
+        // Giulio.app (org.tbend.GiulioBar, glasses-voice mac/GiulioBar) takes a text file opened with it as
+        // Text for Giulio; `open` fails when no app has that identifier.
+        auto *process = new QProcess(context);
+        auto called = std::make_shared<bool>(false);
+        const auto finish = [process, done, called](bool opened) {
+            if (*called) return;
+            *called = true;
+            done(opened);
+            process->deleteLater();
+        };
+        QObject::connect(process, &QProcess::finished, process,
+                         [finish](int code, QProcess::ExitStatus status) { finish(status == QProcess::NormalExit && code == 0); });
+        QObject::connect(process, &QProcess::errorOccurred, process, [finish](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) finish(false);
+        });
+        process->start(QStringLiteral("/usr/bin/open"), {QStringLiteral("-b"), QStringLiteral("org.tbend.GiulioBar"), file});
+#else
+        // No Giulio app for Windows or Linux.
+        Q_UNUSED(file)
+        Q_UNUSED(context)
+        done(false);
+#endif
+    };
+}
+
+namespace
+{
+
 QString reviewCardPromptText(const QString &docsRoot, const ReviewCard &card, QString pdfPath,
                              const QList<QJsonObject> &feedback = {}, const QSet<QString> &orphaned = {}, const QHash<QString, QString> &homeQuestions = {},
                              const QString &currentReview = {})
@@ -6388,6 +6493,29 @@ void ReviewOverview::buildUi()
         });
         m_beforeNote->installEventFilter(this);
         before->addWidget(m_beforeNote);
+        // A note written after doing the card belongs with the answer: Reveal moves it there.
+        m_beforeNoteAfterwards = new QCheckBox(i18n("Written after completing the card"), m_beforePanel);
+        m_beforeNoteAfterwards->setObjectName(QStringLiteral("reviewBeforeNoteAfterwards"));
+        m_beforeNoteAfterwards->setToolTip(
+            i18n("This note was written after doing the card, not before seeing it: Reveal moves it to the answer's Note instead of keeping it as the before note."));
+        before->addWidget(m_beforeNoteAfterwards);
+        // Setup Voice (21 Dec 2026, as on the phone): Giulio is one more way to fill the step in.
+        m_beforeVoiceRow = new QWidget(m_beforePanel);
+        m_beforeVoiceRow->setObjectName(QStringLiteral("reviewBeforeVoiceRow"));
+        auto *voiceRow = new QHBoxLayout(m_beforeVoiceRow);
+        voiceRow->setContentsMargins(0, 0, 0, 0);
+        voiceRow->setSpacing(6);
+        auto *voiceHint = new QLabel(i18n("Fill it in here, or Giulio asks by voice and records it."), m_beforeVoiceRow);
+        voiceHint->setObjectName(QStringLiteral("reviewBeforeVoiceHint"));
+        voiceHint->setWordWrap(true);
+        voiceRow->addWidget(voiceHint, 1);
+        auto *voiceButton = new QPushButton(i18n("Review with Giulio"), m_beforeVoiceRow);
+        voiceButton->setObjectName(QStringLiteral("reviewWithGiulioButton"));
+        voiceButton->setToolTip(i18n("Gives this card to Giulio: he asks you the questions by voice and records your review"));
+        connect(voiceButton, &QPushButton::clicked, this, &ReviewOverview::reviewWithGiulio);
+        voiceRow->addWidget(voiceButton, 0);
+        m_beforeVoiceRow->hide();
+        before->addWidget(m_beforeVoiceRow);
         // Locked: one line with the picks, as high as its text, and the pencil that opens them again.
         m_beforeSummaryRow = new QWidget(m_beforePanel);
         m_beforeSummaryRow->setObjectName(QStringLiteral("reviewBeforeSummaryRow"));
@@ -6888,7 +7016,7 @@ QStringList ReviewOverview::askedBeforeTags(const QStringList &tags) const
     for (const QString &tag : tags) {
         if (asked.contains(tag)) continue;
         if (std::any_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-                return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+                return ReviewTags::askedBefore(group) && (ReviewTags::beforeSteps(group).contains(tag) || ReviewTags::rangeValue(group, tag));
             }))
             asked.append(tag);
     }
@@ -8102,6 +8230,7 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
             const QSignalBlocker blocker(m_beforeNote);
             m_beforeNote->setPlainText(m_before.note);
         }
+        m_beforeNoteAfterwards->setChecked(false);
         rebuildBeforePanel();
         // Kept locked (its answer had been shown): the after step starts where Reveal started it.
         if (m_before.locked()) startAfterStepAtPrediction();
@@ -8387,7 +8516,7 @@ void ReviewOverview::rebuildBeforePanel()
     // Picks of groups no longer asked before (changed here or by Sync) are not kept.
     m_before.tags.removeIf([this](const QString &tag) {
         return std::none_of(m_barTagGroups.cbegin(), m_barTagGroups.cend(), [&tag](const ReviewTags::TagGroup &group) {
-            return ReviewTags::askedBefore(group) && (group.scale.contains(tag) || ReviewTags::rangeValue(group, tag));
+            return ReviewTags::askedBefore(group) && (ReviewTags::beforeSteps(group).contains(tag) || ReviewTags::rangeValue(group, tag));
         });
     });
     auto *list = new QWidget(m_beforeGroups);
@@ -8395,11 +8524,12 @@ void ReviewOverview::rebuildBeforePanel()
     auto *column = new QVBoxLayout(list);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(2);
-    // As in the tag sheet, groups are sliders; a group's menu chooses when it is asked.
+    // As in the tag sheet, groups are sliders, and a group of tags without steps (Setup) separate
+    // buttons, one picked, as on the phone; a group's menu chooses when it is asked.
     int asked = 0;
     for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
         const bool range = ReviewTags::isRangeGroup(group), text = ReviewTags::isTextGroup(group);
-        if (!ReviewTags::askedBefore(group) || (group.scale.isEmpty() && !range && !text)) continue;
+        if (!ReviewTags::askedBefore(group) || (ReviewTags::beforeSteps(group).isEmpty() && !range && !text)) continue;
         ++asked;
         auto *row = new QHBoxLayout;
         row->setSpacing(6);
@@ -8515,18 +8645,19 @@ void ReviewOverview::rebuildBeforePanel()
             column->addLayout(line);
             continue;
         }
+        const QStringList steps = ReviewTags::beforeSteps(group);
         QStringList labels;
-        for (const QString &step : group.scale) labels.append(reviewTagLabel(step));
+        for (const QString &step : steps) labels.append(reviewTagLabel(step));
         auto *scale = new ReviewTagScale(group.name, labels, list);
         scale->setObjectName(QStringLiteral("reviewBeforeTagScale"));
+        scale->setChoices(group.scale.isEmpty());
         scale->setProperty("reviewTagGroup", group.id);
-        scale->setProperty("reviewTagSteps", group.scale);
+        scale->setProperty("reviewTagSteps", steps);
         QList<int> chosen;
-        for (int index = 0; index < group.scale.size(); ++index) {
-            if (m_before.tags.contains(group.scale.at(index))) chosen.append(index);
+        for (int index = 0; index < steps.size(); ++index) {
+            if (m_before.tags.contains(steps.at(index))) chosen.append(index);
         }
         scale->setSelection(chosen);
-        const QStringList steps = group.scale;
         scale->onChanged = [this, steps](int value) {
             if (m_before.locked()) return;
             for (const QString &step : steps) m_before.tags.removeAll(step);
@@ -8534,7 +8665,7 @@ void ReviewOverview::rebuildBeforePanel()
             // In group order (Feeling, then Recall), as the phone records them.
             QStringList ordered;
             for (const ReviewTags::TagGroup &shown : std::as_const(m_barTagGroups)) {
-                for (const QString &step : shown.scale) {
+                for (const QString &step : ReviewTags::beforeSteps(shown)) {
                     if (m_before.tags.contains(step) && !ordered.contains(step)) ordered.append(step);
                 }
                 for (const QString &tag : std::as_const(m_before.tags)) {
@@ -8546,6 +8677,12 @@ void ReviewOverview::rebuildBeforePanel()
             keepBeforeStep();
             // On the other devices at once (review-drafts.md §4.1), the note typed with it.
             writeBeforeDraft();
+            // Voice picked or no longer: Review with Giulio comes or goes.
+            if (m_beforeVoiceRow && m_beforeVoiceRow->isVisibleTo(m_beforePanel)
+                    != std::any_of(m_before.tags.cbegin(), m_before.tags.cend(), [](const QString &tag) { return isVoiceSetupTag(tag); })) {
+                updateBeforeVoiceRow();
+                positionSessionPanel();
+            }
         };
         column->addWidget(scale);
     }
@@ -8603,6 +8740,8 @@ void ReviewOverview::updateBeforePanel()
     const bool locked = m_before.locked();
     m_beforeGroups->setVisible(!locked);
     m_beforeNote->setVisible(!locked);
+    m_beforeNoteAfterwards->setVisible(!locked);
+    updateBeforeVoiceRow();
     const QString note = m_before.note.simplified();
     // Locked: "Recall: Partly recalled · Feeling: OK · Setup: Mac — note…", each group with the
     // step picked, in the groups' order ("Before: not rated" without a pick).
@@ -8612,7 +8751,7 @@ void ReviewOverview::updateBeforePanel()
         QStringList picked;
         QStringList named;
         for (const ReviewTags::TagGroup &group : std::as_const(m_barTagGroups)) {
-            for (const QString &step : group.scale) {
+            for (const QString &step : ReviewTags::beforeSteps(group)) {
                 if (!m_before.tags.contains(step) || named.contains(step)) continue;
                 named.append(step);
                 picked.append(i18nc("@info a group asked before the answer and the step picked in it", "%1: %2", group.name,
@@ -8673,6 +8812,23 @@ void ReviewOverview::lockBeforeStep()
     // the picks may have changed since, the moment the answer was seen did not.
     if (!m_before.answerShownAt.isValid()) m_before.answerShownAt = QDateTime::currentDateTimeUtc();
     m_before.reopened = false;
+    // Written after completing the card: the note goes with the answer (its Note, after what is
+    // there), and the before step keeps none, here and on the other devices.
+    if (m_beforeNoteAfterwards->isChecked() && !m_before.note.trimmed().isEmpty()) {
+        const QString moved = m_before.note.trimmed();
+        const QString existing = m_groupNotes.value(ReviewTags::answerNoteKey()).trimmed();
+        m_groupNotes.insert(ReviewTags::answerNoteKey(), ReviewTags::cutGroupNote(existing.isEmpty() ? moved : existing + QStringLiteral("\n\n") + moved));
+        m_before.note.clear();
+        m_before.draft = BeforeStep::Draft::Unsent;
+        {
+            const QSignalBlocker blocker(m_beforeNote);
+            m_beforeNote->clear();
+        }
+        m_draftSync->setEditing(m_before.cardId);
+        m_beforeDraftTimer->start();
+        DeveloperLog::record(QStringLiteral("review.before_note.moved_to_answer"), {{QStringLiteral("card_id"), m_before.cardId}});
+    }
+    m_beforeNoteAfterwards->setChecked(false);
     keepBeforeStep();
     // Reveal writes the note typed a moment ago at once (review-drafts.md §4.1).
     if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
@@ -9737,6 +9893,57 @@ void ReviewOverview::copyCardForAgent()
                                                                questionsOf(sessionHomeCards(card, feedback)), currentReviewText(card)));
 }
 
+void ReviewOverview::updateBeforeVoiceRow()
+{
+    if (!m_beforeVoiceRow) return;
+    m_beforeVoiceRow->setVisible(!m_before.locked()
+                                 && std::any_of(m_before.tags.cbegin(), m_before.tags.cend(), [](const QString &tag) { return isVoiceSetupTag(tag); }));
+}
+
+void ReviewOverview::reviewWithGiulio()
+{
+    if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return;
+    const ReviewCard card = m_dueCards.at(m_currentReview);
+    // What is picked and typed so far stays, here and on the other devices (the phone's flushBeforeStep).
+    keepBeforeStep();
+    writeBeforeDraft();
+    const QList<QJsonObject> feedback = sessionFeedback(card, false, answerFeedbackStates());
+    const QString text = reviewWithGiulioText(card.id(), reviewCardPromptText(m_docsRoot, card, currentPdfPath(card), feedback, orphanedFeedback(),
+                                                                              questionsOf(sessionHomeCards(card, feedback)), currentReviewText(card)));
+    const QPointer<QWidget> owner(m_sessionPage ? m_sessionPage.data() : static_cast<QWidget *>(this));
+    const auto tell = [owner](const QString &message) {
+        if (!owner) return;
+        auto *box = new QMessageBox(QMessageBox::Information, i18n("Review with Giulio"), message, QMessageBox::Ok, owner);
+        box->setObjectName(QStringLiteral("reviewWithGiulioMessage"));
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->open();
+    };
+    // A file, opened with Giulio: only a program on this computer can hand Giulio a text (no giulio:// link a
+    // web page could open). Each file is kept an hour, for Giulio to read it.
+    const QDir folder(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("thoughts-review-with-giulio")));
+    if (!folder.mkpath(QStringLiteral("."))) {
+        tell(i18n("The card's text could not be written for Giulio."));
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (const QFileInfo &old : folder.entryInfoList({QStringLiteral("*.txt")}, QDir::Files)) {
+        if (old.lastModified().toUTC().secsTo(now) > 3600) QFile::remove(old.absoluteFilePath());
+    }
+    const QString path = folder.filePath(QStringLiteral("review-%1-%2.txt").arg(card.id().left(8)).arg(now.toMSecsSinceEpoch()));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(text.toUtf8()) < 0 || !file.commit()) {
+        tell(i18n("The card's text could not be written for Giulio."));
+        return;
+    }
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    giulioOpener()(path, this, [tell, path](bool opened) {
+        DeveloperLog::record(QStringLiteral("review.giulio"), {{QStringLiteral("opened"), opened}});
+        if (opened) return;
+        QFile::remove(path);
+        tell(i18n("Giulio's app is not on this computer."));
+    });
+}
+
 void ReviewOverview::showCardInfo()
 {
     if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) {
@@ -9870,14 +10077,16 @@ MentalModelView::MentalModelView(QWidget *parent)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path()).absolutePath()));
     });
     bar->addWidget(reveal);
-    m_ownWords = new QPushButton(i18n("Your Words…"), this);
-    m_ownWords->setObjectName(QStringLiteral("mentalModelOwnWords"));
-    m_ownWords->setToolTip(i18n("Write part of the Mental Model yourself. It is shown first, as you wrote it, and Refresh never changes it."));
-    connect(m_ownWords, &QPushButton::clicked, this, &MentalModelView::editOwnWords);
-    bar->addWidget(m_ownWords);
+    m_fixedPart = new QPushButton(i18n("Fixed Part…"), this);
+    m_fixedPart->setObjectName(QStringLiteral("mentalModelFixedPart"));
+    m_fixedPart->setToolTip(i18n("Edit the fixed part of the Mental Model: your answering rules for agents and your own words. "
+                                 "It comes first, agents read it with every reply and page, and Refresh never changes it."));
+    connect(m_fixedPart, &QPushButton::clicked, this, &MentalModelView::editFixedPart);
+    bar->addWidget(m_fixedPart);
     m_refresh = new QPushButton(i18n("Refresh"), this);
     m_refresh->setObjectName(QStringLiteral("mentalModelRefresh"));
-    m_refresh->setToolTip(i18n("Write the Mental Model again from your review cards, the feedback you starred and your own words"));
+    m_refresh->setToolTip(i18n("Write the learned part again from your review cards, the feedback you starred and your drawings; "
+                               "the fixed part stays as it is"));
     connect(m_refresh, &QPushButton::clicked, this, [this] { rewrite(); });
     bar->addWidget(m_refresh);
     layout->addLayout(bar);
@@ -9926,68 +10135,106 @@ QString MentalModelView::libraryNotePath(const QString &name) const
     return found;
 }
 
-QString MentalModelView::ownWordsPath(bool create) const
+QString MentalModelView::fixedPartPath() const
 {
-    const QString note = libraryNotePath(QStringLiteral("mental-model-manual.md"));
+    const QString note = libraryNotePath(QStringLiteral("mental-model.md"));
     if (!note.isEmpty()) return note;
-    // Next to the generated note, in the same Project, so the phone and agents read it as well.
-    const QString generated = libraryNotePath(QStringLiteral("mental-model.md"));
-    const QString path = !generated.isEmpty() ? QFileInfo(generated).dir().filePath(QStringLiteral("mental-model-manual.md"))
-                                              : QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md"));
-    if (create && !QFileInfo::exists(path)) {
-        QDir().mkpath(QFileInfo(path).absolutePath());
-        QFile file(path);
-        if (file.open(QIODevice::NewOnly | QIODevice::WriteOnly))
-            file.write(i18n("# Mental Model: in my own words\n\n<!-- Write here what an agent should know about you before it explains something new: what you know, "
-                            "how you learn, what you want from an explanation. The Mental Model shows it first, as you wrote it, and its writer reads it "
-                            "as your own words. Refresh never changes this note. -->\n\n")
-                           .toUtf8());
-    }
-    return path;
+    return QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md"));
 }
 
-void MentalModelView::editOwnWords()
+QString MentalModelView::fixedPart(const QString &text)
 {
-    const QString path = ownWordsPath(true);
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    bool seenText = false;
+    for (int number = 0; number < lines.size(); ++number) {
+        if (lines.at(number).trimmed().isEmpty()) continue;
+        if (lines.at(number).startsWith(QLatin1String("<!-- Generated by "))) {
+            if (!seenText) return {};
+            return lines.mid(0, number).join(QLatin1Char('\n')) + QLatin1Char('\n');
+        }
+        seenText = true;
+    }
+    return {};
+}
+
+QString MentalModelView::withFixedPart(const QString &text, const QString &fixed)
+{
+    const QString old = fixedPart(text);
+    if (old.isNull()) return {};
+    return fixed + text.mid(old.size());
+}
+
+void MentalModelView::editFixedPart()
+{
+    const QString path = fixedPartPath();
+    const bool libraryNote = !path.startsWith(QFileInfo(MentalModelView::path()).absolutePath());
+    const bool summary = QFileInfo::exists(QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("summary.md")));
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        m_status->setText(i18n("Your own words could not be opened: %1", path));
+    if (!file.open(QIODevice::ReadOnly) && (libraryNote || QFileInfo::exists(path))) {
+        m_status->setText(i18n("The fixed part could not be opened: %1", path));
         return;
     }
-    const QString before = QString::fromUtf8(file.readAll());
+    const QString note = QString::fromUtf8(file.readAll());
     file.close();
+    const QString before = libraryNote ? fixedPart(note) : note;
+    if (libraryNote && before.isNull()) {
+        // A note from before the fixed part: the writer makes it from the answering rules and own words notes.
+        if (summary) rewrite(true);
+        else m_status->setText(i18n("The Mental Model has no fixed part yet. Refresh makes it from your answering rules and your own words."));
+        return;
+    }
     QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("mentalModelOwnWordsDialog"));
-    dialog.setWindowTitle(i18n("Mental Model: Your Words"));
+    dialog.setObjectName(QStringLiteral("mentalModelFixedPartDialog"));
+    dialog.setWindowTitle(i18n("Mental Model: Fixed Part"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *explanation = new QLabel(i18n("What you write here is shown first on the Mental Model, as you wrote it, and the agent that writes the rest reads it "
-                                        "as your own words. Refresh never changes it. It is the note “%1”.",
+    auto *explanation = new QLabel(i18n("The fixed part comes first in the Mental Model: your answering rules for agents and your own words. "
+                                        "Agents read it with every reply and page, and the agent that writes the learned part reads it as yours. "
+                                        "Refresh never changes it. It is the top of the note “%1”.",
                                         QFileInfo(path).fileName()),
                                    &dialog);
     explanation->setWordWrap(true);
     layout->addWidget(explanation);
     auto *editor = new QPlainTextEdit(&dialog);
-    editor->setObjectName(QStringLiteral("mentalModelOwnWordsText"));
+    editor->setObjectName(QStringLiteral("mentalModelFixedPartText"));
     editor->setPlainText(before);
     editor->moveCursor(QTextCursor::End);
-    editor->setMinimumSize(560, 360);
+    editor->setMinimumSize(640, 480);
     layout->addWidget(editor, 1);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
     if (dialog.exec() != QDialog::Accepted || editor->toPlainText() == before) return;
+    QString edited = editor->toPlainText();
+    QString after = edited;
+    if (libraryNote) {
+        // The note as it is now: a Sync or a Refresh may have changed it while the dialog was open.
+        QFile current(path);
+        if (!current.open(QIODevice::ReadOnly) || fixedPart(QString::fromUtf8(current.readAll())) != before) {
+            m_status->setText(i18n("The fixed part changed while you edited it, so your edit was not saved. Open it again."));
+            return;
+        }
+        current.seek(0);
+        if (!edited.endsWith(QLatin1Char('\n'))) edited += QLatin1Char('\n');
+        // The generated line must stay a line of its own, and the fixed part must not end where it starts.
+        if (!edited.endsWith(QLatin1String("\n\n"))) edited += QLatin1Char('\n');
+        after = withFixedPart(QString::fromUtf8(current.readAll()), edited);
+        if (after.isNull() || fixedPart(after) != edited) {
+            m_status->setText(i18n("The fixed part was not saved: it may not contain a line that starts with “<!-- Generated by”."));
+            return;
+        }
+    }
     QSaveFile saved(path);
-    if (!saved.open(QIODevice::WriteOnly) || saved.write(editor->toPlainText().toUtf8()) < 0 || !saved.commit()) {
-        m_status->setText(i18n("Your own words could not be saved in %1.", path));
+    if (!saved.open(QIODevice::WriteOnly) || saved.write(after.toUtf8()) < 0 || !saved.commit()) {
+        m_status->setText(i18n("The fixed part could not be saved in %1.", path));
         return;
     }
-    // A Library note goes to the server with a Sync; the page shows the words at once.
-    if (!path.startsWith(QFileInfo(MentalModelView::path()).absolutePath())) Q_EMIT libraryNoteWritten();
-    if (QFileInfo::exists(QDir(QFileInfo(MentalModelView::path()).absolutePath()).filePath(QStringLiteral("summary.md")))) rewrite(true);
+    // A Library note goes to the server with a Sync; the page shows the fixed part at once.
+    if (libraryNote) Q_EMIT libraryNoteWritten();
+    if (summary) rewrite(true);
 }
 
-void MentalModelView::rewrite(bool ownWordsOnly)
+void MentalModelView::rewrite(bool fixedPartOnly)
 {
     if (m_writer) return;
     // The generator and its prompt ship in the app; they run from a copy next to the document.
@@ -10004,15 +10251,15 @@ void MentalModelView::rewrite(bool ownWordsOnly)
     m_writer = new QProcess(this);
     m_writer->setProcessChannelMode(QProcess::SeparateChannels);
     m_refresh->setEnabled(false);
-    m_ownWords->setEnabled(false);
-    m_status->setText(ownWordsOnly ? i18n("Adding your own words…") : i18n("Writing from your review cards, starred feedback and your own words… (a few minutes)"));
+    m_fixedPart->setEnabled(false);
+    m_status->setText(fixedPartOnly ? i18n("Putting in the fixed part…") : i18n("Writing the learned part from your review cards, starred feedback and drawings… (a few minutes)"));
     connect(m_writer, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
         const QString error = QString::fromUtf8(m_writer->readAllStandardError());
         const QString output = QString::fromUtf8(m_writer->readAllStandardOutput());
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
-        m_ownWords->setEnabled(true);
+        m_fixedPart->setEnabled(true);
         if (status == QProcess::NormalExit && exitCode == 0) {
             reload();
             // build.py rewrote the Library note (it says so on a line of its own).
@@ -10029,14 +10276,14 @@ void MentalModelView::rewrite(bool ownWordsOnly)
         m_writer->deleteLater();
         m_writer = nullptr;
         m_refresh->setEnabled(true);
-        m_ownWords->setEnabled(true);
+        m_fixedPart->setEnabled(true);
         m_status->setText(i18n("The Mental Model was not rewritten: python3 could not be started."));
     });
     QStringList arguments{folder.filePath(QStringLiteral("build.py")), QStringLiteral("--thoughtsctl"),
                           QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("thoughtsctl")), QStringLiteral("--out"), path()};
     if (!m_docsRoot.isEmpty()) arguments << QStringLiteral("--docs") << m_docsRoot;
-    // The page the model wrote last, with the user's own words as they are now.
-    if (ownWordsOnly) arguments << QStringLiteral("--summary") << QDir(QFileInfo(path()).absolutePath()).filePath(QStringLiteral("summary.md"));
+    // The page the model wrote last, with the fixed part as it is now.
+    if (fixedPartOnly) arguments << QStringLiteral("--summary") << QDir(QFileInfo(path()).absolutePath()).filePath(QStringLiteral("summary.md"));
     m_writer->start(QStringLiteral("python3"), arguments);
 }
 
@@ -10045,14 +10292,16 @@ void MentalModelView::reload()
     QFile file(path());
     if (!file.open(QIODevice::ReadOnly)) {
         m_status->setText(i18n("No Mental Model yet."));
-        m_text->setMarkdown(i18n("A Mental Model describes you from your review cards, the feedback you starred and your own words: "
-                                 "what you know well and what not yet, what interests you, how you study, and what you like in answers. "
-                                 "Each point links to the cards it comes from. It is written by an agent and appears here; "
-                                 "what you write under Your Words is shown first, as you wrote it."));
+        m_text->setMarkdown(i18n("A Mental Model describes you in two parts. The fixed part is yours: your answering rules for agents "
+                                 "and your own words, written under Fixed Part and shown first, as you wrote them. The learned part is "
+                                 "written by an agent from your review cards, the feedback you starred and your drawings: what you know "
+                                 "well and what not yet, what interests you, how you study, and what you like in answers. Each point "
+                                 "links to the cards it comes from."));
         return;
     }
     m_loaded = QFileInfo(file).lastModified();
-    m_status->setText(i18n("Written from your review cards, starred feedback and your own words · updated %1", QLocale().toString(m_loaded, QLocale::ShortFormat)));
+    m_status->setText(i18n("Your fixed part, then what Refresh learned from your review cards, starred feedback and drawings · updated %1",
+                           QLocale().toString(m_loaded, QLocale::ShortFormat)));
     // No HTML: quoted card text such as "docs-import-<id>" must show as written, not as a tag.
     m_text->document()->setMarkdown(QString::fromUtf8(file.readAll()),
                                     QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub | QTextDocument::MarkdownNoHTML));

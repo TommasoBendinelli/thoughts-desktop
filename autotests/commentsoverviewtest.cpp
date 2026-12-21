@@ -6,8 +6,10 @@
 */
 
 #include "../shell/commentsoverview.h"
+#include "../shell/todospage.h"
 #include "../part/agentconversations.h"
 #include "../core/htmllivepage.h"
+#include "../shell/addlivepagedialog.h"
 #include "../part/commentmissingstate.h"
 #include "../shell/reviewoverview.h"
 #include "../shell/rowbrowsertree.h"
@@ -28,6 +30,7 @@
 #include "../shell/librarysearch.h"
 #include "../shell/signindialog.h"
 #include "../part/thoughtsserveraddress.h"
+#include "../shell/documentshare.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -79,6 +82,10 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QTemporaryDir>
+#include <QTcpSocket>
+#include <QTcpServer>
+#include <QCommandLinkButton>
+#include <QUrlQuery>
 #include <QTemporaryFile>
 #include "../part/sourcedocumentmove.h"
 #include <QUuid>
@@ -87,6 +94,7 @@
 #include "../part/reviewcardfeedback.h"
 
 #include <QTest>
+#include <QListView>
 #include <QTabWidget>
 #include <QTextCursor>
 #include <QTimeZone>
@@ -574,8 +582,15 @@ class CommentsOverviewTest : public QObject
 private Q_SLOTS:
     void initTestCase();
     void init();
+    // First: it waits on sockets, and later tests leave so many file descriptors open (about 1,250 by
+    // the Library tests, 11 Dec 2026) that the event loop's poll() fails on their numbers.
+    void testLibraryLivePagesSayWhetherTheyAnswer();
+    // Early too: it runs modal dialogs.
+    void testLibraryAddLivePage();
+    void testLibraryRemoveWebPage();
+    void testLibraryShareWebPage();
     void testProjectAttachmentManifestMutation();
-    void testMentalModelOwnWords();
+    void testMentalModelFixedPart();
     void testEmptyLibraryProjectPersistence();
     void testLibraryRequiresCurrentProjectManifest();
     void testProjectSizeIncludesAllSourcesAndUpdatesInPlace();
@@ -645,8 +660,7 @@ private Q_SLOTS:
     void testNoteAutosaveRejectsStaleRefresh();
     void testNoteUndoPreservesCalendar();
     void testStandaloneNoteAttachmentOpen();
-    void testStandaloneNoteDeleteActions_data();
-    void testStandaloneNoteDeleteActions();
+    void testTodoDoneAndUndo();
     void testNotesNavigationCountsAndMutations();
     void testTodosHiddenUntilTheirDate();
     void testDiaryEntriesListedInDiaryNotTodos();
@@ -706,8 +720,7 @@ private Q_SLOTS:
     void testSyncFailureKinds();
     void testPendingLibraryRemovalProjectsImmediately();
     void testFedoraDetailsDialog();
-    void testServerDialogSavesAddress();
-    void testServerDialogAsksForTheTokenOfAnotherServer();
+    void testServerDialogHasNoTokenEntry();
     void testServerDialogOffersSignIn();
     void testDocumentSyncPresentationAggregation();
     void testDocumentSyncActivityPresentation();
@@ -836,58 +849,60 @@ void CommentsOverviewTest::testNoteAutosaveRejectsStaleRefresh()
         {QStringLiteral("comment_id"), QStringLiteral("note-race")},
         {QStringLiteral("thread_root_id"), QStringLiteral("note-race")},
         {QStringLiteral("revision"), 2}, {QStringLiteral("contents"), QStringLiteral("Old text")},
+        {QStringLiteral("updated_at"), QStringLiteral("2026-09-01T10:00:00.000Z")},
         {QStringLiteral("subtype"), QStringLiteral("Note")}, {QStringLiteral("origin"), QJsonValue::Null},
+        {QStringLiteral("project_name"), QStringLiteral("Left over")},
         {QStringLiteral("scope"), QJsonObject {{QStringLiteral("state"), QStringLiteral("standalone")}}}};
     const QString key = QStringLiteral("logical_comment\ncomments\nnote-race");
     Thoughts::CommentsOverview overview(root.path());
     overview.setFedoraProjections({{key, note}});
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    QTRY_COMPARE(overview.m_table->model()->rowCount(), 1);
-    QTRY_VERIFY(!overview.m_fullReloadRunning);
-    overview.selectComment(QString(), QStringLiteral("note-race"));
-    QVERIFY(overview.m_currentComment.isValid());
-    const auto staleDocuments = overview.m_documents;
-    const auto staleGeneration = overview.m_commentGeneration;
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QVERIFY(list);
+    QVERIFY(overview.m_notesPage->isAncestorOf(list));
+    QCOMPARE(list->model()->rowCount(), 1);
     QSignalSpy mutations(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
-    QVERIFY(overview.m_noteDateFields->isVisible());
-    overview.m_noteDueDate->setText(QStringLiteral("2026-10-02"));
-    overview.m_commentEditor->setPlainText(QStringLiteral("Latest complete note"));
-    overview.saveSelectedComment();
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Latest complete note")}, {QStringLiteral("calendar_date"), QStringLiteral("2026-10-02")}});
     QCOMPARE(mutations.size(), 1);
     const auto saved = QJsonObject::fromVariantMap(mutations.first().first().toMap());
+    QCOMPARE(mutations.first().at(1).toInt(), static_cast<int>(Thoughts::CommentsOverview::EditOperation));
     QCOMPARE(saved.value(QStringLiteral("revision")).toInt(), 3);
     QCOMPARE(saved.value(QStringLiteral("calendar_date")).toString(), QStringLiteral("2026-10-02"));
+    QVERIFY(!saved.value(QStringLiteral("calendar_zone_id")).toString().isEmpty());
     QVERIFY(saved.value(QStringLiteral("project")).isNull());
-    QVERIFY(!overview.m_editorDirty);
-    const auto cursor = overview.m_commentEditor->textCursor().position();
-    overview.finishFullReload(staleDocuments, true, staleGeneration);
-    QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Latest complete note"));
-    QCOMPARE(overview.m_commentEditor->textCursor().position(), cursor);
-    QCOMPARE(overview.m_documents.first().comments.first().logicalPayload.value(QStringLiteral("revision")).toInt(), 3);
-    overview.m_reloadTimer->stop();
-    overview.m_fullReloadScheduled = false;
-    auto echo = saved;
-    echo.insert(QStringLiteral("content_updated_at"), saved.value(QStringLiteral("updated_at")));
-    overview.setFedoraProjections({{key, echo}});
-    QVERIFY(!overview.m_fullReloadRunning);
-    QVERIFY(!overview.m_fullReloadScheduled);
-    overview.m_commentEditor->setPlainText(QStringLiteral("Next edit"));
-    overview.saveSelectedComment();
+    QVERIFY(!saved.contains(QStringLiteral("project_name")));
+    // A snapshot taken before the save reached the queue keeps the newer revision.
+    overview.setFedoraProjections({{key, note}});
+    QCOMPARE(overview.m_fedoraProjections.value(key).toObject().value(QStringLiteral("revision")).toInt(), 3);
+    overview.m_todosPage->selectTodo(QStringLiteral("note-race"));
+    QCOMPARE(overview.findChild<QPlainTextEdit *>(QStringLiteral("todosDetailText"))->toPlainText(), QStringLiteral("Latest complete note"));
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Next edit")}});
     QCOMPARE(QJsonObject::fromVariantMap(mutations.last().first().toMap()).value(QStringLiteral("revision")).toInt(), 4);
-    // Historical undo content must still extend the latest revision.
-    const auto undo = overview.logicalMutationPayload(note, overview.currentEditorState(), false);
-    QCOMPARE(undo.value(QStringLiteral("revision")).toInt(), 5);
-    overview.m_noteDueDate->clear();
-    overview.saveSelectedComment();
+    // Nothing changed: nothing is sent.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("contents"), QStringLiteral("Next edit")}});
+    QCOMPARE(mutations.size(), 2);
+    // Clearing the date clears its time.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("calendar_time"), QStringLiteral("09:30")}});
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("calendar_date"), QString()}});
     const auto cleared = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QCOMPARE(cleared.value(QStringLiteral("revision")).toInt(), 6);
     QVERIFY(cleared.value(QStringLiteral("calendar_date")).toString().isEmpty());
     QVERIFY(cleared.value(QStringLiteral("calendar_time")).toString().isEmpty());
-    overview.m_noteDueDate->setText(QStringLiteral("not a date"));
-    QString error;
-    overview.currentMetadataPatch(&error);
-    QVERIFY(!error.isEmpty());
-    overview.m_noteDueDate->clear();
+    // Once every save is queued, the server's answer counts again.
+    for (int i = 0; i < 4; ++i) {
+        overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-race"), {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    }
+    QVERIFY(overview.m_pendingTodoSaves.isEmpty());
+    auto echo = cleared;
+    echo.insert(QStringLiteral("content_updated_at"), cleared.value(QStringLiteral("updated_at")));
+    overview.setFedoraProjections({{key, echo}});
+    QCOMPARE(overview.m_fedoraProjections.value(key).toObject(), echo);
+    // A failed save says so on the page.
+    overview.changeTodo(QStringLiteral("note-race"), {{QStringLiteral("priority"), QStringLiteral("high")}});
+    overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-race"), {{QStringLiteral("success"), false}, {QStringLiteral("error"), QStringLiteral("Queue full")}});
+    QCOMPARE(overview.findChild<KMessageWidget *>(QStringLiteral("todosNotice"))->text(), QStringLiteral("Queue full"));
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testNoteUndoPreservesCalendar()
@@ -921,22 +936,14 @@ void CommentsOverviewTest::testStandaloneNoteCreation()
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
 
-    auto *button = overview.findChild<QPushButton *>(QStringLiteral("notesOverviewAddNote"));
-    QVERIFY(button);
-    QVERIFY(button->isVisible());
-    QCOMPARE(button->text(), QStringLiteral("+"));
-    QCOMPARE(button->accessibleName(), QStringLiteral("Add To-do"));
+    auto *text = overview.findChild<QLineEdit *>(QStringLiteral("todosAddText"));
+    QVERIFY(text);
+    QVERIFY(text->isVisible());
+    QCOMPARE(text->accessibleName(), QStringLiteral("New to-do"));
 
     QSignalSpy mutationRequested(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
-    QTimer::singleShot(0, &overview, [] {
-        auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
-        QVERIFY(dialog);
-        auto *editor = dialog->findChild<QPlainTextEdit *>();
-        QVERIFY(editor);
-        editor->setPlainText(QStringLiteral("A new standalone thought."));
-        dialog->accept();
-    });
-    QTest::mouseClick(button, Qt::LeftButton);
+    text->setText(QStringLiteral("A new standalone thought."));
+    QTest::keyClick(text, Qt::Key_Return);
 
     QCOMPARE(mutationRequested.size(), 1);
     const QVariantList arguments = mutationRequested.constFirst();
@@ -952,10 +959,18 @@ void CommentsOverviewTest::testStandaloneNoteCreation()
     QVERIFY(payload.value(QStringLiteral("origin")).isNull());
     QVERIFY(payload.value(QStringLiteral("project")).isNull());
     QVERIFY(!payload.contains(QStringLiteral("linking")));
+    QVERIFY(!payload.value(QStringLiteral("deleted")).toBool());
     QCOMPARE(payload.value(QStringLiteral("scope")).toMap().value(QStringLiteral("state")).toString(), QStringLiteral("standalone"));
     QCOMPARE(arguments.at(1).toInt(), static_cast<int>(Thoughts::CommentsOverview::CreateOperation));
     QVERIFY(arguments.at(2).toString().isEmpty());
     QCOMPARE(arguments.at(3).toString(), id);
+    // Shown at once, before Sync.
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QCOMPARE(list->model()->rowCount(), 1);
+    QCOMPARE(list->model()->index(0, 0).data(Qt::UserRole + 1).toString(), id);
+    overview.completeOperation(Thoughts::CommentsOverview::CreateOperation, QString(), id, {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    QVERIFY(overview.m_pendingTodoSaves.isEmpty());
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
@@ -975,13 +990,10 @@ void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
     overview.setFedoraProjections(projections);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    auto *table = overview.findChild<QTreeView *>(QStringLiteral("notesOverviewTable"));
-    QVERIFY(table);
-    QTRY_COMPARE(table->model()->rowCount(), 1);
-    table->setCurrentIndex(table->model()->index(0, 0));
-    auto *attachments = overview.findChild<QWidget *>(QStringLiteral("commentsOverviewNoteAttachments"));
+    overview.m_todosPage->selectTodo(QStringLiteral("note-photo"));
+    auto *attachments = overview.findChild<QWidget *>(QStringLiteral("todosDetailAttachments"));
     QVERIFY(attachments);
-    QTRY_VERIFY(!attachments->isHidden());
+    QVERIFY(attachments->isVisible());
     auto buttons = attachments->findChildren<QPushButton *>();
     QCOMPARE(buttons.size(), 1);
     QVERIFY(buttons.first()->text().contains(QStringLiteral("Picture.jpg")));
@@ -991,16 +1003,8 @@ void CommentsOverviewTest::testStandaloneNoteAttachmentOpen()
     QCOMPARE(QJsonObject::fromVariantMap(requested.first().first().toMap()), attachment);
 }
 
-void CommentsOverviewTest::testStandaloneNoteDeleteActions_data()
+void CommentsOverviewTest::testTodoDoneAndUndo()
 {
-    QTest::addColumn<int>("selectedCount");
-    QTest::newRow("single") << 1;
-    QTest::newRow("batch") << 2;
-}
-
-void CommentsOverviewTest::testStandaloneNoteDeleteActions()
-{
-    QFETCH(int, selectedCount);
     QTemporaryDir root;
     QVERIFY(root.isValid());
     QJsonObject projections;
@@ -1009,6 +1013,7 @@ void CommentsOverviewTest::testStandaloneNoteDeleteActions()
         projections.insert(QStringLiteral("logical_comment\ncomments\n") + id,
                            QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("comment_id"), id},
                                         {QStringLiteral("thread_root_id"), id}, {QStringLiteral("revision"), 1},
+                                        {QStringLiteral("updated_at"), QStringLiteral("2026-09-0%1T10:00:00.000Z").arg(i + 1)},
                                         {QStringLiteral("contents"), QStringLiteral("Independent note %1.").arg(i)},
                                         {QStringLiteral("subtype"), QStringLiteral("Note")}, {QStringLiteral("deleted"), false},
                                         {QStringLiteral("origin"), QJsonValue::Null},
@@ -1018,62 +1023,33 @@ void CommentsOverviewTest::testStandaloneNoteDeleteActions()
     overview.setFedoraProjections(projections);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
     overview.show();
-    auto *table = overview.findChild<QTreeView *>(QStringLiteral("notesOverviewTable"));
-    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("notesOverviewDocuments"));
-    auto *button = overview.findChild<QPushButton *>(QStringLiteral("commentsOverviewDelete"));
-    QVERIFY(table);
-    QVERIFY(tree);
-    QVERIFY(button);
-    QTRY_COMPARE(table->model()->rowCount(), 3);
-    table->selectionModel()->setCurrentIndex(table->model()->index(0, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-    if (selectedCount == 2) {
-        table->selectionModel()->select(table->model()->index(1, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
-    }
-    if (selectedCount == 1) { QVERIFY(button->isEnabled()); }
-    const QString survivor = table->model()->index(2, 0).data().toString();
-    Thoughts::CommentService service([&] {
-        QList<Thoughts::CommentRecord> records;
-        for (auto it = projections.begin(); it != projections.end(); ++it) {
-            const auto payload = it.value().toObject();
-            records.append({payload.value(QStringLiteral("comment_id")).toString(), {}, payload});
-        }
-        return records;
-    }, [&](const auto &changes, QString *) {
-        for (const auto &change : changes) projections.insert(QStringLiteral("logical_comment\ncomments\n") + change.after.id, change.after.payload);
-        return true;
-    }, [] { return QStringLiteral("2026-09-12T14:00:00Z"); }, QStringLiteral("test"));
-    QSignalSpy requests(&overview, &Thoughts::CommentsOverview::commentsDeleteRequested);
-    connect(&overview, &Thoughts::CommentsOverview::commentsDeleteRequested, &overview, [&](QList<Thoughts::TrackedCommentTarget> targets) {
-        QStringList ids;
-        for (const auto &target : targets) { QVERIFY(target.pdfPath.isEmpty()); ids.append(target.annotationId); }
-        const auto result = service.deleteComments(ids);
-        QVERIFY(result.success);
-        for (auto &target : targets) target.serviceToken = result.historyToken;
-        overview.setFedoraProjections(projections);
-        overview.completeBatchDelete(targets, {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
-    });
-    const auto history = [&](const QList<Thoughts::TrackedCommentTarget> &targets, bool undo) {
-        const auto result = undo ? service.undo(targets.first().serviceToken) : service.redo(targets.first().serviceToken);
-        QVERIFY(result.success);
-        overview.setFedoraProjections(projections);
-        overview.completeBatchHistoryOperation(undo ? Thoughts::CommentsOverview::UndoOperation : Thoughts::CommentsOverview::RedoOperation, targets, {{QStringLiteral("success"), true}});
-    };
-    connect(&overview, &Thoughts::CommentsOverview::commentsUndoRequested, &overview, [&](const auto &targets) { history(targets, true); });
-    connect(&overview, &Thoughts::CommentsOverview::commentsRedoRequested, &overview, [&](const auto &targets) { history(targets, false); });
-    if (selectedCount == 2) QTimer::singleShot(0, &overview, [] {
-        auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-        if (dialog) for (auto *action : dialog->buttons()) if (dialog->buttonRole(action) == QMessageBox::DestructiveRole) { action->click(); return; }
-    });
-    QTest::mouseClick(button, Qt::LeftButton);
-    QCOMPARE(requests.size(), 1);
-    overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3 - selectedCount);
-    QCOMPARE(table->model()->index(table->model()->rowCount() - 1, 0).data().toString(), survivor);
-    overview.undoOverviewChange(); overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3);
-    overview.redoOverviewChange(); overview.reload();
-    QTRY_COMPARE(table->model()->rowCount(), 3 - selectedCount);
-
+    auto *list = overview.findChild<QListView *>(QStringLiteral("todosList"));
+    QVERIFY(list);
+    QCOMPARE(list->model()->rowCount(), 3);
+    QSignalSpy mutations(&overview, &Thoughts::CommentsOverview::logicalCommentMutationRequested);
+    overview.m_todosPage->selectTodo(QStringLiteral("note-1"));
+    overview.findChild<QPushButton *>(QStringLiteral("todosDetailDone"))->click();
+    QCOMPARE(mutations.size(), 1);
+    QCOMPARE(mutations.last().at(3).toString(), QStringLiteral("note-1"));
+    const auto done = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QVERIFY(done.value(QStringLiteral("deleted")).toBool());
+    QCOMPARE(done.value(QStringLiteral("deletion_reason")).toString(), QStringLiteral("user_deleted"));
+    QCOMPARE(done.value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(list->model()->rowCount(), 2);
+    // Done and Undo read the Library again once queued.
+    overview.completeOperation(Thoughts::CommentsOverview::EditOperation, QString(), QStringLiteral("note-1"), {{QStringLiteral("success"), true}, {QStringLiteral("changed"), true}});
+    QVERIFY(overview.m_fullReloadScheduled || overview.m_reloadTimer->isActive() || overview.m_fullReloadRunning);
+    auto *notice = overview.findChild<KMessageWidget *>(QStringLiteral("todosNotice"));
+    QAction *undo = notice->findChild<QAction *>(QStringLiteral("todosUndoDone"));
+    QVERIFY(undo);
+    undo->trigger();
+    const auto back = QJsonObject::fromVariantMap(mutations.last().first().toMap());
+    QCOMPARE(mutations.last().at(3).toString(), QStringLiteral("note-1"));
+    QVERIFY(!back.value(QStringLiteral("deleted")).toBool());
+    QVERIFY(!back.contains(QStringLiteral("deletion_reason")));
+    QCOMPARE(back.value(QStringLiteral("revision")).toInt(), 3);
+    QCOMPARE(list->model()->rowCount(), 3);
+    overview.m_reloadTimer->stop();
 }
 
 void CommentsOverviewTest::testReviewCardsRefreshWhenSourceLocationsChange()
@@ -1416,12 +1392,9 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     QPersistentModelIndex persistentCurrent(current);
     comments.table->verticalScrollBar()->setValue(20);
     const int scroll = comments.table->verticalScrollBar()->value();
+    // The To-dos tab is its own page now; the annotation browser waits behind it.
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    notes.search->setText(QStringLiteral("Entry 1"));
-    notes.documentList->setCurrentItem(notes.documentList->topLevelItem(1)->child(0));
-    notes.table->setCurrentIndex(notes.proxy->index(0, 0));
-    QPersistentModelIndex noteCurrent(notes.table->currentIndex());
-    const int noteCount = notes.proxy->rowCount();
+    QVERIFY(overview.m_todosPage->isVisible());
     const QString screenshotDirectory = qEnvironmentVariable("THOUGHTS_TAB_SCREENSHOTS");
     if (!screenshotDirectory.isEmpty()) { QVERIFY(overview.grab().save(screenshotDirectory + QStringLiteral("/notes.png"))); }
     QSignalSpy libraryResets(overview.m_libraryTree->model(), &QAbstractItemModel::modelReset);
@@ -1439,9 +1412,7 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
         QVERIFY(comments.table->isExpanded(persistentCurrent));
         QCOMPARE(comments.table->verticalScrollBar()->value(), scroll);
         overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-        QCOMPARE(notes.search->text(), QStringLiteral("Entry 1"));
-        QCOMPARE(notes.table->currentIndex(), QModelIndex(noteCurrent));
-        QCOMPARE(notes.proxy->rowCount(), noteCount);
+        QVERIFY(overview.m_todosPage->isVisible());
     }
     QCOMPARE(libraryResets.size(), 0);
     QCOMPARE(commentRemovals.size(), 0);
@@ -1458,7 +1429,6 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     QCOMPARE(commentRemovals.size(), 0);
     QCOMPARE(noteRemovals.size(), 0);
     QVERIFY(persistentCurrent.isValid());
-    QVERIFY(noteCurrent.isValid());
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Entry updated remotely"));
     QCOMPARE(overview.m_table->currentIndex(), QModelIndex(persistentCurrent));
@@ -1473,11 +1443,11 @@ void CommentsOverviewTest::testPersistentBrowsersKeepState()
     overview.populateComments();
     overview.loadComment(persistentCurrent);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Entry updated remotely"));
-    // Dirty edits cannot be discarded by switching while persistence is pending.
+    // A draft waiting to be saved survives a visit to the To-dos tab.
     overview.setOperationPending(true);
     overview.m_commentEditor->setPlainText(QStringLiteral("Unsaved local draft"));
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    QCOMPARE(overview.m_tabs->currentWidget(), overview.m_commentsPage);
+    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_commentEditor->toPlainText(), QStringLiteral("Unsaved local draft"));
     overview.m_editorDirty = false;
     overview.m_autoSaveTimer->stop();
@@ -1552,20 +1522,26 @@ void CommentsOverviewTest::testOverviewTabs()
     Thoughts::CommentsOverview overview(root.path());
     QCOMPARE(overview.m_tabs->count(), 5);
     QCOMPARE(overview.m_tabs->tabText(0), QStringLiteral("Projects"));
-    QCOMPARE(overview.m_tabs->tabText(1), QStringLiteral("To-dos"));
+    QCOMPARE(overview.m_tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(overview.m_tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(overview.m_tabs->tabText(3), QStringLiteral("Annotations"));
-    QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review"));
+    QCOMPARE(overview.m_tabs->tabText(4), QStringLiteral("Review cards"));
     QCOMPARE(overview.m_typeFilter->itemText(4), QStringLiteral("Comments"));
+    // The phone's icons, with the names beside them.
+    for (int i = 0; i < overview.m_tabs->count(); ++i) QVERIFY2(!overview.m_tabs->tabIcon(i).isNull(), qPrintable(overview.m_tabs->tabText(i)));
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    QVERIFY(overview.m_notesPage->isAncestorOf(overview.m_table));
-    QVERIFY(overview.m_typeFilter->isHidden());
+    QVERIFY(overview.m_notesPage->isAncestorOf(overview.m_todosPage));
+    QVERIFY(!overview.m_notesPage->isAncestorOf(overview.m_table) || !overview.m_table->isVisibleTo(overview.m_notesPage));
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QVERIFY(overview.m_commentsPage->isAncestorOf(overview.m_table));
     QVERIFY(!overview.m_typeFilter->isHidden());
+    // The To-dos page shares nothing with the annotation editor: a pending save there does not hold it.
     overview.setOperationPending(true);
     overview.m_tabs->setCurrentWidget(overview.m_notesPage);
+    QCOMPARE(overview.m_tabs->currentWidget(), overview.m_notesPage);
+    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
     QCOMPARE(overview.m_tabs->currentWidget(), overview.m_commentsPage);
+    QVERIFY(overview.m_commentsPage->isAncestorOf(overview.m_table));
     overview.setOperationPending(false);
 }
 
@@ -1796,47 +1772,11 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     QCOMPARE(none->text(3), QStringLiteral("2"));
     tree->setCurrentItem(none);
     QCOMPARE(table->model()->rowCount(), 1);
-    overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
-    QCOMPARE(table->model()->rowCount(), 2);
-    QCOMPARE(table->model()->rowCount(table->model()->index(0, 0)), 1);
-    QVERIFY(none->child(1)->isHidden());
-    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
+    // A to-do opens on the To-dos tab.
     QVERIFY(overview.revealComment(QString(), QStringLiteral("note-one")));
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     QCOMPARE(overview.m_tabs->currentWidget(), overview.m_notesPage);
-    tree->setCurrentItem(none->child(0));
-    QCOMPARE(table->model()->rowCount(), 2);
-    search->setText(QStringLiteral("Keyboard"));
-    QCOMPARE(table->model()->rowCount(), 1);
-    search->clear();
-    overview.populateDocumentList(QString());
-    overview.applyFilters();
-    QCOMPARE(tree->currentItem()->text(0), QStringLiteral("To-dos"));
-    QCOMPARE(table->model()->rowCount(), 2);
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
+    QCOMPARE(overview.m_table, table);
     none = tree->topLevelItem(1);
     projects = tree->topLevelItem(2);
     tree->setCurrentItem(none->child(1));
@@ -1844,18 +1784,8 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     QCOMPARE(table->model()->index(0, 0).data().toString(), QStringLiteral("Unassigned comment"));
     tree->setCurrentItem(projects);
     QCOMPARE(table->model()->rowCount(), 2);
-    overview.m_tabs->setCurrentWidget(overview.m_notesPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
-    tree->setCurrentItem(none->child(0));
-    // The fast deletion path must update Notes, not the Comments column.
+    // The fast deletion path must update the To-dos column, not the Comments column.
     overview.removeTargetsFromModel({{QString(), QStringLiteral("note-two"), 0, 0}});
-    QCOMPARE(tree->currentItem(), none->child(0));
-    QCOMPARE(table->model()->rowCount(), 1);
     QCOMPARE(none->text(3), QStringLiteral("1"));
     QCOMPARE(none->text(1), QStringLiteral("1"));
     QCOMPARE(tree->topLevelItem(0)->text(3), QStringLiteral("1"));
@@ -1865,22 +1795,12 @@ void CommentsOverviewTest::testNotesNavigationCountsAndMutations()
     tree->setCurrentItem(tree->topLevelItem(0));
     overview.applyFilters();
     QCOMPARE(overview.commentCount(), 3);
-    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->rowCount(), 2);
     QCOMPARE(tree->topLevelItem(0)->text(2), QStringLiteral("0"));
-    QVERIFY(summary->text().contains(QStringLiteral("1 to-do")));
-    // The last note can disappear while the unassigned comment remains reachable.
-    tree->setCurrentItem(tree->topLevelItem(1)->child(0));
+    // The last to-do can disappear while the unassigned comment remains reachable.
     overview.removeTargetsFromModel({{QString(), QStringLiteral("note-one"), 0, 0}, {QString(), QStringLiteral("reply"), 0, 0}});
-    QCOMPARE(table->model()->rowCount(), 0);
     QCOMPARE(tree->topLevelItem(1)->text(1), QStringLiteral("1"));
     QCOMPARE(tree->topLevelItem(1)->text(3), QStringLiteral("0"));
-    overview.m_tabs->setCurrentWidget(overview.m_commentsPage);
-    tree = overview.m_documentList;
-    table = overview.m_table;
-    summary = overview.m_summary;
-    search = overview.m_search;
-    none = tree->topLevelItem(1);
-    projects = tree->topLevelItem(2);
     tree->setCurrentItem(tree->topLevelItem(1)->child(1));
     QCOMPARE(table->model()->rowCount(), 1);
 }
@@ -8854,7 +8774,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     auto *tabs = overview.findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewTabs"));
     auto *librarySummary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewLibrarySummary"));
     auto *libraryTree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
-    auto *libraryGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
+    auto *libraryGroup = overview.findChild<QWidget *>(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
     auto *syncBuildGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewSyncBuildSummaryGroup"));
     auto *fedoraStorageGroup = overview.findChild<QGroupBox *>(QStringLiteral("thoughtsOverviewFedoraStorageGroup"));
     auto *syncBuildSummary = overview.findChild<QLabel *>(QStringLiteral("thoughtsOverviewSyncBuildSummary"));
@@ -8887,10 +8807,10 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     QCOMPARE(overview.windowTitle(), QStringLiteral("Thoughts"));
     QCOMPARE(tabs->count(), 5);
     QCOMPARE(tabs->tabText(0), QStringLiteral("Projects"));
-    QCOMPARE(tabs->tabText(1), QStringLiteral("To-dos"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("Agenda"));
     QCOMPARE(tabs->tabText(2), QStringLiteral("Diary"));
     QCOMPARE(tabs->tabText(3), QStringLiteral("Annotations"));
-    QCOMPARE(tabs->tabText(4), QStringLiteral("Review"));
+    QCOMPARE(tabs->tabText(4), QStringLiteral("Review cards"));
     // Review holds Browse cards and Mental Model, as on the phone.
     auto *reviewPage = overview.findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewReviewPage"));
     QVERIFY(reviewPage);
@@ -8926,7 +8846,7 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
         QVERIFY2(!overview.findChild<QWidget *>(name), qPrintable(name));
     }
     QVERIFY(syncButton->geometry().left() < reviewCardsButton->geometry().left());
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review"));
     QVERIFY(syncButton->toolTip().contains(QStringLiteral("only PDFs whose build inputs changed")));
 
     // Cmd+S does what the button does, and nothing while the button is disabled.
@@ -9006,10 +8926,16 @@ void CommentsOverviewTest::testSyncControlsAndFedoraProjectionOverlay()
     auto *reviewCardsPage = overview.findChild<QWidget *>(QStringLiteral("thoughtsOverviewReviewCardsPage"));
     QVERIFY(reviewCardsPage);
     QVERIFY(QMetaObject::invokeMethod(reviewCardsPage, "countsChanged", Qt::DirectConnection, Q_ARG(int, 5), Q_ARG(int, 3)));
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards (3)"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review (3)"));
+    QVERIFY(!reviewCardsButton->icon().isNull());
+    if (const auto screenshot = qEnvironmentVariable("THOUGHTS_START_REVIEW_SCREENSHOT"); !screenshot.isEmpty()) {
+        overview.resize(1180, 420);
+        QTest::qWait(100);
+        QVERIFY(overview.grab().save(screenshot));
+    }
     QVERIFY(reviewCardsButton->toolTip().contains(QStringLiteral("3 cards are due")));
     QVERIFY(QMetaObject::invokeMethod(reviewCardsPage, "countsChanged", Qt::DirectConnection, Q_ARG(int, 5), Q_ARG(int, 0)));
-    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Review cards"));
+    QCOMPARE(reviewCardsButton->text(), QStringLiteral("Start Review"));
     QTest::mouseClick(syncButton, Qt::LeftButton);
     QCOMPARE(requested.size(), 1);
     QVERIFY(syncButton->isEnabled());
@@ -9297,79 +9223,7 @@ void CommentsOverviewTest::testFedoraDetailsDialog()
     dialog->close();
 }
 
-void CommentsOverviewTest::testServerDialogSavesAddress()
-{
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    const QString store = Thoughts::ServerAddress::storePath();
-    QFile::remove(store);
-    const QByteArray previousServer = qgetenv("THOUGHTS_SERVER_URL");
-    const auto restore = qScopeGuard([previousServer, store] {
-        qputenv("THOUGHTS_SERVER_URL", previousServer);
-        QFile::remove(store);
-    });
-    // An installation that synchronized with an earlier, fixed address: its
-    // first run saved that address, which the dialog shows until the owner switches.
-    const QString previous = QStringLiteral("https://server.example.ts.net");
-    QVERIFY(Thoughts::ServerAddress::save(previous));
-    qunsetenv("THOUGHTS_SERVER_URL");
-
-    Thoughts::CommentsOverview overview(temporary.path());
-    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
-    overview.showServerDetails();
-    auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
-    QVERIFY(dialog);
-    // The address and the device token wait behind "Use a device token instead".
-    auto *useToken = dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"));
-    auto *tokenFields = dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenFields"));
-    QVERIFY(useToken && tokenFields);
-    QCOMPARE(useToken->text(), QStringLiteral("Use a device token instead"));
-    QVERIFY(tokenFields->isHidden());
-    useToken->click();
-    QVERIFY(!tokenFields->isHidden());
-    auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    QVERIFY(address && save && status);
-    QVERIFY(tokenFields->isAncestorOf(address));
-    QCOMPARE(address->text(), previous);
-    QVERIFY(!address->isReadOnly());
-    QVERIFY(!save->isEnabled());
-
-    address->clear();
-    QTest::keyClicks(address, QStringLiteral("http://thoughts.example.org"));
-    QVERIFY(save->isEnabled());
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(status->text(), QStringLiteral("The server address must start with https://."));
-    QCOMPARE(Thoughts::ServerAddress::saved(), previous);
-
-    address->clear();
-    QTest::keyClicks(address, QStringLiteral("https://Thoughts.example.org/"));
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(Thoughts::ServerAddress::saved(), QStringLiteral("https://thoughts.example.org"));
-    QCOMPARE(address->text(), QStringLiteral("https://thoughts.example.org"));
-    QVERIFY(!save->isEnabled());
-    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://thoughts.example.org."));
-    // Connected at once, without quitting.
-    QCOMPARE(reconnected.size(), 1);
-    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://thoughts.example.org"));
-    dialog->close();
-    delete dialog;
-
-    // THOUGHTS_SERVER_URL wins and the saved address cannot be edited.
-    qputenv("THOUGHTS_SERVER_URL", "https://server.example.ts.net:8443");
-    overview.showServerDetails();
-    dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
-    QVERIFY(dialog);
-    address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    QCOMPARE(address->text(), QStringLiteral("https://server.example.ts.net:8443"));
-    QVERIFY(address->isReadOnly());
-    QVERIFY(!dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"))->isEnabled());
-    dialog->close();
-    delete dialog;
-}
-
-void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
+void CommentsOverviewTest::testServerDialogHasNoTokenEntry()
 {
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
@@ -9386,95 +9240,50 @@ void CommentsOverviewTest::testServerDialogAsksForTheTokenOfAnotherServer()
         QFile::remove(store);
     });
     qunsetenv("THOUGHTS_SERVER_URL");
+    // This computer's token was issued by the first server; the address names another now
+    // (thoughtsctl set-server, say).
     const QString first = QStringLiteral("https://first.example.org");
     const QString second = QStringLiteral("https://second.example.org");
     const QString account = Thoughts::Platform::desktopDeviceAccount();
-    // This computer's token was issued by the first server.
     QVERIFY(Thoughts::ServerAddress::save(first));
     QVERIFY(Thoughts::ServerAddress::bindToken(account, "token-one", first));
+    QVERIFY(Thoughts::ServerAddress::save(second));
 
     Thoughts::CommentsOverview overview(temporary.path());
-    QString storedAccount;
-    QByteArray storedToken;
-    bool storeSucceeds = false;
-    overview.setServerTokenWriter([&](const QString &tokenAccount, const QByteArray &token, QString *error) {
-        if (!storeSucceeds) {
-            *error = QStringLiteral("the secret store is locked");
-            return false;
-        }
-        storedAccount = tokenAccount;
-        storedToken = token;
-        return true;
-    });
-    QSignalSpy reconnected(&overview, &Thoughts::CommentsOverview::serverConnectionChanged);
     overview.showServerDetails();
     auto *dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
-    dialog->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"))->click();
-    auto *address = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerAddress"));
-    auto *save = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    auto *status = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    auto *tokenStatus = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    auto *tokenRow = dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow"));
-    auto *token = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsOverviewServerToken"));
-    auto *storeToken = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsOverviewServerTokenStore"));
-    QVERIFY(address && save && status && tokenStatus && tokenRow && token && storeToken);
-    // The token belongs to the server in use: nothing is asked.
-    QVERIFY(tokenStatus->isHidden());
-    QVERIFY(tokenRow->isHidden());
-    QCOMPARE(token->echoMode(), QLineEdit::Password);
-
-    // Another path on the same server keeps the token.
-    address->clear();
-    QTest::keyClicks(address, first + QStringLiteral("/prefix"));
-    QTest::mouseClick(save, Qt::LeftButton);
-    QVERIFY(tokenStatus->isHidden());
-    QVERIFY(tokenRow->isHidden());
-
-    // Another server: its token is asked for, and the old one is not sent there.
-    address->clear();
-    QTest::keyClicks(address, second);
-    QTest::mouseClick(save, Qt::LeftButton);
-    QCOMPARE(status->text(), QStringLiteral("Saved. Thoughts now connects to https://second.example.org."));
-    QVERIFY(!tokenStatus->isHidden());
-    QVERIFY(!tokenRow->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://first.example.org and is not sent to https://second.example.org. "
-                                                 "Enter the device token of https://second.example.org:"));
+    // Signing in is the only way in: no disclosure, field or button to type a device token,
+    // and the server is chosen in Sign In.
+    for (const QString &name : {QStringLiteral("thoughtsOverviewServerUseToken"), QStringLiteral("thoughtsOverviewServerTokenFields"),
+                                QStringLiteral("thoughtsOverviewServerTokenStatus"), QStringLiteral("thoughtsOverviewServerTokenRow"),
+                                QStringLiteral("thoughtsOverviewServerToken"), QStringLiteral("thoughtsOverviewServerTokenStore"),
+                                QStringLiteral("thoughtsOverviewServerAddress"), QStringLiteral("thoughtsOverviewServerAddressSave")}) {
+        QVERIFY2(!dialog->findChild<QWidget *>(name), qPrintable(name));
+    }
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
+    for (QAbstractButton *button : dialog->findChildren<QAbstractButton *>()) {
+        QVERIFY2(!button->text().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(button->text()));
+    }
+    for (QLabel *label : dialog->findChildren<QLabel *>()) {
+        QVERIFY2(!label->text().contains(QLatin1String("device token"), Qt::CaseInsensitive), qPrintable(label->text()));
+    }
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://second.example.org"));
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountState"))->text(), QStringLiteral("Not signed in."));
+    QCOMPARE(dialog->findChild<QPushButton *>(QStringLiteral("thoughtsServerAccountSignIn"))->text(), QStringLiteral("Sign In…"));
+    // The token stays with the server that issued it.
     QVERIFY(!Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-one", second));
-    QVERIFY(!storeToken->isEnabled());
-
-    QTest::keyClicks(token, QStringLiteral(" token-two "));
-    QVERIFY(storeToken->isEnabled());
-    QTest::mouseClick(storeToken, Qt::LeftButton);
-    QCOMPARE(tokenStatus->text(), QStringLiteral("The token could not be stored: the secret store is locked"));
-    QVERIFY(!tokenRow->isHidden());
-    // A token that was not stored is not recorded either.
     QCOMPARE(Thoughts::ServerAddress::tokenOrigin(account), first);
-
-    storeSucceeds = true;
-    QTest::mouseClick(storeToken, Qt::LeftButton);
-    QCOMPARE(storedAccount, account);
-    QCOMPARE(storedToken, QByteArray("token-two"));
-    QVERIFY(tokenRow->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("Stored the device token of https://second.example.org. Thoughts connects with it now."));
-    // Two saved addresses and the stored token: each connects at once.
-    QCOMPARE(reconnected.size(), 3);
-    QVERIFY(token->text().isEmpty());
-    QVERIFY(Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", second));
-    QVERIFY(!Thoughts::ServerAddress::tokenMayBeSentTo(account, "token-two", first));
     dialog->close();
     delete dialog;
 
-    // THOUGHTS_SERVER_URL naming another server: the stored token stays here and no token is stored for it.
-    qputenv("THOUGHTS_SERVER_URL", "https://third.example.org");
+    // THOUGHTS_SERVER_URL names the server of this session; the dialog only shows it.
+    qputenv("THOUGHTS_SERVER_URL", "https://server.example.ts.net:8443");
     overview.showServerDetails();
     dialog = overview.findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"));
     QVERIFY(dialog);
-    tokenStatus = dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    QVERIFY(!tokenStatus->isHidden());
-    QCOMPARE(tokenStatus->text(), QStringLiteral("This computer's device token was issued for https://second.example.org and is not sent to https://third.example.org. "
-                                                 "Give the token for this session in THOUGHTS_TOKEN."));
-    QVERIFY(dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow"))->isHidden());
+    QCOMPARE(dialog->findChild<QLabel *>(QStringLiteral("thoughtsServerAccountAddress"))->text(), QStringLiteral("Server: https://server.example.ts.net:8443"));
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
     dialog->close();
     delete dialog;
 }
@@ -14566,7 +14375,7 @@ void CommentsOverviewTest::testLibraryWebPages()
     QVERIFY2(rows.contains(QStringLiteral("Results table")) && rows.contains(QStringLiteral("Weekly report")), qPrintable(rows.keys().join(QStringLiteral(", "))));
     QTreeWidgetItem *embedded = rows.value(QStringLiteral("Results table"));
     QTreeWidgetItem *live = rows.value(QStringLiteral("Weekly report"));
-    QCOMPARE(embedded->data(0, typeRole).toString(), QStringLiteral("Web page"));
+    QCOMPARE(embedded->data(0, typeRole).toString(), QStringLiteral("Saved web page"));
     QCOMPARE(live->data(0, typeRole).toString(), QStringLiteral("Live web page"));
     QCOMPARE(embedded->data(0, pageRole).toString(), folder + QStringLiteral("/tex/support/html/results.html"));
     QVERIFY(live->toolTip(0).contains(QStringLiteral("https://reports.example.org/weekly")));
@@ -14615,6 +14424,626 @@ void CommentsOverviewTest::testLibraryWebPages()
     Q_EMIT tree->itemDoubleClicked(embedded, 0);
     QCOMPARE(opened.size(), 3);
     QCOMPARE(opened.last().at(0).toString(), pdf);
+}
+
+// 11 Dec 2026: the user adds a live page from the Library (until then only agents could). Add Live
+// Page… is in the menus of the Web pages group, of each page and of the Project; the group and the
+// pages no longer offer the Project PDF's Open PDF and Information….
+void CommentsOverviewTest::testLibraryAddLivePage()
+{
+    Thoughts::AddLivePageDialog::setTitleLookupEnabled(false);
+    Thoughts::LivePage::forgetWrites();
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    // Nothing listens on port 9: the Library's question to the sites goes nowhere.
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    constexpr int typeRole = Qt::UserRole + 114;
+    constexpr int noteRole = Qt::UserRole + 169;
+    const auto group = [&]() -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i)
+            if (root->child(i)->data(0, identityRole).toString() == projectId + QStringLiteral("/web-pages")) return root->child(i);
+        return nullptr;
+    };
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        for (int i = 0; group() && i < group()->childCount(); ++i)
+            if (group()->child(i)->text(0) == title) return group()->child(i);
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    const auto menuOf = [&](QTreeWidgetItem *item) {
+        QStringList labels;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions())
+                if (!action->isSeparator()) labels.append(action->text());
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(item, tree, {}, true);
+        return labels;
+    };
+    // The group: only what belongs to it.
+    QCOMPARE(menuOf(group()), QStringList {QStringLiteral("Add Live Page…")});
+    // A live page: open it, copy it, share it (21 Dec 2026), add another; a saved copy has no address.
+    QCOMPARE(menuOf(row(QStringLiteral("Training curves"))),
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy"), QStringLiteral("Share…"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+    // Copy > Thoughts URL, URL, For agent (15 Dec 2026; until then Copy Address).
+    const auto copyOf = [&](QTreeWidgetItem *item, const QString &entry) {
+        QStringList entries;
+        QApplication::clipboard()->clear();
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            QMenu *copy = nullptr;
+            for (auto *action : menu->actions())
+                if (action->text() == QLatin1String("Copy")) copy = action->menu();
+            for (auto *action : copy ? copy->actions() : QList<QAction *> {}) {
+                entries.append(action->text());
+                if (action->text() == entry) action->trigger();
+            }
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(item, tree, {}, true);
+        return QPair<QStringList, QString> {entries, QApplication::clipboard()->text()};
+    };
+    const auto url = copyOf(row(QStringLiteral("Training curves")), QStringLiteral("URL"));
+    QCOMPARE(url.first, (QStringList {QStringLiteral("Thoughts URL"), QStringLiteral("URL"), QStringLiteral("For agent")}));
+    QCOMPARE(url.second, QStringLiteral("http://127.0.0.1:9/curves"));
+    // Where the site runs and the rules for building on it, with the Library entry and Project.
+    const QString brief = copyOf(row(QStringLiteral("Training curves")), QStringLiteral("For agent")).second;
+    QVERIFY2(brief.startsWith(QStringLiteral("Live web page in my Thoughts Library: \"Training curves\"\nProject: Pages\nAddress: http://127.0.0.1:9/curves\n")),
+             qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("Library entry: %1 (a stub").arg(QDir(temporary.path()).filePath(html + QStringLiteral("curves.html")))), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("Where the site runs: the computer this was copied on (")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("port 9: `lsof -nP -iTCP:9 -sTCP:LISTEN`")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("- Build on the site as it is now")), qPrintable(brief));
+    QVERIFY2(brief.contains(QStringLiteral("- Never overwrite, revert or delete work you did not make.")), qPrintable(brief));
+    QCOMPARE(menuOf(row(QStringLiteral("Results table"))),
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Share…"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+    // The Project, which has no Web pages group while it has no page.
+    QVERIFY(menuOf(tree->topLevelItem(0)).contains(QStringLiteral("Add Live Page…")));
+
+    // Add Live Page…: the clipboard's address, a name, Add.
+    QApplication::clipboard()->setText(QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest"));
+    QSignalSpy syncs(&overview, &Thoughts::CommentsOverview::syncRequested);
+    QStringList notices;
+    // Answers the dialog and records any message box after it (the folder has no PDF to open the page beside).
+    const auto answer = [&](const std::function<void(QDialog *)> &fill) {
+        auto *timer = new QTimer(&overview);
+        timer->setInterval(20);
+        connect(timer, &QTimer::timeout, &overview, [&, timer, fill] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal) return;
+            if (modal->objectName() == QLatin1String("addLivePageDialog")) {
+                if (!modal->property("answered").toBool()) {
+                    modal->setProperty("answered", true);
+                    fill(modal);
+                }
+                return;
+            }
+            for (auto *label : modal->findChildren<QLabel *>())
+                if (label->text().size() > 20) notices.append(label->text());
+            modal->reject();
+            timer->stop();
+            timer->deleteLater();
+        });
+        timer->start();
+    };
+    QString shownAddress;
+    answer([&](QDialog *dialog) {
+        shownAddress = dialog->findChild<QLineEdit *>(QStringLiteral("addLivePageAddress"))->text();
+        dialog->findChild<QLineEdit *>(QStringLiteral("addLivePageName"))->setText(QStringLiteral("Weekly report"));
+        dialog->findChild<QPushButton *>(QStringLiteral("addLivePageAddButton"))->click();
+    });
+    bool added = false;
+    // As a click does: the menu hides, then its action runs (the menu owns the action).
+    QTimer::singleShot(0, &overview, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) return;
+        menu->hide();
+        for (auto *action : menu->actions())
+            if (action->objectName() == QLatin1String("libraryAddLivePageAction")) {
+                added = true;
+                action->trigger();
+            }
+    });
+    overview.showLibraryItemContextMenu(group(), tree, {}, true);
+    QVERIFY(added);
+    QCOMPARE(shownAddress, QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest"));
+    // Written into the Project's folder, the address as typed.
+    const QString page = html + QStringLiteral("weekly-report.html");
+    QCOMPARE(readFile(temporary.filePath(page)), Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/weekly?run=3#latest")), QStringLiteral("Weekly report")));
+    // Shown at once as a live page, selected, and Sync asked to send it.
+    QTRY_VERIFY(row(QStringLiteral("Weekly report")));
+    QCOMPARE(group()->text(0), QStringLiteral("Web pages (3)"));
+    QCOMPARE(row(QStringLiteral("Weekly report"))->data(0, typeRole).toString(), QStringLiteral("Live web page"));
+    QVERIFY(row(QStringLiteral("Weekly report"))->data(0, noteRole).toString().startsWith(QStringLiteral("live")));
+    QCOMPARE(tree->currentItem(), row(QStringLiteral("Weekly report")));
+    QCOMPARE(syncs.size(), 1);
+    // No PDF in the folder yet: it says where the page will open.
+    QTRY_COMPARE(notices.size(), 1);
+    QVERIFY2(notices.first().contains(QStringLiteral("none yet")), qPrintable(notices.first()));
+
+    // The same address again (another fragment): the dialog says so and nothing is written.
+    QApplication::clipboard()->setText(QStringLiteral("http://127.0.0.1:9/weekly?run=3#loss"));
+    notices.clear();
+    QString said;
+    answer([&](QDialog *dialog) {
+        said = dialog->findChild<QLabel *>(QStringLiteral("addLivePageStatus"))->text();
+        dialog->findChild<QPushButton *>(QStringLiteral("addLivePageAddButton"))->click();
+    });
+    overview.addLivePage(tree->topLevelItem(0)->data(0, Qt::UserRole + 140).value<QJsonObject>(), {});
+    QVERIFY2(said.contains(QStringLiteral("already has a live page")) && said.contains(QStringLiteral("Weekly report")), qPrintable(said));
+    QCOMPARE(QDir(temporary.filePath(html)).entryList({QStringLiteral("*.html")}, QDir::Files).size(), 3);
+    QCOMPARE(syncs.size(), 1);
+    Thoughts::LivePage::forgetWrites();
+}
+
+// 11 Dec 2026: Remove Page… of a page row, a live page and a saved copy alike. It names the notes that
+// link the page and the people the Project is shared with; then the file goes to the Trash (a folder of
+// the test here), the row goes, and Sync is asked to remove the page on the server.
+void CommentsOverviewTest::testLibraryRemoveWebPage()
+{
+    Thoughts::LivePage::forgetWrites();
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+    QTemporaryDir temporary;
+    QTemporaryDir trash;
+    QVERIFY(temporary.isValid() && trash.isValid());
+    QStringList trashed;
+    Thoughts::LivePage::setTrashForTests([&](const QString &file) {
+        trashed.append(QFileInfo(file).fileName());
+        return QFile::rename(file, QDir(trash.path()).filePath(QFileInfo(file).fileName()));
+    });
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+    // A note of the folder links the live page.
+    QVERIFY(writeFile(temporary.filePath(folder + QStringLiteral("/notes.md")),
+                      QStringLiteral("See [the curves](thoughts-html:%1curves.html#loss).\n").arg(html).toUtf8()));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    const auto group = [&]() -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i)
+            if (root->child(i)->data(0, identityRole).toString() == projectId + QStringLiteral("/web-pages")) return root->child(i);
+        return nullptr;
+    };
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        for (int i = 0; group() && i < group()->childCount(); ++i)
+            if (group()->child(i)->text(0) == title) return group()->child(i);
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    QSignalSpy syncs(&overview, &Thoughts::CommentsOverview::syncRequested);
+    // The Project is shared with one person.
+    Thoughts::ProjectShares::LinkState link;
+    link.linkId = QStringLiteral("link-1");
+    link.projectId = projectId;
+    link.role = QStringLiteral("owner");
+    link.status = QStringLiteral("active");
+    link.peers = {QStringLiteral("Alex Example")};
+    overview.m_projectLinks.insert(projectId, link);
+
+    // Chooses Remove Page… on the row and answers the warning (Remove Page or Cancel); returns its text.
+    const auto removeFromMenu = [&](const QString &title, bool remove) {
+        QString asked;
+        auto *answer = new QTimer(&overview);
+        answer->setInterval(20);
+        connect(answer, &QTimer::timeout, &overview, [&asked, answer, remove] {
+            auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!modal) return;
+            for (auto *label : modal->findChildren<QLabel *>()) asked += label->text() + QLatin1Char('\n');
+            for (auto *text : modal->findChildren<QTextBrowser *>()) asked += text->toPlainText() + QLatin1Char('\n');
+            answer->stop();
+            answer->deleteLater();
+            if (!remove) {
+                modal->reject();
+                return;
+            }
+            for (auto *button : modal->findChildren<QPushButton *>())
+                if (button->text().remove(QLatin1Char('&')) == QLatin1String("Remove Page")) {
+                    button->click();
+                    return;
+                }
+        });
+        answer->start();
+        bool chosen = false;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            menu->hide();
+            for (auto *action : menu->actions())
+                if (action->objectName() == QLatin1String("libraryRemoveWebPageAction")) {
+                    chosen = true;
+                    action->trigger();
+                }
+        });
+        overview.showLibraryItemContextMenu(row(title), tree, {}, true);
+        if (!chosen) asked = QStringLiteral("(no Remove Page… on the menu)");
+        return asked;
+    };
+
+    // The live page: the warning names the note and the person; Cancel keeps it.
+    QString asked = removeFromMenu(QStringLiteral("Training curves"), false);
+    QVERIFY2(asked.contains(QStringLiteral("Remove the live page “Training curves” (curves.html)")), qPrintable(asked));
+    QVERIFY2(asked.contains(QStringLiteral("notes.md")) && asked.contains(QStringLiteral("no longer open")), qPrintable(asked));
+    QVERIFY2(asked.contains(QStringLiteral("shared with Alex Example")), qPrintable(asked));
+    QVERIFY(QFileInfo::exists(temporary.filePath(html + QStringLiteral("curves.html"))));
+    QVERIFY(trashed.isEmpty());
+    QCOMPARE(syncs.size(), 0);
+    // Remove Page: to the Trash, recorded for Sync, gone from the Library, Sync asked.
+    asked = removeFromMenu(QStringLiteral("Training curves"), true);
+    QVERIFY2(asked.contains(QStringLiteral("Training curves")), qPrintable(asked));
+    QCOMPARE(trashed, QStringList {QStringLiteral("curves.html")});
+    QVERIFY(!QFileInfo::exists(temporary.filePath(html + QStringLiteral("curves.html"))));
+    QVERIFY(QJsonDocument::fromJson(readFile(Thoughts::LivePage::pageRemovalsFile())).object().value(QStringLiteral("pages")).toObject().contains(html + QStringLiteral("curves.html")));
+    QTRY_VERIFY(!row(QStringLiteral("Training curves")));
+    QCOMPARE(group()->text(0), QStringLiteral("Web pages (1)"));
+    QCOMPARE(syncs.size(), 1);
+
+    // The saved copy of a Project shared with nobody, linked by no note: a plain question. It is removed
+    // while a Sync runs (the one the first removal asked for), when the Library list waits for the Sync's
+    // end to be redrawn: its row goes at once all the same (18 Dec 2026: removed pages stayed ~20 s).
+    overview.m_projectLinks.clear();
+    overview.syncStarted(QDateTime::currentDateTimeUtc());
+    asked = removeFromMenu(QStringLiteral("Results table"), true);
+    QVERIFY2(asked.contains(QStringLiteral("Remove the saved copy “Results table” (results.html)")), qPrintable(asked));
+    QVERIFY2(!asked.contains(QStringLiteral("no longer open")) && !asked.contains(QStringLiteral("shared")), qPrintable(asked));
+    QCOMPARE(trashed, (QStringList {QStringLiteral("curves.html"), QStringLiteral("results.html")}));
+    QVERIFY(!group());
+    QCOMPARE(syncs.size(), 2);
+    overview.syncFinished(true, QString(), QString(), QString(), QStringLiteral("test-sync"));
+    QTRY_VERIFY(!overview.m_syncRefreshPending && !overview.m_syncLibraryTree);
+    QVERIFY(!group());
+    Thoughts::LivePage::setTrashForTests({});
+    QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+}
+
+// 21 Dec 2026: Share… of a page row, as on the phone (thoughts-server protocol/page-shares.md). It shows
+// which links the page has, makes the link for People on Thoughts or Anyone with the link (on the
+// clipboard, in the link dialog), stops one or both, and says why when the server refuses.
+void CommentsOverviewTest::testLibraryShareWebPage()
+{
+    struct Request {
+        QByteArray method, path, authorization, body;
+    };
+    QTcpServer server;
+    QList<Request> requests;
+    QList<QPair<int, QByteArray>> answers;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                const QByteArray all = socket->peek(socket->bytesAvailable());
+                const qsizetype end = all.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                const QList<QByteArray> lines = all.left(end).split('\n');
+                Request request;
+                const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+                request.method = first.value(0);
+                request.path = first.value(1);
+                qsizetype length = 0;
+                for (const QByteArray &line : lines) {
+                    const QByteArray lower = line.trimmed().toLower();
+                    if (lower.startsWith("content-length:")) length = lower.mid(15).trimmed().toLongLong();
+                    if (lower.startsWith("authorization:")) request.authorization = line.trimmed().mid(14).trimmed();
+                }
+                if (all.size() < end + 4 + length) return;
+                socket->readAll();
+                request.body = all.mid(end + 4, length);
+                requests.append(request);
+                const QPair<int, QByteArray> answer = answers.isEmpty() ? qMakePair(500, QByteArray("{}")) : answers.takeFirst();
+                socket->write("HTTP/1.1 " + QByteArray::number(answer.first) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(answer.second.size()) + "\r\nConnection: close\r\n\r\n" + answer.second);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setServerForTesting({}, {});
+    });
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/");
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())), "secret");
+
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:shared-pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    const QString curves = html + QStringLiteral("curves.html");
+    const QString results = html + QStringLiteral("results table.html");
+    QVERIFY(writeFile(temporary.filePath(results), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(curves), Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i) {
+            auto *group = root->child(i);
+            if (group->data(0, identityRole).toString() != projectId + QStringLiteral("/web-pages")) continue;
+            for (int j = 0; j < group->childCount(); ++j)
+                if (group->child(j)->text(0) == title) return group->child(j);
+        }
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    const auto shareFromMenu = [&](const QString &title) {
+        bool chosen = false;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            menu->hide();
+            for (auto *action : menu->actions())
+                if (action->objectName() == QLatin1String("libraryShareWebPageAction") && action->isEnabled()) {
+                    chosen = true;
+                    action->trigger();
+                }
+        });
+        overview.showLibraryItemContextMenu(row(title), tree, {}, true);
+        return chosen;
+    };
+    const auto dialog = [&] { return overview.findChild<Thoughts::DocumentShare::PageShareDialog *>(QStringLiteral("sharePageDialog")); };
+    const auto button = [&](const char *name) { return dialog() ? dialog()->findChild<QCommandLinkButton *>(QLatin1String(name)) : nullptr; };
+    const auto status = [&]() -> QString {
+        auto *label = dialog() ? dialog()->findChild<QLabel *>(QStringLiteral("sharePageStatus")) : nullptr;
+        return label && label->isVisibleTo(dialog()) ? label->text() : QString();
+    };
+    const auto queried = [](const Request &request) { return QUrlQuery(QUrl(QString::fromLatin1(request.path)).query()).queryItemValue(QStringLiteral("path"), QUrl::FullyDecoded); };
+    const QByteArray anyoneLink = "https://test.example.org/s/Any-1";
+    const QByteArray thoughtsLink = "https://test.example.org/app/#/shared-page/Th-2";
+    const auto shareJson = [](const QByteArray &id, const QByteArray &link, const QString &path, const QByteArray &audience) {
+        return QByteArray(R"({"share_id":")") + id + R"(","link":")" + link + R"(","path":")" + path.toUtf8() + R"(","audience":")" + audience
+            + R"(","title":"Training curves","shared_by":"alex","created_at":"2026-12-21T09:00:00Z"})";
+    };
+
+    // The live page has a link for anyone: the dialog says so and offers Stop Sharing….
+    answers.append({200, "{\"shares\":[" + shareJson("Any-1", anyoneLink, curves, "anyone") + "]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Training curves")));
+    QTRY_VERIFY(dialog());
+    QCOMPARE(dialog()->windowTitle(), QStringLiteral("Share “Training curves”"));
+    QTRY_COMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link · shared"));
+    QCOMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts"));
+    QCOMPARE(button("sharePageThoughtsButton")->description(), QStringLiteral("They sign in to Thoughts to open it"));
+    // A live page's link shows the whole site (protocol/page-shares.md §3).
+    QCOMPARE(button("sharePageAnyoneButton")->description(), QStringLiteral("A secret link, no account needed; they can only look, at the page's whole site"));
+    QVERIFY(dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->isVisibleTo(dialog()));
+    QCOMPARE(requests.size(), 1);
+    QCOMPARE(requests.at(0).method, QByteArray("GET"));
+    QVERIFY2(requests.at(0).path.startsWith("/v1/page-shares?"), requests.at(0).path.constData());
+    QCOMPARE(queried(requests.at(0)), curves);
+    QCOMPARE(requests.at(0).authorization, QByteArray("Bearer secret"));
+
+    // People on Thoughts: the link is made, copied, and shown; the share dialog goes.
+    answers.append({200, shareJson("Th-2", thoughtsLink, curves, "thoughts")});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    button("sharePageThoughtsButton")->click();
+    QTRY_VERIFY(overview.findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+    auto *linkDialog = overview.findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog"));
+    QCOMPARE(requests.size(), 2);
+    QCOMPARE(requests.at(1).method, QByteArray("POST"));
+    QCOMPARE(requests.at(1).path, QByteArray("/v1/page-shares"));
+    QCOMPARE(QJsonDocument::fromJson(requests.at(1).body).object(),
+             (QJsonObject {{QStringLiteral("path"), curves}, {QStringLiteral("audience"), QStringLiteral("thoughts")}, {QStringLiteral("title"), QStringLiteral("Training curves")}}));
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(thoughtsLink));
+    QCOMPARE(linkDialog->windowTitle(), QStringLiteral("Link Copied"));
+    QCOMPARE(linkDialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"))->text(),
+             QStringLiteral("People who sign in to Thoughts on test.example.org can look at “Training curves” with this link."));
+    QCOMPARE(linkDialog->findChild<QLineEdit *>(QStringLiteral("thoughtsLinkField"))->text(), QString::fromLatin1(thoughtsLink));
+    QTRY_VERIFY(!dialog());
+    // Its Stop Sharing… stops this page link.
+    linkDialog->findChild<QPushButton *>(QStringLiteral("stopSharingButton"))->click();
+    QTRY_VERIFY(linkDialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    answers.append({204, QByteArray()});
+    linkDialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"))->findChild<QPushButton *>(QStringLiteral("confirmStopSharingButton"))->click();
+    QTRY_COMPARE(linkDialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"))->text(), QStringLiteral("This link no longer opens anything."));
+    QCOMPARE(requests.size(), 3);
+    QCOMPARE(requests.at(2).method, QByteArray("DELETE"));
+    QCOMPARE(requests.at(2).path, QByteArray("/v1/page-shares/Th-2"));
+    linkDialog->close();
+
+    // Both links: Stop Sharing… asks which; Stop Both Links stops each.
+    answers.append({200, "{\"shares\":[" + shareJson("Th-3", "https://test.example.org/app/#/shared-page/Th-3", curves, "thoughts") + ","
+                             + shareJson("Any-1", anyoneLink, curves, "anyone") + "]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Training curves")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts · shared"));
+    QCOMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link · shared"));
+    QApplication::clipboard()->setText(QString::fromLatin1(anyoneLink));
+    dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->click();
+    QTRY_VERIFY(dialog()->findChild<QMessageBox *>(QStringLiteral("stopSharingPageConfirmation")));
+    auto *which = dialog()->findChild<QMessageBox *>(QStringLiteral("stopSharingPageConfirmation"));
+    QVERIFY(which->findChild<QPushButton *>(QStringLiteral("stopThoughtsPageLinkButton")));
+    QVERIFY(which->findChild<QPushButton *>(QStringLiteral("stopAnyonePageLinkButton")));
+    answers.append({204, QByteArray()});
+    answers.append({204, QByteArray()});
+    which->findChild<QPushButton *>(QStringLiteral("stopBothPageLinksButton"))->click();
+    QTRY_COMPARE(status(), QStringLiteral("Sharing stopped."));
+    QCOMPARE(requests.size(), 6);
+    QStringList stopped {QString::fromLatin1(requests.at(4).method + ' ' + requests.at(4).path), QString::fromLatin1(requests.at(5).method + ' ' + requests.at(5).path)};
+    stopped.sort();
+    QCOMPARE(stopped, (QStringList {QStringLiteral("DELETE /v1/page-shares/Any-1"), QStringLiteral("DELETE /v1/page-shares/Th-3")}));
+    QCOMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts"));
+    QCOMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link"));
+    QVERIFY(!dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->isVisibleTo(dialog()));
+    // The stopped link is not left on the clipboard.
+    QVERIFY(QApplication::clipboard()->text() != QString::fromLatin1(anyoneLink));
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
+
+    // A saved copy the server does not have yet: Sync first. Nothing else changes.
+    answers.append({200, "{\"shares\":[]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Results table")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(requests.size(), 7);
+    QCOMPARE(queried(requests.at(6)), results);
+    QCOMPARE(button("sharePageAnyoneButton")->description(), QStringLiteral("A secret link, no account needed; they can only look"));
+    answers.append({404, R"({"detail":"The Library has no such page","error_code":"not_a_library_page"})"});
+    button("sharePageAnyoneButton")->click();
+    QTRY_COMPARE(status(), QStringLiteral("The server does not have this page yet. Sync, then try again."));
+    QCOMPARE(QJsonDocument::fromJson(requests.at(7).body).object().value(QStringLiteral("audience")).toString(), QStringLiteral("anyone"));
+    QVERIFY(button("sharePageAnyoneButton")->isEnabled());
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
+
+    // A server without page links (before its update): it says so.
+    answers.append({404, R"({"detail":"Not Found"})"});
+    QVERIFY(shareFromMenu(QStringLiteral("Results table")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(status(), QStringLiteral("The Thoughts server cannot share pages yet: it needs its update."));
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
+}
+
+// 11 Dec 2026: a saved copy and a live page look different in the Library. A saved copy has a sheet
+// and "saved copy" after its title; a live page a globe whose dot says whether its site answers
+// (green) or not (grey), and "live" or "live · not answering" after its title.
+void CommentsOverviewTest::testLibraryLivePagesSayWhetherTheyAnswer()
+{
+    QTcpServer site;
+    QVERIFY(site.listen(QHostAddress::LocalHost));
+    QStringList asked;
+    connect(&site, &QTcpServer::newConnection, &site, [&site, &asked] {
+        while (QTcpSocket *socket = site.nextPendingConnection()) {
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, &asked] {
+                const QByteArray request = socket->readAll();
+                asked.append(QString::fromLatin1(request.left(request.indexOf(' '))));
+                // 404: any HTTP answer says the site is there.
+                socket->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket->disconnectFromHost();
+            });
+        }
+    });
+    quint16 closedPort = 0;
+    {
+        QTcpServer closed;
+        QVERIFY(closed.listen(QHostAddress::LocalHost));
+        closedPort = closed.serverPort();
+    }
+
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("results.html")), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("curves.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:%1/curves#latest").arg(site.serverPort())), QStringLiteral("Training curves"))));
+    QVERIFY(writeFile(temporary.filePath(html + QStringLiteral("environments.html")),
+                      Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:%1/environments/").arg(closedPort)), QStringLiteral("Environments"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    constexpr int typeRole = Qt::UserRole + 114;
+    constexpr int noteRole = Qt::UserRole + 169;
+    constexpr int noteColorRole = Qt::UserRole + 170;
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; i < root->childCount(); ++i) {
+            if (root->child(i)->data(0, identityRole).toString() != projectId + QStringLiteral("/web-pages")) continue;
+            for (int j = 0; j < root->child(i)->childCount(); ++j)
+                if (root->child(i)->child(j)->text(0) == title) return root->child(i)->child(j);
+        }
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Results table")) && row(QStringLiteral("Training curves")) && row(QStringLiteral("Environments")));
+
+    QTreeWidgetItem *saved = row(QStringLiteral("Results table"));
+    QCOMPARE(saved->data(0, typeRole).toString(), QStringLiteral("Saved web page"));
+    QCOMPARE(saved->data(0, noteRole).toString(), QStringLiteral("saved copy"));
+    QVERIFY2(saved->toolTip(0).contains(QStringLiteral("A saved copy")) || saved->toolTip(0).contains(QStringLiteral("has none yet")), qPrintable(saved->toolTip(0)));
+
+    // The site answers (even with a 404): a green dot and "live" in green.
+    QTRY_VERIFY2_WITH_TIMEOUT(row(QStringLiteral("Training curves"))->toolTip(0).contains(QStringLiteral("The site answered at")),
+                              qPrintable(row(QStringLiteral("Training curves"))->toolTip(0)), 5000);
+    QCOMPARE(row(QStringLiteral("Training curves"))->data(0, noteRole).toString(), QStringLiteral("live"));
+    QVERIFY(row(QStringLiteral("Training curves"))->data(0, noteColorRole).value<QColor>().isValid());
+    // Asked once, with HEAD, without the page's fragment.
+    QCOMPARE(asked, QStringList {QStringLiteral("HEAD")});
+
+    // Nothing listens: a grey dot and "live · not answering".
+    QTRY_VERIFY2_WITH_TIMEOUT(row(QStringLiteral("Environments"))->toolTip(0).contains(QStringLiteral("did not answer")),
+                              qPrintable(row(QStringLiteral("Environments"))->toolTip(0)), 5000);
+    QCOMPARE(row(QStringLiteral("Environments"))->data(0, noteRole).toString(), QStringLiteral("live · not answering"));
+    QVERIFY(!row(QStringLiteral("Environments"))->data(0, noteColorRole).value<QColor>().isValid());
+    QCOMPARE(row(QStringLiteral("Environments"))->data(0, typeRole).toString(), QStringLiteral("Live web page"));
+
+    // Three different symbols: the sheet, the globe with a green dot, the globe with a grey one.
+    const QImage sheet = saved->icon(0).pixmap(24, 24).toImage();
+    const QImage green = row(QStringLiteral("Training curves"))->icon(0).pixmap(24, 24).toImage();
+    const QImage grey = row(QStringLiteral("Environments"))->icon(0).pixmap(24, 24).toImage();
+    QVERIFY(sheet != green && sheet != grey && green != grey);
+
+    // The rows paint, the word after the title included.
+    tree->expandAll();
+    QVERIFY(!tree->viewport()->grab().isNull());
+
+    // A rebuilt Library asks again only after a minute.
+    overview.showSummary();
+    QTest::qWait(300);
+    QCOMPARE(asked.size(), 1);
 }
 
 void CommentsOverviewTest::testLibraryAgentConversations()
@@ -14729,11 +15158,10 @@ void CommentsOverviewTest::testLibraryAgentConversations()
     QVERIFY(!(group()->child(0)->flags() & Qt::ItemIsSelectable));
 }
 
-void CommentsOverviewTest::testMentalModelOwnWords()
+void CommentsOverviewTest::testMentalModelFixedPart()
 {
-    // The user's own words: the Library note mental-model-manual.md, made next to mental-model.md
-    // when there is none yet; without the Library note, a file next to the page. Refresh never
-    // writes it (build.py only reads it).
+    // The fixed part: the top of the Library note mental-model.md, above its generated line, which
+    // Refresh copies unchanged; without the Library note, a file next to the page.
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
     const QString docs = temporary.filePath(QStringLiteral("docs"));
@@ -14750,36 +15178,26 @@ void CommentsOverviewTest::testMentalModelOwnWords()
     };
     Thoughts::MentalModelView view;
     view.setDocsRoot(docs);
-    // No Library notes: next to the page, in the application's own folder.
+    // No Library note: next to the page, in the application's own folder.
     list({});
-    QCOMPARE(view.ownWordsPath(), QDir(QFileInfo(Thoughts::MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md")));
-    // The generated note is in the Library: the user's own words go next to it, made on first use.
-    QFile generated(QDir(docs).filePath(folder + QStringLiteral("/mental-model.md")));
-    QVERIFY(generated.open(QIODevice::WriteOnly));
-    generated.write("<!-- Generated by Thoughts -->\n\n# Mental Model\n");
-    generated.close();
+    QCOMPARE(view.fixedPartPath(), QDir(QFileInfo(Thoughts::MentalModelView::path()).absolutePath()).filePath(QStringLiteral("manual.md")));
+    QFile note(QDir(docs).filePath(folder + QStringLiteral("/mental-model.md")));
+    QVERIFY(note.open(QIODevice::WriteOnly));
+    note.write("<!-- Generated by Thoughts -->\n\n# Mental Model\n");
+    note.close();
     list({folder + QStringLiteral("/mental-model.md")});
-    const QString expected = QDir(docs).filePath(folder + QStringLiteral("/mental-model-manual.md"));
-    QCOMPARE(view.ownWordsPath(), expected);
-    QVERIFY(!QFileInfo::exists(expected));
-    QCOMPARE(view.ownWordsPath(true), expected);
-    QFile made(expected);
-    QVERIFY(made.open(QIODevice::ReadOnly));
-    const QString text = QString::fromUtf8(made.readAll());
-    QVERIFY2(text.startsWith(QStringLiteral("# Mental Model: in my own words")), qPrintable(text));
-    // Its explanation is a comment, which the page leaves out, and it is never marked generated.
-    QVERIFY(text.contains(QStringLiteral("<!--")) && !text.contains(QStringLiteral("Generated by")));
-    made.close();
-    // Once the Library lists it, wherever it is, that one.
-    QVERIFY(QDir().mkpath(QDir(docs).filePath(QStringLiteral("docs-notes"))));
-    QFile moved(QDir(docs).filePath(QStringLiteral("docs-notes/mental-model-manual.md")));
-    QVERIFY(moved.open(QIODevice::WriteOnly));
-    moved.write("# Mine\n\nI think in pictures.\n");
-    moved.close();
-    list({folder + QStringLiteral("/mental-model.md"), QStringLiteral("docs-notes/mental-model-manual.md")});
-    QCOMPARE(view.ownWordsPath(true), QDir(docs).filePath(QStringLiteral("docs-notes/mental-model-manual.md")));
-    auto *button = view.findChild<QPushButton *>(QStringLiteral("mentalModelOwnWords"));
-    QVERIFY(button && button->text().contains(QStringLiteral("Your Words")));
+    QCOMPARE(view.fixedPartPath(), QDir(docs).filePath(folder + QStringLiteral("/mental-model.md")));
+    // As build.py reads it: a note whose first line is the generated line has no fixed part yet.
+    QVERIFY(Thoughts::MentalModelView::fixedPart(QStringLiteral("<!-- Generated by Thoughts -->\n\n# Mental Model\n")).isNull());
+    QVERIFY(Thoughts::MentalModelView::fixedPart(QStringLiteral("# Mine\n\nNo learned part.\n")).isNull());
+    const QString text = QStringLiteral("# Mental Model\n\nMy rule.  \n\n<!-- Generated by Thoughts: below. -->\n\n# Learned\n\n<!-- Generated by again -->\n");
+    QCOMPARE(Thoughts::MentalModelView::fixedPart(text), QStringLiteral("# Mental Model\n\nMy rule.  \n\n"));
+    // Replacing it keeps the learned part byte for byte.
+    QCOMPARE(Thoughts::MentalModelView::withFixedPart(text, QStringLiteral("# Mental Model\n\nNew rule.\n\n")),
+             QStringLiteral("# Mental Model\n\nNew rule.\n\n<!-- Generated by Thoughts: below. -->\n\n# Learned\n\n<!-- Generated by again -->\n"));
+    QVERIFY(Thoughts::MentalModelView::withFixedPart(QStringLiteral("<!-- Generated by X -->\n"), QStringLiteral("x")).isNull());
+    auto *button = view.findChild<QPushButton *>(QStringLiteral("mentalModelFixedPart"));
+    QVERIFY(button && button->text().contains(QStringLiteral("Fixed Part")));
 }
 
 QTEST_MAIN(CommentsOverviewTest)

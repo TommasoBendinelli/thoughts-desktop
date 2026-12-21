@@ -5,15 +5,30 @@
 #include "../part/claudecode.h"
 #include "../part/thoughtsplatform.h"
 
+#include "../part/glassescamera.h"
 #include "agentnotecomposer.h"
+#include "developerlog.h"
 #include "commentcodexlauncher.h"
 #include "sessionstarter.h"
 
 #include <KLocalizedString>
 
+#include <algorithm>
+#include <cmath>
+
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QGuiApplication>
+#include <QImageReader>
+#include <QMimeData>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QComboBox>
 #include <QSignalBlocker>
 #include <QToolTip>
@@ -71,7 +86,30 @@ QColor secondaryText(const QPalette &palette)
     return color;
 }
 
-// Title, then "time · sender · replies", then the start of the message; a dot when unread.
+// The dot of a session at work: green, as a "live" light.
+QColor workingColor(const QPalette &palette)
+{
+    return palette.color(QPalette::Window).lightnessF() < 0.5 ? QColor(0x30, 0xd1, 0x58) : QColor(0x1f, 0xa8, 0x45);
+}
+
+QPixmap workingDot(const QPalette &palette, qreal opacity, qreal devicePixelRatio)
+{
+    const int side = 16;
+    QPixmap pixmap(QSize(side, side) * devicePixelRatio);
+    pixmap.setDevicePixelRatio(devicePixelRatio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    QColor color = workingColor(palette);
+    color.setAlphaF(opacity);
+    painter.setBrush(color);
+    painter.drawEllipse(QRectF(4, 4, 8, 8));
+    return pixmap;
+}
+
+// Title, then "time · sender · replies", then the start of the message; a dot when unread, a
+// pulsing green one on the meta line when the session that sent it is at work.
 class NoteItemDelegate final : public QStyledItemDelegate
 {
 public:
@@ -111,6 +149,22 @@ public:
             painter->setBrush(selected ? palette.color(QPalette::HighlightedText) : palette.color(QPalette::Highlight));
             painter->drawEllipse(dot);
         }
+        if (index.data(AgentNotesView::WorkingRole).toBool()) {
+            const int side = 8;
+            const QFontMetrics metrics(option.font);
+            const QFont boldFont = [&option] {
+                QFont font = option.font;
+                font.setWeight(QFont::Bold);
+                return font;
+            }();
+            const int metaTop = area.top() + QFontMetrics(unread ? boldFont : option.font).height() + metrics.leading();
+            const QRectF dot(option.rect.left() + 8, metaTop + (metrics.height() - side) / 2.0, side, side);
+            QColor color = selected ? palette.color(QPalette::HighlightedText) : workingColor(palette);
+            color.setAlphaF(widget ? widget->property("agentWorkingPulse").toReal() : 1.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(color);
+            painter->drawEllipse(dot);
+        }
         QFont titleFont = option.font;
         titleFont.setWeight(unread ? QFont::Bold : QFont::Normal);
         const QFontMetrics titleMetrics(titleFont);
@@ -131,6 +185,34 @@ public:
         painter->restore();
     }
 };
+
+// The warning look the bar over the reply field had: nobody will act on a reply, or answer a page.
+QColor lineWarningText(const QPalette &palette)
+{
+    return palette.color(QPalette::Window).lightnessF() < 0.5 ? QColor(0xf2, 0xb8, 0xb5) : QColor(0xb3, 0x26, 0x1e);
+}
+
+// The line over a note: tinted with a warning, its text in the warning colour, dimmed, or as the window's.
+void paintLine(QWidget *line, QLabel *text, const QPalette &base, bool warning, bool dimmed)
+{
+    const QColor warningText = lineWarningText(base);
+    QPalette linePalette = base;
+    if (warning) {
+        QColor tint = warningText;
+        tint.setAlphaF(base.color(QPalette::Window).lightnessF() < 0.5 ? 0.16 : 0.10);
+        const QColor window = base.color(QPalette::Window);
+        const qreal alpha = tint.alphaF();
+        linePalette.setColor(QPalette::Window, QColor::fromRgbF(window.redF() * (1 - alpha) + tint.redF() * alpha, window.greenF() * (1 - alpha) + tint.greenF() * alpha,
+                                                                 window.blueF() * (1 - alpha) + tint.blueF() * alpha));
+    }
+    line->setAutoFillBackground(warning);
+    line->setPalette(linePalette);
+    line->setProperty("warning", warning);
+    QPalette textPalette = base;
+    if (warning) textPalette.setColor(QPalette::WindowText, warningText);
+    else if (dimmed) textPalette.setColor(QPalette::WindowText, secondaryText(base));
+    text->setPalette(textPalette);
+}
 
 QLabel *wrappingLabel(const QString &objectName, QWidget *parent)
 {
@@ -615,6 +697,20 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
     });
     auto *sendShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), m_replyField, nullptr, nullptr, Qt::WidgetShortcut);
     connect(sendShortcut, &QShortcut::activated, m_sendReply, &QPushButton::click);
+    connect(m_addPicture, &QToolButton::clicked, this, &AgentNotesView::choosePictures);
+    connect(m_glassesPicture, &QToolButton::clicked, this, &AgentNotesView::takeGlassesPicture);
+    // Pictures dropped on the note, on the reply or in its field; pasted into the field.
+    m_detail->setAcceptDrops(true);
+    m_replyBox->setAcceptDrops(true);
+    m_detail->installEventFilter(this);
+    m_replyBox->installEventFilter(this);
+    m_replyField->installEventFilter(this);
+    m_replyField->viewport()->installEventFilter(this);
+    m_glasses = new Thoughts::GlassesCamera(this);
+    m_glassesTimer = new QTimer(this);
+    m_glassesTimer->setObjectName(QStringLiteral("agentNoteGlassesTimer"));
+    m_glassesTimer->setInterval(GlassesRefreshMs);
+    connect(m_glassesTimer, &QTimer::timeout, this, &AgentNotesView::refreshGlasses);
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_list, &QListWidget::customContextMenuRequested, this, &AgentNotesView::showListMenu);
     m_confirmDelete = [this](const QString &title) {
@@ -648,6 +744,43 @@ AgentNotesView::AgentNotesView(Layout layout, AgentNotes::Center *center, Docume
         connect(m_listeningTimer, &QTimer::timeout, this, refreshAnswer);
         connect(m_center, &AgentNotes::Center::foregroundChanged, this, [refreshAnswer](bool foreground) {
             if (foreground) refreshAnswer();
+        });
+        m_workingTimer = new QTimer(this);
+        m_workingTimer->setObjectName(QStringLiteral("agentNoteWorkingTimer"));
+        m_workingTimer->setInterval(WorkingRefreshMs);
+        const auto refreshWorking = [this] {
+            if (!m_center || !m_center->isForeground() || !readsNow()) return;
+            m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+            // Who has the user's pages, while it may still change; the one shown first.
+            const QString page = pageNoteId();
+            if (!page.isEmpty()) {
+                const auto delivery = m_center->pageDelivery(page);
+                if (!delivery || delivery->state != AgentNotes::PageDelivery::State::Answered) m_center->checkHandling(page);
+            }
+            m_center->checkPagesIfOlder(WorkingRefreshMs - 2000);
+        };
+        connect(m_workingTimer, &QTimer::timeout, this, refreshWorking);
+        connect(m_center, &AgentNotes::Center::foregroundChanged, this, [this, refreshWorking](bool foreground) {
+            if (foreground) refreshWorking();
+            updatePulse();
+        });
+        connect(m_center, &AgentNotes::Center::workingChanged, this, [this] {
+            updateWorkingRows();
+            updateAnswerLine();
+        });
+        connect(m_center, &AgentNotes::Center::deliveryChanged, this, [this](const QString &noteId) {
+            updateWorkingRows();
+            if (noteId == m_shownNoteId) updateAnswerLine();
+        });
+        m_pulseTimer = new QTimer(this);
+        m_pulseTimer->setObjectName(QStringLiteral("agentNoteWorkingPulse"));
+        m_pulseTimer->setInterval(100);
+        connect(m_pulseTimer, &QTimer::timeout, this, [this] {
+            m_pulsePhase = (m_pulsePhase + 1) % 12;
+            m_list->setProperty("agentWorkingPulse", pulseOpacity());
+            m_list->viewport()->update();
+            if (m_answerMark && m_answerMark->property("mark").toString() == QLatin1String("working"))
+                m_answerMark->setPixmap(workingDot(palette(), pulseOpacity(), devicePixelRatioF()));
         });
         connect(m_center, &AgentNotes::Center::seenChanged, this, [this] {
             updateUnreadMarks();
@@ -727,7 +860,33 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     setSecondary(m_replyStatus);
     m_sendReply = new QPushButton(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send Reply"), m_replyBox);
     m_sendReply->setObjectName(QStringLiteral("agentNoteSend"));
-    m_sendReply->setToolTip(i18n("Send the comment (and the drawing) to the agent (%1)", QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText)));
+    m_sendReply->setToolTip(i18n("Send the comment, the drawing and the pictures to the agent (%1)", QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText)));
+    // Pictures with the reply, as the phone's +: dropped on the note or the reply, pasted, chosen,
+    // or taken with the glasses when they answer on the network (10 Dec 2026).
+    m_addPicture = new QToolButton(m_replyBox);
+    m_addPicture->setObjectName(QStringLiteral("agentNoteAddPicture"));
+    m_addPicture->setIcon(QIcon::fromTheme(QStringLiteral("insert-image")));
+    m_addPicture->setText(i18nc("@action:button add a picture to the reply", "Picture…"));
+    m_addPicture->setToolTip(i18n("Add a picture to your reply. You can also drop pictures here or paste one (%1).",
+                                  QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+    m_addPicture->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_addPicture->setAutoRaise(true);
+    m_glassesPicture = new QToolButton(m_replyBox);
+    m_glassesPicture->setObjectName(QStringLiteral("agentNoteGlassesPicture"));
+    m_glassesPicture->setIcon(QIcon::fromTheme(QStringLiteral("camera-photo")));
+    m_glassesPicture->setText(i18nc("@action:button take a picture with the glasses", "Glasses"));
+    m_glassesPicture->setToolTip(i18n("Take a picture with your glasses and add it to your reply"));
+    m_glassesPicture->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_glassesPicture->setAutoRaise(true);
+    m_glassesPicture->hide();
+    m_photoStrip = new QWidget(m_replyBox);
+    m_photoStrip->setObjectName(QStringLiteral("agentNotePhotoStrip"));
+    m_photoStripLayout = new QHBoxLayout(m_photoStrip);
+    m_photoStripLayout->setContentsMargins(0, 0, 0, 0);
+    m_photoStripLayout->setSpacing(8);
+    m_photoStripLayout->addStretch(1);
+    m_photoStrip->hide();
+    replyLayout->addWidget(m_photoStrip);
     // What the answering agent may use: kept for every reply until changed.
     m_sourcesBox = new QComboBox(m_replyBox);
     m_sourcesBox->setObjectName(QStringLiteral("agentNoteReplySources"));
@@ -753,6 +912,11 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
     setSecondary(m_continuesConversation);
     m_continuesConversation->hide();
     if (sidebar) {
+        auto *pictureRow = new QHBoxLayout;
+        pictureRow->addWidget(m_addPicture);
+        pictureRow->addWidget(m_glassesPicture);
+        pictureRow->addStretch(1);
+        replyButtons->addLayout(pictureRow);
         auto *sourcesRow = new QHBoxLayout;
         sourcesRow->addWidget(m_sourcesLabel);
         sourcesRow->addWidget(m_sourcesBox, 1);
@@ -764,6 +928,8 @@ QWidget *AgentNotesView::createDetail(QWidget *parent)
         replyButtons->addLayout(row);
         replyButtons->addWidget(m_replyStatus);
     } else {
+        replyButtons->addWidget(m_addPicture);
+        replyButtons->addWidget(m_glassesPicture);
         replyButtons->addWidget(m_replyStatus, 1);
         replyButtons->addWidget(m_sourcesLabel);
         replyButtons->addWidget(m_sourcesBox);
@@ -894,8 +1060,15 @@ QWidget *AgentNotesView::createAnswerLine(QWidget *parent)
     change->setText(i18nc("@action:button choose who answers a reply", "Change"));
     change->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_answerChange = change;
+    m_answerShow = new QToolButton(m_answerLine);
+    m_answerShow->setObjectName(QStringLiteral("agentNotePageAnswer"));
+    m_answerShow->setText(i18nc("@action:button show the note that answered a page", "Show Answer"));
+    m_answerShow->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_answerShow->setToolTip(i18n("Show the note the agent sent back"));
+    m_answerShow->hide();
     row->addWidget(m_answerMark, 0, Qt::AlignVCenter);
     row->addWidget(m_answerText, 1);
+    row->addWidget(m_answerShow, 0, Qt::AlignVCenter);
     row->addWidget(m_answerChange, 0, Qt::AlignVCenter);
     outer->addLayout(row);
     // After a choice the server did not save: what happened, for a while.
@@ -923,6 +1096,7 @@ QWidget *AgentNotesView::createAnswerLine(QWidget *parent)
         updateAnswerLine();
     });
     connect(m_answerChange, &QToolButton::clicked, this, &AgentNotesView::showAnswerMenu);
+    connect(m_answerShow, &QToolButton::clicked, this, &AgentNotesView::showPageAnswer);
     m_answerLine->hide();
     return m_answerLine;
 }
@@ -980,6 +1154,20 @@ void AgentNotesView::showEvent(QShowEvent *event)
     // Back on screen: who listens may have changed meanwhile.
     const QString answered = answerNoteId();
     if (!answered.isEmpty() && m_center) m_center->checkListeningIfOlder(answered, ListeningRefreshMs - 5000);
+    // Which sessions are at work: asked now and every few seconds while on screen.
+    if (m_workingTimer) {
+        m_workingTimer->start();
+        if (m_center->isForeground()) {
+            m_center->checkWorkingIfOlder(WorkingRefreshMs - 2000);
+            m_center->checkPagesIfOlder(WorkingRefreshMs - 2000);
+        }
+    }
+    // Whether the glasses answer: asked now and every 20 s while on screen.
+    if (m_glassesTimer) {
+        m_glassesTimer->start();
+        refreshGlasses();
+    }
+    updatePulse();
     QTimer::singleShot(0, this, &AgentNotesView::fitImages);
 }
 
@@ -987,11 +1175,45 @@ void AgentNotesView::hideEvent(QHideEvent *event)
 {
     QWidget::hideEvent(event);
     if (m_center && !isVisible()) m_center->setWatching(this, false);
+    if (!isVisible()) {
+        if (m_workingTimer) m_workingTimer->stop();
+        if (m_glassesTimer) m_glassesTimer->stop();
+        updatePulse();
+    }
 }
 
 bool AgentNotesView::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_scroll && event->type() == QEvent::Resize) fitImages();
+    const bool dropTarget = watched == m_detail || watched == m_replyBox || (m_replyField && watched == m_replyField->viewport());
+    if (dropTarget && !m_shownNoteId.isEmpty() && !m_replyBox->isHidden()) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto *drag = static_cast<QDropEvent *>(event);
+            if (holdsPictures(drag->mimeData())) {
+                drag->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto *drop = static_cast<QDropEvent *>(event);
+            if (holdsPictures(drop->mimeData())) {
+                drop->acceptProposedAction();
+                addPictures(drop->mimeData());
+                return true;
+            }
+        }
+    }
+    if (watched == m_replyField && event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Paste)) {
+        const QMimeData *clipboard = QGuiApplication::clipboard()->mimeData();
+        if (!m_replyField->isReadOnly() && clipboard && holdsPictures(clipboard)) {
+            // Picture files copied in the Finder or Explorer (their names come as text too), or a
+            // picture alone or with its address; a copied passage of a web page is pasted as text.
+            const QList<QUrl> urls = clipboard->urls();
+            const bool files = std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) { return url.isLocalFile() && !QImageReader::imageFormat(url.toLocalFile()).isEmpty(); });
+            const QString text = clipboard->text().trimmed();
+            const bool address = !text.contains(QRegularExpression(QStringLiteral("\\s"))) && (text.startsWith(QLatin1String("http://")) || text.startsWith(QLatin1String("https://")));
+            if (files || !clipboard->hasText() || address) return addPictures(clipboard);
+        }
+    }
     if (watched == m_list && event->type() == QEvent::KeyPress && m_layout == Layout::Sidebar) {
         const int key = static_cast<QKeyEvent *>(event)->key();
         if ((key == Qt::Key_Return || key == Qt::Key_Enter) && !currentNoteId().isEmpty()) {
@@ -1074,14 +1296,13 @@ void AgentNotesView::rebuildList()
             auto *item = new QListWidgetItem(note.title.isEmpty() ? i18n("(untitled note)") : note.title, m_list);
             item->setData(NoteIdRole, note.id);
             item->setData(UnreadRole, m_center->isUnread(note));
-            QStringList meta{AgentNotes::relativeTime(note.createdAt, now), note.senderLabel()};
-            if (!note.replies.isEmpty()) meta.append(i18np("1 reply", "%1 replies", note.replies.size()));
-            else if (!note.isPhonePage()) meta.append(i18n("not answered yet"));
-            item->setData(MetaRole, meta.join(QStringLiteral(" · ")));
+            item->setData(MetaRole, rowMeta(note, now));
             item->setData(PreviewRole, firstLine(!note.message.isEmpty() ? note.message : note.reviewQuestion));
+            item->setData(ConversationRole, note.isPhonePage() ? QString() : note.conversationId());
             item->setToolTip(note.title);
         }
     }
+    updateWorkingRows();
     rebuildFilterMenu();
     if (sidebar && m_list->count() > 0) m_listStack->setCurrentWidget(m_list);
     QListWidgetItem *select = nullptr;
@@ -1196,7 +1417,10 @@ void AgentNotesView::markSeenSoon(const Note &note)
 void AgentNotesView::showDetail(const Note &note, bool sameNote)
 {
     if (m_layout == Layout::Split) m_detailStack->setCurrentWidget(m_notePane);
+    // Another note: what was said about the last one's picture is not about this one.
+    if (m_shownNoteId != note.id && !(m_glasses && m_glasses->busy())) m_glassesStatus.clear();
     m_shownNoteId = note.id;
+    refreshGlasses();
     const QDateTime now = QDateTime::currentDateTimeUtc();
     m_title->setText(note.title);
     QStringList meta{AgentNotes::relativeTime(note.createdAt, now), note.senderLabel()};
@@ -1255,6 +1479,11 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     } else if (m_listeningTimer) {
         m_listeningTimer->stop();
     }
+    if (m_center && note.isPhonePage() && !sameNote && readsNow()) {
+        // Who has the page: asked when it is shown, then with the sessions at work (refreshWorking).
+        const auto delivery = m_center->pageDelivery(note.id);
+        if (!delivery || delivery->state != AgentNotes::PageDelivery::State::Answered) m_center->checkHandling(note.id);
+    }
     updateAnswerLine();
     if (!sameNote) {
         const auto draft = m_center ? m_center->existingDraft(note.id) : nullptr;
@@ -1267,12 +1496,78 @@ void AgentNotesView::showDetail(const Note &note, bool sameNote)
     if (!sameNote) m_scroll->verticalScrollBar()->setValue(0);
 }
 
+QString AgentNotesView::rowMeta(const Note &note, const QDateTime &now) const
+{
+    QStringList meta{AgentNotes::relativeTime(note.createdAt, now)};
+    const auto delivery = note.isPhonePage() && m_center ? m_center->pageDelivery(note.id) : std::nullopt;
+    meta.append(delivery ? delivery->listText() : note.senderLabel());
+    if (!note.replies.isEmpty()) meta.append(i18np("1 reply", "%1 replies", note.replies.size()));
+    else if (!note.isPhonePage()) meta.append(i18n("not answered yet"));
+    return meta.join(QStringLiteral(" · "));
+}
+
+void AgentNotesView::updateWorkingRows()
+{
+    if (!m_center) return;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    // One dot per session: on its newest note (the list runs newest first), or on a page it works on.
+    QSet<QString> marked;
+    for (int row = 0; row < m_list->count(); ++row) {
+        QListWidgetItem *item = m_list->item(row);
+        const QString id = item->data(NoteIdRole).toString();
+        if (const auto note = m_center->note(id); note && note->isPhonePage()) {
+            const auto delivery = m_center->pageDelivery(id);
+            const QString atWork = delivery && delivery->state == AgentNotes::PageDelivery::State::Working ? delivery->conversationId : QString();
+            if (item->data(ConversationRole).toString() != atWork) item->setData(ConversationRole, atWork);
+            const QString meta = rowMeta(*note, now);
+            if (item->data(MetaRole).toString() != meta) item->setData(MetaRole, meta);
+        }
+        const QString conversation = item->data(ConversationRole).toString();
+        const bool working = !conversation.isEmpty() && !marked.contains(conversation) && m_center->isWorking(conversation);
+        if (working) marked.insert(conversation);
+        if (item->data(WorkingRole).toBool() != working) item->setData(WorkingRole, working);
+    }
+    updatePulse();
+}
+
+void AgentNotesView::updatePulse()
+{
+    if (!m_pulseTimer) return;
+    bool any = m_answerLine && m_answerLine->isVisibleTo(this) && m_answerMark->property("mark").toString() == QLatin1String("working");
+    for (int row = 0; !any && row < m_list->count(); ++row) any = m_list->item(row)->data(WorkingRole).toBool();
+    if (any && readsNow() && m_center && m_center->isForeground()) {
+        if (!m_pulseTimer->isActive()) m_pulseTimer->start();
+    } else {
+        m_pulseTimer->stop();
+        m_pulsePhase = 0;
+    }
+    m_list->setProperty("agentWorkingPulse", pulseOpacity());
+}
+
+qreal AgentNotesView::pulseOpacity() const
+{
+    return 0.35 + 0.65 * (0.5 + 0.5 * std::cos(m_pulsePhase * 2.0 * 3.14159265358979323846 / 12.0));
+}
+
 QString AgentNotesView::answerNoteId() const
 {
     const QString id = shownNoteId();
     if (id.isEmpty() || !m_center) return {};
     const auto note = m_center->note(id);
     return note && !note->isPhonePage() ? id : QString();
+}
+
+QString AgentNotesView::pageNoteId() const
+{
+    const QString id = shownNoteId();
+    if (id.isEmpty() || !m_center) return {};
+    const auto note = m_center->note(id);
+    return note && note->isPhonePage() ? id : QString();
+}
+
+void AgentNotesView::showPageAnswer()
+{
+    if (!m_pageAnswerId.isEmpty()) selectNote(m_pageAnswerId);
 }
 
 void AgentNotesView::setListShown(bool shown, bool remember)
@@ -1311,31 +1606,29 @@ void AgentNotesView::updateAnswerLine()
 {
     if (m_sourcesBox) updateSourcesChoice();
     if (!m_answerLine) return;
-    const QString id = answerNoteId();
-    const auto line = id.isEmpty() ? std::nullopt : AgentNotes::answerLine(m_center->answer(id), m_center->canChangeAnswerer(), m_center->serverReachable());
-    m_answerLine->setVisible(line.has_value());
-    if (!line) return;
-    const QPalette base = palette();
-    const bool dark = base.color(QPalette::Window).lightnessF() < 0.5;
-    // The warning look the bar over the reply field had: nobody will act on a reply.
-    const QColor warningText = dark ? QColor(0xf2, 0xb8, 0xb5) : QColor(0xb3, 0x26, 0x1e);
-    QPalette linePalette = base;
-    if (line->warning) {
-        QColor tint = warningText;
-        tint.setAlphaF(dark ? 0.16 : 0.10);
-        const QColor window = base.color(QPalette::Window);
-        const qreal alpha = tint.alphaF();
-        linePalette.setColor(QPalette::Window, QColor::fromRgbF(window.redF() * (1 - alpha) + tint.redF() * alpha, window.greenF() * (1 - alpha) + tint.greenF() * alpha,
-                                                                 window.blueF() * (1 - alpha) + tint.blueF() * alpha));
+    // A page the user sent: who has it and where its answer stands.
+    if (const QString page = pageNoteId(); !page.isEmpty()) {
+        const auto delivery = m_center->pageDelivery(page);
+        if (delivery) {
+            updatePageLine(*delivery);
+            return;
+        }
     }
-    m_answerLine->setAutoFillBackground(line->warning);
-    m_answerLine->setPalette(linePalette);
-    m_answerLine->setProperty("warning", line->warning);
-
-    QPalette textPalette = base;
-    if (line->warning) textPalette.setColor(QPalette::WindowText, warningText);
-    else if (line->muted || line->mark == AgentNotes::AnswerLine::Mark::Waiting) textPalette.setColor(QPalette::WindowText, secondaryText(base));
-    m_answerText->setPalette(textPalette);
+    m_answerShow->hide();
+    m_pageAnswerId.clear();
+    const QString id = answerNoteId();
+    const auto shownNote = id.isEmpty() ? std::nullopt : m_center->note(id);
+    const bool working = shownNote && m_center->isWorking(AgentNotes::answeringConversation(*shownNote, m_center->answer(id)));
+    const auto line = id.isEmpty() ? std::nullopt : AgentNotes::answerLine(m_center->answer(id), m_center->canChangeAnswerer(), m_center->serverReachable(), working);
+    m_answerLine->setVisible(line.has_value());
+    if (!line) {
+        m_answerMark->setProperty("mark", QString());
+        updatePulse();
+        return;
+    }
+    const QPalette base = palette();
+    const QColor warningText = lineWarningText(base);
+    paintLine(m_answerLine, m_answerText, base, line->warning, line->muted || line->mark == AgentNotes::AnswerLine::Mark::Waiting);
     m_answerText->setText(line->text);
     const auto note = m_center->note(id);
     if (line->mark == AgentNotes::AnswerLine::Mark::Nobody) {
@@ -1344,6 +1637,8 @@ void AgentNotesView::updateAnswerLine()
                                      : i18n("A reply is kept with the note, but no agent acts on it until one listens."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Waiting) {
         m_answerText->setToolTip(i18n("You chose this agent to answer your reply. While it does not listen, the Thoughts reply agent answers after 10 minutes."));
+    } else if (line->mark == AgentNotes::AnswerLine::Mark::Working) {
+        m_answerText->setToolTip(i18n("This session is running a task right now, perhaps on your reply. Its machine reports it every 30 seconds or so; the dot goes when the task is done."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Woken) {
         m_answerText->setToolTip(i18n("A reply waker wakes this session with your reply, or gives it your reply when its current task is done."));
     } else if (line->mark == AgentNotes::AnswerLine::Mark::Offline) {
@@ -1361,13 +1656,17 @@ void AgentNotesView::updateAnswerLine()
     } else {
         icon = QIcon::fromTheme(QStringLiteral("dialog-warning"), style()->standardIcon(QStyle::SP_MessageBoxWarning));
     }
-    m_answerMark->setPixmap(icon.pixmap(QSize(16, 16), devicePixelRatioF()));
+    m_answerMark->setPixmap(line->mark == Mark::Working ? workingDot(palette(), pulseOpacity(), devicePixelRatioF()) : icon.pixmap(QSize(16, 16), devicePixelRatioF()));
     QString mark;
     QString markName;
     switch (line->mark) {
     case Mark::Listening:
         mark = QStringLiteral("listening");
         markName = i18nc("@info the state of the agent that answers", "Listening");
+        break;
+    case Mark::Working:
+        mark = QStringLiteral("working");
+        markName = i18nc("@info the state of the agent that answers", "Working");
         break;
     case Mark::Woken:
         mark = QStringLiteral("woken");
@@ -1389,6 +1688,7 @@ void AgentNotesView::updateAnswerLine()
     m_answerMark->setProperty("mark", mark);
     m_answerMark->setAccessibleName(markName);
     m_answerMark->setToolTip(markName);
+    updatePulse();
 
     const bool choosing = m_center->isChoosingAnswerer(id);
     m_answerChange->setVisible(line->changeOffered);
@@ -1404,6 +1704,93 @@ void AgentNotesView::updateAnswerLine()
         m_answerFailure->setPalette(failurePalette);
     }
     m_answerFailure->setVisible(failed);
+}
+
+void AgentNotesView::updatePageLine(const AgentNotes::PageDelivery &delivery)
+{
+    using State = AgentNotes::PageDelivery::State;
+    m_answerLine->setVisible(true);
+    paintLine(m_answerLine, m_answerText, palette(), delivery.warning, delivery.muted);
+    m_answerText->setText(delivery.text());
+    QString tip;
+    QString mark;
+    QString markName;
+    QIcon icon;
+    const QIcon done = QIcon::fromTheme(QStringLiteral("checkmark"), style()->standardIcon(QStyle::SP_DialogApplyButton));
+    const QIcon later = QIcon::fromTheme(QStringLiteral("chronometer"), style()->standardIcon(QStyle::SP_MessageBoxInformation));
+    const QIcon warning = QIcon::fromTheme(QStringLiteral("dialog-warning"), style()->standardIcon(QStyle::SP_MessageBoxWarning));
+    switch (delivery.state) {
+    case State::Answered:
+        mark = QStringLiteral("answered");
+        markName = i18nc("@info where the answer to a page stands", "Answered");
+        tip = i18n("The agent sent a note after your page. Show Answer opens it.");
+        icon = done;
+        break;
+    case State::Working:
+        mark = QStringLiteral("working");
+        markName = i18nc("@info the state of the agent that answers", "Working");
+        tip = i18n("This session is running a task right now, perhaps on your page. Its machine reports it every 30 seconds or so; the dot goes when the task is done.");
+        break;
+    case State::Woken:
+        mark = QStringLiteral("woken");
+        markName = i18nc("@info the state of the agent that answers", "Will be woken");
+        tip = i18n("A reply waker wakes this session with your page, or gives it your page when its current task is done.");
+        icon = done;
+        break;
+    case State::NewSession:
+        mark = QStringLiteral("starting");
+        markName = i18nc("@info where the answer to a page stands", "Session starting");
+        tip = i18n("A new session starts for your page and answers it.");
+        icon = later;
+        break;
+    case State::Offline:
+        mark = QStringLiteral("offline");
+        markName = i18nc("@info the state of the agent that answers", "Offline");
+        tip = i18n("The session that should answer is on a machine that is offline. It answers when the machine is back; if it stays offline, the study session answers instead.");
+        icon = later;
+        break;
+    case State::Listening:
+        mark = QStringLiteral("listening");
+        markName = i18nc("@info the state of the agent that answers", "Listening");
+        tip = i18n("This agent waits for pages and answers yours by itself.");
+        icon = done;
+        break;
+    case State::Chat:
+        mark = QStringLiteral("chat");
+        markName = i18nc("@info where the answer to a page stands", "Waits for its chat");
+        tip = i18n("This agent is a chat in claude.ai or ChatGPT that reaches Thoughts through the connector. No reply waker can start it: it reads your page only when you open that chat and ask it to.");
+        icon = warning;
+        break;
+    case State::ServerAgent:
+        mark = QStringLiteral("server");
+        markName = i18nc("@info where the answer to a page stands", "On the server");
+        tip = i18n("A session the Thoughts server runs takes your page and answers it.");
+        icon = done;
+        break;
+    case State::NoAnswer:
+        mark = QStringLiteral("no-note");
+        markName = i18nc("@info where the answer to a page stands", "No note yet");
+        tip = i18n("The session took your page and is not at work now, but no note came back. It may have answered in its own chat or with a proposal.");
+        icon = QIcon::fromTheme(QStringLiteral("dialog-information"), style()->standardIcon(QStyle::SP_MessageBoxInformation));
+        break;
+    case State::Nobody:
+        mark = QStringLiteral("nobody");
+        markName = i18nc("@info the state of the agent that answers", "Not listening");
+        tip = i18n("No agent took your page and none listens for it.");
+        icon = warning;
+        break;
+    }
+    m_answerText->setToolTip(tip);
+    m_answerMark->setPixmap(delivery.state == State::Working ? workingDot(palette(), pulseOpacity(), devicePixelRatioF()) : icon.pixmap(QSize(16, 16), devicePixelRatioF()));
+    m_answerMark->setProperty("mark", mark);
+    m_answerMark->setAccessibleName(markName);
+    m_answerMark->setToolTip(markName);
+    m_pageAnswerId = delivery.answerNoteId;
+    // Only an answer this computer has can be shown.
+    m_answerShow->setVisible(!m_pageAnswerId.isEmpty() && m_center->note(m_pageAnswerId).has_value());
+    m_answerChange->hide();
+    m_answerFailure->hide();
+    updatePulse();
 }
 
 QMenu *AgentNotesView::createAnswerMenu()
@@ -1535,13 +1922,185 @@ void AgentNotesView::updateReplyBox()
     QString status;
     if (sending) status = i18n("Sending…");
     else if (draft && !draft->error.isEmpty()) status = i18n("Not sent: %1", draft->error);
+    else if (!m_glassesStatus.isEmpty()) status = m_glassesStatus;
     else if (drawn) status = i18np("With your drawing (1 mark).", "With your drawing (%1 marks).", int(draft->drawing.strokes().size() + draft->drawing.markers().size()));
     // The last reply went out: who a reply waker wakes for it ("Sent ✓ · … will be woken").
     else if (!draft) status = m_center->sentStatus(m_shownNoteId);
     m_replyStatus->setText(status);
     m_replyStatus->setVisible(!status.isEmpty());
     m_replyField->setReadOnly(sending);
-    m_sendReply->setEnabled(!sending && (drawn || !message.trimmed().isEmpty()));
+    const bool pictured = draft && !draft->photos.isEmpty();
+    m_sendReply->setEnabled(!sending && (drawn || pictured || !message.trimmed().isEmpty()));
+    m_addPicture->setEnabled(!sending);
+    m_glassesPicture->setEnabled(!sending && !(m_glasses && m_glasses->busy()));
+    rebuildPhotoStrip();
+}
+
+void AgentNotesView::rebuildPhotoStrip()
+{
+    const auto draft = m_center && !m_shownNoteId.isEmpty() ? m_center->existingDraft(m_shownNoteId) : nullptr;
+    const QList<AgentNotes::ReplyPhoto> photos = draft ? draft->photos : QList<AgentNotes::ReplyPhoto>();
+    // Unchanged pictures keep their widgets (a typed letter changes the draft too).
+    QStringList keys;
+    for (const AgentNotes::ReplyPhoto &photo : photos) keys.append(QString::fromLatin1(QCryptographicHash::hash(photo.bytes, QCryptographicHash::Sha1).toHex()));
+    const bool sending = draft && draft->sending;
+    if (m_photoStrip->property("photoKeys").toStringList() == keys && m_photoStrip->property("photoSending").toBool() == sending) return;
+    m_photoStrip->setProperty("photoKeys", keys);
+    m_photoStrip->setProperty("photoSending", sending);
+    while (m_photoStripLayout->count() > 1) {
+        QLayoutItem *item = m_photoStripLayout->takeAt(0);
+        if (item->widget()) item->widget()->deleteLater();
+        delete item;
+    }
+    const int height = m_layout == Layout::Sidebar ? 56 : 72;
+    for (int index = 0; index < photos.size(); ++index) {
+        const AgentNotes::ReplyPhoto &photo = photos.at(index);
+        auto *box = new QWidget(m_photoStrip);
+        box->setObjectName(QStringLiteral("agentNoteReplyPicture"));
+        auto *row = new QHBoxLayout(box);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(0);
+        auto *thumbnail = new QLabel(box);
+        const qreal ratio = devicePixelRatioF();
+        QPixmap pixmap = QPixmap::fromImage(photo.thumbnail.scaledToHeight(qMin(photo.thumbnail.height(), int(height * ratio)), Qt::SmoothTransformation));
+        pixmap.setDevicePixelRatio(ratio);
+        thumbnail->setPixmap(pixmap);
+        thumbnail->setToolTip(photo.capture.isEmpty() ? i18n("Picture, %1 × %2", photo.size.width(), photo.size.height())
+                                                      : i18n("Picture from the glasses (%1), %2 × %3", photo.capture, photo.size.width(), photo.size.height()));
+        row->addWidget(thumbnail, 0, Qt::AlignTop);
+        auto *remove = new QToolButton(box);
+        remove->setObjectName(QStringLiteral("agentNoteRemovePicture"));
+        remove->setIcon(QIcon::fromTheme(QStringLiteral("edit-delete-remove"), QIcon::fromTheme(QStringLiteral("edit-delete"))));
+        // Without an icon theme the cross is its text.
+        remove->setText(QStringLiteral("✕"));
+        remove->setAccessibleName(i18n("Remove picture"));
+        remove->setToolTip(i18n("Remove this picture from the reply"));
+        remove->setAutoRaise(true);
+        remove->setEnabled(!sending);
+        connect(remove, &QToolButton::clicked, this, [this, index] {
+            if (m_center && !m_shownNoteId.isEmpty()) m_center->removeDraftPhoto(m_shownNoteId, index);
+        });
+        row->addWidget(remove, 0, Qt::AlignTop);
+        m_photoStripLayout->insertWidget(index, box);
+    }
+    m_photoStrip->setVisible(!photos.isEmpty());
+}
+
+bool AgentNotesView::holdsPictures(const QMimeData *mime)
+{
+    if (!mime) return false;
+    if (mime->hasImage()) return true;
+    const QList<QUrl> urls = mime->urls();
+    return std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) { return url.isLocalFile() && !QImageReader::imageFormat(url.toLocalFile()).isEmpty(); });
+}
+
+bool AgentNotesView::addPictures(const QMimeData *mime)
+{
+    if (!mime || !m_center || m_shownNoteId.isEmpty()) return false;
+    bool any = false;
+    for (const QUrl &url : mime->urls()) {
+        if (!url.isLocalFile() || QImageReader::imageFormat(url.toLocalFile()).isEmpty()) continue;
+        QFile file(url.toLocalFile());
+        // A picture larger than this could not be made small enough to send.
+        if (file.size() > 200 * 1024 * 1024 || !file.open(QIODevice::ReadOnly)) {
+            m_glassesStatus = i18n("Not added: %1 cannot be read.", QFileInfo(file).fileName());
+            updateReplyBox();
+            any = true;
+            continue;
+        }
+        addPictureBytes(file.readAll(), QString());
+        any = true;
+    }
+    if (!any && mime->hasImage()) {
+        QString error;
+        const auto photo = AgentNotes::ReplyPhoto::fromImage(qvariant_cast<QImage>(mime->imageData()), &error);
+        m_glassesStatus = photo && m_center->addDraftPhoto(m_shownNoteId, *photo, &error) ? QString() : i18n("Not added: %1", error);
+        updateReplyBox();
+        any = true;
+    }
+    return any;
+}
+
+void AgentNotesView::addPictureBytes(const QByteArray &bytes, const QString &capture)
+{
+    if (!m_center || m_shownNoteId.isEmpty()) return;
+    QString error;
+    const auto photo = AgentNotes::ReplyPhoto::fromBytes(bytes, capture, &error);
+    m_glassesStatus = photo && m_center->addDraftPhoto(m_shownNoteId, *photo, &error) ? QString() : i18n("Not added: %1", error);
+    updateReplyBox();
+}
+
+void AgentNotesView::choosePictures()
+{
+    if (!m_center || m_shownNoteId.isEmpty()) return;
+    QStringList patterns;
+    for (const QByteArray &format : QImageReader::supportedImageFormats()) patterns.append(QStringLiteral("*.") + QString::fromLatin1(format));
+    const QString noteId = m_shownNoteId;
+    const QStringList files = QFileDialog::getOpenFileNames(this, i18n("Add Pictures to the Reply"), QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),
+                                                            i18n("Pictures (%1)", patterns.join(QLatin1Char(' '))));
+    if (files.isEmpty() || noteId != m_shownNoteId) return;
+    QMimeData chosen;
+    QList<QUrl> urls;
+    for (const QString &file : files) urls.append(QUrl::fromLocalFile(file));
+    chosen.setUrls(urls);
+    addPictures(&chosen);
+}
+
+void AgentNotesView::takeGlassesPicture()
+{
+    if (!m_center || m_shownNoteId.isEmpty() || !m_glasses || m_glasses->busy()) return;
+    const QString noteId = m_shownNoteId;
+    m_glassesStatus = i18n("Taking a picture with the glasses…");
+    updateReplyBox();
+    QPointer<AgentNotesView> guard(this);
+    m_glasses->takePhoto([guard, noteId](const Thoughts::GlassesCamera::Photo &photo, Thoughts::GlassesCamera::Problem problem, const QString &detail) {
+        if (!guard) return;
+        DeveloperLog::record(QStringLiteral("agent_notes.reply.glasses_picture"),
+                             {{QStringLiteral("ok"), problem == Thoughts::GlassesCamera::Problem::None}, {QStringLiteral("detail"), detail}, {QStringLiteral("bytes"), photo.jpeg.size()}});
+        guard->m_glassesStatus.clear();
+        if (problem != Thoughts::GlassesCamera::Problem::None) {
+            guard->m_glassesStatus = i18n("No picture: %1", Thoughts::GlassesCamera::problemText(problem));
+            if (problem == Thoughts::GlassesCamera::Problem::NotConnected) {
+                guard->m_glassesReachable = false;
+                guard->m_glassesPicture->hide();
+            }
+            guard->updateReplyBox();
+            return;
+        }
+        // The note shown may have changed meanwhile: the picture goes with the reply it was taken for.
+        QString error;
+        const auto added = AgentNotes::ReplyPhoto::fromBytes(photo.jpeg, photo.capture, &error);
+        if (!added || !guard->m_center->addDraftPhoto(noteId, *added, &error)) guard->m_glassesStatus = i18n("Not added: %1", error);
+        guard->updateReplyBox();
+    });
+}
+
+void AgentNotesView::refreshGlasses()
+{
+    if (!m_glasses || !m_glassesPicture) return;
+    const QString address = Thoughts::GlassesCamera::address();
+    if (address.isEmpty() || !Thoughts::GlassesCamera::baseUrl(address).isValid()) {
+        m_glassesReachable = false;
+        m_glassesCheckedAddress = address;
+        m_glassesPicture->hide();
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool changed = address != m_glassesCheckedAddress;
+    if (m_glassesChecking || m_glasses->busy() || (!changed && now - m_glassesCheckedAtMs < GlassesRefreshMs - 2000)) return;
+    // Asked only while someone looks: Thoughts in front, the notes on screen.
+    if (!changed && m_center && (!m_center->isForeground() || !readsNow())) return;
+    m_glassesChecking = true;
+    QPointer<AgentNotesView> guard(this);
+    m_glasses->checkReachable([guard, address](Thoughts::GlassesCamera::Problem problem) {
+        if (!guard) return;
+        guard->m_glassesChecking = false;
+        guard->m_glassesCheckedAddress = address;
+        guard->m_glassesCheckedAtMs = QDateTime::currentMSecsSinceEpoch();
+        // A camera that refuses this computer still shows the button: its message says what to do.
+        guard->m_glassesReachable = problem == Thoughts::GlassesCamera::Problem::None || problem == Thoughts::GlassesCamera::Problem::NotAllowed;
+        guard->m_glassesPicture->setVisible(guard->m_glassesReachable);
+    });
 }
 
 void AgentNotesView::setLibraryProvider(LibraryProvider provider)
@@ -1774,7 +2333,11 @@ void AgentNotesView::rebuildReplies(const Note &note)
         setSecondary(meta);
         QStringList parts{AgentNotes::relativeTime(reply.createdAt, now), reply.deviceId.isEmpty() ? i18n("from the phone") : i18n("from %1", reply.deviceId)};
         if (reply.strokeCount > 0) parts.append(i18np("1 stroke drawn", "%1 strokes drawn", reply.strokeCount));
-        if (reply.hasPhoto()) parts.append(i18n("with a photo from the glasses"));
+        if (!reply.photos.isEmpty()) {
+            const bool glasses = std::all_of(reply.photos.cbegin(), reply.photos.cend(), [](const Reply::Photo &photo) { return !photo.capture.isEmpty(); });
+            parts.append(glasses ? i18np("with a photo from the glasses", "with %1 photos from the glasses", int(reply.photos.size()))
+                                 : i18np("with a picture", "with %1 pictures", int(reply.photos.size())));
+        }
         // What the agent could use, when the reply narrowed it.
         if (!reply.sources.isEmpty() && reply.sources != AgentNotes::ReplySources::defaultValue()
             && !AgentNotes::ReplySources::label(reply.sources).isEmpty())
@@ -1806,17 +2369,17 @@ void AgentNotesView::rebuildReplies(const Note &note)
             }
             layout->addWidget(image);
         }
-        // Send with picture: the photo the user's words are about.
-        if (reply.hasPhoto()) {
+        // Send with picture, the phone's + and the Mac's pictures: what the user's words are about.
+        for (const Reply::Photo &each : reply.photos) {
             auto *photo = new AgentNoteImageView(box);
             photo->setObjectName(QStringLiteral("agentNoteReplyPhoto"));
-            photo->setToolTip(reply.photoCapture.isEmpty() ? i18n("Photo from the glasses") : i18n("Photo from the glasses (%1)", reply.photoCapture));
-            photo->setSource(reply.photoSha256, QSize(reply.photoWidth, reply.photoHeight));
-            if (!reply.photoSha256.isEmpty() && shown.contains(reply.photoSha256)) {
-                photo->setImage(shown.value(reply.photoSha256));
-                if (m_center) photo->setCachedPath(m_center->client()->cachedImagePath(reply.photoSha256, reply.photoMediaType));
+            photo->setToolTip(each.capture.isEmpty() ? i18n("Picture sent with the reply") : i18n("Photo from the glasses (%1)", each.capture));
+            photo->setSource(each.sha256, QSize(each.width, each.height));
+            if (!each.sha256.isEmpty() && shown.contains(each.sha256)) {
+                photo->setImage(shown.value(each.sha256));
+                if (m_center) photo->setCachedPath(m_center->client()->cachedImagePath(each.sha256, each.mediaType));
             } else {
-                loadImage(photo, reply.photoUrl, reply.photoSha256, reply.photoMediaType);
+                loadImage(photo, each.url, each.sha256, each.mediaType);
             }
             layout->addWidget(photo);
         }
@@ -2086,66 +2649,69 @@ void AgentSessionList::populate(QMenu *menu, std::function<void(const AgentNotes
     if (refreshNow) refresh();
 }
 
+void AgentSessionList::addNewSessions(QMenu *menu, const std::function<void(const AgentNotes::Recipient &)> &send)
+{
+    // After the sessions there are: the server agent session started from here last, then New Session ▸
+    // with each agent that can start one, this computer's Codex, Antigravity and Claude Code and the server
+    // agent (user, 7 Dec 2026: "Change to New Session -> Codex/Antigravity/Claude ...").
+    const QString started = m_serverAgents ? QSettings().value(ServerSessionKey).toString() : QString();
+    const bool lastServer = isServerAgent(started);
+    if (!m_claudeHere && !m_codexHere && !m_antigravityHere && !m_serverAgents) return;
+    if (!menu->isEmpty()) menu->addSeparator();
+    if (lastServer) {
+        const AgentNotes::Recipient session = serverSession(started);
+        QAction *action = menu->addAction(i18n("Server agent"));
+        action->setObjectName(QStringLiteral("sendToAgentServer"));
+        action->setData(session.sessionId);
+        action->setToolTip(i18n("Sends to the server agent session started from here last. It runs on the Thoughts server with your own Anthropic API key."));
+        connect(action, &QAction::triggered, menu, [send, session] {
+            if (send) send(session);
+        });
+    }
+    auto *fresh = new QMenu(i18n("New Session"), menu);
+    fresh->setObjectName(QStringLiteral("sendToAgentNewSession"));
+    fresh->setToolTipsVisible(menu->toolTipsVisible());
+    menu->addMenu(fresh);
+    const auto offer = [fresh, menu, send](const AgentNotes::Recipient &session, const QString &text, const QString &name, const QString &tip) {
+        QAction *action = fresh->addAction(text);
+        action->setObjectName(name);
+        action->setData(session.sessionId);
+        action->setToolTip(tip);
+        connect(action, &QAction::triggered, menu, [send, session] {
+            if (send) send(session);
+        });
+    };
+    if (m_codexHere) {
+        offer(newComputerSession(QStringLiteral("codex")), i18nc("@action:inmenu New Session", "Codex"), QStringLiteral("sendToAgentComputerNewCodex"),
+              i18n("Starts Codex on this computer with this, with your own Codex sign-in and the Thoughts tools. It answers with notes, "
+                   "and Send to Agent sends to it next."));
+    }
+    if (m_antigravityHere) {
+        offer(newComputerSession(QStringLiteral("antigravity")), i18nc("@action:inmenu New Session", "Antigravity"),
+              QStringLiteral("sendToAgentComputerNewAntigravity"),
+              i18n("Starts a chat in Antigravity on this computer with this (Antigravity must be open). It answers with notes, "
+                   "and Send to Agent sends to it next."));
+    }
+    if (m_claudeHere) {
+        offer(newComputerSession(QStringLiteral("claude")), i18nc("@action:inmenu New Session", "Claude"), QStringLiteral("sendToAgentComputerNew"),
+              i18n("Starts Claude Code on this computer with this, with your own Claude sign-in and the Thoughts tools. "
+                   "It answers with notes, and Send to Agent sends to it next."));
+    }
+    if (m_serverAgents) {
+        if (!fresh->isEmpty()) fresh->addSeparator();
+        offer(newServerSession(), i18nc("@action:inmenu New Session", "Server agent"), QStringLiteral("sendToAgentServerNew"),
+              i18n("Starts a session of the server agent with this. It runs on the Thoughts server with your own Anthropic API key "
+                   "(Thoughts Web, account menu › Server agent…); no computer needs to be on."));
+    }
+}
+
 void AgentSessionList::fill(QMenu *menu, const std::function<void(const AgentNotes::Recipient &)> &send, const DocumentProvider &document)
 {
     menu->clear();
     // The More Sessions of an earlier fill goes with its entry.
     for (QMenu *more : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentMore"), Qt::FindDirectChildrenOnly)) more->deleteLater();
     for (QMenu *fresh : menu->findChildren<QMenu *>(QStringLiteral("sendToAgentNewSession"), Qt::FindDirectChildrenOnly)) fresh->deleteLater();
-    // After the sessions there are: the server agent session started from here last, then New Session ▸
-    // with each agent that can start one, this computer's Codex, Antigravity and Claude Code and the server
-    // agent (user, 7 Dec 2026: "Change to New Session -> Codex/Antigravity/Claude ...").
-    const auto addNew = [this, menu, send] {
-        const QString started = m_serverAgents ? QSettings().value(ServerSessionKey).toString() : QString();
-        const bool lastServer = isServerAgent(started);
-        if (!m_claudeHere && !m_codexHere && !m_antigravityHere && !m_serverAgents) return;
-        if (!menu->isEmpty()) menu->addSeparator();
-        if (lastServer) {
-            const AgentNotes::Recipient session = serverSession(started);
-            QAction *action = menu->addAction(i18n("Server agent"));
-            action->setObjectName(QStringLiteral("sendToAgentServer"));
-            action->setData(session.sessionId);
-            action->setToolTip(i18n("Sends to the server agent session started from here last. It runs on the Thoughts server with your own Anthropic API key."));
-            connect(action, &QAction::triggered, menu, [send, session] {
-                if (send) send(session);
-            });
-        }
-        auto *fresh = new QMenu(i18n("New Session"), menu);
-        fresh->setObjectName(QStringLiteral("sendToAgentNewSession"));
-        fresh->setToolTipsVisible(menu->toolTipsVisible());
-        menu->addMenu(fresh);
-        const auto offer = [fresh, menu, send](const AgentNotes::Recipient &session, const QString &text, const QString &name, const QString &tip) {
-            QAction *action = fresh->addAction(text);
-            action->setObjectName(name);
-            action->setData(session.sessionId);
-            action->setToolTip(tip);
-            connect(action, &QAction::triggered, menu, [send, session] {
-                if (send) send(session);
-            });
-        };
-        if (m_codexHere) {
-            offer(newComputerSession(QStringLiteral("codex")), i18nc("@action:inmenu New Session", "Codex"), QStringLiteral("sendToAgentComputerNewCodex"),
-                  i18n("Starts Codex on this computer with this, with your own Codex sign-in and the Thoughts tools. It answers with notes, "
-                       "and Send to Agent sends to it next."));
-        }
-        if (m_antigravityHere) {
-            offer(newComputerSession(QStringLiteral("antigravity")), i18nc("@action:inmenu New Session", "Antigravity"),
-                  QStringLiteral("sendToAgentComputerNewAntigravity"),
-                  i18n("Starts a chat in Antigravity on this computer with this (Antigravity must be open). It answers with notes, "
-                       "and Send to Agent sends to it next."));
-        }
-        if (m_claudeHere) {
-            offer(newComputerSession(QStringLiteral("claude")), i18nc("@action:inmenu New Session", "Claude"), QStringLiteral("sendToAgentComputerNew"),
-                  i18n("Starts Claude Code on this computer with this, with your own Claude sign-in and the Thoughts tools. "
-                       "It answers with notes, and Send to Agent sends to it next."));
-        }
-        if (m_serverAgents) {
-            if (!fresh->isEmpty()) fresh->addSeparator();
-            offer(newServerSession(), i18nc("@action:inmenu New Session", "Server agent"), QStringLiteral("sendToAgentServerNew"),
-                  i18n("Starts a session of the server agent with this. It runs on the Thoughts server with your own Anthropic API key "
-                       "(Thoughts Web, account menu › Server agent…); no computer needs to be on."));
-        }
-    };
+    const auto addNew = [this, menu, send] { addNewSessions(menu, send); };
     if (m_sessions.isEmpty()) {
         // Asked for now (or about to be), or why there are none.
         const QString why = m_refreshing || (m_error.isEmpty() && !m_answered) ? i18n("Listing the sessions…")

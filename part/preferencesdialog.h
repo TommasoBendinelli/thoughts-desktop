@@ -15,12 +15,11 @@ class QWidget;
 class KConfigSkeleton;
 
 class DlgGeneral;
-class DlgPerformance;
 class DlgAccessibility;
 class DlgPresentation;
 class DlgAnnotations;
-class DlgEditor;
 class DlgAgentPrompts;
+class DlgAgents;
 class DlgSignatures;
 class DlgDebug;
 
@@ -33,6 +32,8 @@ public:
 
     void switchToAccessibilityPage();
     void switchToAnnotationsPage();
+    // Settings › Agents (also by name, e.g. from the app).
+    Q_INVOKABLE void switchToAgentsPage();
 
 protected:
     // The Agent prompts page is not in the config skeleton; these save and reset it.
@@ -44,11 +45,10 @@ protected:
 
 private:
     DlgGeneral *m_general;
-    DlgPerformance *m_performance;
     DlgAccessibility *m_accessibility;
     DlgPresentation *m_presentation;
     DlgAnnotations *m_annotations;
-    DlgEditor *m_editor;
+    DlgAgents *m_agents = nullptr;
     DlgAgentPrompts *m_agentPrompts;
     DlgSignatures *m_signatures;
 #ifdef OKULAR_DEBUG_CONFIGPAGE
@@ -57,6 +57,7 @@ private:
 
     KPageWidgetItem *m_accessibilityPage;
     KPageWidgetItem *m_annotationsPage;
+    KPageWidgetItem *m_agentsPage = nullptr;
 };
 
 #endif

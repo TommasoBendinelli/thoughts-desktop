@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "claudecode.h"
+
 #include <KConfigGroup>
 #include <KSharedConfig>
 
@@ -96,15 +98,33 @@ inline void setRegisteredTools(const QString &fingerprint)
     group.sync();
 }
 
-// "Let Claude Code sessions on this computer answer": the app runs the reply waker for them
-// (Windows; shell/wakersupervisor.h), which lists them in Send to Agent and Ask Agent and brings
-// them pages and replies. Without a choice of the person's: on once Claude Code is set up.
+// "Let agent sessions on this computer answer": the app runs the reply waker for them (Windows and
+// macOS; shell/wakersupervisor.h), which lists them in Send to Agent and Ask Agent and brings them
+// pages and replies. Without a choice of the person's: on once Claude Code is set up (Windows), or
+// on the Mac, whose app has nothing to set up, once Claude Code has the Thoughts tools.
 inline QString answerHereKey() { return QStringLiteral("AnswerOnThisComputer"); }
-inline bool answerHereByDefault() { return !registeredTools().isEmpty(); }
+inline bool answerHereByDefault()
+{
+#ifdef Q_OS_MACOS
+    return !registeredTools().isEmpty() || ClaudeCode::thoughtsToolsRegistered();
+#else
+    return !registeredTools().isEmpty();
+#endif
+}
 inline bool answerHere()
 {
     const KConfigGroup group(KSharedConfig::openConfig(), configGroup());
     return group.hasKey(answerHereKey()) ? group.readEntry(answerHereKey(), false) : answerHereByDefault();
+}
+// The name the app's waker registers this computer under (shell/wakersupervisor.cpp): the one of the
+// waker it took over on the Mac, kept so its sessions stay where they were; empty: the computer's name.
+inline QString wakerMachine() { return KConfigGroup(KSharedConfig::openConfig(), configGroup()).readEntry(QStringLiteral("WakerMachine"), QString()); }
+inline void setWakerMachine(const QString &machine)
+{
+    KConfigGroup group(KSharedConfig::openConfig(), configGroup());
+    if (machine.isEmpty()) group.deleteEntry(QStringLiteral("WakerMachine"));
+    else group.writeEntry(QStringLiteral("WakerMachine"), machine);
+    group.sync();
 }
 // The default removes the entry, so the choice keeps following Set up Claude Code.
 inline void setAnswerHere(bool answer)

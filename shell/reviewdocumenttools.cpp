@@ -875,6 +875,7 @@ struct SourceLetters {
     QString text;
     QString letters;
     QList<int> line, offset;
+    QList<int> last; // offset of each letter's last source character: \ss (ß) ends at its second s
     QList<bool> math;
     QList<int> prose, all; // prefix counts of letters (not digits): outside math, and anywhere
     QList<QPair<int, int>> displays; // line spans of display math
@@ -885,7 +886,7 @@ struct SourceLetters {
     int proseBetween(int from, int to) const { return from < to ? prose[to] - prose[from] : 0; }
     int lettersBetween(int from, int to) const { return from < to ? all[to] - all[from] : 0; }
     bool wordStart(int index) const { return offset[index] == 0 || !text[offset[index] - 1].isLetterOrNumber(); }
-    bool wordEnd(int index) const { return offset[index] + 1 >= text.size() || !text[offset[index] + 1].isLetterOrNumber(); }
+    bool wordEnd(int index) const { return last[index] + 1 >= text.size() || !text[last[index] + 1].isLetterOrNumber(); }
     // Every boundary-respecting start of @p wanted (at most @p cap).
     QList<int> find(const QString &wanted, int cap = 4096) const {
         QList<int> found;
@@ -899,10 +900,16 @@ QString foldedLetters(QStringView text) {
     for (const QChar c : text) {
         if (c.unicode() < 128) { if (c.isLetterOrNumber()) folded += c.toCaseFolded(); continue; }
         // The modifier apostrophes (ʻ ʼ ʽ, which PDF text may carry for ') count as letters in
-        // Unicode, but not here.
-        if (c.unicode() >= 0x02BB && c.unicode() <= 0x02BD) continue;
-        for (const QChar d : QString(c).normalized(QString::NormalizationForm_KD))
-            if (d.isLetterOrNumber()) folded += d.toCaseFolded();
+        // Unicode, but not here; nor do ˆ and ˇ, the text of an accent TeX sets as a glyph of its
+        // own (t\^ete in OT1 reads tˆete).
+        if ((c.unicode() >= 0x02BB && c.unicode() <= 0x02BD) || c.unicode() == 0x02C6 || c.unicode() == 0x02C7) continue;
+        for (const QChar d : QString(c).normalized(QString::NormalizationForm_KD)) {
+            if (!d.isLetterOrNumber()) continue;
+            // Letters no decomposition takes to their base, which OT1 builds from other glyphs:
+            // na\"{\i}ve reads na¨ıve there, ï in T1; \L is a stroke over L.
+            const QChar f = d.toCaseFolded();
+            folded += f == QChar(0x0131) ? QLatin1Char('i') : f == QChar(0x0237) ? QLatin1Char('j') : f == QChar(0x0142) ? QLatin1Char('l') : f;
+        }
     }
     return folded;
 }
@@ -923,6 +930,13 @@ SourceLetters sourceLetters(const QString &path, const QString &text) {
         {QStringLiteral("CrossSourceLink"), 2}, {QStringLiteral("ReviewCardMaskStart"), 2}, {QStringLiteral("ReviewCardMaskEnd"), 2},
         // Retired on 2026-10-26, but older notes still use them.
         {QStringLiteral("TexLink"), 2}, {QStringLiteral("CrossTexLink"), 2}};
+    // Commands that print a letter (na\"{\i}ve, Stra\ss e, \L\'od\'z). An accent's own letters
+    // are its base's (Erd\H{o}s), and the accent command is skipped like any other.
+    static const QHash<QString, QString> letterCommands{{QStringLiteral("i"), QStringLiteral("ı")},
+        {QStringLiteral("j"), QStringLiteral("ȷ")}, {QStringLiteral("o"), QStringLiteral("ø")}, {QStringLiteral("O"), QStringLiteral("Ø")},
+        {QStringLiteral("l"), QStringLiteral("ł")}, {QStringLiteral("L"), QStringLiteral("Ł")}, {QStringLiteral("ss"), QStringLiteral("ß")},
+        {QStringLiteral("ae"), QStringLiteral("æ")}, {QStringLiteral("AE"), QStringLiteral("Æ")}, {QStringLiteral("oe"), QStringLiteral("œ")},
+        {QStringLiteral("OE"), QStringLiteral("Œ")}, {QStringLiteral("aa"), QStringLiteral("å")}, {QStringLiteral("AA"), QStringLiteral("Å")}};
     const bool tex = path.endsWith(QLatin1String(".tex"), Qt::CaseInsensitive);
     SourceLetters s;
     s.text = text;
@@ -959,6 +973,17 @@ SourceLetters sourceLetters(const QString &path, const QString &text) {
                 int j = i + 1;
                 while (j < n && ((text[j].unicode() < 128 && text[j].isLetter()) || text[j] == QLatin1Char('@'))) ++j;
                 const QString name = text.mid(i + 1, j - i - 1);
+                if (tex && letterCommands.contains(name)) {
+                    for (const QChar letter : foldedLetters(letterCommands.value(name))) {
+                        s.letters += letter;
+                        s.line.append(s.lineOf(i));
+                        s.offset.append(i);
+                        s.last.append(j - 1);
+                        s.math.append(inlineMath || displayStart);
+                    }
+                    i = j;
+                    continue;
+                }
                 if (j < n && text[j] == QLatin1Char('*')) ++j;
                 i = j;
                 if (name == QLatin1String("begin") || name == QLatin1String("end")) {
@@ -1009,6 +1034,7 @@ SourceLetters sourceLetters(const QString &path, const QString &text) {
             s.letters += letter;
             s.line.append(s.lineOf(i));
             s.offset.append(i);
+            s.last.append(i);
             s.math.append(inlineMath || displayStart);
         }
         ++i;

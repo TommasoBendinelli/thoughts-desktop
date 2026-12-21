@@ -658,6 +658,36 @@ void DocumentFeedbackTest::testDrawingInAnHtmlAttachment()
     QCOMPARE(next.value(QStringLiteral("anchor")), record.value(QStringLiteral("anchor")));
     QCOMPARE(DocumentFeedback::snapshotOf(next), snapshot);
     QCOMPARE(DocumentFeedback::strokesOf(DocumentFeedback::merge(record, next)).size(), 2);
+
+    // 12 Dec 2026: drawn on the page itself, the snapshot says where in the page it lies (CSS pixels
+    // of the document) and how large the page was; a drawing without that place has no rect.
+    QVERIFY(DocumentFeedback::snapshotPageRect(record).isEmpty());
+    const QJsonObject placed = DocumentFeedback::withPagePlace(snapshot, QRectF(0.0, 1250.004, 1200.0, 800.0), QSizeF(1200.0, 3000.0));
+    QCOMPARE(placed.value(QStringLiteral("page_rect")).toArray(), QJsonArray({0, 1250, 1200, 800}));
+    QCOMPARE(placed.value(QStringLiteral("page_size")).toArray(), QJsonArray({1200, 3000}));
+    QCOMPARE(placed.value(QStringLiteral("object_sha256")).toString(), pictureSha);
+    const QJsonObject onPage = DocumentFeedback::createAttachmentDrawing(placement, placed, strokes, documentId, pdfSha, QStringLiteral("mac"));
+    QCOMPARE(DocumentFeedback::validationError(onPage), QString());
+    QCOMPARE(DocumentFeedback::snapshotPageRect(onPage), QRectF(0.0, 1250.0, 1200.0, 800.0));
+    // A rect that cannot be a place in the page is none.
+    for (const QJsonArray &odd : {QJsonArray{0, 10, 0, 5}, QJsonArray{-4, 10, 20, 5}, QJsonArray{0, 10, 20}, QJsonArray{0, QStringLiteral("10"), 20, 5}}) {
+        QJsonObject bad = placed;
+        bad.insert(QStringLiteral("page_rect"), odd);
+        QVERIFY(DocumentFeedback::snapshotPageRect(DocumentFeedback::createAttachmentDrawing(placement, bad, strokes, documentId, pdfSha, QStringLiteral("mac"))).isEmpty());
+    }
+    // Strokes beyond the picture: the next revision has a new picture of all of them; the anchor stays.
+    const QJsonObject larger = DocumentFeedback::withPagePlace(DocumentFeedback::snapshotJson(QString(64, QLatin1Char('d')), QStringLiteral("image/png"), 2400, 3500),
+                                                               QRectF(0.0, 1250.0, 1200.0, 1750.0), QSizeF(1200.0, 3000.0));
+    const QJsonObject grown = DocumentFeedback::withSnapshot(onPage, larger, more, QStringLiteral("mac"));
+    QCOMPARE(DocumentFeedback::validationError(grown), QString());
+    QCOMPARE(grown.value(QStringLiteral("revision")).toInt(), 2);
+    QCOMPARE(grown.value(QStringLiteral("anchor")), onPage.value(QStringLiteral("anchor")));
+    QCOMPARE(DocumentFeedback::snapshotSha256(grown), QString(64, QLatin1Char('d')));
+    QCOMPARE(DocumentFeedback::snapshotPageRect(grown), QRectF(0.0, 1250.0, 1200.0, 1750.0));
+    QCOMPARE(DocumentFeedback::strokesOf(grown).size(), 2);
+    // The newer revision wins whole: its strokes with its picture.
+    QCOMPARE(DocumentFeedback::snapshotSha256(DocumentFeedback::merge(onPage, grown)), QString(64, QLatin1Char('d')));
+    QCOMPARE(DocumentFeedback::snapshotSha256(DocumentFeedback::merge(grown, onPage)), QString(64, QLatin1Char('d')));
     // A field another client added to the drawing stays too.
     QJsonObject extended = next;
     QJsonObject extendedDrawing = extended.value(QStringLiteral("drawing")).toObject();

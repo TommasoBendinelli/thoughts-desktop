@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <atomic>
 #ifdef Q_OS_MACOS
 #include <sys/clonefile.h>
 #endif
@@ -19,9 +20,10 @@ namespace Thoughts {
 // retainedObjectDirectories are the objects/ folders of earlier, immutable
 // Library generations. A reading may keep a document version that is no
 // longer published or cached; those folders still hold its verified bytes.
+// Once stop is set it fails before the next document (the Library cleanup, on quit).
 inline bool prepareProjectReadings(const QJsonObject &library, const QString &directory,
                                   const QString &objectDirectory, bool stage, QString *error,
-                                  const QStringList &retainedObjectDirectories = {})
+                                  const QStringList &retainedObjectDirectories = {}, const std::atomic_bool *stop = nullptr)
 {
     const auto fail = [error](const QString &message) { if (error) *error = message; return false; };
     QSet<QString> filenames, projects;
@@ -47,7 +49,7 @@ inline bool prepareProjectReadings(const QJsonObject &library, const QString &di
         const auto copyObject = [&](const QString &hash, qint64 size) {
             const auto destination = root.filePath(QStringLiteral("objects/") + hash);
             if (QFileInfo(destination).isFile() && (size < 0 || QFileInfo(destination).size() == size)
-                && artifactFileSha256(destination) == hash.toLatin1()) return true;
+                && verifyArtifactFile(destination, hash)) return true;
             if (!stage) return false;
             auto source = cache.filePath(hash);
             for (const auto &retained : retainedObjectDirectories) {
@@ -63,17 +65,21 @@ inline bool prepareProjectReadings(const QJsonObject &library, const QString &di
                 }
             }
             if (!QFileInfo(source).isFile() || (size >= 0 && QFileInfo(source).size() != size)
-                || artifactFileSha256(source) != hash.toLatin1()) return false;
+                || !verifyArtifactFile(source, hash)) return false;
             QFile::remove(destination);
             // These are private immutable generation objects. Never symlink a mutable path.
 #ifdef Q_OS_MACOS
             // An APFS clone shares the unchanged blocks, so each Sync no longer rewrites every
             // project document into its new generation.
-            if (::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(destination).constData(), CLONE_NOFOLLOW) == 0) return true;
+            if (::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(destination).constData(), CLONE_NOFOLLOW) == 0) {
+                rememberVerifiedClone(source, destination, hash);
+                return true;
+            }
 #endif
             return QFile::copy(source, destination);
         };
         for (const auto &document : reading->documents) {
+            if (stop && stop->load()) return fail(QStringLiteral("Stopped."));
             const bool pdf = copyObject(document.pdfSha256, document.size);
             if (!pdf || !copyObject(document.packageSha256, -1))
                 return fail(QStringLiteral("A required project document or package is missing or corrupt: %1 of \"%2\" in %3 (%4).")

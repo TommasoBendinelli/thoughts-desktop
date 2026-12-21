@@ -10,6 +10,7 @@
 // address of another application open outside (in the browser), as Qt WebView's WKWebView does,
 // only from the reader's click.
 #include <QImage>
+#include <QRectF>
 #include <QUrl>
 #include <QVariant>
 #include <QWindow>
@@ -80,6 +81,9 @@ public:
     void setMessageHandler(std::function<void(const QByteArray &message, const QUrl &source)> handler);
     // The page as the web view draws it; a null image when it cannot.
     void snapshot(std::function<void(const QImage &)> done);
+    // A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too)
+    // at @p scale pixels per CSS pixel; a null image when it cannot be taken.
+    void captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
     // prefers-color-scheme: 0 follows Windows, 1 light, 2 dark.
     void setAppearance(int mode);
     bool hasNativeFocus() const;

@@ -75,6 +75,18 @@ private Q_SLOTS:
         // The staged generation verifies on its own.
         QVERIFY2(Thoughts::prepareProjectReadings(library, staging, QString(), false, &error), qPrintable(error));
 
+        // The second check verifies the manifest, PDF and package from their
+        // identities. Neither large object needs to stay in the byte cache.
+        const auto before = Thoughts::fileReadCounts();
+        QVERIFY2(Thoughts::prepareProjectReadings(library, staging, QString(), false, &error), qPrintable(error));
+        const auto delta = Thoughts::fileReadCounts() - before;
+        QCOMPARE(delta.reads, 0);
+        QCOMPARE(delta.hits, 3);
+        const QString copy = QDir(staging).filePath(QStringLiteral("objects/") + sha256(oldPdf));
+        QVERIFY(!Thoughts::verifyArtifactFile(copy, sha256(package)));
+        QVERIFY(write(copy, QByteArray(oldPdf.size(), 'x')));
+        QVERIFY(!Thoughts::prepareProjectReadings(library, staging, QString(), false, &error));
+
         // A corrupt retained copy is never used.
         QDir(staging).removeRecursively();
         QVERIFY(write(QDir(staging).filePath(QStringLiteral("paper.pdf")), publishedPdf));

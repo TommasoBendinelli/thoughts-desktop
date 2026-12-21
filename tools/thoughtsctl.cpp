@@ -20,11 +20,13 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QLocalSocket>
 #include <QProcess>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -67,6 +69,7 @@ QJsonObject sendRequest(const QJsonObject &request, bool launchIfNeeded, QString
     QLocalSocket socket;
     if (!connectSocket(&socket)) {
         if (!launchIfNeeded || !launchThoughts()) {
+            if (errorCode) *errorCode = QStringLiteral("not_connected");
             *error = QStringLiteral("Thoughts is not running and could not be launched.");
             return {};
         }
@@ -143,7 +146,7 @@ QJsonObject waitForTerminal(QJsonObject result, int timeoutSeconds, QString *err
 // Both gate on the sources only: a failed PDF build after the sources synced
 // is a warning, since the proposal may be what fixes the build.
 constexpr qint64 recentSyncMs = 60 * 1000;
-constexpr qint64 deliveryQuietMs = 10 * 1000;
+constexpr qint64 deliveryQuietMs = 1000;
 
 QString proposalSyncStatePath()
 {
@@ -158,25 +161,86 @@ QJsonObject readProposalSyncState()
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
-void recordProposalSyncTime(const QString &key, qint64 time = QDateTime::currentMSecsSinceEpoch())
+// A shared source can affect several PDFs. Only use a document Sync when the
+// active generation identifies exactly one consumer of this source.
+QString proposalTarget(const QString &root, const QString &source)
 {
-    QLockFile lock(proposalSyncStatePath() + QStringLiteral(".lock"));
-    if (!lock.tryLock(5000)) return;
-    auto state = readProposalSyncState();
-    state.insert(key, QJsonValue(time));
-    QSaveFile file(proposalSyncStatePath());
-    const QByteArray data = QJsonDocument(state).toJson(QJsonDocument::Compact);
-    if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size()) file.commit();
+    if (source.isEmpty()) return {};
+    const QString relative = QDir(QDir(root).canonicalPath()).relativeFilePath(source);
+    const auto readArray = [&root](const QString &path, const QString &key) {
+        QFile file(QDir(root).filePath(path));
+        return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object().value(key).toArray() : QJsonArray();
+    };
+    // Markdown has no TeX dependency list. Use the Library's entry points
+    // too, but require that the PDF still belongs to the active generation.
+    QSet<QString> candidates;
+    const auto projects = readArray(QStringLiteral(".thoughts/library-projects.json"), QStringLiteral("projects"));
+    for (const auto &project : projects) {
+        const auto documents = project.toObject().value(QStringLiteral("documents")).toArray();
+        for (const auto &entry : documents) {
+            const auto doc = entry.toObject();
+            if (doc.value(QStringLiteral("included")).toBool() && doc.value(QStringLiteral("source_file")).toString() == relative)
+                candidates.insert(doc.value(QStringLiteral("filename")).toString());
+        }
+    }
+    const auto pdfs = readArray(QStringLiteral("current_pdfs/.thoughts-source-index.json"), QStringLiteral("pdfs"));
+    QSet<QString> active;
+    for (const auto &entry : pdfs) {
+        const auto pdf = entry.toObject();
+        const auto name = pdf.value(QStringLiteral("filename")).toString();
+        const auto dependencies = pdf.value(QStringLiteral("compiler_dependencies")).toObject();
+        if (dependencies.value(QStringLiteral("paths")).toArray().contains(relative)) candidates.insert(name);
+        active.insert(name);
+    }
+    if (candidates.size() != 1) return {};
+    const auto target = *candidates.cbegin();
+    return active.contains(target) && Thoughts::validSyncCommandTarget(target) ? target : QString();
 }
 
-// Requests a full Sync, waiting out another active Sync or build first.
-QJsonObject requestFullSync(bool launchIfNeeded, int timeoutSeconds, QString *error)
+template<typename F>
+bool updateProposalSyncState(F update)
 {
-    const QJsonObject request {{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("sync")}};
+    QLockFile lock(proposalSyncStatePath() + QStringLiteral(".lock"));
+    if (!lock.tryLock(5000)) return false;
+    auto state = readProposalSyncState();
+    update(state);
+    QSaveFile file(proposalSyncStatePath());
+    const QByteArray data = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+}
+
+// Snapshot the pending batch under the same lock as its sequence number.
+// An empty target means full Sync, including writes queued by an older CLI.
+bool queueProposal(const QString &target)
+{
+    return updateProposalSyncState([&](QJsonObject &state) {
+        const qint64 last = state.value(QStringLiteral("last_write_ms")).toInteger();
+        const bool pending = last > 0 && state.value(QStringLiteral("delivered_through_ms")).toInteger() <= last;
+        const bool mixed = pending && state.value(QStringLiteral("target")).toString() != target;
+        state.insert(QStringLiteral("target"), mixed ? QString() : target);
+        state.insert(QStringLiteral("last_write_ms"), QDateTime::currentMSecsSinceEpoch());
+        state.insert(QStringLiteral("generation"), state.value(QStringLiteral("generation")).toInteger() + 1);
+        state.remove(QStringLiteral("delivered_through_ms"));
+    });
+}
+
+// Wait out another active Sync or build. A document Sync includes the build
+// and reader activation, so it does not need a second Library-wide Sync.
+QJsonObject requestSync(bool launchIfNeeded, int timeoutSeconds, QString *error, const QString &target = {})
+{
+    QJsonObject request {{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("sync")}};
+    if (!target.isEmpty()) request.insert(QStringLiteral("target"), target);
     QElapsedTimer timer;
     timer.start();
     while (true) {
-        const auto result = sendRequest(request, launchIfNeeded, error);
+        QString code;
+        const auto result = sendRequest(request, launchIfNeeded, error, &code);
+        // A restart can briefly remove the socket. Only retry if no request
+        // was sent. A timeout after writing might already have started a Sync.
+        if (!launchIfNeeded && code == QLatin1String("not_connected") && timer.elapsed() < connectTimeoutMs) {
+            QThread::msleep(250);
+            continue;
+        }
         if (result.value(QStringLiteral("error_code")).toString() != QLatin1String("busy") || timer.elapsed() >= timeoutSeconds * 1000LL) return result;
         QThread::sleep(2);
     }
@@ -233,8 +297,17 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
     }
     QJsonObject before;
     QString syncError;
-    if (QDateTime::currentMSecsSinceEpoch() - readProposalSyncState().value(QStringLiteral("last_success_ms")).toInteger() >= recentSyncMs) {
-        before = requestFullSync(true, timeoutSeconds, &syncError);
+    // The Sync before writing brings changes from other devices. When the running app already has
+    // every change the server holds (it pulls each one as soon as the server announces it), that
+    // Sync would bring nothing, and the proposal is written at once. Any other answer, or an app
+    // that is closed or does not know the question, runs the Sync as before.
+    const bool syncDue = QDateTime::currentMSecsSinceEpoch() - readProposalSyncState().value(QStringLiteral("last_success_ms")).toInteger() >= recentSyncMs;
+    QString ignored;
+    const bool current = syncDue
+        && sendRequest({{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("sources-current")}}, false, &ignored)
+               .value(QStringLiteral("current")).toBool();
+    if (syncDue && !current) {
+        before = requestSync(true, timeoutSeconds, &syncError);
         if (before.value(QStringLiteral("accepted")).toBool() && !before.value(QStringLiteral("terminal")).toBool()) {
             before = waitForTerminal(before, timeoutSeconds, &syncError);
         }
@@ -242,7 +315,9 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
             syncError = QStringLiteral("Thoughts returned no Sync result.");
         }
         if (Thoughts::syncCommandSourcesSynced(before)) {
-            recordProposalSyncTime(QStringLiteral("last_success_ms"));
+            updateProposalSyncState([](QJsonObject &state) {
+                state.insert(QStringLiteral("last_success_ms"), QDateTime::currentMSecsSinceEpoch());
+            });
         }
     }
     // The card is looked up after the Sync, which may have brought its markers.
@@ -252,10 +327,12 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
         *error = QStringLiteral("The proposal command returned no result.");
         return {};
     }
+    if (current && result.value(QStringLiteral("accepted")).toBool()) result.insert(QStringLiteral("sync_before"), QStringLiteral("skipped_current"));
     if (!result.value(QStringLiteral("accepted")).toBool()) {
         return result;
     }
-    recordProposalSyncTime(QStringLiteral("last_write_ms"));
+    const QString target = move ? QString() : proposalTarget(root, result.value(QStringLiteral("source")).toString());
+    const bool queued = queueProposal(target);
     // Detach from our output too, or callers reading it until EOF would wait for delivery.
     QProcess delivery;
     delivery.setProgram(QCoreApplication::applicationFilePath());
@@ -264,11 +341,11 @@ QJsonObject authorProposalWithSync(const QString &root, const QJsonObject &reque
     delivery.setStandardOutputFile(QProcess::nullDevice());
     delivery.setStandardErrorFile(QProcess::nullDevice());
     Thoughts::Platform::keepStandardStreamsPrivate();
-    if (delivery.startDetached()) {
+    if (queued && delivery.startDetached()) {
         result.insert(QStringLiteral("sync_after"), QStringLiteral("scheduled"));
         // Drop the authoring message's "not synchronized" clause; delivery is scheduled.
         result.insert(QStringLiteral("message"), QString(result.value(QStringLiteral("message")).toString().section(QLatin1Char(';'), 0, 0)
-            + QStringLiteral(". A Sync will deliver it about %1 seconds after the last proposal.").arg(deliveryQuietMs / 1000)));
+            + QStringLiteral(". Sync starts about one second after the last proposal.")));
     } else {
         result.insert(QStringLiteral("sync_after"), QStringLiteral("not_started"));
     }
@@ -282,25 +359,37 @@ int deliverProposals()
 {
     QLockFile lock(proposalSyncStatePath() + QStringLiteral(".deliver"));
     lock.setStaleLockTime(0);
-    if (!lock.tryLock(int(deliveryQuietMs))) return 0;
-    for (int round = 0; round < 20; ++round) {
+    if (!lock.tryLock(connectTimeoutMs)) return 0;
+    for (int round = 0; round < 20;) {
         const auto state = readProposalSyncState();
-        if (state.value(QStringLiteral("delivered_through_ms")).toInteger() > state.value(QStringLiteral("last_write_ms")).toInteger()) return 0;
-        for (qint64 quiet = 0; (quiet = QDateTime::currentMSecsSinceEpoch() - readProposalSyncState().value(QStringLiteral("last_write_ms")).toInteger()) < deliveryQuietMs;) {
+        const auto last = state.value(QStringLiteral("last_write_ms")).toInteger();
+        if (!last || state.value(QStringLiteral("delivered_through_ms")).toInteger() > last) return 0;
+        const qint64 quiet = QDateTime::currentMSecsSinceEpoch() - last;
+        if (quiet >= 0 && quiet < deliveryQuietMs) {
             QThread::msleep(quint64(deliveryQuietMs - quiet));
+            continue; // Re-read both the target and generation after sleeping.
         }
-        const qint64 started = QDateTime::currentMSecsSinceEpoch();
         QString error;
-        auto result = requestFullSync(false, defaultWaitSeconds, &error);
+        ++round;
+        QString target = state.value(QStringLiteral("target")).toString();
+        auto result = requestSync(false, defaultWaitSeconds, &error, target);
+        if (!target.isEmpty() && result.value(QStringLiteral("error_code")).toString() == QLatin1String("library_reconciliation_required")) {
+            target.clear();
+            result = requestSync(false, defaultWaitSeconds, &error);
+        }
         if (!result.value(QStringLiteral("accepted")).toBool()) return 1;
         const bool reused = result.value(QStringLiteral("reused")).toBool();
         if (!result.value(QStringLiteral("terminal")).toBool()) result = waitForTerminal(result, defaultWaitSeconds, &error, false);
-        // A reused Sync may have started before the latest proposal; run another.
-        if (reused) continue;
-        // A failed PDF build still delivered the proposals with the sources.
+        if (reused) continue; // The running Sync may predate this batch.
         if (!Thoughts::syncCommandSourcesSynced(result)) return 1;
-        recordProposalSyncTime(QStringLiteral("last_success_ms"));
-        recordProposalSyncTime(QStringLiteral("delivered_through_ms"), started);
+        if (!updateProposalSyncState([&](QJsonObject &current) {
+            // A scoped Sync cannot certify that every other source is current.
+            if (target.isEmpty()) current.insert(QStringLiteral("last_success_ms"), QDateTime::currentMSecsSinceEpoch());
+            if (current.value(QStringLiteral("generation")) == state.value(QStringLiteral("generation"))
+                && current.value(QStringLiteral("last_write_ms")).toInteger() == last) {
+                current.insert(QStringLiteral("delivered_through_ms"), qMax(last + 1, QDateTime::currentMSecsSinceEpoch()));
+            }
+        })) return 1;
     }
     return 1;
 }
@@ -309,15 +398,26 @@ int deliverProposals()
 bool readRequest(QJsonObject *request, bool allowEmpty)
 {
     QFile input;
-    input.open(stdin, QIODevice::ReadOnly);
-    const QByteArray bytes = input.read(2 * 1024 * 1024 + 1);
+    if (!input.open(stdin, QIODevice::ReadOnly)) return false;
+    // A pipe can return just the first part of a large proposal batch.
+    // Read to EOF, stopping one byte over the limit even on an endless stream.
+    constexpr qint64 limit = 2 * 1024 * 1024;
+    QByteArray bytes;
+    char chunk[16384];
+    while (bytes.size() <= limit) {
+        const auto count = input.read(chunk, qMin(qint64(sizeof(chunk)), limit + 1 - qint64(bytes.size())));
+        if (count < 0) return false;
+        if (count == 0) break;
+        bytes.append(chunk, count);
+    }
+    if (bytes.size() > limit) return false;
     if (allowEmpty && bytes.trimmed().isEmpty()) {
         *request = {};
         return true;
     }
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(bytes, &parse);
-    if (bytes.size() > 2 * 1024 * 1024 || parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) return false;
+    if (parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) return false;
     *request = document.object();
     return true;
 }
@@ -370,7 +470,7 @@ int main(int argc, char **argv)
     parser.setApplicationDescription(QStringLiteral("Open PDFs, manage pending proposals, and trigger or inspect Thoughts synchronization."));
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, answer-review-card, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, revise-proposals, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, answer-review-card, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
                                                                            "decide-proposal accepts or rejects one whole proposal for an editor integration acting on the user's click; agents never decide proposals. resolve-source-conflict settles a recorded source conflict like the Resolve dialog: path plus keep (fedora or local) or content_file (absolute path of a finished merge). "
                                                                            "open-agent-notes brings Agent Notes to the front with one document's or project's notes: {\"document\": id, Library filename, PDF path or name} or {\"project\": id or name}, and/or {\"note_id\"} to select a note. "
                                                                            "search-review-cards, knowledge-profile and agent-context only read the review index and the Library, with or without Thoughts running. "
@@ -440,7 +540,7 @@ int main(int argc, char **argv)
     }
     if (command == QLatin1String("set-server")) {
         // Saves the server address Thoughts uses with this computer's device
-        // token, as Server… in the app does. Thoughts reads it at startup.
+        // token, as Sign In in the app does. Thoughts reads it at startup.
         if (positional.size() != 2) {
             errors << "error: set-server takes the server address, for example " << Thoughts::ServerAddress::defaultUrl() << '\n';
             return 2;
@@ -640,7 +740,7 @@ int main(int argc, char **argv)
         || command == QLatin1String("link-conversation") || command == QLatin1String("create-project") || command == QLatin1String("import-document")
         || command == QLatin1String("remove-project") || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")
         || command == QLatin1String("add-document") || command == QLatin1String("accept-proposals") || command == QLatin1String("open-agent-notes");
-    if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("remove-proposal")
+    if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("revise-proposals") || command == QLatin1String("remove-proposal")
         || command == QLatin1String("move-card-passage")) {
         bool proposalTimeoutOk = false;
         const int proposalTimeout = parser.value(timeoutOption).toInt(&proposalTimeoutOk);
@@ -649,16 +749,11 @@ int main(int argc, char **argv)
             errors << "error: this command takes [--json] (and for proposals [--timeout SECONDS]) and one JSON request from stdin\n";
             return 2;
         }
-        QFile input;
-        input.open(stdin, QIODevice::ReadOnly);
-        const QByteArray bytes = input.read(2 * 1024 * 1024 + 1);
-        QJsonParseError parse;
-        const auto document = QJsonDocument::fromJson(bytes, &parse);
-        if (bytes.size() > 2 * 1024 * 1024 || parse.error != QJsonParseError::NoError || !document.isObject() || document.object().contains(QStringLiteral("command"))) {
+        QJsonObject request;
+        if (!readRequest(&request, false)) {
             printResult(Thoughts::syncCommandError(QStringLiteral("invalid_request"), QStringLiteral("Provide a JSON object of at most 2 MiB without a command field.")), parser.isSet(jsonOption));
             return 2;
         }
-        auto request = document.object();
         request.insert(QStringLiteral("command"), command);
         const QString root = Thoughts::thoughtsHome();
         QString error;

@@ -4,6 +4,7 @@
 // foreign native view, so keyboard focus and appearance need a nudge from AppKit.
 #include <QByteArray>
 #include <QImage>
+#include <QRectF>
 #include <QString>
 #include <functional>
 
@@ -25,6 +26,10 @@ bool webViewHasNativeFocus(QWindow *webView);
 bool setAppearance(QWindow *webView, int mode);
 // The page as WKWebView draws it (tests, screenshots); a null image when it cannot.
 void snapshot(QWindow *webView, std::function<void(const QImage &)> done);
+// A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too) at
+// @p scale pixels per CSS pixel: WebKit draws that part of the page as PDF, rasterized here. A null
+// image when it cannot.
+void captureRegion(QWindow *webView, const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
 // A WKScriptMessageHandler `name` on the web view's user content controller: the page posts with
 // window.webkit.messageHandlers[name].postMessage(string) and `callback` receives the UTF-8 bytes
 // (on the main thread). This transport needs no network, so it works under a sandbox CSP with
@@ -41,4 +46,5 @@ qint64 millisecondsSinceUserInput(QWindow *webView);
 qint64 millisecondsSinceUserInputInView(void *view);
 bool viewHasNativeFocus(void *view);
 void snapshotView(void *webView, std::function<void(const QImage &)> done);
+void captureRegionOfView(void *webView, const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
 }

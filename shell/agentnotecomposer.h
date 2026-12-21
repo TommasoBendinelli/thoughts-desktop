@@ -10,6 +10,9 @@
 #include <optional>
 
 class QLabel;
+class QHBoxLayout;
+class QMimeData;
+class QMenu;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
@@ -21,6 +24,8 @@ class MainShellTest;
 
 namespace Thoughts
 {
+
+class AgentSessionList;
 
 // A picture to draw on, as on the phone: the pen and the highlighter draw, the eraser removes
 // whole strokes and markers, a click with the number tool drops the next numbered marker. The
@@ -91,9 +96,17 @@ public:
     bool isPage() const { return m_isPage; }
     // A new note that still carries its page (false for words alone).
     bool hasPage() const { return m_isPage && !m_page.image.isNull(); }
-    // The session a new note goes to; none: whoever answers the user's pages (the topic owners).
+    // The session a new note goes to (user, 11 Dec 2026: always one chosen agent, no automatic
+    // choice). New Note picks the most recently active of the agents available now (live wakers'
+    // running sessions) until the user chooses one; with none available Send waits for a choice,
+    // New Session ▸ among them. None for a page that names its session (Ask About This) or a reply.
     std::optional<AgentNotes::Recipient> recipient() const { return m_recipient; }
+    // Chosen: the next list from the server does not change it.
     void setRecipient(const std::optional<AgentNotes::Recipient> &recipient);
+    // Whether To: is offered (a new note that does not name its session).
+    bool choosesRecipient() const { return m_chooseSession; }
+    // The sessions To: lists: the app's (AgentSessionList::instance()) for the app's Center, else the composer's own.
+    AgentSessionList *sessionList() const { return m_sessionList; }
     AgentNoteCanvas *canvas() const { return m_canvas; }
     AgentNotes::AnnotationDocument *document();
 
@@ -107,9 +120,21 @@ private:
     void updateControls();
     void fitCanvas();
     void send();
-    // New Note: send the words without the page.
+    void setUpPictures(QHBoxLayout *buttons);
+#ifdef Q_OS_MACOS
+    void pickPictures(bool camera);
+#endif
+    bool addPictures(const QMimeData *data);
+    void addPicture(const QByteArray &data);
+    void appendPicture(const std::optional<AgentNotes::ReplyPhoto> &picture, const QString &error);
+    void rebuildPictures();
+    // Keep the comment and any attached pictures.
     void dropPage();
     void updateTo();
+    // To:'s menu as the session list is now.
+    void fillTo();
+    // The first available session, while the user has not chosen one.
+    void followSessions();
 
     QPointer<AgentNotes::Center> m_center;
     QString m_noteId;
@@ -119,9 +144,13 @@ private:
     bool m_sending = false;
     bool m_syncingComment = false;
     std::optional<AgentNotes::Recipient> m_recipient;
+    bool m_chooseSession = false;
+    bool m_recipientChosen = false;
+    QPointer<AgentSessionList> m_sessionList;
 
     QLineEdit *m_title = nullptr;
     QToolButton *m_to = nullptr;
+    QMenu *m_toMenu = nullptr;
     QWidget *m_tools = nullptr;
     QToolButton *m_dropPage = nullptr;
     QScrollArea *m_scroll = nullptr;
@@ -133,6 +162,10 @@ private:
     QToolButton *m_undo = nullptr;
     QToolButton *m_redo = nullptr;
     QToolButton *m_clear = nullptr;
+    QList<AgentNotes::ReplyPhoto> m_pictures;
+    QWidget *m_strip = nullptr;
+    QToolButton *m_attach = nullptr;
+    bool m_loadingPictures = false;
     QPlainTextEdit *m_comment = nullptr;
     QLabel *m_status = nullptr;
     QPushButton *m_send = nullptr;

@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "htmldocumentview.h"
 
+#include "documentfeedback.h"
 #include "htmleditionserver.h"
 #include "htmllivewebview.h"
 #include "htmlmacnative.h"
+#include "reviewcardfeedback.h"
+#include "reviewfeedbackoverlay.h"
 
 #include <QApplication>
 #include <QGuiApplication>
 #include <QEvent>
 #include <QFile>
 #include <QJsonDocument>
+#include <QKeySequence>
 #include <QLabel>
+#include <QPainter>
 #include <QPalette>
+#include <QPixmap>
+#include <QPointer>
 #include <QStackedLayout>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -47,6 +54,41 @@ QString jsString(const QString &text)
     return QString::fromUtf8(json.mid(1, json.size() - 2));
 }
 
+HtmlDocumentView::PageForTesting *s_pageForTesting = nullptr;
+
+// The drawing layer's script (part/html-live/draw.js), the body of a function of argsJson.
+QString drawScript()
+{
+    static const QString text = [] {
+        QFile file(QStringLiteral(":/thoughts/html-live/draw.js"));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    }();
+    return text;
+}
+
+// The Shift taps the page heard (part/html-live/shift-tap.js; the call "taps"), asked for often: a
+// script of its own, short, rather than all of draw.js.
+QString shiftTapScript()
+{
+    static const QString text = [] {
+        QFile file(QStringLiteral(":/thoughts/html-live/shift-tap.js"));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    }();
+    return text;
+}
+
+QString drawingScript(const QString &name)
+{
+    return name == QLatin1String("taps") ? shiftTapScript() : drawScript();
+}
+
+QJsonObject drawingAnswer(bool ok, const QString &text, const QString &error)
+{
+    const QJsonObject answer = ok ? QJsonDocument::fromJson(text.toUtf8()).object() : QJsonObject();
+    if (!answer.isEmpty()) return answer;
+    return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error.isEmpty() ? QStringLiteral("the page did not answer") : error}};
+}
+
 #if THOUGHTS_HAVE_QTWEBVIEW
 using PageWebView = QWebView;
 using PageLoadingInfo = QWebViewLoadingInfo;
@@ -74,6 +116,19 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
     m_bar->setObjectName(QStringLiteral("thoughtsHtmlViewBar"));
     auto *bar = new QHBoxLayout(m_bar);
     bar->setContentsMargins(8, 2, 8, 2);
+    // What the page is: its symbol (a sheet for a saved copy, a globe with a dot for a live page),
+    // then "Saved copy · <date>" or "Live · <address>".
+    m_kindSymbol = new QLabel(m_bar);
+    m_kindSymbol->setObjectName(QStringLiteral("thoughtsHtmlPageKindSymbol"));
+    m_kindSymbol->hide();
+    bar->addWidget(m_kindSymbol);
+    m_savedLabel = new QLabel(m_bar);
+    m_savedLabel->setObjectName(QStringLiteral("thoughtsHtmlSavedLabel"));
+    m_savedLabel->setTextFormat(Qt::PlainText);
+    m_savedLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_savedLabel->setMinimumWidth(80);
+    m_savedLabel->hide();
+    bar->addWidget(m_savedLabel, 2);
     // A live page: "Live · <address>" (its Reload and Take Snapshot are with the buttons).
     m_liveLabel = new QLabel(m_bar);
     m_liveLabel->setObjectName(QStringLiteral("thoughtsHtmlLiveLabel"));
@@ -134,6 +189,8 @@ HtmlDocumentView::HtmlDocumentView(QWidget *parent)
     connect(m_openInBrowser, &QToolButton::clicked, this, &HtmlDocumentView::openInBrowserRequested);
     connect(pdf, &QToolButton::clicked, this, &HtmlDocumentView::showPdfRequested);
     outer->addWidget(m_bar);
+    makeDrawingBar();
+    outer->addWidget(m_drawingBar);
     auto *stackHost = new QWidget(this);
     outer->addWidget(stackHost, 1);
     m_readAloudHost = new QWidget(this);
@@ -297,6 +354,211 @@ void HtmlDocumentView::snapshotPage(std::function<void(const QImage &)> done)
     }
 #endif
     done(QImage());
+}
+
+void HtmlDocumentView::setPageForTesting(PageForTesting *page)
+{
+    s_pageForTesting = page;
+}
+
+void HtmlDocumentView::drawingCall(const QString &name, const QJsonObject &args, std::function<void(const QJsonObject &)> done)
+{
+    const QJsonObject request{{QStringLiteral("name"), name}, {QStringLiteral("args"), args}};
+    if (s_pageForTesting) {
+        // As a web view answers: later.
+        QTimer::singleShot(0, this, [name, args, done] {
+            done(s_pageForTesting ? s_pageForTesting->drawingCall(name, args) : drawingAnswer(false, QString(), QStringLiteral("no page")));
+        });
+        return;
+    }
+    if (m_live) {
+        if (!m_liveWeb) {
+            done(drawingAnswer(false, QString(), tr("no live page is shown")));
+            return;
+        }
+        m_liveWeb->callAsync(drawingScript(name), request, [done](bool ok, const QString &result, const QString &error) {
+            done(drawingAnswer(ok, result, error));
+        });
+        return;
+    }
+#if THOUGHTS_PAGE_VIEW
+    if (m_web && m_attachment) {
+        const QString json = QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact));
+        const QString script = QStringLiteral("(function (argsJson) {\n") + drawingScript(name) + QStringLiteral("\n})(") + jsString(json) + QStringLiteral(")");
+        QPointer<HtmlDocumentView> self(this);
+        const int generation = m_loadGeneration;
+        asWebView(m_web)->runJavaScript(script, [self, generation, done](const QVariant &result) {
+            if (!self || generation != self->m_loadGeneration) {
+                done(drawingAnswer(false, QString(), QStringLiteral("page changed")));
+                return;
+            }
+            done(drawingAnswer(true, result.toString(), QString()));
+        });
+        return;
+    }
+#endif
+    done(drawingAnswer(false, QString(), QStringLiteral("no web view")));
+}
+
+void HtmlDocumentView::capturePageRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    if (s_pageForTesting) {
+        QTimer::singleShot(0, this, [region, scale, done] {
+            done(s_pageForTesting ? s_pageForTesting->capture(region, scale) : QImage());
+        });
+        return;
+    }
+    if (region.isEmpty() || scale <= 0.0) {
+        done(QImage());
+        return;
+    }
+    if (m_live) {
+        if (m_liveWeb) {
+            m_liveWeb->captureRegion(region, scale, std::move(done));
+        } else {
+            done(QImage());
+        }
+        return;
+    }
+#ifdef Q_OS_MACOS
+    if (m_web) {
+        HtmlMacNative::captureRegion(m_web, region, scale, std::move(done));
+        return;
+    }
+#elif defined(THOUGHTS_HAVE_WEBVIEW2)
+    if (m_web) {
+        asWebView(m_web)->captureRegion(region, scale, std::move(done));
+        return;
+    }
+#endif
+    done(QImage());
+}
+
+void HtmlDocumentView::makeDrawingBar()
+{
+    m_drawingBar = new QWidget(this);
+    m_drawingBar->setObjectName(QStringLiteral("thoughtsHtmlDrawingBar"));
+    m_drawingBar->setAutoFillBackground(true);
+    auto *bar = new QHBoxLayout(m_drawingBar);
+    bar->setContentsMargins(8, 2, 8, 2);
+    m_drawingText = new QLabel(m_drawingBar);
+    m_drawingText->setObjectName(QStringLiteral("thoughtsHtmlDrawingText"));
+    m_drawingText->setTextFormat(Qt::PlainText);
+    m_drawingText->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_drawingText->setMinimumWidth(60);
+    bar->addWidget(m_drawingText, 1);
+    // The pencil's colours, as in the menu of its button (PageView::setupActions).
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const struct {
+        const char *key;
+        QString name;
+        QString colour;
+    } colours[] = {
+        {"blue", tr("Blue"), QString()},
+        {"black", tr("Black"), QStringLiteral("#212121")},
+        {"red", tr("Red"), QStringLiteral("#d32f2f")},
+        {"green", tr("Green"), QStringLiteral("#2e7d32")},
+        {"orange", tr("Orange"), QStringLiteral("#ef6c00")},
+    };
+    for (const auto &choice : colours) {
+        auto *button = new QToolButton(m_drawingBar);
+        button->setObjectName(QStringLiteral("thoughtsHtmlDrawingColour_") + QLatin1StringView(choice.key));
+        button->setCheckable(true);
+        button->setAutoRaise(true);
+        button->setToolTip(choice.name);
+        button->setAccessibleName(choice.name);
+        button->setProperty("colour", choice.colour);
+        QPixmap swatch(32, 32);
+        swatch.setDevicePixelRatio(2.0);
+        swatch.fill(Qt::transparent);
+        QPainter painter(&swatch);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(choice.colour.isEmpty() ? ReviewFeedbackOverlay::colour(ReviewCardFeedback::neutral(), dark) : QColor::fromString(choice.colour));
+        painter.drawEllipse(QRectF(2.0, 2.0, 12.0, 12.0));
+        painter.end();
+        button->setIcon(QIcon(swatch));
+        connect(button, &QToolButton::clicked, this, [this, colour = choice.colour] {
+            setDrawingPen(colour, false);
+            Q_EMIT drawingPenChosen(colour, false);
+        });
+        bar->addWidget(button);
+        m_drawingColours.append(button);
+    }
+    const auto addButton = [this, bar](const QString &text, const QString &tip, const QString &name) {
+        auto *button = new QToolButton(m_drawingBar);
+        button->setText(text);
+        button->setToolTip(tip);
+        button->setObjectName(name);
+        button->setAutoRaise(true);
+        bar->addWidget(button);
+        return button;
+    };
+    m_drawingEraser = addButton(tr("Eraser"), tr("Remove whole strokes"), QStringLiteral("thoughtsHtmlDrawingEraser"));
+    m_drawingEraser->setCheckable(true);
+    m_drawingEraser->setIcon(QIcon::fromTheme(QStringLiteral("draw-eraser")));
+    m_drawingEraser->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    connect(m_drawingEraser, &QToolButton::clicked, this, [this](bool checked) {
+        // Pressed again: the pencil, in the colour it had.
+        const QString colour = m_drawingEraser->property("colour").toString();
+        setDrawingPen(colour, checked);
+        Q_EMIT drawingPenChosen(colour, checked);
+    });
+    m_drawingUndo = addButton(tr("Undo"), tr("Take back the last change (%1)").arg(QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText)),
+                              QStringLiteral("thoughtsHtmlDrawingUndo"));
+    m_drawingClear = addButton(tr("Clear"), tr("Remove every stroke"), QStringLiteral("thoughtsHtmlDrawingClear"));
+    connect(m_drawingUndo, &QToolButton::clicked, this, &HtmlDocumentView::drawingUndoRequested);
+    connect(m_drawingClear, &QToolButton::clicked, this, &HtmlDocumentView::drawingClearRequested);
+    m_drawingFull = new QLabel(tr("A drawing holds %1 strokes.").arg(DocumentFeedback::maximumStrokes), m_drawingBar);
+    m_drawingFull->setObjectName(QStringLiteral("thoughtsHtmlDrawingFull"));
+    m_drawingFull->hide();
+    bar->addWidget(m_drawingFull);
+    bar->addSpacing(12);
+    m_drawingDelete = addButton(tr("Delete"), tr("Delete this drawing"), QStringLiteral("thoughtsHtmlDrawingDelete"));
+    m_drawingCancel = addButton(tr("Cancel"), tr("Stop drawing and keep nothing of it"), QStringLiteral("thoughtsHtmlDrawingCancel"));
+    m_drawingSave = addButton(tr("Save"), tr("Keep the drawing with this page"), QStringLiteral("thoughtsHtmlDrawingSave"));
+    m_drawingSave->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    QFont bold = m_drawingSave->font();
+    bold.setBold(true);
+    m_drawingSave->setFont(bold);
+    connect(m_drawingDelete, &QToolButton::clicked, this, &HtmlDocumentView::drawingDeleteRequested);
+    connect(m_drawingCancel, &QToolButton::clicked, this, &HtmlDocumentView::drawingCancelRequested);
+    connect(m_drawingSave, &QToolButton::clicked, this, &HtmlDocumentView::drawingSaveRequested);
+    m_drawingBar->hide();
+}
+
+void HtmlDocumentView::setDrawingBar(bool shown, bool existing, const QString &text)
+{
+    m_drawingText->setText(text);
+    m_drawingDelete->setVisible(existing);
+    m_drawingFull->hide();
+    m_drawingBar->setVisible(shown);
+}
+
+bool HtmlDocumentView::drawingBarShown() const
+{
+    return !m_drawingBar->isHidden();
+}
+
+QString HtmlDocumentView::drawingBarText() const
+{
+    return drawingBarShown() ? m_drawingText->text() : QString();
+}
+
+void HtmlDocumentView::setDrawingPen(const QString &colour, bool eraser)
+{
+    for (QToolButton *button : std::as_const(m_drawingColours)) button->setChecked(!eraser && button->property("colour").toString() == colour);
+    // The colour the eraser goes back to.
+    m_drawingEraser->setProperty("colour", colour);
+    m_drawingEraser->setChecked(eraser);
+}
+
+void HtmlDocumentView::setDrawingButtons(bool undo, bool clear, bool save, bool full)
+{
+    m_drawingUndo->setEnabled(undo);
+    m_drawingClear->setEnabled(clear);
+    m_drawingSave->setEnabled(save);
+    m_drawingFull->setVisible(full);
 }
 
 QString HtmlDocumentView::loadedBundleDir() const
@@ -1035,6 +1297,28 @@ void HtmlDocumentView::setLiveBar(const QString &text, bool takeSnapshot)
 QString HtmlDocumentView::liveBarText() const
 {
     return m_liveLabel->isHidden() ? QString() : m_liveLabel->text();
+}
+
+void HtmlDocumentView::setPageKind(const QIcon &icon, const QString &savedText, const QString &toolTip)
+{
+    const int side = m_bar->fontMetrics().height();
+    m_kindSymbol->setPixmap(icon.isNull() ? QPixmap() : icon.pixmap(QSize(side, side), devicePixelRatioF()));
+    m_kindSymbol->setFixedSize(icon.isNull() ? QSize() : QSize(side, side));
+    m_kindSymbol->setToolTip(toolTip);
+    m_kindSymbol->setVisible(!icon.isNull());
+    m_savedLabel->setText(savedText);
+    m_savedLabel->setToolTip(toolTip);
+    m_savedLabel->setVisible(!savedText.isEmpty());
+}
+
+QString HtmlDocumentView::savedBarText() const
+{
+    return m_savedLabel->isHidden() ? QString() : m_savedLabel->text();
+}
+
+bool HtmlDocumentView::pageKindSymbolShown() const
+{
+    return !m_kindSymbol->isHidden();
 }
 
 void HtmlDocumentView::setTakeSnapshotAction(bool enabled, const QString &toolTip)

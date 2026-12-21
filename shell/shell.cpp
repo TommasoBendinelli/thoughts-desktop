@@ -41,6 +41,7 @@
 #include <QtConcurrentRun>
 #include "developerlog.h"
 #include "developerlogdialog.h"
+#include "documentshare.h"
 #include "problemreportdialog.h"
 #include "sessionstarter.h"
 #include "wakersupervisor.h"
@@ -139,6 +140,7 @@
 #include <QAbstractButton>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPolygonF>
 #include <QParallelAnimationGroup>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -244,6 +246,9 @@ static constexpr int SyncLogsRefreshRows = 30;
 // when the server holds the question until its state changes).
 static constexpr int StateAfterFailedSyncDelayMs = 1000;
 static QPointer<Thoughts::SyncStateWatch> s_remoteWorkWatch;
+// How long thoughtsctl sources-current waits for the server's answer (one GET /v2/sync/state);
+// without one, the proposal command runs its Sync first, as before.
+static constexpr int SourcesCurrentTimeoutMs = 5000;
 // An ended build's Sync that could not start while the journal was rewritten is
 // tried again this much later.
 static constexpr int AnnouncedWorkRetryMs = 2000;
@@ -687,6 +692,7 @@ namespace
 // When Thoughts starts a Sync by itself (automaticsyncpolicy.h). One for the
 // process: the server is asked once for all windows.
 Thoughts::AutomaticSyncPolicy s_automaticSync;
+QPointer<QTimer> s_remoteChangeTimer;
 // When a change made on this computer starts one (localchangesync.h), for the
 // one outbox of the process. Its timer asks it when the Sync is due.
 Thoughts::LocalChangeSync s_localChangeSync;
@@ -963,6 +969,21 @@ private:
 
         const QJsonDocument document = QJsonDocument::fromJson(input.left(newline));
         QJsonObject response;
+        if (document.isObject() && document.object().value(QStringLiteral("command")).toString() == QLatin1String("sources-current")) {
+            // Answered once the server has; the connection stays open until then.
+            socket->setProperty("thoughts_command_input", QByteArray());
+            Shell *shell = commandShell();
+            if (!shell) {
+                finishSocket(socket, Thoughts::syncCommandError(QStringLiteral("app_unavailable"), QStringLiteral("No Thoughts window is available for synchronization.")));
+                return;
+            }
+            socket->setProperty("thoughts_command_finished", true);
+            const QPointer<QLocalSocket> guard(socket);
+            shell->checkSourcesCurrent([guard](const QJsonObject &answer) {
+                if (guard) finishSocket(guard, answer);
+            });
+            return;
+        }
         if (!document.isObject()) {
             response = Thoughts::syncCommandError(QStringLiteral("invalid_request"), QStringLiteral("Command request must be a JSON object."));
         } else if (Shell *shell = commandShell()) {
@@ -1577,7 +1598,7 @@ bool Shell::repairShellMenuLabels(QDomDocument &document)
     return repairShellMenuLabelsDocument(document);
 }
 
-// Draw the same overlapping-card outline at every display scale and in both themes.
+// Overlapping card outlines with a play triangle (start reviewing), at every display scale and in both themes.
 class ReviewToolbarIconEngine final : public QIconEngine
 {
 public:
@@ -1603,6 +1624,10 @@ public:
         back.lineTo(18, 18);
         painter->drawPath(back);
         painter->drawRoundedRect(QRectF(2, 6, 16, 16), 2, 2);
+        // Played through: the review goes card by card.
+        painter->setPen(QPen(color, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(color);
+        painter->drawPolygon(QPolygonF({QPointF(8, 10.5), QPointF(8, 17.5), QPointF(13.6, 14)}));
         painter->restore();
     }
     QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override
@@ -3025,8 +3050,9 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
         m_sidebar->setContextMenuPolicy(Qt::ActionsContextMenu);
         m_sidebar->setWindowTitle(i18n("Sidebar"));
         connect(m_sidebar, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-            // sync sidebar visibility with the m_showSidebarAction only if welcome screen is hidden
-            if (m_showSidebarAction && m_centralStackedWidget->currentWidget() != m_welcomeScreen) {
+            // sync sidebar visibility with the m_showSidebarAction only if welcome screen is hidden,
+            // and not while a tab switch rebuilds the window (setActiveTab() puts the sidebar back after it)
+            if (m_showSidebarAction && !m_rebuildingTabGui && m_centralStackedWidget->currentWidget() != m_welcomeScreen) {
                 m_showSidebarAction->setChecked(visible);
             }
             if (m_centralStackedWidget->currentWidget() == m_welcomeScreen) {
@@ -3108,9 +3134,9 @@ Shell::Shell(KParts::ReadWritePart *initialPart, const QString &serializedOption
             connect(Thoughts::SessionStarter::instance(), &Thoughts::SessionStarter::sessionStarted, Thoughts::AgentSessionList::instance(),
                     &Thoughts::AgentSessionList::sessionStarted);
         }
-#ifdef Q_OS_WIN
-        // Windows has no reply waker of its own: the app runs it for this computer's Claude Code
-        // sessions (Mac and Linux keep the one the person installed).
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        // The app runs the reply waker for this computer's agent sessions (a Linux computer keeps
+        // the one the person installed). On the Mac it takes over from one installed by hand.
         if (!QStandardPaths::isTestModeEnabled()) Thoughts::WakerSupervisor::instance()->start();
 #endif
 
@@ -3650,7 +3676,7 @@ std::optional<Thoughts::AgentNotesView::PageCapture> capturePdfPage(KParts::Read
                                                                     const std::function<QString(const QString &path, const QString &documentId)> &title);
 }
 
-QString Shell::agentTextOfTab(int tab)
+QString Shell::agentTextOfTab(int tab, AgentTextMode mode)
 {
     if (tab < 0 || tab >= m_tabs.size()) return {};
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
@@ -3706,6 +3732,15 @@ QString Shell::agentTextOfTab(int tab)
         QMetaObject::invokeMethod(part, "shownFilePath", Qt::DirectConnection, Q_RETURN_ARG(QString, shownPath));
     const QString shownSha256 = earlier ? Thoughts::FeedbackVersion::cachedFileSha256(shownPath) : pdfSha256;
     if (earlier) text += QStringLiteral("On screen: an earlier version of this PDF (a newer one is ready): %1\n").arg(shownPath);
+    if (mode == AgentTextMode::Polish) {
+        if (selection.trimmed().isEmpty()) {
+            text += QStringLiteral("Polish my recent edits. Use get_edit_context with scope=my_recent_edits if the changed lines are missing. "
+                                   "Restrict this to changes since the latest local acceptance. If the scope is uncertain, ask me to select the passage. ");
+        } else {
+            text += QStringLiteral("Polish only the selected text. ");
+        }
+        return text + QStringLiteral("Make proposals for English corrections only. Preserve my meaning, math, citations and review cards.\n");
+    }
     if (!shownSha256.isEmpty() && !projections.isEmpty()) {
         const Thoughts::ReviewStore store(root, [projections] { return projections; });
         const QString stem = QFileInfo(pdfPath).completeBaseName();
@@ -3717,7 +3752,7 @@ QString Shell::agentTextOfTab(int tab)
                                        .second.value(QStringLiteral("document_id")).toString();
         const QList<QJsonObject> textFeedback = documentId.isEmpty() ? QList<QJsonObject>{} : store.documentFeedback(documentId);
         const QList<QJsonObject> answerFeedback = store.cardFeedback();
-        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), shownSha256);
+        const QString feedback = Thoughts::agentVersionFeedback(cards, answerFeedback, textFeedback, store.tagGroups(), shownSha256, mode == AgentTextMode::Handoff);
         if (!feedback.isEmpty()) text += feedback;
     }
     return text;
@@ -3729,7 +3764,7 @@ void Shell::copyTabForAgent(int tab)
     if (!text.isEmpty()) QApplication::clipboard()->setText(text);
 }
 
-void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done)
+void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done, AgentTextMode mode)
 {
     if (tab < 0 || tab >= m_tabs.size()) return;
     const QPointer<KParts::ReadWritePart> part = m_tabs.at(tab).part;
@@ -3743,8 +3778,8 @@ void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &ses
     // A PDF's tab: the PDF page on screen. A page's tab: the HTML page as the tab shows it (below).
     const auto capture = htmlPage ? std::nullopt
                                   : capturePdfPage(part, 0, [part](const QString &path, const QString &documentId) { return readerDocumentTitle(part, path, documentId); });
-    // Exactly what Copy for agent copies.
-    const QString text = agentTextOfTab(tab);
+    // Keep the selection and open feedback on the displayed version.
+    const QString text = agentTextOfTab(tab, mode);
     if ((!capture && !htmlPage) || text.isEmpty()) {
         tell(false, i18n("Not sent to %1: only a page of a PDF on this computer, or an HTML page of one, can be sent.", label));
         return;
@@ -3760,13 +3795,15 @@ void Shell::sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &ses
         sendHtmlPageTabToSession(tab, session, text, tell);
         return;
     }
-    const QImage image = capture->render ? capture->render(1600) : QImage();
-    if (image.isNull()) {
+    const bool polish = mode == AgentTextMode::Polish;
+    const QImage image = !polish && capture->render ? capture->render(1600) : QImage();
+    if (!polish && image.isNull()) {
         tell(false, i18n("Not sent to %1: the page could not be drawn.", label));
         return;
     }
     Thoughts::AgentNotes::Center::Page page;
-    page.title = QStringLiteral("Copy for agent: %1 · page %2").arg(capture->documentName, QString::number(capture->page));
+    page.title = (polish ? QStringLiteral("Polish English: %1 · page %2") : QStringLiteral("Copy for agent: %1 · page %2"))
+                     .arg(capture->documentName, QString::number(capture->page));
     page.message = text;
     page.verbatim = true;
     page.documentId = capture->documentId;
@@ -3832,6 +3869,39 @@ void Shell::sendHtmlPageTabToSession(int tab, const Thoughts::AgentNotes::Recipi
         m_htmlPagePictureRequests.remove(requestId);
         tell(false, i18n("Not sent to %1: the page is not shown yet.", label));
     }
+}
+
+void Shell::checkSourcesCurrent(std::function<void(const QJsonObject &answer)> answer)
+{
+    const auto reply = [](bool current, const QString &reason) {
+        return QJsonObject {{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true},
+                            {QStringLiteral("current"), current}, {QStringLiteral("reason"), reason}};
+    };
+    // A Sync that runs may be pulling; the proposal command then waits for it, as before.
+    if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation()) {
+        answer(reply(false, QStringLiteral("sync_running")));
+        return;
+    }
+    KParts::ReadWritePart *part = fedoraGatewayPart();
+    if (!part) {
+        answer(reply(false, QStringLiteral("unknown")));
+        return;
+    }
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_sourcesCurrentRequests.insert(requestId, [answer, reply](const QJsonObject &checked) {
+        answer(reply(checked.value(QStringLiteral("current")).toBool(), checked.value(QStringLiteral("reason")).toString()));
+    });
+    connect(part, SIGNAL(fedoraSourcesCurrentChecked(QString,bool,QString)), this, SLOT(sourcesCurrentChecked(QString,bool,QString)), // clazy:exclude=old-style-connect
+            Qt::UniqueConnection);
+    QTimer::singleShot(SourcesCurrentTimeoutMs, this, [this, requestId] { sourcesCurrentChecked(requestId, false, QStringLiteral("unknown")); });
+    // An app from before this check has no such method: no answer comes, and the timeout says false.
+    QMetaObject::invokeMethod(part, "checkFedoraSourcesCurrent", Qt::QueuedConnection, Q_ARG(QString, requestId));
+}
+
+void Shell::sourcesCurrentChecked(const QString &requestId, bool current, const QString &reason)
+{
+    const auto done = m_sourcesCurrentRequests.take(requestId);
+    if (done) done(QJsonObject {{QStringLiteral("current"), current}, {QStringLiteral("reason"), reason}});
 }
 
 void Shell::htmlAttachmentPictureReady(const QString &requestId, const QImage &picture)
@@ -3965,7 +4035,7 @@ void Shell::sendQuestionToSession(const QPointer<KParts::ReadWritePart> &part, c
     });
 }
 
-void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab)
+void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab, AgentTextMode mode)
 {
     QPointer<Shell> guard(this);
     installProposalLoader();
@@ -3973,8 +4043,8 @@ void Shell::fillSendToAgentMenu(QMenu *menu, std::function<int()> tab)
     // the order of the proposals on the document of the tab it is for (the one in front, for File).
     Thoughts::AgentSessionList::instance()->populate(
         menu,
-        [guard, tab](const Thoughts::AgentNotes::Recipient &session) {
-            if (guard && tab) guard->sendTabToSession(tab(), session);
+        [guard, tab, mode](const Thoughts::AgentNotes::Recipient &session) {
+            if (guard && tab) guard->sendTabToSession(tab(), session, {}, mode);
         },
         false,
         [guard, tab]() {
@@ -4138,7 +4208,10 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         menu->insertSeparator(menu->actions().value(1));
     }
 
-    QAction *copyDocumentNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy document name"));
+    QMenu *copyMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+    copyMenu->setObjectName(QStringLiteral("tabCopyMenu"));
+    copyMenu->menuAction()->setObjectName(QStringLiteral("tabCopyAction"));
+    QAction *copyDocumentNameAction = copyMenu->addAction(i18n("Document name"));
     copyDocumentNameAction->setObjectName(QStringLiteral("copyDocumentNameAction"));
     // QTabBar elides the visible label but keeps the complete document name in
     // the tab data, so copy that instead of the truncated painting. KDE's
@@ -4156,11 +4229,35 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         QApplication::clipboard()->setText(documentName);
     });
 
+    // Read the clicked tab, which need not be the active one. An outside PDF can
+    // have the same filename as a Library PDF and must not link to it.
+    QString thoughtsLink;
+    if (url.isLocalFile() && isCurrentLibraryPdf(ShellUtils::docsRoot(), QFileInfo(url.toLocalFile()))) {
+        uint page = 0;
+        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, page));
+        thoughtsLink = Thoughts::thoughtsWebDocumentLink(Thoughts::ServerAddress::configured(), url.fileName(), page);
+    }
+    QAction *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
+    copyThoughtsUrl->setObjectName(QStringLiteral("copyThoughtsUrlAction"));
+    copyThoughtsUrl->setEnabled(!thoughtsLink.isEmpty());
+    copyThoughtsUrl->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a Library PDF and a configured Thoughts server")
+                                                      : i18n("Open this page in Thoughts Web"));
+    connect(copyThoughtsUrl, &QAction::triggered, this, [thoughtsLink]() {
+        if (!thoughtsLink.isEmpty()) QApplication::clipboard()->setText(thoughtsLink);
+    });
+
+    // Paste into Codex or Claude: the document, its source and the reader's place, then the cards
+    // reviewed and the text feedback given on the PDF version on screen.
+    QAction *copyForAgentAction = copyMenu->addAction(i18n("For agent"));
+    copyForAgentAction->setObjectName(QStringLiteral("copyForAgentAction"));
+    copyForAgentAction->setEnabled(url.isLocalFile());
+    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+
     // Only documents imported from a link know where they came from: by this
     // computer, or by Fedora from a URL (an agent's import_pdf).
     const QUrl sourceLink = url.isLocalFile() ? Thoughts::LibraryProjectStore::sourceLinkForPdf(ShellUtils::docsRoot(), url.fileName()) : QUrl();
     if (!sourceLink.isEmpty()) {
-        QAction *copyLinkAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy link"));
+        QAction *copyLinkAction = copyMenu->addAction(i18n("Original link"));
         copyLinkAction->setObjectName(QStringLiteral("copyLinkAction"));
         copyLinkAction->setData(sourceLink);
         connect(copyLinkAction, &QAction::triggered, this, [sourceLink]() {
@@ -4168,12 +4265,42 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
         });
     }
 
-    // Paste into Codex or Claude: the document, its source and the reader's place, then the cards
-    // reviewed and the text feedback given on the PDF version on screen.
-    QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
-    copyForAgentAction->setObjectName(QStringLiteral("copyForAgentAction"));
-    copyForAgentAction->setEnabled(url.isLocalFile());
-    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    // Share: the PDF itself through the system's share UI, or a Thoughts link to it for people
+    // with an account on the server (documentshare.h).
+    QMenu *shareMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share"));
+    shareMenu->setObjectName(QStringLiteral("tabShareMenu"));
+    shareMenu->menuAction()->setObjectName(QStringLiteral("tabShareAction"));
+    const QString localPdf = url.isLocalFile() ? url.toLocalFile() : QString();
+    QAction *shareAsPdf = shareMenu->addAction(i18n("As PDF…"));
+    shareAsPdf->setObjectName(QStringLiteral("shareAsPdfAction"));
+    shareAsPdf->setData(localPdf);
+    shareAsPdf->setEnabled(!localPdf.isEmpty() && QFileInfo(localPdf).isFile());
+    connect(shareAsPdf, &QAction::triggered, this, [this, tabPage, localPdf, documentName]() {
+        // Once the menu has closed: the Mac's picker is a menu of its own.
+        QTimer::singleShot(0, this, [this, tabPage, localPdf, documentName] {
+            // At the tab it was asked from, else at the pointer.
+            QRect anchor;
+            const int index = tabPage ? m_tabWidget->indexOf(tabPage) : -1;
+            QTabBar *bar = m_tabWidget->tabBar();
+            if (index >= 0 && bar->isVisible() && bar->tabRect(index).isValid()) {
+                const QRect tabRect = bar->tabRect(index);
+                anchor = QRect(bar->mapTo(this, tabRect.topLeft()), tabRect.size());
+            } else {
+                anchor = QRect(mapFromGlobal(QCursor::pos()), QSize(1, 1));
+            }
+            Thoughts::DocumentShare::shareFile(this, localPdf, documentName, anchor);
+        });
+    });
+    // As Copy › Thoughts URL: a Library PDF, with a Thoughts server configured.
+    QAction *shareAsLink = shareMenu->addAction(i18n("As Thoughts Link"));
+    shareAsLink->setObjectName(QStringLiteral("shareAsThoughtsLinkAction"));
+    shareAsLink->setEnabled(!thoughtsLink.isEmpty());
+    shareAsLink->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a Library PDF and a configured Thoughts server")
+                                                   : i18n("A link that opens the newest version for people with an account on the server"));
+    connect(shareAsLink, &QAction::triggered, this, [this, filename = url.fileName(), documentName]() {
+        Thoughts::DocumentShare::shareAsThoughtsLink(this, filename, documentName);
+    });
+
     // The same, with the page on screen, straight to a session (Send Page's composer, with "To:").
     // The same, sent at once with the page on screen to the session clicked.
     QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));
@@ -4181,6 +4308,13 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
     sendMenu->menuAction()->setObjectName(QStringLiteral("sendToAgentAction"));
     sendMenu->menuAction()->setEnabled(url.isLocalFile());
     if (url.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
+    if (url.isLocalFile() && !documentSourcesOfTab(tab).source.isEmpty()) {
+        QString selection;
+        if (part) QMetaObject::invokeMethod(part, "selectedText", Qt::DirectConnection, Q_RETURN_ARG(QString, selection));
+        QMenu *polish = menu->addMenu(selection.trimmed().isEmpty() ? i18n("Polish My Recent Edits") : i18n("Polish Selected Text"));
+        polish->setObjectName(QStringLiteral("polishEnglishMenu"));
+        fillSendToAgentMenu(polish, [tab] { return tab; }, AgentTextMode::Polish);
+    }
 
     addTabWindowMenuActions(menu, tabPage);
     // PDF | HTML for this document (thoughts-html-view-SPEC.md), remembered per document.
@@ -4194,6 +4328,46 @@ void Shell::addTabContextMenuActions(QMenu *menu, int tab)
             if (part) QMetaObject::invokeMethod(part, "setDocumentView", Qt::DirectConnection, Q_ARG(QString, htmlActive ? QStringLiteral("pdf") : QStringLiteral("html")));
         });
     }
+}
+
+QUrl Shell::webAppUrl() const
+{
+    const QString server = Thoughts::ServerAddress::configured();
+    const QString home = Thoughts::thoughtsWebAppLink(server);
+    if (home.isEmpty()) return {};
+    const int tab = m_tabWidget ? m_tabWidget->currentIndex() : -1;
+    KParts::ReadWritePart *part = tab >= 0 && tab < m_tabs.size() ? m_tabs.at(tab).part : nullptr;
+    if (!part) return QUrl(home);
+    const QUrl pdf = part->url();
+    uint page = 0;
+    if (isHtmlAttachmentTab(tab)) {
+        // A live page or a web tab: its site inside Thoughts Web; another page: its document.
+        QVariantMap shown;
+        QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shown));
+        const bool web = isWebTab(tab);
+        if (web || shown.value(QStringLiteral("live")).toBool()) {
+            const QUrl link = Thoughts::thoughtsWebPageLink(server, QUrl(shown.value(web ? QStringLiteral("web_url") : QStringLiteral("live_url")).toString()));
+            if (link.isValid() && !link.isEmpty()) return link;
+        }
+    } else {
+        QMetaObject::invokeMethod(part, "currentPage", Qt::DirectConnection, Q_RETURN_ARG(uint, page));
+    }
+    // A PDF outside the Library may share a Library PDF's filename: only the Library's own opens there.
+    if (pdf.isLocalFile() && isCurrentLibraryPdf(ShellUtils::docsRoot(), QFileInfo(pdf.toLocalFile()))) {
+        const QString link = Thoughts::thoughtsWebDocumentLink(server, pdf.fileName(), page);
+        if (!link.isEmpty()) return QUrl(link);
+    }
+    return QUrl(home);
+}
+
+void Shell::openWebApp()
+{
+    const QUrl url = webAppUrl();
+    if (url.isEmpty()) {
+        KMessageBox::information(this, i18n("Thoughts Web needs the server's address: set it in Server…."), i18n("Open Web App"));
+        return;
+    }
+    QDesktopServices::openUrl(url);
 }
 
 void Shell::addTabWindowMenuActions(QMenu *menu, const QPointer<QWidget> &tabPage)
@@ -4241,16 +4415,12 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
     connect(browserAction, &QAction::triggered, this, [part]() {
         if (part) QMetaObject::invokeMethod(part, "openHtmlAttachmentInBrowser", Qt::DirectConnection);
     });
-    // A web tab: its address, as the bar shows it.
-    if (isWebTab(tab)) {
-        QVariantMap shownPage;
-        if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shownPage));
-        const QString address = shownPage.value(QStringLiteral("web_url")).toString();
-        QAction *copyAddress = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Address"));
-        copyAddress->setObjectName(QStringLiteral("webTabCopyAddressAction"));
-        copyAddress->setEnabled(!address.isEmpty());
-        connect(copyAddress, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
-    }
+    // A live page or a web tab: the site it shows (a web tab's as the bar shows it).
+    QVariantMap shownPage;
+    if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, shownPage));
+    const bool web = isWebTab(tab);
+    const bool live = web || shownPage.value(QStringLiteral("live")).toBool();
+    const QUrl siteAddress(shownPage.value(web ? QStringLiteral("web_url") : QStringLiteral("live_url")).toString());
     // Its document's tab, opened again when it was closed (a web tab of no document has none).
     if (!pdf.isEmpty()) {
         QAction *documentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("application-pdf")), i18n("Show Document"));
@@ -4264,17 +4434,55 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
             }
         });
     }
-    const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
-    QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));
-    copyNameAction->setObjectName(QStringLiteral("htmlPageCopyNameAction"));
-    copyNameAction->setData(name);
-    copyNameAction->setEnabled(!name.isEmpty());
-    connect(copyNameAction, &QAction::triggered, this, [name]() { QApplication::clipboard()->setText(name); });
-    // Paste into Codex or Claude: the document, the page, and what was given on this version of it.
-    QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
-    copyForAgentAction->setObjectName(QStringLiteral("htmlPageCopyForAgentAction"));
-    copyForAgentAction->setEnabled(pdf.isLocalFile());
-    connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    if (live) {
+        // A live page is its site (12 Dec 2026): Copy > Thoughts URL (the address as a link any browser
+        // opens inside Thoughts Web, <server>/app/?url=), URL (the address), and on a Library page For
+        // agent (15 Dec 2026): where the site runs and how to build on it without overwriting other
+        // agents' work, as the Library's page row copies it. In place of its name and Copy for agent.
+        QMenu *copyMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+        copyMenu->setObjectName(QStringLiteral("htmlPageCopyMenu"));
+        copyMenu->menuAction()->setObjectName(QStringLiteral("htmlPageCopyAction"));
+        const QUrl thoughtsLink = Thoughts::thoughtsWebPageLink(Thoughts::ServerAddress::configured(), siteAddress);
+        const QString link = thoughtsLink.toString(QUrl::FullyEncoded);
+        QAction *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
+        copyThoughtsUrl->setObjectName(QStringLiteral("htmlPageCopyThoughtsUrlAction"));
+        copyThoughtsUrl->setToolTip(i18n("A link that opens this page inside Thoughts Web, in any browser"));
+        copyThoughtsUrl->setEnabled(thoughtsLink.isValid());
+        connect(copyThoughtsUrl, &QAction::triggered, this, [link]() { QApplication::clipboard()->setText(link); });
+        const QString address = siteAddress.toString(QUrl::FullyEncoded);
+        QAction *copyUrl = copyMenu->addAction(i18n("URL"));
+        copyUrl->setObjectName(QStringLiteral("htmlPageCopyUrlAction"));
+        copyUrl->setToolTip(i18n("The site's own address"));
+        copyUrl->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
+        connect(copyUrl, &QAction::triggered, this, [address]() { QApplication::clipboard()->setText(address); });
+        if (!web) {
+            QAction *copyForAgent = copyMenu->addAction(i18n("For agent"));
+            copyForAgent->setObjectName(QStringLiteral("htmlPageCopyForAgentLiveAction"));
+            copyForAgent->setToolTip(i18n("Where the site runs and how to build on it without overwriting other agents' work"));
+            copyForAgent->setEnabled(siteAddress.isValid() && !siteAddress.isEmpty());
+            const QString title = shownPage.value(QStringLiteral("title")).toString();
+            const QString page = shownPage.value(QStringLiteral("path")).toString();
+            const QString pdfName = pdf.fileName();
+            connect(copyForAgent, &QAction::triggered, this, [title, siteAddress, link, page, pdfName]() {
+                const QString root = ShellUtils::docsRoot();
+                const QJsonObject project = Thoughts::agentProjectDocument(Thoughts::LibraryProjectStore(root).projects(false), pdfName).first;
+                QApplication::clipboard()->setText(Thoughts::agentLivePageWorkBrief(title, siteAddress, link, page.isEmpty() ? QString() : QDir(root).filePath(page),
+                                                                                    project.value(QStringLiteral("name")).toString()));
+            });
+        }
+    } else {
+        const QString name = KLocalizedString::removeAcceleratorMarker(m_tabWidget->tabText(tab));
+        QAction *copyNameAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy page name"));
+        copyNameAction->setObjectName(QStringLiteral("htmlPageCopyNameAction"));
+        copyNameAction->setData(name);
+        copyNameAction->setEnabled(!name.isEmpty());
+        connect(copyNameAction, &QAction::triggered, this, [name]() { QApplication::clipboard()->setText(name); });
+        // Paste into Codex or Claude: the document, the page, and what was given on this version of it.
+        QAction *copyForAgentAction = menu->addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy for agent"));
+        copyForAgentAction->setObjectName(QStringLiteral("htmlPageCopyForAgentAction"));
+        copyForAgentAction->setEnabled(pdf.isLocalFile());
+        connect(copyForAgentAction, &QAction::triggered, this, [this, tab]() { copyTabForAgent(tab); });
+    }
     // The same, sent at once with the page as the tab shows it to the session clicked.
     QMenu *sendMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("document-send")), i18n("Send to Agent"));
     sendMenu->setObjectName(QStringLiteral("htmlPageSendToAgentMenu"));
@@ -4282,9 +4490,7 @@ void Shell::addHtmlAttachmentTabMenuActions(QMenu *menu, int tab)
     sendMenu->menuAction()->setEnabled(pdf.isLocalFile());
     if (pdf.isLocalFile()) fillSendToAgentMenu(sendMenu, [tab] { return tab; });
     // A snapshot of a live page (thoughts-server protocol/html-live-pages.md §3): the live page again.
-    QVariantMap page;
-    if (part) QMetaObject::invokeMethod(part, "htmlAttachmentState", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, page));
-    const QString snapshotOf = page.value(QStringLiteral("snapshot_of")).toString();
+    const QString snapshotOf = shownPage.value(QStringLiteral("snapshot_of")).toString();
     if (!snapshotOf.isEmpty()) {
         QAction *liveAction = menu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Go Live Again"));
         liveAction->setObjectName(QStringLiteral("htmlPageGoLiveAgainAction"));
@@ -4969,6 +5175,15 @@ void Shell::setupActions()
         overview->showServerDetails();
     });
     connect(logsAction, &QAction::triggered, this, &Shell::showSyncOperations);
+    // Thoughts Web in the browser, on the document or page on screen (Shell::webAppUrl).
+    auto *webAppAction = actionCollection()->addAction(QStringLiteral("thoughts_open_web_app"));
+    webAppAction->setText(i18n("Open Web App"));
+    webAppAction->setIcon(QIcon::fromTheme(QStringLiteral("internet-web-browser")));
+    webAppAction->setToolTip(i18n("Open Thoughts Web in the browser, on the document shown here"));
+#ifdef Q_OS_MACOS
+    webAppAction->setMenuRole(QAction::ApplicationSpecificRole);
+#endif
+    connect(webAppAction, &QAction::triggered, this, &Shell::openWebApp);
     auto *developerLogsAction = actionCollection()->addAction(QStringLiteral("thoughts_developer_logs"));
     developerLogsAction->setText(i18n("Developer logs…"));
     developerLogsAction->setIcon(QIcon::fromTheme(QStringLiteral("utilities-terminal")));
@@ -7362,6 +7577,16 @@ void Shell::handleLibraryRemovalFinished(const QString &requestId, const QString
     updateCommentsOverviewDocumentSyncPresentations();
 }
 
+// The History panel the Shell gave a part (Part::setHistorySidebarPanel). Asked of the part: its
+// sidebar is not inside part->widget(), so a search there never found the panel. Show history then
+// said "not a Library PDF" on a Library PDF and every refresh added another panel (11 Dec 2026).
+static Thoughts::ReviewFeedbackPanel *documentHistoryPanelOf(KParts::ReadOnlyPart *part)
+{
+    QWidget *panel = nullptr;
+    if (part) QMetaObject::invokeMethod(part, "historySidebarPanel", Qt::DirectConnection, Q_RETURN_ARG(QWidget *, panel));
+    return qobject_cast<Thoughts::ReviewFeedbackPanel *>(panel);
+}
+
 void Shell::showReviewOverview()
 {
     if (!m_reviewOverview) {
@@ -7426,7 +7651,7 @@ void Shell::showReviewOverview()
         connect(m_reviewOverview, &Thoughts::ReviewOverview::maskedHistoryCardChanged, this, [this] {
             for (const TabState &tab : std::as_const(m_tabs)) {
                 if (!tab.part || !tab.part->widget()) continue;
-                auto *panel = tab.part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"));
+                auto *panel = documentHistoryPanelOf(tab.part);
                 if (panel && panel->isVisible()) updateDocumentHistory(tab.part, panel);
             }
         });
@@ -8304,6 +8529,7 @@ void Shell::addLibraryMenuBar(Thoughts::CommentsOverview *overview)
     QMenu *file = bar->addMenu(i18n("&File"));
     file->setObjectName(QStringLiteral("libraryFileMenu"));
     add(file, QStringLiteral("thoughts_storage"), i18n("Server…"), QStringLiteral("network-server"));
+    add(file, QStringLiteral("thoughts_open_web_app"), i18n("Open Web App"), QStringLiteral("internet-web-browser"));
     add(file, QStringLiteral("thoughts_logs"), i18n("Logs…"), QStringLiteral("view-history"));
     add(file, QStringLiteral("thoughts_developer_logs"), i18n("Developer logs…"), QStringLiteral("utilities-terminal"));
     file->addSeparator();
@@ -8970,7 +9196,7 @@ static QString libraryIndexDocumentId(const QString &filename)
 void Shell::attachDocumentHistory(KParts::ReadOnlyPart *part)
 {
     if (!part || !part->widget() || !part->url().isLocalFile()) return;
-    if (auto *panel = part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"))) {
+    if (auto *panel = documentHistoryPanelOf(part)) {
         // Kept up to date while shown; else when it is next shown.
         if (panel->isVisible()) updateDocumentHistory(part, panel);
         return;
@@ -9088,7 +9314,7 @@ void Shell::showCardHistory(const QString &cardId)
     KParts::ReadOnlyPart *part = activeTab >= 0 && activeTab < m_tabs.size() ? m_tabs.at(activeTab).part : nullptr;
     if (!part || !part->widget()) return;
     attachDocumentHistory(part);
-    auto *panel = part->widget()->findChild<Thoughts::ReviewFeedbackPanel *>(QStringLiteral("documentHistoryPanel"));
+    auto *panel = documentHistoryPanelOf(part);
     bool shown = false;
     if (panel) QMetaObject::invokeMethod(part, "showHistorySidebar", Qt::DirectConnection, Q_RETURN_ARG(bool, shown));
     if (!shown) {
@@ -10049,6 +10275,7 @@ bool Shell::setActiveManualSyncOperation(const QString &operationId, const QStri
         return false;
     }
     s_automaticSync.syncStarted(automaticSyncInitiation(initiationControl));
+    if (s_remoteChangeTimer) s_remoteChangeTimer->stop();
     // Any Sync sends what waits in the outbox.
     s_localChangeSync.syncStarted();
     if (s_localChangeSyncTimer) {
@@ -10143,6 +10370,7 @@ void Shell::refreshAutomaticSyncNotice()
 
 void Shell::resetAutomaticSyncForTesting()
 {
+    if (s_remoteChangeTimer) s_remoteChangeTimer->stop();
     s_automaticSync = Thoughts::AutomaticSyncPolicy();
     refreshAutomaticSyncNotice();
 }
@@ -10572,14 +10800,32 @@ void Shell::remoteWorkChecked(bool pending, const QString &stateKey)
     // Whether this state starts a Sync is the policy's decision: not while
     // automatic Syncs wait after failures, and not for the state a failed Sync
     // left.
-    if (s_automaticSync.stateAnswered(pending, stateKey, QDateTime::currentMSecsSinceEpoch()) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (s_automaticSync.stateAnswered(pending, stateKey, now) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
         return;
     }
     if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation() || !m_activeBuildOperationId.isEmpty()) {
         return;
     }
-    s_automaticSync.automaticSyncStartedFor(stateKey);
-    triggerFedoraSyncWithInitiationControl(QStringLiteral("remote_change"));
+    // One timer for all windows. A command, a user Sync or a finished build
+    // can still start immediately and will consume the pending batch.
+    if (!s_remoteChangeTimer) {
+        s_remoteChangeTimer = new QTimer(qApp);
+        s_remoteChangeTimer->setSingleShot(true);
+        s_remoteChangeTimer->setTimerType(Qt::PreciseTimer);
+        connect(s_remoteChangeTimer, &QTimer::timeout, qApp, [] {
+            const QString key = s_automaticSync.takeRemoteChange();
+            if (key.isEmpty()) return;
+            const auto windows = KMainWindow::memberList();
+            for (auto *window : windows) {
+                if (auto *shell = qobject_cast<Shell *>(window)) {
+                    shell->startRemoteChangeSync(key, false);
+                    return;
+                }
+            }
+        });
+    }
+    s_remoteChangeTimer->start(s_automaticSync.queueRemoteChange(stateKey, now));
 }
 
 void Shell::remoteWorkAnnounced(bool pending, const QString &stateKey)
@@ -10592,13 +10838,22 @@ void Shell::remoteWorkAnnounced(bool pending, const QString &stateKey)
     if (s_automaticSync.stateAnnounced(pending, stateKey) != Thoughts::AutomaticSyncPolicy::Decision::Start) {
         return;
     }
+    startRemoteChangeSync(stateKey, true);
+}
+
+void Shell::startRemoteChangeSync(const QString &stateKey, bool buildFinished)
+{
     if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation() || !m_activeBuildOperationId.isEmpty()) {
-        // What runs now fetches the PDF, or the next periodic check finds it.
+        // What runs now fetches the change, or the next periodic check finds it.
         return;
     }
     if (syncJournal()->compactionRunning()) {
         // The start would wait for the rewrite of the journal.
-        QTimer::singleShot(AnnouncedWorkRetryMs, this, [this, pending, stateKey] { remoteWorkAnnounced(pending, stateKey); });
+        if (buildFinished) {
+            QTimer::singleShot(AnnouncedWorkRetryMs, this, [this, stateKey] { remoteWorkAnnounced(true, stateKey); });
+        } else {
+            QTimer::singleShot(AnnouncedWorkRetryMs, this, &Shell::checkRemoteWork);
+        }
         return;
     }
     s_automaticSync.automaticSyncStartedFor(stateKey);
@@ -10900,6 +11155,13 @@ void Shell::openPageLink(const QUrl &url)
 {
     Shell *shell = shellForCommentsOverview();
     QWidget *parent = QApplication::activeWindow() ? QApplication::activeWindow() : static_cast<QWidget *>(shell);
+    // A web page in Thoughts (thoughts://open/web?url=…, Copy Thoughts URL): a web tab of it; the
+    // browser where Thoughts has no web view.
+    if (const std::optional<QUrl> web = Thoughts::parseWebPageLink(url)) {
+        if (!openWebPage(*web) && !QDesktopServices::openUrl(*web))
+            KMessageBox::error(parent, i18n("The link could not be opened: %1", web->toDisplayString()), i18n("Open Link"));
+        return;
+    }
     // An agent's reading overlay (reading-overlays.md §3.1 open_url, §4): the document, with the
     // Overlay tab on that overlay.
     if (const std::optional<Thoughts::OverlayLink> overlay = Thoughts::parseOverlayLink(url)) {
@@ -13320,9 +13582,17 @@ void Shell::setActiveTab(int tab)
 
     // NOTE : createGUI(...) breaks the visibility of the sidebar, so we need
     // to save and restore it
+    // createGUI() re-applies the window's saved settings (KXmlGuiWindow::finalizeGUI), whose dock state
+    // need not be the sidebar's now: in a new window it is the one saved before the first document showed
+    // the sidebar, so every switch hid and showed it again. Passed on to the outgoing tab's Show Sidebar
+    // action, each change saved the Part settings, and every open Part's slotNewConfig() then reloaded the
+    // window's XML GUI files from disk (refreshActionProperties).
     const bool isSidebarVisible = m_sidebar->isVisible();
-    createGUI(m_tabs[tab].part);
-    m_sidebar->setVisible(isSidebarVisible);
+    {
+        const QScopedValueRollback<bool> rebuildingTabGui(m_rebuildingTabGui, true);
+        createGUI(m_tabs[tab].part);
+        m_sidebar->setVisible(isSidebarVisible);
+    }
     if (!QApplication::focusWidget()) {
         if (focused && partWidget && partWidget->isAncestorOf(focused) && focused->isVisible()) {
             focused->setFocus(Qt::OtherFocusReason);
@@ -13330,6 +13600,9 @@ void Shell::setActiveTab(int tab)
             partWidget->setFocus(Qt::OtherFocusReason);
         }
     }
+
+    // A page's tab shows a page, not its PDF: no Edit Source, which opened the PDF's LaTeX (12 Dec 2026).
+    if (QAction *editSource = actionCollection()->action(QStringLiteral("edit_source"))) editSource->setVisible(!isHtmlAttachmentTab(tab));
 
     QAction *openFromUrlAction = actionCollection()->action(QStringLiteral("open_from_url"));
     QMenu *fileMenu = factory() ? qobject_cast<QMenu *>(factory()->container(QStringLiteral("file"), nullptr)) : nullptr;
@@ -14363,6 +14636,8 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(requestHtmlAttachmentTab(QJsonObject)), this, SLOT(openHtmlAttachmentTab(QJsonObject))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestWebTab(QUrl)), this, SLOT(openWebTabOfPart(QUrl))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(htmlAttachmentTitleChanged()), this, SLOT(webTabTitleChanged())); // clazy:exclude=old-style-connect
+    // A page's tab shows what the page is (a saved copy, a live page and its dot).
+    connect(part, SIGNAL(htmlAttachmentKindChanged()), this, SLOT(webTabTitleChanged())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestCloseHtmlAttachmentTab()), this, SLOT(closeHtmlAttachmentTab())); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(requestOpenDocumentFeedback(QString, QString)), this, SLOT(openTrackedFeedback(QString, QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(navigationViewportChanged(bool)), this, SLOT(recordNavigationViewport(bool))); // clazy:exclude=old-style-connect
@@ -14552,6 +14827,11 @@ QIcon Shell::readerTabIcon(int tab) const
         bool keptPage = false;
         QMetaObject::invokeMethod(part, "keepsEarlierPageVersion", Qt::DirectConnection, Q_RETURN_ARG(bool, keptPage));
         if (keptPage) return keptVersionTabIcon();
+        // Else what the page is, as the Library shows it, also where tabs are pills (12 Dec 2026: a
+        // saved copy and a live page looked the same).
+        int kind = -1;
+        QMetaObject::invokeMethod(part, "htmlAttachmentKind", Qt::DirectConnection, Q_RETURN_ARG(int, kind));
+        if (kind >= 0) return Thoughts::LivePage::pageKindIcon(Thoughts::LivePage::PageKind(kind), m_tabWidget->palette());
         return Thoughts::ReaderChrome::mergesTitleBar() ? QIcon() : QIcon::fromTheme(isWebTab(tab) ? QStringLiteral("internet-web-browser") : QStringLiteral("text-html"));
     }
     bool kept = false;

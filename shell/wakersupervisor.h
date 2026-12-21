@@ -3,6 +3,7 @@
 
 #include "../part/claudecode.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QList>
@@ -73,7 +74,18 @@ public:
         QList<int> restartDelaysMs {5000, 15000, 60000, 5 * 60000, 10 * 60000};
         // Register the tools again after an update moved them (tests: off).
         bool registerAgain = true;
+        // A waker the person installed by hand, which the app's takes over before its first start
+        // (macOS: the Thoughts connectors' LaunchAgent, ~/Library/LaunchAgents/local.thoughts.reply-waker.plist,
+        // with its home ~/thoughts-reply-waker): the LaunchAgent is stopped and set aside
+        // (<plist>.replaced-by-thoughts, so it does not start at the next login either), and its state
+        // (cursors, items under way) and computer name are carried over. Empty (tests, Windows): none.
+        QString installedLaunchAgent;
+        QString installedHome;
+        // Stops a LaunchAgent by its label; unset: launchctl bootout gui/<uid>/<label>.
+        std::function<void(const QString &label)> stopLaunchAgent;
     };
+    // The app's options: on macOS the hand-installed waker to take over.
+    static Options appOptions();
 
     // The app's (Windows; it stops the waker when the app quits).
     static WakerSupervisor *instance();
@@ -104,6 +116,8 @@ private:
     void stopProcess();
     void processEnded(int exitCode, bool crashed);
     void registerAgainIfMoved();
+    void takeOverInstalledWaker();
+    void finishTakeOver(bool stopped);
     ClaudeCode::BundledTools tools() const;
     QString claude() const;
     bool wanted() const;
@@ -123,6 +137,8 @@ private:
     quint64 m_launchedConnection = 0;
     QString m_problem;
     bool m_registering = false;
+    bool m_tookOver = false;
+    bool m_takingOver = false;
 };
 
 }

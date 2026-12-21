@@ -3,15 +3,25 @@
 #include "../part/thoughtsplatform.h"
 
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPalette>
+#include <QPixmap>
+#include <QPolygonF>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QStringDecoder>
 
 #include <algorithm>
@@ -261,6 +271,12 @@ void forgetWrite(const QString &path)
         if (it.value().toString() == sha) return;
     }
     if (QRegularExpression(QStringLiteral("^[0-9a-f]{64}$")).match(sha).hasMatch()) QFile::remove(QDir(writesRoot()).filePath(sha));
+}
+
+std::function<bool(const QString &)> &trashForTests()
+{
+    static std::function<bool(const QString &)> trash;
+    return trash;
 }
 
 const QString AllowedOriginsKey = QStringLiteral("html-live-pages/allowed-origins");
@@ -597,5 +613,266 @@ bool writeLibraryPage(const QString &docsRoot, const QString &path, const QByteA
         return fail(QStringLiteral("Could not write %1: %2").arg(path, save.errorString()));
     if (error) error->clear();
     return true;
+}
+
+QString sameAddressKey(const QUrl &address)
+{
+    QUrl url = validAddress(address.toString(QUrl::FullyEncoded));
+    if (!url.isValid()) return {};
+    url = url.adjusted(QUrl::RemoveFragment);
+    url.setScheme(url.scheme().toLower());
+    url.setHost(url.host(QUrl::FullyEncoded).toLower());
+    const int fallback = url.scheme() == QLatin1String("https") ? 443 : 80;
+    if (url.port() == fallback) url.setPort(-1);
+    if (url.path().isEmpty()) url.setPath(QStringLiteral("/"));
+    return url.toString(QUrl::FullyEncoded);
+}
+
+QString defaultName(const QUrl &address)
+{
+    const QUrl url = validAddress(address.toString(QUrl::FullyEncoded));
+    if (!url.isValid()) return {};
+    QString name = url.host();
+    const int fallback = url.scheme().toLower() == QLatin1String("https") ? 443 : 80;
+    if (url.port(fallback) != fallback) name += QLatin1Char(':') + QString::number(url.port());
+    QString path = url.path(QUrl::PrettyDecoded);
+    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
+    return QString(name + path).left(200);
+}
+
+QString findLivePage(const QString &docsRoot, const QStringList &folders, const QUrl &address)
+{
+    const QString wanted = sameAddressKey(address);
+    if (wanted.isEmpty() || docsRoot.isEmpty()) return {};
+    for (const QString &folder : folders) {
+        if (folder.isEmpty() || htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder) continue;
+        const QDir html(QDir(docsRoot).filePath(folder + QStringLiteral("/tex/support/html")));
+        for (const QFileInfo &file : html.entryInfoList({QStringLiteral("*.html")}, QDir::Files, QDir::Name)) {
+            const QUrl live = stubAddressOfFile(file.absoluteFilePath());
+            if (live.isValid() && sameAddressKey(live) == wanted) return folder + QStringLiteral("/tex/support/html/") + file.fileName();
+        }
+    }
+    return {};
+}
+
+QString newPagePath(const QString &docsRoot, const QString &folder, const QString &name, const QUrl &address)
+{
+    if (folder.isEmpty() || htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder) return {};
+    // ASCII letters and digits of the name (accents dropped), its words joined by "-".
+    const auto slugOf = [](const QString &text) {
+        QString slug;
+        for (const QChar c : text.normalized(QString::NormalizationForm_KD)) {
+            if (c.unicode() < 128 && c.isLetterOrNumber()) slug += c.toLower();
+            else if (c.category() != QChar::Mark_NonSpacing && !slug.isEmpty() && !slug.endsWith(QLatin1Char('-'))) slug += QLatin1Char('-');
+        }
+        slug.truncate(60);
+        while (slug.endsWith(QLatin1Char('-'))) slug.chop(1);
+        return slug;
+    };
+    QString slug = slugOf(name);
+    if (slug.isEmpty()) slug = slugOf(address.host());
+    if (slug.isEmpty()) slug = QStringLiteral("live-page");
+    // Names taken, case aside (the Mac's and Windows' file systems ignore it): the folder's files and
+    // the pages of its list.
+    QSet<QString> taken;
+    const QString pages = folder + QStringLiteral("/tex/support/html/");
+    const QDir html(QDir(docsRoot).filePath(pages));
+    for (const QString &file : html.entryList(QDir::Files | QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) taken.insert(file.toLower());
+    QFile list(QDir(docsRoot).filePath(folder + QStringLiteral("/tex/support/thoughts_html_attachments.txt")));
+    if (list.size() <= 16 * 1024 * 1024 && list.open(QIODevice::ReadOnly)) {
+        const QJsonObject value = QJsonDocument::fromJson(list.readAll()).object();
+        for (const QJsonValue &entry : value.value(QStringLiteral("attachments")).toArray()) {
+            const QString path = entry.toObject().value(QStringLiteral("path")).toString();
+            if (path.startsWith(pages)) taken.insert(path.mid(pages.size()).toLower());
+        }
+    }
+    for (int number = 1; number < 10000; ++number) {
+        const QString file = slug + (number == 1 ? QString() : QStringLiteral("-%1").arg(number)) + QStringLiteral(".html");
+        if (!taken.contains(file.toLower())) return pages + file;
+    }
+    return {};
+}
+
+AddedLivePage addLivePage(const QString &docsRoot, const QString &folder, const QStringList &projectFolders, const QString &addressText, const QString &name)
+{
+    AddedLivePage added;
+    const QUrl address = validAddress(addressText, &added.error);
+    if (!address.isValid()) return added;
+    QStringList folders = projectFolders;
+    if (!folders.contains(folder)) folders.prepend(folder);
+    added.existing = findLivePage(docsRoot, folders, address);
+    if (!added.existing.isEmpty()) return added;
+    const QString title = name.simplified().isEmpty() ? defaultName(address) : name.simplified();
+    const QByteArray stub = stubHtml(address, title);
+    if (stub.isEmpty()) {
+        added.error = QStringLiteral("The address is too long for a live page.");
+        return added;
+    }
+    const QString path = newPagePath(docsRoot, folder, title, address);
+    if (path.isEmpty()) {
+        added.error = QStringLiteral("%1 is not a source folder of the Project.").arg(folder);
+        return added;
+    }
+    if (!writeLibraryPage(docsRoot, path, stub, &added.error)) return added;
+    // Opened from here until the folder's PDFs carry it (Sync publishes it, they rebuild).
+    QString kept;
+    if (!rememberWrite(path, stub, &kept)) qWarning().noquote() << "Live page:" << kept;
+    added.path = path;
+    return added;
+}
+
+QStringList notesLinkingPage(const QString &docsRoot, const QString &page)
+{
+    QStringList notes;
+    const QString folder = htmlSourceFolder(page);
+    if (docsRoot.isEmpty() || folder.isEmpty()) return notes;
+    const QDir root(docsRoot);
+    // thoughts-html:<path> up to white space, a quote, a bracket, a brace or a backslash (as the
+    // proposal checks read them): \href{thoughts-html:...} in LaTeX, (thoughts-html:...) in Markdown.
+    static const QRegularExpression link(QStringLiteral("thoughts-html:([^\\s{}()<>\\[\\]\"'\\\\]+)"));
+    const QString pages = folder + QStringLiteral("/tex/support/html/");
+    QDirIterator files(root.filePath(folder), {QStringLiteral("*.tex"), QStringLiteral("*.md"), QStringLiteral("*.markdown")}, QDir::Files,
+                       QDirIterator::Subdirectories);
+    int read = 0;
+    while (files.hasNext() && read < 20000) {
+        const QFileInfo info(files.next());
+        const QString relative = root.relativeFilePath(info.absoluteFilePath());
+        if (relative.startsWith(pages) || info.isSymLink() || info.size() > 32 * 1024 * 1024) continue;
+        ++read;
+        QFile file(info.absoluteFilePath());
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const QString text = QString::fromUtf8(file.readAll());
+        if (!text.contains(QLatin1String("thoughts-html:"), Qt::CaseInsensitive)) continue;
+        for (auto it = link.globalMatch(text); it.hasNext();) {
+            const QString target = QUrl::fromPercentEncoding(it.next().captured(1).section(QLatin1Char('#'), 0, 0).toUtf8());
+            if (target == page) {
+                notes.append(relative);
+                break;
+            }
+        }
+    }
+    std::sort(notes.begin(), notes.end());
+    return notes;
+}
+
+QString pageRemovalsFile()
+{
+    // FedoraRepository keeps its Sync state, the publisher's with it, in <application data>/thoughts-server.
+    return QDir(Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/html-page-removals.json"));
+}
+
+bool removeLibraryPage(const QString &docsRoot, const QString &page, QString *error)
+{
+    const auto fail = [error](const QString &why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (!isHtmlSourcePath(page)) return fail(QStringLiteral("This is not a page of a source folder."));
+    const QString path = QDir(docsRoot).filePath(page);
+    const QFileInfo info(path);
+    if (docsRoot.isEmpty() || !info.isFile() || info.isSymLink()) return fail(QStringLiteral("The page %1 is not on this computer.").arg(page));
+    const QString sha = sha256OfFile(path, PageLimit);
+    if (sha.isEmpty()) return fail(QStringLiteral("Could not read the page %1.").arg(page));
+    // Recorded first: a page that went to the Trash unrecorded could come back with the next Sync.
+    QFile recordFile(pageRemovalsFile());
+    QJsonObject record;
+    if (recordFile.open(QIODevice::ReadOnly) && recordFile.size() < 4000000) record = QJsonDocument::fromJson(recordFile.readAll()).object();
+    recordFile.close();
+    const QJsonObject before = record;
+    QJsonObject removed = record.value(QStringLiteral("pages")).toObject();
+    removed.insert(page, sha);
+    record.insert(QStringLiteral("schema_version"), 1);
+    record.insert(QStringLiteral("pages"), removed);
+    const auto store = [](const QJsonObject &value) {
+        QDir().mkpath(QFileInfo(pageRemovalsFile()).path());
+        QSaveFile file(pageRemovalsFile());
+        return file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(value).toJson()) >= 0 && file.commit();
+    };
+    if (!store(record)) return fail(QStringLiteral("Could not remember that the page was removed."));
+    bool trashed = false;
+    if (const auto &trash = trashForTests()) {
+        trashed = trash(path);
+    } else if (!QStandardPaths::isTestModeEnabled()) {
+        trashed = QFile::moveToTrash(path);
+    }
+    if (!trashed) {
+        if (before.isEmpty()) QFile::remove(pageRemovalsFile());
+        else store(before);
+#ifdef Q_OS_WIN
+        return fail(QStringLiteral("Could not move %1 to the Recycle Bin.").arg(info.fileName()));
+#else
+        return fail(QStringLiteral("Could not move %1 to the Trash.").arg(info.fileName()));
+#endif
+    }
+    forgetWrite(page);
+    if (error) error->clear();
+    return true;
+}
+
+void setTrashForTests(const std::function<bool(const QString &file)> &trash)
+{
+    trashForTests() = trash;
+}
+
+QColor answeringColor(const QPalette &palette, bool text)
+{
+    const bool dark = palette.color(QPalette::Base).lightness() < 128;
+    if (text) return dark ? QColor(110, 205, 130) : QColor(26, 127, 55);
+    return dark ? QColor(70, 190, 100) : QColor(40, 167, 69);
+}
+
+QIcon pageKindIcon(PageKind kind, const QPalette &palette)
+{
+    const QColor ink = palette.color(QPalette::Text);
+    const QColor base = palette.color(QPalette::Base);
+    // One icon per kind and colours (tabs refresh often; the same icon keeps its cache key).
+    static QHash<QString, QIcon> drawn;
+    const QString key = QStringLiteral("%1/%2/%3").arg(int(kind)).arg(ink.rgba()).arg(base.rgba());
+    if (const auto found = drawn.constFind(key); found != drawn.constEnd()) return *found;
+    QIcon icon;
+    const QColor grey((ink.red() + base.red()) / 2, (ink.green() + base.green()) / 2, (ink.blue() + base.blue()) / 2);
+    for (int size : {16, 20, 24, 32, 40, 48, 64}) {
+        QPixmap pixmap(size, size);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(size / 24.0, size / 24.0);
+        painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        if (kind == PageKind::Saved) {
+            QPainterPath sheet;
+            sheet.moveTo(4, 2.5); sheet.lineTo(12, 2.5); sheet.lineTo(16.5, 7); sheet.lineTo(16.5, 10.5);
+            sheet.moveTo(10, 21.5); sheet.lineTo(4, 21.5); sheet.lineTo(4, 2.5);
+            painter.drawPath(sheet);
+            painter.drawPolyline(QPolygonF({QPointF(12, 2.5), QPointF(12, 7), QPointF(16.5, 7)}));
+            painter.drawEllipse(QPointF(16, 16), 5.5, 5.5);
+            painter.setPen(QPen(ink, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawEllipse(QPointF(16, 16), 2.2, 5.5);
+            painter.drawLine(QPointF(10.5, 16), QPointF(21.5, 16));
+        } else {
+            painter.drawEllipse(QPointF(12, 12), 8.5, 8.5);
+            painter.drawEllipse(QPointF(12, 12), 3.6, 8.5);
+            painter.drawLine(QPointF(3.5, 12), QPointF(20.5, 12));
+            painter.drawLine(QPointF(5.2, 7.5), QPointF(18.8, 7.5));
+            painter.drawLine(QPointF(5.2, 16.5), QPointF(18.8, 16.5));
+            if (kind != PageKind::Web) {
+                painter.setPen(QPen(base, 2));
+                painter.setBrush(base);
+                painter.drawEllipse(QPointF(18.5, 18.5), 4.6, 4.6);
+                if (kind == PageKind::Live) {
+                    painter.setPen(QPen(grey, 1.4));
+                    painter.setBrush(Qt::NoBrush);
+                    painter.drawEllipse(QPointF(18.5, 18.5), 3.2, 3.2);
+                } else {
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(kind == PageKind::LiveAnswering ? answeringColor(palette, false) : grey);
+                    painter.drawEllipse(QPointF(18.5, 18.5), 3.9, 3.9);
+                }
+            }
+        }
+        painter.end();
+        icon.addPixmap(pixmap);
+    }
+    drawn.insert(key, icon);
+    return icon;
 }
 }

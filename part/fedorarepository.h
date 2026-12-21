@@ -20,9 +20,12 @@
 #include <QVariantMap>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace Thoughts
@@ -191,7 +194,7 @@ public:
     void captureDocument(const QString &pdfStem);
     OKULARPART_EXPORT bool captureCommentRecords(const QString &docsRoot, const QString &pdfStem, const QList<QJsonObject> &records, const QString &verifiedFallbackPdfSha256 = QString(), const QSet<QString> &createdCommentIds = {});
     OKULARPART_EXPORT void syncNow(const QString &traceId = QString(), bool conditionalRenderCheck = true);
-    void syncDocument(const QString &target, bool publishSources, const QString &traceId = QString());
+    OKULARPART_EXPORT void syncDocument(const QString &target, bool publishSources, const QString &traceId = QString());
     OKULARPART_EXPORT ManualSyncState manualSyncState() const;
     QString manualSyncTarget() const;
     QString manualSyncOperationId() const;
@@ -298,6 +301,10 @@ public:
     // PDF build, records from another device), from one GET /v2/sync/state; changes nothing locally.
     // @p done gets that answer and a key naming the server state it was computed for.
     OKULARPART_EXPORT void checkRemoteWork(std::function<void(bool pending, const QString &stateKey)> done);
+    // Whether this computer has applied the server's operations and installed its source
+    // frontier. An agent can write then even if a PDF has changed since the last Sync.
+    // @p reason: "current", "sync_running", "remote_changes" or "unknown" (no server answer).
+    OKULARPART_EXPORT void checkSourcesCurrent(std::function<void(bool current, const QString &reason)> done);
     // The PDF builds a Sync left running on the server: each {id, target, documents}. A Sync of
     // the whole Library no longer waits for them; while Thoughts runs, one long poll follows the
     // first of them and remoteWorkFound announces the Sync that fetches the new PDFs.
@@ -515,7 +522,7 @@ private:
         QString error;
     };
 
-    explicit FedoraRepository(QString docsRoot, QObject *parent = nullptr);
+    OKULARPART_EXPORT explicit FedoraRepository(QString docsRoot, QObject *parent = nullptr);
     OKULARPART_EXPORT QJsonObject readRepositoryState() const;
     OKULARPART_EXPORT bool writeRepositoryState(const QJsonObject &state) const;
     QJsonObject withRenderStatusSnapshot(QJsonObject state) const;
@@ -574,12 +581,17 @@ private:
     Q_INVOKABLE bool libraryGenerationMatches(const QString &directory, const QJsonObject &generation) const;
     Q_INVOKABLE int garbageCollectLibraryGenerations();
     // Removes superseded Library generations using only the given state and
-    // pure file checks, so it may run on a detached thread.
-    OKULARPART_EXPORT static int collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds);
-    void scheduleLibraryGenerationCleanup(int delayMs);
+    // pure file checks, so it may run on a worker thread. Once stop is set it
+    // returns between steps (a directory, a PDF, a slice of the lsof wait).
+    OKULARPART_EXPORT static int collectObsoleteLibraryGenerations(const QString &docsRoot, const QJsonObject &state, qint64 minimumAgeSeconds,
+                                                                   const std::atomic_bool *stop = nullptr);
+    OKULARPART_EXPORT void scheduleLibraryGenerationCleanup(int delayMs);
+    // Stops the cleanup worker and waits for it: the destructor's, so the worker
+    // never runs on while the app exits (crash on quit, 11 Dec 2026).
+    void stopLibraryGenerationCleanup();
     void emitSyncTiming(const QString &key, const QString &message);
     Q_INVOKABLE void reconcileInterruptedWorkOnStartup();
-    static bool directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error);
+    static bool directoryMatchesLibraryGeneration(const QString &directory, const QJsonObject &generation, QString *error, const std::atomic_bool *stop = nullptr);
     static bool validateSourceIndex(const QByteArray &contents, const QJsonObject &library, QString *error);
     OKULARPART_EXPORT void finalizeLibraryGeneration(const QJsonObject &generation);
     void startPendingSourcePublication();
@@ -676,9 +688,9 @@ private:
     void finishPendingServerBuild(const QString &buildId, const QJsonObject &build);
     void announceRemoteWorkAfterPendingBuild();
     bool pendingServerBuildsSuppressRevisionChanges() const;
-    // checkRemoteWork's question. With whileBuildsPending a Library revision that changed
-    // only because a pending build progresses is not work.
-    OKULARPART_EXPORT void evaluateRemoteWork(bool whileBuildsPending, std::function<void(bool pending, const QString &stateKey)> done);
+    enum class RemoteWorkCheck { Poll, BuildFinished, Authoring };
+    bool hasCurrentSources(qint64 sourceFrontier);
+    OKULARPART_EXPORT void evaluateRemoteWork(RemoteWorkCheck check, std::function<void(bool pending, const QString &stateKey)> done);
     Q_INVOKABLE void completeManualSync(bool skipRenderStateRefresh = false);
     Thoughts::DesktopSyncStore *desktopSyncStore(QString *error = nullptr);
     OKULARPART_EXPORT bool sourceManifestMatchesAccepted(Thoughts::DesktopSyncStore *store, bool *matches, QString *error = nullptr);
@@ -866,8 +878,19 @@ private:
     QHash<QString, int> m_explicitTraceAttempts;
     QSet<QString> m_stoppedTraceWatches;
     bool m_libraryMutationRunning = false;
-    // Shared with detached cleanup workers, which may outlive this object.
+    // Shared with the cleanup worker, which outlives this object only when the
+    // destructor gave up waiting for it (stopLibraryGenerationCleanup).
     std::shared_ptr<std::atomic_bool> m_libraryGarbageCollecting = std::make_shared<std::atomic_bool>(false);
+    // What the scheduled cleanup's worker thread shares with the repository: its
+    // stop request, and when it has finished.
+    struct LibraryCleanupJob {
+        std::atomic_bool stop {false};
+        std::mutex mutex;
+        std::condition_variable finishedCondition;
+        bool finished = false;
+    };
+    std::shared_ptr<LibraryCleanupJob> m_libraryCleanupJob;
+    std::thread m_libraryCleanupThread;
     QString m_targetedBuildTarget;
     QString m_pendingLibraryBuildActivationTarget;
     QJsonObject m_targetActivationPublication;

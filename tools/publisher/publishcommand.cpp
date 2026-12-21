@@ -488,7 +488,15 @@ int publish(const ArgParse::Arguments &arguments, std::unique_ptr<ProgressReport
     const SourcePublisher::Report report = publisher.publishOnce();
     // The folders' HTML pages (protocol/html-pages.md 4): a page this computer added or changed goes to
     // Fedora's list, one Fedora added is installed before the build inputs below are read.
-    const HtmlPageSync pages = syncHtmlPages(api, Py::resolve(root), statePath, htmlPageFolders(publisher.paths()));
+    QStringList pageFolders = htmlPageFolders(publisher.paths());
+    // A run for one PDF selects only the authored sources its build reads. A page changed alone (a
+    // live page added in the Library, a snapshot) selects none, yet it is a page of that PDF's folder:
+    // until 11 Dec 2026 it went up as the PDF's build input and never onto the folder's list.
+    if (selectedProject && SourceOwner::isOwner(*selectedProject) && !pageFolders.contains(*selectedProject)) {
+        pageFolders.append(*selectedProject);
+        std::sort(pageFolders.begin(), pageFolders.end(), Py::codePointLess);
+    }
+    const HtmlPageSync pages = syncHtmlPages(api, Py::resolve(root), statePath, pageFolders);
     // From here the sources on disk are final for this run.
     registry.emplace();
     if (pages.changed() || !pages.errors.isEmpty()) {

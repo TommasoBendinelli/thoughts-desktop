@@ -146,6 +146,59 @@ std::optional<bool> loggedIn(const QByteArray &authStatusJson)
 
 // ---------------------------------------------------------------- the installation's tools
 
+namespace
+{
+// The macOS app's: the waker and its sign-in in <Contents>/Resources/tools, with a Python of the Mac's own.
+BundledTools resourceTools(const QDir &root, const QString &programFolder)
+{
+    BundledTools tools;
+    const QDir resources(root.filePath(QStringLiteral("Resources/tools")));
+    const QString waker = resources.filePath(QStringLiteral("waker/thoughts_reply_waker.py"));
+    const QString agentNotes = resources.filePath(QStringLiteral("mcp/agent_notes.py"));
+    if (!QFileInfo(waker).isFile() || !QFileInfo(agentNotes).isFile()) return tools;
+    tools.root = root.absolutePath();
+    tools.waker = waker;
+    tools.agentNotes = agentNotes;
+    tools.python = tools.pythonw = systemPython();
+    tools.thoughtsctl = QDir(programFolder).filePath(QStringLiteral("thoughtsctl"));
+    return tools;
+}
+}
+
+QString systemPython()
+{
+    const QString chosen = qEnvironmentVariable("THOUGHTS_PYTHON");
+    if (!chosen.isEmpty()) return isExecutableFile(chosen) ? QFileInfo(chosen).absoluteFilePath() : QString();
+#ifdef Q_OS_MACOS
+    const QStringList candidates {QDir::home().filePath(QStringLiteral("Library/Application Support/Thoughts/mcp-venv/bin/python3")),
+                                  QStringLiteral("/opt/homebrew/bin/python3"),
+                                  QStringLiteral("/usr/local/bin/python3"),
+                                  QStringLiteral("/Library/Frameworks/Python.framework/Versions/Current/bin/python3"),
+                                  QStringLiteral("/Library/Developer/CommandLineTools/usr/bin/python3"),
+                                  QStringLiteral("/Applications/Xcode.app/Contents/Developer/usr/bin/python3")};
+    for (const QString &candidate : candidates) {
+        if (isExecutableFile(candidate)) return candidate;
+    }
+#endif
+    return {};
+}
+
+bool thoughtsToolsRegistered()
+{
+    // Read once per file (the file can be large): again only when CLAUDE_CONFIG_DIR names another.
+    static QString readPath;
+    static bool registered = false;
+    const QString configured = qEnvironmentVariable("CLAUDE_CONFIG_DIR");
+    const QString path = configured.isEmpty() ? QDir::home().filePath(QStringLiteral(".claude.json")) : QDir(configured).filePath(QStringLiteral(".claude.json"));
+    if (path != readPath) {
+        readPath = path;
+        QFile file(path);
+        registered = file.open(QIODevice::ReadOnly)
+            && QJsonDocument::fromJson(file.readAll()).object().value(QLatin1String("mcpServers")).toObject().contains(serverName());
+    }
+    return registered;
+}
+
 bool BundledTools::hasTools() const
 {
     return QFileInfo(python).isFile() && QFileInfo(mcpServer).isFile();
@@ -173,7 +226,7 @@ BundledTools bundledTools(const QString &programFolder)
     QDir root(folder);
     if (!root.cdUp()) return tools;
     QFile file(root.filePath(QStringLiteral("tools/agent-tools.json")));
-    if (!file.open(QIODevice::ReadOnly)) return tools;
+    if (!file.open(QIODevice::ReadOnly)) return resourceTools(root, folder);
     const QJsonObject json = QJsonDocument::fromJson(file.readAll()).object();
     const auto inside = [&root](const QJsonValue &value) {
         const QString relative = value.toString();

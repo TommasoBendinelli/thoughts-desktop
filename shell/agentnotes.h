@@ -60,9 +60,41 @@ struct Reply {
     int photoHeight = 0;
     // What the answering agent may use (ReplySources); empty when the sender did not say.
     QString sources;
+    // Every photo of the reply, the first one too (server agent_note_reply_photo_lists_v1: the
+    // phone's + and the Mac's dropped, pasted or glasses pictures); a server before it: the one photo.
+    struct Photo {
+        QString url;
+        QString sha256;
+        QString mediaType;
+        QString capture;
+        int width = 0;
+        int height = 0;
+    };
+    QList<Photo> photos;
 
     bool hasPhoto() const { return !photoUrl.isEmpty(); }
     static std::optional<Reply> fromJson(const QJsonObject &json);
+};
+
+// A picture the person adds to a reply on this computer: dropped, pasted, chosen or taken with the
+// glasses. As the server takes it (agent_note_reply_photos_v1): JPEG or PNG, at most 20 MB, 8192 px
+// a side and 40 megapixels. Pictures already in that form, up to 4 MB, go as they are; others
+// (HEIC, TIFF, …, larger, or turned by their EXIF orientation) are drawn upright, at most 3072 px a
+// side (a glasses photo is 3264×2448), as JPEG (PNG when they have transparency).
+struct ReplyPhoto {
+    QByteArray bytes;
+    QString mediaType;  // image/jpeg or image/png
+    QString capture;  // the glasses' capture name (IMG_…), else empty
+    QSize size;
+    QImage thumbnail;  // for the reply box, at most 160 px high
+    static constexpr qint64 MaxBytes = 20 * 1024 * 1024;
+    static constexpr int MaxSide = 8192;
+    static constexpr qint64 MaxPixels = 40000000;
+    // Above this a picture is drawn again (smaller) rather than sent as it is.
+    static constexpr qint64 KeptBytes = 4 * 1024 * 1024;
+    static constexpr int DrawnSide = 3072;
+    static std::optional<ReplyPhoto> fromBytes(const QByteArray &bytes, const QString &capture, QString *error);
+    static std::optional<ReplyPhoto> fromImage(const QImage &image, QString *error);
 };
 
 // What the agent answering a reply may use to ground its answer, sent with every reply
@@ -120,7 +152,9 @@ struct Wake {
     QString state;  // "will_be_woken" or "waker_offline"
     QString role;
     QString machine;
+    QString deviceId;  // the device of the waker
     QString title;  // the session's; empty when the server has none
+    QString conversationId;  // the session's id; empty for a new session
     QString sessionState;  // idle, busy (running a task) or closed
     QString label;  // an owner's topic
     QDateTime fallbackAt;  // UTC; invalid when the server gave none
@@ -172,6 +206,7 @@ QString answerByCapability();
 struct AnswerLine {
     enum class Mark {
         Listening,  // an agent is listening and answers a reply
+        Working,  // the session that answers runs a task right now (its waker says "busy")
         Woken,  // a reply waker wakes the session that answers a reply (or messages it while it runs)
         Offline,  // the machine of the session that answers is offline; the study session answers later instead
         Waiting,  // the chosen agent is not listening; the Thoughts reply agent answers after a while
@@ -189,7 +224,13 @@ struct AnswerLine {
 // without "Change". @p reachable: the last request about who listens reached the server.
 // An agent that listens is named as before. Otherwise, when a reply waker would wake the session
 // that answers, the line names it (Wake::text); without a wake the line is as before.
-std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable);
+// @p working: the session that answers (answeringConversation) runs a task right now; the line
+// then says so ("<name> is working") instead of listening or being woken, unless its machine is
+// offline.
+std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable, bool working = false);
+// The sessions that live reply wakers report at work (state "busy": a turn runs, or a dialog
+// waits), by id, lowercase. A waker reports its sessions every 30 s or so.
+QSet<QString> busySessions(const QJsonObject &wakersAnswer);
 
 // One entry of the list "Change" opens.
 struct AnswerChoice {
@@ -255,6 +296,8 @@ struct Note {
     QString senderLabel() const;
     // origin.conversation_url when it is an https link, else empty.
     QUrl conversationUrl() const;
+    // origin.conversation_id, lowercase; empty when the sender named none.
+    QString conversationId() const;
 
     static std::optional<Note> fromJson(const QJsonObject &json);
 };
@@ -280,6 +323,9 @@ struct Recipient {
     // The label, with what the session is doing when it is not simply waiting: "· busy",
     // "· closed", "· offline" (its machine's waker is not live).
     QString choiceText() const;
+    // New Note's To: which agent and which computer, "<title> · Claude Code on <machine>" (also Codex,
+    // Antigravity); without a kind "<title> · <machine>".
+    QString whereText() const;
 };
 // A note's message holds at most this many characters (agent-notes.md, the server refuses more).
 constexpr int MaxMessageCharacters = 4000;
@@ -291,6 +337,10 @@ constexpr int MaxCopyForAgentCharacters = 60000;
 // open sessions (idle, busy) before closed ones, then the most recently active first. A session
 // with wakeable false is left out (its waker cannot wake it).
 QList<Recipient> recipients(const QJsonObject &wakersAnswer);
+// The sessions a new note can go to (New Note's To:, user 11 Dec 2026: only agents available now,
+// the most recent first): those of live wakers that are running (idle or busy), the most recently
+// active first. A closed session or one of a machine whose waker stopped beating is left out.
+QList<Recipient> availableRecipients(const QList<Recipient> &sessions);
 // The same as kept between runs (AgentSessionList's cache), and back.
 QJsonArray recipientsJson(const QList<Recipient> &sessions);
 QList<Recipient> recipientsFromJson(const QJsonArray &json);
@@ -349,6 +399,93 @@ struct ContinuedConversation {
 // a topic owner or another conversation answers; nobody listening, so another agent may take it).
 // Before the server says who listens (or when it cannot tell), the note's own conversation.
 std::optional<ContinuedConversation> continuedConversation(const Note &note, const std::optional<ListeningAnswer> &answer);
+// The conversation that answers a reply to @p note, lowercase: the listening agent (the user's
+// choice first), else the session a reply waker wakes, else the note's own conversation; empty
+// when none is known (a responder without a session, a connector agent).
+QString answeringConversation(const Note &note, const std::optional<ListeningAnswer> &answer);
+
+// A page's or reply's handling (protocol/agent-notes.md endpoint 13, GET
+// /v1/agent-notes/handling/{item_id}; "Who answers", "Wakers"): the agent that took it, the agents
+// that covered it when it arrived, and the session a reply waker wakes for it.
+struct Handling {
+    struct Claim {
+        QString deviceId;
+        QString conversationId;  // lowercase; empty for an agent of a whole device
+        QString role;  // sender, owner, responder, or answered (an answer seen as its claim)
+        QDateTime claimedAt;
+        QString answerNoteId;  // the answer, when the claim is one
+    };
+    // An agent that covered the item when it arrived: a listener, or a session a waker wakes.
+    struct Coverer {
+        QString role;
+        QString deviceId;
+        QString conversationId;  // lowercase
+        QString label;  // a topic owner's
+        QString title;  // a woken session's
+        bool live = false;  // it still covers the item
+        bool woken = false;  // a reply waker wakes it
+    };
+    QDateTime arrivedAt;
+    std::optional<Claim> claim;
+    QList<Coverer> coveredBy;
+    std::optional<Wake> wakeTarget;
+    QString inferredAnswerNoteId;  // an answer the server found for an item nobody claimed
+
+    // Nothing for an answer without item_id.
+    static std::optional<Handling> fromJson(const QJsonObject &json);
+};
+
+// A session a reply waker reported (GET /v1/agent-notes/wakers): enough to name it and to say whether it runs.
+struct KnownSession {
+    QString title;
+    QString machine;  // its waker's machine
+    QString state;  // idle, busy or closed
+    bool wakerLive = false;  // its waker beat lately
+};
+// Every session of a wakers answer by its id (lowercase); a session two wakers list keeps the live one's record.
+QHash<QString, KnownSession> knownSessions(const QJsonObject &wakersAnswer);
+
+// Where a page the user sent stands: who it went to and whether that agent answered it, works on
+// it now, will be woken, cannot be woken, or what else it waits for. From the page's handling (who took it, who a
+// waker wakes), the sessions the reply wakers report and the notes this computer has (an answer is a
+// note of the same conversation sent after the page).
+struct PageDelivery {
+    enum class State {
+        Answered,  // the agent sent a note after the page
+        Working,  // the session runs a task now (its waker says "busy"), perhaps on the page
+        Woken,  // a reply waker wakes the session with the page
+        NewSession,  // a new session starts for it (no study session runs, or the user asked for one)
+        Offline,  // the machine of the session is offline; it answers when it is back
+        Listening,  // an agent listens and takes it by itself
+        Chat,  // a chat no waker can wake (claude.ai or ChatGPT through the connector): it answers when opened
+        ServerAgent,  // a session the Thoughts server runs
+        NoAnswer,  // the session took it and is done, but no note came (it may have answered with a proposal)
+        Nobody,  // no agent took it or listens
+    };
+    State state = State::Nobody;
+    QString to;  // "Agent Study on the server"; empty when nobody is known
+    QString name;  // the agent alone: "Agent Study"
+    QString conversationId;  // the session's, lowercase; empty when none is known
+    QString status;  // "answered at 12:57", "Agent Study is working", "will be woken"…
+    QString shortStatus;  // the list's: "answered", "working", "will be woken"…
+    QString answerNoteId;  // the answer, when this computer has it or the server named it
+    bool warning = false;  // nobody will answer unless the user acts
+    bool muted = false;  // the answer comes later, or no note may come
+
+    // The line under the page: "To: Agent Study on the server · answered at 12:57".
+    QString text() const;
+    // The list's line after the time: "You → Agent Study · answered".
+    QString listText() const;
+};
+// A page that has waited this long with nobody taking it is not taken any more (a waker watches an
+// item 12 hours).
+constexpr int PageWaitHours = 12;
+// A session that took a page this long ago, is not at work and sent no note is done with it.
+constexpr int PageTakenMinutes = 5;
+// Where @p page stands, or nothing for what is not the user's own listed page, and before its
+// handling is known (a server without handling records never tells).
+std::optional<PageDelivery> pageDelivery(const Note &page, const std::optional<Handling> &handling, const QHash<QString, KnownSession> &sessions,
+                                         const QList<Note> &notes, const QDateTime &now);
 
 // The notes of a GET /v1/agent-notes answer ({"notes": [...]}), in the server's order
 // (newest first). Records without note_id are skipped; anything else unreadable is an error.
@@ -591,6 +728,36 @@ public:
     void checkListening(const QString &noteId);
     // The same, unless the server answered about this note less than @p maximumAgeMs ago.
     void checkListeningIfOlder(const QString &noteId, int maximumAgeMs);
+    // Whether the session with this conversation id runs a task right now, as reply wakers last
+    // reported it (GET /v1/agent-notes/wakers); false before any answer and for an empty id.
+    bool isWorking(const QString &conversationId) const;
+    // Asks the reply wakers' sessions (a view on screen asks every few seconds), unless the server
+    // answered less than @p maximumAgeMs ago or a request is on its way; workingChanged follows a
+    // change.
+    void checkWorkingIfOlder(int maximumAgeMs);
+    // Records the sessions at work, lowercase ids (tests). Emits workingChanged when they changed.
+    void setBusySessions(const QSet<QString> &sessions);
+    // Records a wakers answer: the sessions at work and every session the wakers report (tests;
+    // checkWorkingIfOlder records the server's). Emits workingChanged when anything changed.
+    void setWakers(const QJsonObject &wakersAnswer);
+    // The sessions the reply wakers reported last, by id (lowercase).
+    QHash<QString, KnownSession> sessions() const { return m_sessions; }
+
+    // A page's or reply's handling, as the server last said it; nothing before any answer.
+    std::optional<Handling> handling(const QString &itemId) const;
+    // Asks the server who has a page or reply (endpoint 13); deliveryChanged follows a change.
+    void checkHandling(const QString &itemId);
+    // Asks about the user's own pages whose answer may still change: the newest few sent within
+    // PagesWatchedDays that this computer does not know answered, each unless the server answered
+    // about it less than @p maximumAgeMs ago. A page known to be taken long ago is asked once.
+    void checkPagesIfOlder(int maximumAgeMs);
+    // Records a handling answer (tests). Emits deliveryChanged when it changed.
+    void setHandling(const QString &itemId, const Handling &handling);
+    // Where a page the user sent stands (AgentNotes::pageDelivery), once the server said who has it
+    // and the wakers answered; nothing before, and for what is not such a page.
+    std::optional<PageDelivery> pageDelivery(const QString &noteId) const;
+    static constexpr int PagesWatchedDays = 7;
+    static constexpr int PagesPerCheck = 6;
     // Records an answer (tests). Emits listeningChanged when it changed.
     void setAnswer(const QString &noteId, const ListeningAnswer &answer);
     // Records what the server said when it took a reply: whether an agent listens and which, and
@@ -625,7 +792,16 @@ public:
         QString error;  // the last failure, until the next try
         QString replyId;  // kept for a retry of the same reply (the server answers it once)
         QByteArray sentContent;
+        QList<ReplyPhoto> photos;  // pictures added to the reply, in order
     };
+    // A reply carries at most this many pictures (the server's limit), and this many bytes of
+    // them: the whole request, the note's picture and base64 included, stays under the server's
+    // 32 MB.
+    static constexpr int MaxReplyPhotos = 8;
+    static constexpr qint64 MaxReplyPhotoBytes = 16 * 1024 * 1024;
+    // Adds @p photo to the note's reply draft; false, with the reason, when it may not take more.
+    bool addDraftPhoto(const QString &noteId, const ReplyPhoto &photo, QString *error = nullptr);
+    void removeDraftPhoto(const QString &noteId, int index);
     // The note's draft, made on first use. The pointer stays valid until the reply is sent.
     std::shared_ptr<Draft> draft(const QString &noteId);
     std::shared_ptr<Draft> existingDraft(const QString &noteId) const { return m_drafts.value(noteId); }
@@ -660,6 +836,7 @@ public:
         // The message goes exactly as it is (Send to Agent: Copy for agent's text), not trimmed.
         bool verbatim = false;
     };
+    void sendPageWithPictures(const Page &page, const QList<ReplyPhoto> &pictures, std::function<void(bool ok, const QString &error)> done);
     void sendPage(const Page &page, std::function<void(bool ok, const QString &error)> done = {});
 
     // Deletes the note on the server (for every device) and here.
@@ -709,6 +886,10 @@ Q_SIGNALS:
     void listeningChanged(const QString &noteId);
     // Whether "Change" is offered, can be used now, or a choice is on its way changed.
     void answerOptionsChanged();
+    // The sessions at work changed (isWorking).
+    void workingChanged();
+    // What the server says about who has a page or reply changed (handling).
+    void deliveryChanged(const QString &itemId);
     void foregroundChanged(bool foreground);
     // The choice of what the agent may use changed (in any view).
     void replySourcesChanged();
@@ -779,6 +960,15 @@ private:
     bool m_capabilitiesAsked = false;  // a request in flight
     QDateTime m_capabilitiesAnsweredAt;
     bool m_serverReachable = true;
+    QSet<QString> m_busySessions;  // lowercase conversation ids
+    QDateTime m_busyAnsweredAt;
+    bool m_busyAsked = false;  // a request in flight
+    QHash<QString, KnownSession> m_sessions;
+    bool m_sessionsKnown = false;  // the wakers were asked once (answered or not)
+    QHash<QString, Handling> m_handling;
+    QHash<QString, QDateTime> m_handlingAt;  // when the server last answered about each item
+    QSet<QString> m_handlingAsked;  // requests in flight
+    bool m_handlingUnsupported = false;  // a server without handling records
 };
 
 // Human labels shared by the window and notifications.

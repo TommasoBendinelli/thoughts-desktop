@@ -224,6 +224,8 @@ private Q_SLOTS:
     // A part's fedoraRemoteWorkFound: a PDF build that a Sync left running on the
     // server has ended. Every part of every window says so; one Sync starts.
     void remoteWorkAnnounced(bool pending, const QString &stateKey);
+    // The gateway part's answer to checkFedoraSourcesCurrent (checkSourcesCurrent).
+    void sourcesCurrentChecked(const QString &requestId, bool current, const QString &reason);
     void fileOpen();
     void openFromUrl();
 
@@ -335,6 +337,11 @@ private Q_SLOTS:
     void renderLinkedPdf();
     void openLastPdfBuild();
     void showSyncOperations();
+    // Open Web App (15 Dec 2026): Thoughts Web in the browser, on what the active tab shows.
+    void openWebApp();
+    // The Library PDF of the active tab at its page, a live page or web tab as its Thoughts Web
+    // link, else Thoughts Web's Library; empty without a server address.
+    QUrl webAppUrl() const;
     void showSyncOperationLogs(const QString &operationId);
     void retrySyncOperation(const QString &operationId);
     void beginSourceConflictResolution();
@@ -461,13 +468,15 @@ private:
     // text feedback on the PDF version on screen. The tab menu and File > Copy for Agent use it.
     void copyTabForAgent(int tab);
     // What Copy for agent copies for @p tab (empty when it has no local file).
-    QString agentTextOfTab(int tab);
+    enum class AgentTextMode { Copy, Handoff, Polish };
+    QString agentTextOfTab(int tab, AgentTextMode mode = AgentTextMode::Copy);
     // Send to Agent for @p tab (its menu's Send to Agent, File > Send to Agent): at once, without a
-    // dialog, exactly what Copy for agent copies, with the page on screen as Send Page to Agent draws
+    // dialog, the actionable feedback for this version, with the page on screen as Send Page to Agent draws
     // it (an HTML page's tab: the page as its web view shows it), to @p session
     // (origin.conversation_id, copy_for_agent); remembered as the last session.
     // The reader says "Sent to <session>" (or why not) in its notice; @p done hears the same.
-    void sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done = {});
+    void sendTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, std::function<void(bool ok, const QString &notice)> done = {},
+                          AgentTextMode mode = AgentTextMode::Handoff);
     // sendTabToSession for an HTML page's tab: @p text with the picture its Part takes of the page.
     void sendHtmlPageTabToSession(int tab, const Thoughts::AgentNotes::Recipient &session, const QString &text,
                                   const std::function<void(bool ok, const QString &notice)> &tell, const QString &titlePrefix = QStringLiteral("Copy for agent"),
@@ -479,12 +488,14 @@ private:
     void sendQuestionToSession(const QPointer<KParts::ReadWritePart> &part, const Thoughts::AgentNotes::Recipient &session, const QJsonObject &request);
     // Pictures asked of page tabs' Parts (requestHtmlAttachmentPicture), by request id.
     QHash<QString, std::function<void(const QImage &)>> m_htmlPagePictureRequests;
+    // checkSourcesCurrent's waiting answers, by request id.
+    QHash<QString, std::function<void(const QJsonObject &)>> m_sourcesCurrentRequests;
     // File > Send to Last Agent (⌘⇧A): to the session sent to last; none yet: the sessions to pick
     // from, in a menu over the reader.
     void sendTabToLastSession(int tab);
     // @p menu: the sessions (AgentSessionList), a click sending @p tab's page (asked when clicked),
     // in the order of their proposals on @p tab's document.
-    void fillSendToAgentMenu(QMenu *menu, std::function<int()> tab);
+    void fillSendToAgentMenu(QMenu *menu, std::function<int()> tab, AgentTextMode mode = AgentTextMode::Handoff);
     // @p tab's document as Send to Agent's order reads it: its source and the other documents'.
     Thoughts::AgentNotes::DocumentSources documentSourcesOfTab(int tab) const;
     // Every proposal the record store at @p storePath ever held (pending, and decided ones as they
@@ -637,6 +648,10 @@ private:
     bool openPdfVersion(const QString &pdfPath, const QString &title, int page, const QVariantList &regions, bool current, QString *error);
     void clearReviewMasks();
     QJsonObject handleSyncCommandRequest(const QJsonObject &request);
+    // thoughtsctl sources-current: whether this computer's sources are current, so that an agent's
+    // proposal is written at once instead of after a Sync. Answers later, at the latest after
+    // SourcesCurrentTimeoutMs; anything but a fresh "nothing to pull" from the server is false.
+    void checkSourcesCurrent(std::function<void(const QJsonObject &answer)> answer);
     QJsonObject startSyncCommand(const QString &target);
     QJsonObject deleteCommentCommand(const QJsonObject &request);
     // thoughtsctl resolve-source-conflict: the resolver's queued resolution, without its dialogs.
@@ -711,6 +726,7 @@ private:
     // Writes what the caches hold to the developer log.
     static void recordCacheSizes();
     void checkRemoteWork();
+    void startRemoteChangeSync(const QString &stateKey, bool buildFinished);
     void reconcileOrphanedManualSync();
     void reloadAllXML();
     void materializeMainToolBar();
@@ -751,7 +767,8 @@ private:
     Thoughts::ReaderDisplayTitleStore *m_readerDisplayTitles = nullptr;
     void refreshReaderTabTitles();
     // A reader tab's icon: a dot while its Part keeps an earlier version on screen (a newer one is
-    // ready), else its document type's (none where tabs are pills of their title).
+    // ready); a page's tab what the page is (a saved copy, a live page); else its document type's
+    // (none where tabs are pills of their title).
     QIcon readerTabIcon(int tab) const;
     // The dot of a tab that keeps an earlier version (one icon, so tests can tell it).
     static QIcon keptVersionTabIcon();
@@ -890,6 +907,9 @@ private:
     bool m_mainToolBarCenteringScheduled = false;
     bool m_pdfSyncStatusUpdateScheduled = false;
     int m_activatingTab = -1;
+    // Set while createGUI() rebuilds the window for a tab: the sidebar dock's hide and show then are KXMLGUI's,
+    // not the reader's, and must not reach the sidebar's Show action (see setActiveTab()).
+    bool m_rebuildingTabGui = false;
     QList<QPointer<QAction>> m_materializedMainToolBarLayoutActions;
     TabDropOverlay *m_tabDropOverlay = nullptr;
 

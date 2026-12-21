@@ -20,6 +20,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
@@ -83,6 +84,7 @@ QByteArray signatureOf(const QList<Note> &notes)
         }
         for (const Reply &reply : note.replies) {
             for (const QString &field : {reply.id, reply.message, reply.imageSha256, QString::number(reply.strokeCount), reply.photoSha256}) add(field);
+            for (const Reply::Photo &photo : reply.photos) add(photo.sha256);
         }
         hash.addData(QByteArrayView("\x1e", 1));
     }
@@ -122,7 +124,100 @@ std::optional<Reply> Reply::fromJson(const QJsonObject &json)
         reply.photoWidth = intValue(photo, "width");
         reply.photoHeight = intValue(photo, "height");
     }
+    const auto photoOf = [](const QJsonObject &record) {
+        Reply::Photo each;
+        each.url = record.value(QLatin1String("url")).toString();
+        each.sha256 = record.value(QLatin1String("sha256")).toString();
+        each.mediaType = record.value(QLatin1String("media_type")).toString(QStringLiteral("image/jpeg"));
+        each.capture = record.value(QLatin1String("capture")).toString();
+        each.width = intValue(record, "width");
+        each.height = intValue(record, "height");
+        return each;
+    };
+    for (const QJsonValue &value : json.value(QLatin1String("photos")).toArray()) {
+        const Reply::Photo each = photoOf(value.toObject());
+        if (!each.url.isEmpty()) reply.photos.append(each);
+    }
+    // A server before photo lists: its one photo.
+    if (reply.photos.isEmpty() && !photo.isEmpty() && !reply.photoUrl.isEmpty()) reply.photos.append(photoOf(photo));
     return reply;
+}
+
+std::optional<ReplyPhoto> ReplyPhoto::fromBytes(const QByteArray &bytes, const QString &capture, QString *error)
+{
+    QBuffer buffer;
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    reader.setAutoTransform(true);
+    const QByteArray format = reader.format().toLower();
+    const QSize size = reader.size();
+    const bool upright = reader.transformation() == QImageIOHandler::TransformationNone;
+    const bool kept = (format == "jpeg" || format == "jpg" || format == "png") && upright && size.isValid() && size.width() <= MaxSide && size.height() <= MaxSide
+        && qint64(size.width()) * size.height() <= MaxPixels && bytes.size() <= KeptBytes;
+    if (kept) {
+        ReplyPhoto photo;
+        photo.bytes = bytes;
+        photo.mediaType = format == "png" ? QStringLiteral("image/png") : QStringLiteral("image/jpeg");
+        photo.capture = capture;
+        photo.size = size;
+        reader.setScaledSize(size.height() > 160 ? size.scaled(QSize(size.width(), 160), Qt::KeepAspectRatio) : size);
+        photo.thumbnail = reader.read();
+        if (photo.thumbnail.isNull()) {
+            if (error) *error = i18n("This picture cannot be read.");
+            return std::nullopt;
+        }
+        return photo;
+    }
+    const QImage image = reader.read();
+    if (image.isNull()) {
+        if (error) *error = format.isEmpty() ? i18n("This file is not a picture Thoughts can read.") : i18n("This picture cannot be read.");
+        return std::nullopt;
+    }
+    auto photo = fromImage(image, error);
+    if (photo) photo->capture = capture;
+    return photo;
+}
+
+std::optional<ReplyPhoto> ReplyPhoto::fromImage(const QImage &source, QString *error)
+{
+    if (source.isNull()) {
+        if (error) *error = i18n("This picture cannot be read.");
+        return std::nullopt;
+    }
+    QImage image = source;
+    if (image.width() > DrawnSide || image.height() > DrawnSide) image = image.scaled(DrawnSide, DrawnSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    image.setDevicePixelRatio(1.0);
+    const auto encode = [](const QImage &picture, const char *format, int quality) {
+        QByteArray encoded;
+        QBuffer out(&encoded);
+        out.open(QIODevice::WriteOnly);
+        picture.save(&out, format, quality);
+        return encoded;
+    };
+    ReplyPhoto photo;
+    // Transparency (a screenshot of a window, a diagram) stays as PNG while it is not too large.
+    if (image.hasAlphaChannel()) {
+        photo.bytes = encode(image, "PNG", -1);
+        photo.mediaType = QStringLiteral("image/png");
+    }
+    if (photo.bytes.isEmpty() || photo.bytes.size() > KeptBytes) {
+        QImage flat(image.size(), QImage::Format_RGB32);
+        flat.fill(Qt::white);
+        {
+            QPainter painter(&flat);
+            painter.drawImage(0, 0, image);
+        }
+        photo.bytes = encode(flat, "JPEG", 90);
+        photo.mediaType = QStringLiteral("image/jpeg");
+    }
+    if (photo.bytes.isEmpty() || photo.bytes.size() > MaxBytes) {
+        if (error) *error = i18n("This picture is too large to send.");
+        return std::nullopt;
+    }
+    photo.size = image.size();
+    photo.thumbnail = image.height() > 160 ? image.scaledToHeight(160, Qt::SmoothTransformation) : image;
+    return photo;
 }
 
 Listening listeningFromJson(const QJsonObject &json)
@@ -261,7 +356,9 @@ std::optional<Wake> Wake::fromJson(const QJsonObject &json)
     if (wake.role != SenderRole && wake.role != OwnerRole && wake.role != ResponderRole) return std::nullopt;
     wake.machine = json.value(QLatin1String("machine")).toString();
     if (wake.machine.trimmed().isEmpty()) return std::nullopt;
+    wake.deviceId = json.value(QLatin1String("device_id")).toString();
     wake.title = json.value(QLatin1String("title")).toString().trimmed().left(120);
+    wake.conversationId = json.value(QLatin1String("conversation_id")).toString().trimmed().toLower();
     wake.sessionState = json.value(QLatin1String("session_state")).toString();
     wake.label = agentLabel(json);
     wake.fallbackAt = parseTime(json.value(QLatin1String("fallback_at")));
@@ -321,7 +418,7 @@ QString answerByCapability()
     return QStringLiteral("agent_note_answer_by_v1");
 }
 
-std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable)
+std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answer, bool canChange, bool reachable, bool working)
 {
     if (!answer || (answer->state == Listening::Unknown && !answer->wake)) return std::nullopt;
     AnswerLine line;
@@ -329,7 +426,15 @@ std::optional<AnswerLine> answerLine(const std::optional<ListeningAnswer> &answe
     line.changeEnabled = canChange && reachable;
     // With a choice the server says "listening" exactly while the chosen agent is live.
     const std::optional<Agent> &named = answer->answerBy ? answer->answerBy : answer->coverer;
-    if (namesTheListener(answer->state, named, answer->wake)) {
+    const bool listener = namesTheListener(answer->state, named, answer->wake);
+    // The session that answers runs a task: what the user waits for may be under way.
+    if (working && (listener || (answer->wake && answer->wake->willBeWoken() && !answer->wake->newSession))) {
+        line.mark = AnswerLine::Mark::Working;
+        const QString name = listener ? (named ? named->name() : i18n("An agent")) : answer->wake->name();
+        line.text = i18nc("@info an agent's or a session's name", "%1 is working", name);
+        return line;
+    }
+    if (listener) {
         line.mark = AnswerLine::Mark::Listening;
         line.text = named ? i18nc("@info an agent's name", "%1 is listening", named->name()) : i18n("An agent is listening");
     } else if (answer->wake) {
@@ -440,6 +545,11 @@ QString Note::senderLabel() const
     return agent;
 }
 
+QString Note::conversationId() const
+{
+    return origin.value(QLatin1String("conversation_id")).toString().trimmed().toLower();
+}
+
 QUrl Note::conversationUrl() const
 {
     const QUrl url(origin.value(QLatin1String("conversation_url")).toString(), QUrl::StrictMode);
@@ -477,6 +587,35 @@ QString Recipient::choiceText() const
     return label();
 }
 
+QString Recipient::whereText() const
+{
+    const QString name = title.trimmed().isEmpty() ? i18nc("@item a Claude session without a title", "Session %1", sessionId.left(8)) : title.simplified();
+    const QString value = kind.trimmed().toLower();
+    const QString agent = value.isEmpty()                      ? QString()
+        : value == QLatin1String("codex")                     ? QStringLiteral("Codex")
+        : value == QLatin1String("antigravity")               ? QStringLiteral("Antigravity")
+                                                               : QStringLiteral("Claude Code");
+    if (agent.isEmpty()) return machine.isEmpty() ? name : i18nc("@item session title · machine", "%1 · %2", name, machine);
+    if (machine.isEmpty()) return i18nc("@item session title · its agent (Claude Code, Codex, Antigravity)", "%1 · %2", name, agent);
+    return i18nc("@item session title · its agent on its machine", "%1 · %2 on %3", name, agent, machine);
+}
+
+QSet<QString> busySessions(const QJsonObject &wakersAnswer)
+{
+    QSet<QString> busy;
+    for (const QJsonValue &waker : wakersAnswer.value(QLatin1String("wakers")).toArray()) {
+        const QJsonObject record = waker.toObject();
+        // A waker that stopped beating says nothing about now.
+        if (!record.value(QLatin1String("live")).toBool()) continue;
+        for (const QJsonValue &value : record.value(QLatin1String("sessions")).toArray()) {
+            const QJsonObject session = value.toObject();
+            const QString id = session.value(QLatin1String("session_id")).toString().trimmed().toLower();
+            if (!id.isEmpty() && session.value(QLatin1String("state")).toString() == QLatin1String("busy")) busy.insert(id);
+        }
+    }
+    return busy;
+}
+
 QList<Recipient> recipients(const QJsonObject &wakersAnswer)
 {
     QList<Recipient> result;
@@ -509,6 +648,21 @@ QList<Recipient> recipients(const QJsonObject &wakersAnswer)
                      return false;
                  }),
                  result.end());
+    return result;
+}
+
+QList<Recipient> availableRecipients(const QList<Recipient> &sessions)
+{
+    QList<Recipient> result;
+    QSet<QString> seen;
+    for (const Recipient &session : sessions) {
+        if (!session.live || session.state == QLatin1String("closed") || seen.contains(session.sessionId)) continue;
+        seen.insert(session.sessionId);
+        result.append(session);
+    }
+    std::stable_sort(result.begin(), result.end(), [](const Recipient &a, const Recipient &b) {
+        return a.lastActive.isValid() && (!b.lastActive.isValid() || a.lastActive > b.lastActive);
+    });
     return result;
 }
 
@@ -610,6 +764,300 @@ SessionMenu sessionMenu(const QList<Recipient> &sessions, const QHash<QString, P
         if (!shown.contains(index)) menu.more.append(sessions.at(index));
     }
     return menu;
+}
+
+QString answeringConversation(const Note &note, const std::optional<ListeningAnswer> &answer)
+{
+    if (answer) {
+        const std::optional<Agent> &named = answer->answerBy ? answer->answerBy : answer->coverer;
+        if (namesTheListener(answer->state, named, answer->wake) && named && !named->conversationId.isEmpty()) return named->conversationId.trimmed().toLower();
+        if (answer->wake && !answer->wake->conversationId.isEmpty()) return answer->wake->conversationId;
+        // Someone else answers (a responder, a topic's owner, the user's choice): not the note's own session.
+        if (answer->answerBy || (named && named->role != SenderRole)) return {};
+    }
+    return note.conversationId();
+}
+
+std::optional<Handling> Handling::fromJson(const QJsonObject &json)
+{
+    if (json.value(QLatin1String("item_id")).toString().isEmpty()) return std::nullopt;
+    Handling handling;
+    handling.arrivedAt = parseTime(json.value(QLatin1String("arrived_at")));
+    const QJsonObject claim = json.value(QLatin1String("claim")).toObject();
+    if (!claim.isEmpty()) {
+        handling.claim = Claim{claim.value(QLatin1String("device_id")).toString(),
+                               claim.value(QLatin1String("conversation_id")).toString().trimmed().toLower(),
+                               claim.value(QLatin1String("role")).toString(),
+                               parseTime(claim.value(QLatin1String("claimed_at"))),
+                               claim.value(QLatin1String("answer_note_id")).toString()};
+    }
+    for (const QJsonValue &value : json.value(QLatin1String("covered_by")).toArray()) {
+        const QJsonObject entry = value.toObject();
+        Coverer coverer;
+        coverer.role = entry.value(QLatin1String("role")).toString();
+        if (coverer.role.isEmpty()) coverer.role = entry.value(QLatin1String("responder")).toBool() ? QString(ResponderRole) : QString(SenderRole);
+        coverer.deviceId = entry.value(QLatin1String("device_id")).toString();
+        coverer.conversationId = entry.value(QLatin1String("conversation_id")).toString().trimmed().toLower();
+        coverer.label = agentLabel(entry);
+        coverer.title = entry.value(QLatin1String("title")).toString().trimmed().left(120);
+        coverer.live = entry.value(QLatin1String("live")).toBool();
+        coverer.woken = entry.value(QLatin1String("woken")).toBool();
+        handling.coveredBy.append(coverer);
+    }
+    handling.wakeTarget = Wake::fromJson(json.value(QLatin1String("wake_target")).toObject());
+    handling.inferredAnswerNoteId = json.value(QLatin1String("inferred_answer_note_id")).toString();
+    return handling;
+}
+
+QHash<QString, KnownSession> knownSessions(const QJsonObject &wakersAnswer)
+{
+    QHash<QString, KnownSession> sessions;
+    for (const QJsonValue &waker : wakersAnswer.value(QLatin1String("wakers")).toArray()) {
+        const QJsonObject record = waker.toObject();
+        const QString machine = record.value(QLatin1String("machine")).toString();
+        const bool live = record.value(QLatin1String("live")).toBool();
+        for (const QJsonValue &value : record.value(QLatin1String("sessions")).toArray()) {
+            const QJsonObject session = value.toObject();
+            const QString id = session.value(QLatin1String("session_id")).toString().trimmed().toLower();
+            if (id.isEmpty()) continue;
+            const auto known = sessions.constFind(id);
+            if (known != sessions.cend() && (known->wakerLive || !live)) continue;
+            sessions.insert(id, {session.value(QLatin1String("title")).toString().simplified().left(120), machine, session.value(QLatin1String("state")).toString(), live});
+        }
+    }
+    return sessions;
+}
+
+namespace
+{
+constexpr QLatin1StringView ConnectorDevice{"connector"};
+constexpr QLatin1StringView ServerAgentPrefix{"server-agent:"};
+
+// The first note that answers a page: a note (not the user's own page) the agent sent after it
+// arrived, from the same conversation, or, for an agent of a whole device, from that device on the
+// same document or card. The notes run newest first.
+const Note *answerTo(const Note &page, const QDateTime &arrived, const QString &conversation, const QString &device, const QList<Note> &notes)
+{
+    const Note *answer = nullptr;
+    for (const Note &candidate : notes) {
+        if (candidate.id == page.id || candidate.isPhonePage() || candidate.deleted || !candidate.createdAt.isValid() || candidate.createdAt <= arrived) continue;
+        bool matches = false;
+        if (!conversation.isEmpty()) {
+            matches = candidate.conversationId() == conversation;
+        } else if (!device.isEmpty() && candidate.senderDeviceId == device) {
+            matches = (!page.documentId.isEmpty() && candidate.documentId == page.documentId) || (!page.reviewCardId.isEmpty() && candidate.reviewCardId == page.reviewCardId);
+        }
+        if (matches && (!answer || candidate.createdAt < answer->createdAt)) answer = &candidate;
+    }
+    return answer;
+}
+}
+
+QString PageDelivery::text() const
+{
+    if (to.isEmpty()) {
+        QString line = status;
+        if (!line.isEmpty()) line[0] = line.at(0).toUpper();
+        return line;
+    }
+    return i18nc("@info who a page went to · where its answer stands", "To: %1 · %2", to, status);
+}
+
+QString PageDelivery::listText() const
+{
+    if (name.isEmpty()) return i18nc("@info the user · where the answer to their page stands", "You · %1", shortStatus);
+    return i18nc("@info the user → who their page went to · where its answer stands", "You → %1 · %2", name, shortStatus);
+}
+
+std::optional<PageDelivery> pageDelivery(const Note &page, const std::optional<Handling> &handling, const QHash<QString, KnownSession> &sessions,
+                                         const QList<Note> &notes, const QDateTime &now)
+{
+    if (!page.isPhonePage() || page.isUnlisted() || !handling) return std::nullopt;
+    PageDelivery delivery;
+    const QDateTime arrived = handling->arrivedAt.isValid() ? handling->arrivedAt : page.createdAt;
+    const std::optional<Handling::Claim> &claim = handling->claim;
+    const std::optional<Wake> &wake = handling->wakeTarget;
+
+    // Who has it: the agent that took it, else the session a reply waker wakes for it, else an agent
+    // that listens and takes it by itself.
+    QString conversation;
+    QString device;
+    QString role;
+    QString label;
+    QString title;
+    QString machine;
+    bool listener = false;
+    if (claim) {
+        conversation = claim->conversationId;
+        device = claim->deviceId;
+        role = claim->role;
+    } else if (wake) {
+        conversation = wake->conversationId;
+        device = wake->deviceId;
+        role = wake->role;
+        label = wake->label;
+        title = wake->title;
+        machine = wake->machine;
+    } else {
+        for (const Handling::Coverer &coverer : handling->coveredBy) {
+            if (!coverer.live || coverer.woken) continue;
+            conversation = coverer.conversationId;
+            device = coverer.deviceId;
+            role = coverer.role;
+            label = coverer.label;
+            listener = true;
+            break;
+        }
+    }
+    // What the server knows of the session it is for, and what a waker reports of it.
+    if (!conversation.isEmpty()) {
+        if (wake && wake->conversationId == conversation) {
+            if (title.isEmpty()) title = wake->title;
+            if (machine.isEmpty()) machine = wake->machine;
+            if (label.isEmpty()) label = wake->label;
+        }
+        for (const Handling::Coverer &coverer : handling->coveredBy) {
+            if (coverer.conversationId != conversation) continue;
+            if (title.isEmpty()) title = coverer.title;
+            if (label.isEmpty()) label = coverer.label;
+        }
+    }
+    const auto knownAt = conversation.isEmpty() ? sessions.cend() : sessions.constFind(conversation);
+    const KnownSession *known = knownAt == sessions.cend() ? nullptr : &*knownAt;
+    if (known) {
+        if (!known->title.isEmpty()) title = known->title;
+        machine = known->machine;
+    }
+    const bool serverAgent = conversation.startsWith(ServerAgentPrefix);
+    // A chat no reply waker can wake: an agent through the connector (claude.ai, ChatGPT) that no waker
+    // reports. Only said once some waker reported its sessions: without them nothing is known.
+    const bool chat = !serverAgent && !known && !sessions.isEmpty() && device == ConnectorDevice && role != ResponderRole
+                      && !(wake && wake->conversationId == conversation && !conversation.isEmpty());
+    const bool startsSession = page.origin.value(QLatin1String("start_session")).toBool();
+
+    // Its name.
+    if (serverAgent) {
+        delivery.name = i18n("Server agent");
+        delivery.to = delivery.name;
+    } else if (!claim && ((wake && wake->newSession) || startsSession)) {
+        delivery.to = i18nc("@info who a page went to", "a new session");
+    } else if (!title.isEmpty()) {
+        delivery.name = title;
+        delivery.to = machine.isEmpty() ? title : i18nc("@info a session's title, its machine", "%1 on %2", title, wakerMachineName(machine));
+    } else if (!conversation.isEmpty() && known) {
+        delivery.name = i18nc("@info a session without a title", "Session %1", conversation.left(8));
+        delivery.to = i18nc("@info a session's title, its machine", "%1 on %2", delivery.name, wakerMachineName(machine));
+    } else if (chat) {
+        if (label.isEmpty()) {
+            delivery.name = i18nc("@info who a page went to", "a connector chat");
+            delivery.to = i18nc("@info who a page went to", "a chat through the connector (claude.ai or ChatGPT)");
+        } else {
+            delivery.name = i18nc("@info a topic's agent, by the topic", "%1 agent", label);
+            delivery.to = i18nc("@info a topic's agent, by the topic", "%1 agent, a chat through the connector (claude.ai or ChatGPT)", label);
+        }
+    } else if (role == OwnerRole) {
+        delivery.name = label.isEmpty() ? i18n("The topic's agent") : i18nc("@info a topic's agent, by the topic", "%1 agent", label);
+        delivery.to = delivery.name;
+    } else if (role == ResponderRole) {
+        delivery.name = i18n("Thoughts reply agent");
+        delivery.to = delivery.name;
+    } else if (!device.isEmpty()) {
+        delivery.name = i18nc("@info an agent, its device", "an agent on %1", device);
+        delivery.to = delivery.name;
+    }
+    delivery.conversationId = conversation;
+
+    // Its answer.
+    QString answerId = claim ? claim->answerNoteId : QString();
+    if (answerId.isEmpty()) answerId = handling->inferredAnswerNoteId;
+    const Note *answer = nullptr;
+    for (const Note &candidate : notes) {
+        if (!answerId.isEmpty() && candidate.id == answerId) answer = &candidate;
+    }
+    if (!answer && (!conversation.isEmpty() || !device.isEmpty())) answer = answerTo(page, arrived, conversation, device, notes);
+    if (answer || !answerId.isEmpty()) {
+        delivery.state = PageDelivery::State::Answered;
+        delivery.answerNoteId = answer ? answer->id : answerId;
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "answered");
+        if (answer && answer->createdAt.isValid()) {
+            const QDateTime local = answer->createdAt.toLocalTime();
+            const QLocale locale;
+            delivery.status = local.date() == now.toLocalTime().date()
+                                  ? i18nc("@info a time of today", "answered at %1", locale.toString(local.time(), QLocale::ShortFormat))
+                                  : i18nc("@info a date and time", "answered %1", locale.toString(local, QLocale::ShortFormat));
+        } else {
+            delivery.status = delivery.shortStatus;
+        }
+        return delivery;
+    }
+
+    const QString name = delivery.name.isEmpty() ? i18n("The agent") : delivery.name;
+    const bool wakerOffline = (known && !known->wakerLive) || (!known && wake && wake->conversationId == conversation && !wake->willBeWoken());
+    if (serverAgent) {
+        delivery.state = PageDelivery::State::ServerAgent;
+        delivery.status = i18nc("@info", "the Thoughts server runs it");
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "on the server");
+    } else if (chat) {
+        delivery.state = PageDelivery::State::Chat;
+        delivery.status = i18nc("@info", "no waker can start it: open that chat to get an answer");
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "open the chat");
+        delivery.warning = true;
+    } else if (known && known->wakerLive && known->state == QLatin1String("busy")) {
+        delivery.state = PageDelivery::State::Working;
+        delivery.status = i18nc("@info a session's name", "%1 is working", name);
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "working");
+    } else if (!claim && ((wake && wake->newSession) || startsSession)) {
+        delivery.state = PageDelivery::State::NewSession;
+        delivery.status = i18nc("@info", "waiting for the session to start");
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "session starting");
+    } else if (wakerOffline) {
+        delivery.state = PageDelivery::State::Offline;
+        QString machineName = wakerMachineName(machine.isEmpty() && wake ? wake->machine : machine);
+        if (!machineName.isEmpty()) machineName[0] = machineName.at(0).toUpper();
+        const QDateTime fallbackAt = !claim && wake ? wake->fallbackAt : QDateTime();
+        delivery.status = fallbackAt.isValid()
+                              ? i18nc("@info a machine, a time of day", "%1 is offline; the study session answers at %2 if it is still offline", machineName,
+                                      QLocale().toString(fallbackAt.toLocalTime().time(), QLocale::ShortFormat))
+                              : i18nc("@info a machine", "%1 is offline; it answers when it is back", machineName);
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "offline");
+        delivery.muted = true;
+    } else if (claim) {
+        const bool done = claim->claimedAt.isValid() && claim->claimedAt.secsTo(now) >= PageTakenMinutes * 60;
+        if (done) {
+            // It took the page and is not at work: it may have answered in its own chat or with a proposal.
+            delivery.state = PageDelivery::State::NoAnswer;
+            delivery.status = i18nc("@info", "no note back yet");
+            delivery.shortStatus = i18nc("@info where the answer to a page stands", "no note yet");
+            delivery.muted = true;
+        } else if (known) {
+            delivery.state = PageDelivery::State::Woken;
+            delivery.status = i18nc("@info", "being woken");
+            delivery.shortStatus = delivery.status;
+        } else {
+            delivery.state = PageDelivery::State::Listening;
+            delivery.status = i18nc("@info", "it took the page");
+            delivery.shortStatus = i18nc("@info where the answer to a page stands", "taken");
+        }
+    } else if (wake) {
+        delivery.state = PageDelivery::State::Woken;
+        delivery.status = wake->sessionState == QLatin1String("busy") ? i18nc("@info", "it takes the page when it finishes its current task") : i18nc("@info", "will be woken");
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "will be woken");
+    } else if (listener) {
+        delivery.state = PageDelivery::State::Listening;
+        delivery.status = i18nc("@info", "listening");
+        delivery.shortStatus = delivery.status;
+    } else {
+        delivery.state = PageDelivery::State::Nobody;
+        if (arrived.isValid() && arrived.secsTo(now) >= PageWaitHours * 3600) {
+            delivery.status = i18nc("@info", "no agent took it");
+            delivery.muted = true;
+        } else {
+            delivery.status = i18nc("@info", "no agent is listening right now");
+            delivery.warning = true;
+        }
+        delivery.shortStatus = i18nc("@info where the answer to a page stands", "no agent");
+    }
+    return delivery;
 }
 
 std::optional<ContinuedConversation> continuedConversation(const Note &note, const std::optional<ListeningAnswer> &answer)
@@ -1572,6 +2020,41 @@ void Center::setDraftMessage(const QString &noteId, const QString &message)
     Q_EMIT draftChanged(noteId);
 }
 
+bool Center::addDraftPhoto(const QString &noteId, const ReplyPhoto &photo, QString *error)
+{
+    if (!note(noteId)) {
+        if (error) *error = i18n("This note is no longer listed.");
+        return false;
+    }
+    const auto current = draft(noteId);
+    if (current->sending) {
+        if (error) *error = i18n("The reply is being sent.");
+        return false;
+    }
+    if (current->photos.size() >= MaxReplyPhotos) {
+        if (error) *error = i18np("A reply carries at most 1 picture.", "A reply carries at most %1 pictures.", MaxReplyPhotos);
+        return false;
+    }
+    qint64 total = photo.bytes.size();
+    for (const ReplyPhoto &added : std::as_const(current->photos)) total += added.bytes.size();
+    if (total > MaxReplyPhotoBytes) {
+        if (error) *error = i18n("The pictures are too large together for one reply (at most %1 MB).", MaxReplyPhotoBytes / (1024 * 1024));
+        return false;
+    }
+    current->photos.append(photo);
+    current->error.clear();
+    Q_EMIT draftChanged(noteId);
+    return true;
+}
+
+void Center::removeDraftPhoto(const QString &noteId, int index)
+{
+    const auto current = existingDraft(noteId);
+    if (!current || current->sending || index < 0 || index >= current->photos.size()) return;
+    current->photos.removeAt(index);
+    Q_EMIT draftChanged(noteId);
+}
+
 void Center::draftDrawingChanged(const QString &noteId)
 {
     if (m_drafts.contains(noteId)) Q_EMIT draftChanged(noteId);
@@ -1677,7 +2160,7 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
     const bool pictured = !image.isEmpty();
     const AnnotationDocument strokes = !current->drawing.isNull() ? current->drawing : AnnotationDocument(size.width(), size.height());
     const QString message = current->message.trimmed();
-    if (!pictured && message.isEmpty()) {
+    if (!pictured && message.isEmpty() && current->photos.isEmpty()) {
         finishReply(noteId, false, i18n("Write something to send."));
         return;
     }
@@ -1689,6 +2172,10 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
     if (pictured) hash.addData(strokes.toJson());
     hash.addData(message.toUtf8());
     hash.addData(sources.toUtf8());
+    for (const ReplyPhoto &photo : std::as_const(current->photos)) {
+        hash.addData(photo.bytes);
+        hash.addData(photo.capture.toUtf8());
+    }
     const QByteArray content = hash.result();
     // A retry of the same reply keeps its id: the server answers it once.
     if (current->replyId.isEmpty() || current->sentContent != content) current->replyId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1699,6 +2186,16 @@ void Center::postReply(const QString &noteId, const QByteArray &image, const QSt
         body.insert(QStringLiteral("strokes"), QJsonDocument::fromJson(strokes.toJson()).object());
     }
     if (!message.isEmpty()) body.insert(QStringLiteral("message"), message);
+    // One picture as "photo", which every server with reply photos takes; several as "photos"
+    // (agent_note_reply_photo_lists_v1).
+    QJsonArray photos;
+    for (const ReplyPhoto &photo : std::as_const(current->photos)) {
+        QJsonObject record{{QStringLiteral("media_type"), photo.mediaType}, {QStringLiteral("data_base64"), QString::fromLatin1(photo.bytes.toBase64())}};
+        if (!photo.capture.isEmpty()) record.insert(QStringLiteral("capture"), photo.capture);
+        photos.append(record);
+    }
+    if (photos.size() == 1) body.insert(QStringLiteral("photo"), photos.first());
+    else if (!photos.isEmpty()) body.insert(QStringLiteral("photos"), photos);
     // A server before agent_note_reply_sources_v1 ignores it, and its agents use everything.
     body.insert(QStringLiteral("sources"), sources);
     m_client->post(QStringLiteral("/v1/agent-notes/%1/replies").arg(noteId), body, this, [this, noteId](const Client::WriteResult &result) {
@@ -1760,6 +2257,123 @@ void Center::checkListeningIfOlder(const QString &noteId, int maximumAgeMs)
 {
     const QDateTime answered = m_answeredAt.value(noteId);
     if (!answered.isValid() || answered.msecsTo(m_clock()) >= maximumAgeMs) checkListening(noteId);
+}
+
+bool Center::isWorking(const QString &conversationId) const
+{
+    return !conversationId.isEmpty() && m_busySessions.contains(conversationId.trimmed().toLower());
+}
+
+void Center::checkWorkingIfOlder(int maximumAgeMs)
+{
+    if (m_busyAsked || (m_busyAnsweredAt.isValid() && m_busyAnsweredAt.msecsTo(m_clock()) < maximumAgeMs)) return;
+    m_busyAsked = true;
+    m_client->wakers(this, [this](const std::optional<QJsonObject> &answer, const QString &) {
+        m_busyAsked = false;
+        m_busyAnsweredAt = m_clock();
+        // Without an answer nobody is known to work: no dot rather than a stale one.
+        setWakers(answer ? *answer : QJsonObject());
+    });
+}
+
+void Center::setBusySessions(const QSet<QString> &sessions)
+{
+    if (sessions == m_busySessions) return;
+    m_busySessions = sessions;
+    Q_EMIT workingChanged();
+}
+
+void Center::setWakers(const QJsonObject &wakersAnswer)
+{
+    const QSet<QString> busy = busySessions(wakersAnswer);
+    const QHash<QString, KnownSession> sessions = knownSessions(wakersAnswer);
+    const auto same = [](const KnownSession &a, const KnownSession &b) {
+        return a.title == b.title && a.machine == b.machine && a.state == b.state && a.wakerLive == b.wakerLive;
+    };
+    bool changed = !m_sessionsKnown || busy != m_busySessions || sessions.size() != m_sessions.size();
+    for (auto it = sessions.cbegin(); !changed && it != sessions.cend(); ++it) {
+        const auto known = m_sessions.constFind(it.key());
+        changed = known == m_sessions.cend() || !same(*known, *it);
+    }
+    m_sessionsKnown = true;
+    if (!changed) return;
+    m_busySessions = busy;
+    m_sessions = sessions;
+    Q_EMIT workingChanged();
+}
+
+std::optional<Handling> Center::handling(const QString &itemId) const
+{
+    const auto known = m_handling.constFind(itemId);
+    return known == m_handling.cend() ? std::nullopt : std::optional<Handling>(*known);
+}
+
+void Center::checkHandling(const QString &itemId)
+{
+    if (itemId.isEmpty() || m_handlingUnsupported || m_handlingAsked.contains(itemId)) return;
+    m_handlingAsked.insert(itemId);
+    m_client->handling(itemId, this, [this, itemId](const Client::WriteResult &result) {
+        m_handlingAsked.remove(itemId);
+        // A server before claims has no such route: it never tells.
+        if (result.failure == Client::Failure::Unsupported) m_handlingUnsupported = true;
+        if (result.failure != Client::Failure::None) return;
+        if (const auto handling = Handling::fromJson(result.json)) setHandling(itemId, *handling);
+    });
+}
+
+void Center::checkPagesIfOlder(int maximumAgeMs)
+{
+    if (m_handlingUnsupported) return;
+    const QDateTime now = m_clock();
+    int asked = 0;
+    // The list runs newest first.
+    for (const Note &page : std::as_const(m_notes)) {
+        if (asked >= PagesPerCheck) break;
+        if (!page.isPhonePage() || page.isUnlisted() || !page.createdAt.isValid()) continue;
+        if (page.createdAt.secsTo(now) > qint64(PagesWatchedDays) * 24 * 3600) break;
+        if (m_handlingAsked.contains(page.id)) continue;
+        const auto known = m_handling.constFind(page.id);
+        if (known != m_handling.cend()) {
+            const auto delivery = pageDelivery(page.id);
+            if (delivery && delivery->state == PageDelivery::State::Answered) continue;
+            // Who took it no longer changes (a hand-over comes within the hour); nobody takes a page waiting this long.
+            if (known->claim && known->claim->claimedAt.isValid() && known->claim->claimedAt.secsTo(now) > 3600) continue;
+            if (!known->claim && page.createdAt.secsTo(now) > qint64(PageWaitHours) * 3600) continue;
+            const QDateTime answered = m_handlingAt.value(page.id);
+            if (answered.isValid() && answered.msecsTo(now) < maximumAgeMs) continue;
+        }
+        checkHandling(page.id);
+        ++asked;
+    }
+}
+
+void Center::setHandling(const QString &itemId, const Handling &handling)
+{
+    const auto same = [](const Handling &a, const Handling &b) {
+        const bool sameClaim = a.claim.has_value() == b.claim.has_value()
+            && (!a.claim
+                || (a.claim->deviceId == b.claim->deviceId && a.claim->conversationId == b.claim->conversationId && a.claim->role == b.claim->role
+                    && a.claim->claimedAt == b.claim->claimedAt && a.claim->answerNoteId == b.claim->answerNoteId));
+        const bool sameCoverers = std::equal(a.coveredBy.cbegin(), a.coveredBy.cend(), b.coveredBy.cbegin(), b.coveredBy.cend(), [](const Handling::Coverer &x, const Handling::Coverer &y) {
+            return x.role == y.role && x.deviceId == y.deviceId && x.conversationId == y.conversationId && x.label == y.label && x.title == y.title && x.live == y.live
+                && x.woken == y.woken;
+        });
+        return sameClaim && sameCoverers && a.arrivedAt == b.arrivedAt && sameWake(a.wakeTarget, b.wakeTarget) && a.inferredAnswerNoteId == b.inferredAnswerNoteId
+            && (!a.wakeTarget || (a.wakeTarget->conversationId == b.wakeTarget->conversationId && a.wakeTarget->newSession == b.wakeTarget->newSession));
+    };
+    const auto known = m_handling.constFind(itemId);
+    const bool changed = known == m_handling.cend() || !same(*known, handling);
+    m_handling.insert(itemId, handling);
+    m_handlingAt.insert(itemId, m_clock());
+    if (changed) Q_EMIT deliveryChanged(itemId);
+}
+
+std::optional<PageDelivery> Center::pageDelivery(const QString &noteId) const
+{
+    if (!m_sessionsKnown) return std::nullopt;
+    const auto page = note(noteId);
+    if (!page) return std::nullopt;
+    return AgentNotes::pageDelivery(*page, handling(noteId), m_sessions, m_notes, m_clock());
 }
 
 void Center::setAnswer(const QString &noteId, const ListeningAnswer &answer)
@@ -1854,22 +2468,84 @@ void Center::finishReply(const QString &noteId, bool ok, const QString &error)
     if (auto done = m_replyCallbacks.take(noteId)) done(ok, error);
 }
 
+// New notes have a single image on every client. Keep the annotated page above the pictures,
+// in selection order, and fit the whole sheet within the server's image limits.
+static QImage noteSheet(const QImage &page, const QList<ReplyPhoto> &photos)
+{
+    const int columns = photos.size() > 2 ? 2 : 1;
+    const int gap = 16;
+    const int width = qBound(1600, qMax(page.width(), columns * 1280), 3200);
+    const int cell = (width - (columns - 1) * gap) / columns;
+    QSize pageSize = page.size();
+    if (pageSize.width() > width || pageSize.height() > 4096) pageSize.scale(width, 4096, Qt::KeepAspectRatio);
+    int height = pageSize.height();
+    QList<QRect> boxes;
+    for (int i = 0; i < photos.size(); i += columns) {
+        if (height) height += gap;
+        int rowHeight = 0;
+        for (int j = 0; j < columns && i + j < photos.size(); ++j) {
+            QSize size = photos.at(i + j).size;
+            if (size.width() > cell || size.height() > 1800) size.scale(cell, 1800, Qt::KeepAspectRatio);
+            boxes.append(QRect(QPoint(j * (cell + gap) + (cell - size.width()) / 2, height), size));
+            rowHeight = qMax(rowHeight, size.height());
+        }
+        height += rowHeight;
+    }
+    const double scale = qMin(1.0, double(ReplyPhoto::MaxSide) / height);
+    QImage sheet(qRound(width * scale), qRound(height * scale), QImage::Format_RGB32);
+    if (sheet.isNull()) return {};
+    sheet.fill(Qt::white);
+    QPainter painter(&sheet);
+    painter.scale(scale, scale);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (!page.isNull()) painter.drawImage(QRect(QPoint((width - pageSize.width()) / 2, 0), pageSize), page);
+    for (int i = 0; i < photos.size(); ++i) {
+        const QImage photo = QImage::fromData(photos.at(i).bytes);
+        if (photo.isNull()) return {};
+        painter.drawImage(boxes.at(i), photo);
+    }
+    return sheet;
+}
+
 void Center::sendPage(const Page &page, std::function<void(bool, const QString &)> done)
 {
-    // New Note with no document open: words alone (server agent_note_text_pages_v1, 29 Nov 2026).
-    const bool pictured = !page.image.isNull();
+    sendPageWithPictures(page, {}, std::move(done));
+}
+
+void Center::sendPageWithPictures(const Page &page, const QList<ReplyPhoto> &pictures, std::function<void(bool, const QString &)> done)
+{
+    const bool pictured = !page.image.isNull() || !pictures.isEmpty();
     const QString words = page.verbatim ? page.message : page.message.trimmed();
     if (!pictured && words.isEmpty()) {
         if (done) done(false, i18n("Write something to send."));
         return;
     }
-    const bool drawn = pictured && !page.drawing.isNull() && !page.drawing.isEmpty();
-    QByteArray png;
-    if (pictured) {
-        const QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
-        QBuffer buffer(&png);
-        buffer.open(QIODevice::WriteOnly);
-        image.save(&buffer, "PNG");
+    const bool drawn = !page.image.isNull() && !page.drawing.isNull() && !page.drawing.isEmpty();
+    QByteArray bytes;
+    QString type = QStringLiteral("image/png");
+    if (page.image.isNull() && pictures.size() == 1) {
+        bytes = pictures.first().bytes;
+        type = pictures.first().mediaType;
+    } else if (pictured) {
+        QImage image = drawn ? page.drawing.composite(page.image) : page.image.convertToFormat(QImage::Format_RGB32);
+        if (!pictures.isEmpty()) image = noteSheet(image, pictures);
+        const auto encode = [&](const char *format, int quality) {
+            QBuffer buffer(&bytes);
+            buffer.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            return image.save(&buffer, format, quality);
+        };
+        if (pictures.isEmpty()) encode("PNG", -1);
+        else {
+            type = QStringLiteral("image/jpeg");
+            for (const int quality : {95, 85, 70}) {
+                if (encode("JPEG", quality) && bytes.size() <= ReplyPhoto::MaxBytes) break;
+                bytes.clear();
+            }
+        }
+    }
+    if (pictured && (bytes.isEmpty() || bytes.size() > ReplyPhoto::MaxBytes)) {
+        if (done) done(false, i18n("Could not prepare the picture. Try smaller images."));
+        return;
     }
     // As the phone's study mode: a note from this device, origin.kind "phone_page".
     QJsonObject origin{{QStringLiteral("kind"), QStringLiteral("phone_page")},
@@ -1888,7 +2564,7 @@ void Center::sendPage(const Page &page, std::function<void(bool, const QString &
                      {QStringLiteral("origin"), origin}};
     if (pictured)
         body.insert(QStringLiteral("image"),
-                    QJsonObject{{QStringLiteral("media_type"), QStringLiteral("image/png")}, {QStringLiteral("data_base64"), QString::fromLatin1(png.toBase64())}});
+                    QJsonObject{{QStringLiteral("media_type"), type}, {QStringLiteral("data_base64"), QString::fromLatin1(bytes.toBase64())}});
     if (!words.isEmpty()) body.insert(QStringLiteral("message"), words);
     if (!page.documentId.isEmpty()) body.insert(QStringLiteral("document_id"), page.documentId);
     if (!page.documentFilename.isEmpty()) body.insert(QStringLiteral("document_filename"), page.documentFilename);

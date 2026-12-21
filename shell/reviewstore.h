@@ -280,6 +280,11 @@ bool askedAfter(const TagGroup &group);
 bool isTextGroup(const TagGroup &group);
 // A number row (4 Dec 2026, Completion 0-100%): a slider over every whole number of its range.
 bool isRangeGroup(const TagGroup &group);
+// A group of tags without steps (14 Dec 2026, Setup: Computer, Phone, Glasses, Voice): asked before
+// the answer, each tag is its own button and one is picked, as on the phone; no slider between them.
+bool isChoiceGroup(const TagGroup &group);
+// What the before step picks one of in @p group: its steps, or the tags of a choice group.
+QStringList beforeSteps(const TagGroup &group);
 // The tag a number row records for @p value: "37%" for 37 with unit "%".
 QString rangeTag(const TagGroup &group, int value);
 // The number @p tag stands for in the number row @p group, or nothing when it is no value of it.
@@ -539,7 +544,7 @@ bool rememberShown(const QList<Notice> &notices, const QDateTime &now, const QSt
 // answers given on other versions are left out; deleted records and undone answers too. Empty when
 // there is none.
 QString agentVersionFeedback(const QList<ReviewCard> &cards, const QList<QJsonObject> &answerFeedback, const QList<QJsonObject> &textFeedback,
-                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256);
+                             const QList<ReviewTags::TagGroup> &groups, const QString &pdfSha256, bool actionableOnly = false);
 // "Copy for agent" on an HTML page's tab: the document feedback of @p textFeedback given in the page
 // @p path (its Library path) on its version @p pageSha256, without comments, then what each kind
 // asks of the agent. Empty when there is none.

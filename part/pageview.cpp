@@ -690,6 +690,18 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     // create and initialize private storage structure
     d = new PageViewPrivate(this);
     d->document = document;
+    // Browse, Zoom and Magnifier are no longer offered (no Tools menu, no shortcuts, 18 Dec 2026): a
+    // reader left in one of them starts in Text Selection.
+    switch (Okular::Settings::mouseMode()) {
+    case Okular::Settings::EnumMouseMode::Browse:
+    case Okular::Settings::EnumMouseMode::Zoom:
+    case Okular::Settings::EnumMouseMode::Magnifier:
+        Okular::Settings::setMouseMode(Okular::Settings::EnumMouseMode::TextSelect);
+        Okular::Settings::self()->save();
+        break;
+    default:
+        break;
+    }
     d->mouseMode = Okular::Settings::mouseMode();
     d->mouseAnnotation = new MouseAnnotation(this, document);
     d->messageWindow = new PageViewMessage(this);
@@ -1159,7 +1171,7 @@ void PageView::setupViewerActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_drag"), d->aMouseNormal);
     connect(d->aMouseNormal, &QAction::triggered, this, &PageView::slotSetMouseNormal);
     d->aMouseNormal->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseNormal, QKeySequence(Qt::CTRL | Qt::Key_1));
+    // Browse, Zoom and Magnifier stay as internal modes only: no menu and no shortcut reach them.
     d->aMouseNormal->setActionGroup(d->mouseModeActionGroup);
     d->aMouseNormal->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Browse);
 
@@ -1167,7 +1179,6 @@ void PageView::setupViewerActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_zoom"), d->aMouseZoom);
     connect(d->aMouseZoom, &QAction::triggered, this, &PageView::slotSetMouseZoom);
     d->aMouseZoom->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseZoom, QKeySequence(Qt::CTRL | Qt::Key_2));
     d->aMouseZoom->setActionGroup(d->mouseModeActionGroup);
     d->aMouseZoom->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Zoom);
 
@@ -1288,7 +1299,6 @@ void PageView::setupActions(KActionCollection *ac)
     ac->addAction(QStringLiteral("mouse_magnifier"), d->aMouseMagnifier);
     connect(d->aMouseMagnifier, &QAction::triggered, this, &PageView::slotSetMouseMagnifier);
     d->aMouseMagnifier->setCheckable(true);
-    ac->setDefaultShortcut(d->aMouseMagnifier, Qt::CTRL | Qt::Key_6);
     d->aMouseMagnifier->setActionGroup(d->mouseModeActionGroup);
     d->aMouseMagnifier->setChecked(Okular::Settings::mouseMode() == Okular::Settings::EnumMouseMode::Magnifier);
 
@@ -3208,6 +3218,14 @@ void PageView::setHtmlPagePencil(std::function<void()> drawOnPage)
     d->htmlPagePencil = std::move(drawOnPage);
 }
 
+void PageView::setHtmlPageDrawing(bool drawing)
+{
+    if (!d->aMouseDraw) return;
+    if (drawing) d->aMouseDraw->setChecked(true);
+    else if (QAction *inUse = mouseModeAction()) inUse->setChecked(true);
+    else d->aMouseDraw->setChecked(false);
+}
+
 void PageView::applyShownInsteadToTools()
 {
     // Before setupActions there are no tools of the reader to grey out.
@@ -3234,7 +3252,7 @@ void PageView::applyShownInsteadToTools()
         tool.action->setToolTip(pdf ? tool.tip : elsewhere);
     }
     if (d->aMouseModeMenu) d->aMouseModeMenu->setEnabled(pdf && d->hasPages);
-    // The pencil draws on a snapshot of an HTML attachment page; the HTML edition keeps no drawings.
+    // The pencil draws on an HTML attachment page where it is shown; the HTML edition keeps no drawings.
     d->aMouseDraw->setEnabled(d->hasPages && d->shownInstead != ShownInstead::HtmlEdition);
     d->aMouseDraw->setToolTip(d->shownInstead == ShownInstead::HtmlEdition ? elsewhere
                                   : d->shownInstead == ShownInstead::HtmlPage ? i18n("Draw on This Page")
@@ -4516,6 +4534,14 @@ bool PageView::undoLastAnnotation()
     return true;
 }
 
+bool PageView::shiftTapPencil()
+{
+    if (!d->aMouseDraw || !d->aMouseDraw->isEnabled() || d->shownInstead != ShownInstead::Nothing || d->passageChange || d->items.isEmpty() || !drawingsVisible())
+        return false;
+    d->aMouseDraw->trigger();
+    return true;
+}
+
 void PageView::stopDrawing()
 {
     (d->modeBeforeDrawing == Okular::Settings::EnumMouseMode::RectSelect ? d->aMouseSelect : d->aMouseTextSelect)->trigger();
@@ -4597,25 +4623,6 @@ void PageView::slotSetMouseTextBox()
     }
     // As in Preview: each press puts a new box on the page in view, ready to type.
     insertTextBox();
-    viewport()->update();
-}
-
-void PageView::addTextBoxAt(const QPoint &eventPos)
-{
-    // "Add Feedback" in the menu of a click on the page: a text box there, with the Text tool on.
-    if (!drawingsVisible() || hiddenAnswerArea().contains(QPointF(eventPos))) return;
-    if (d->mouseMode != Okular::Settings::EnumMouseMode::TextBox) {
-        if (d->mouseMode != Okular::Settings::EnumMouseMode::Draw) d->modeBeforeDrawing = d->mouseMode;
-        selectionClear();
-        textSelectionClear();
-        d->mouseMode = Okular::Settings::EnumMouseMode::TextBox;
-        d->aMouseTextBox->setChecked(true);
-        updateCursor();
-        if (d->annotator) {
-            d->annotator->detachAnnotation();
-        }
-    }
-    editTextBox(QString(), eventPos);
     viewport()->update();
 }
 
@@ -5265,10 +5272,7 @@ QString PageView::passageChangeFeedbackId() const
 void PageView::showPassageChangeBanner()
 {
     if (d->passageBanner) d->passageBanner->deleteLater();
-    auto *banner = new QFrame(viewport());
-    banner->setObjectName(QStringLiteral("feedbackPassageBanner"));
-    banner->setAttribute(Qt::WA_StyledBackground, true);
-    banner->setStyleSheet(QStringLiteral("QFrame#feedbackPassageBanner { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }"));
+    auto *banner = newBottomBanner(QStringLiteral("feedbackPassageBanner"));
     auto *layout = new QHBoxLayout(banner);
     layout->setContentsMargins(12, 6, 8, 6);
     layout->setSpacing(8);
@@ -5286,11 +5290,30 @@ void PageView::showPassageChangeBanner()
     layout->addWidget(cancel);
     connect(save, &QPushButton::clicked, this, [this] { savePassageChange(); });
     connect(cancel, &QPushButton::clicked, this, [this] { cancelPassageChange(); });
-    banner->adjustSize();
-    banner->move((viewport()->width() - banner->width()) / 2, std::max(0, viewport()->height() - banner->height() - 24));
+    d->passageBanner = banner;
+    placeBottomBanners();
     banner->show();
     banner->raise();
-    d->passageBanner = banner;
+}
+
+QFrame *PageView::newBottomBanner(const QString &objectName)
+{
+    auto *banner = new QFrame(this);
+    banner->setObjectName(objectName);
+    banner->setAttribute(Qt::WA_StyledBackground, true);
+    banner->setStyleSheet(QStringLiteral("QFrame#%1 { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }").arg(objectName));
+    return banner;
+}
+
+void PageView::placeBottomBanners()
+{
+    // The visible pages' area, in this widget's coordinates (the viewport sits inside the frame).
+    const QRect area = viewport()->geometry();
+    for (QWidget *banner : {d->passageBanner.data(), d->reviewFeedbackBanner.data()}) {
+        if (!banner) continue;
+        banner->adjustSize();
+        banner->move(area.left() + (area.width() - banner->width()) / 2, area.top() + std::max(0, area.height() - banner->height() - 24));
+    }
 }
 
 void PageView::cancelPassageChange()
@@ -6052,10 +6075,7 @@ void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write
         if (taken) return;
     }
     if (d->reviewFeedbackBanner) d->reviewFeedbackBanner->deleteLater();
-    auto *banner = new QFrame(viewport());
-    banner->setObjectName(QStringLiteral("reviewFeedbackUndoBanner"));
-    banner->setAttribute(Qt::WA_StyledBackground, true);
-    banner->setStyleSheet(QStringLiteral("QFrame#reviewFeedbackUndoBanner { background: palette(tool-tip-base); border: 1px solid palette(mid); border-radius: 8px; }"));
+    auto *banner = newBottomBanner(QStringLiteral("reviewFeedbackUndoBanner"));
     auto *layout = new QHBoxLayout(banner);
     layout->setContentsMargins(12, 6, 8, 6);
     layout->setSpacing(8);
@@ -6075,11 +6095,10 @@ void PageView::showFeedbackUndo(const std::function<bool(QString *error)> &write
             d->messageWindow->display(i18n("The feedback could not be restored: %1", error), QString(), PageViewMessage::Error, 5000);
         banner->deleteLater();
     });
-    banner->adjustSize();
-    banner->move((viewport()->width() - banner->width()) / 2, std::max(0, viewport()->height() - banner->height() - 24));
+    d->reviewFeedbackBanner = banner;
+    placeBottomBanners();
     banner->show();
     banner->raise();
-    d->reviewFeedbackBanner = banner;
     QTimer::singleShot(5000, banner, &QObject::deleteLater);
 }
 
@@ -6950,6 +6969,9 @@ void PageView::hideEvent(QHideEvent *event)
 
 void PageView::resizeEvent(QResizeEvent *e)
 {
+    // The banners stay over the bottom of the visible pages; scroll bars that come or go move it again.
+    placeBottomBanners();
+    QTimer::singleShot(0, this, &PageView::placeBottomBanners);
     if (d->items.isEmpty()) {
         resizeContentArea(e->size());
         return;
@@ -8027,7 +8049,7 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
             d->aPrevAction->trigger();
             d->aPrevAction = nullptr;
         } else {
-            d->aMouseNormal->trigger();
+            d->aMouseTextSelect->trigger();
         }
 
         // with d->trimBoundingBox defined, redraw for trim to take visual effect
@@ -8491,20 +8513,18 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                 addAnnotationActionsForPoint(annotPopup, item, eventPos, &menu);
 
                 QAction *addPopupNoteAction = nullptr;
-                QAction *addFeedbackAction = nullptr;
+                QAction *agentNoteAction = nullptr;
                 QAction *addSectionCardAction = nullptr;
                 QRectF sectionHeading;
                 if (!menu) {
                     menu = new QMenu(this);
-                    // A comment stays on every version of the PDF; feedback (here a text box at the
-                    // click) belongs to the version it was given on.
                     addPopupNoteAction = menu->addAction(QIcon::fromTheme(QStringLiteral("comment")), i18n("Add Comment"));
                     addPopupNoteAction->setObjectName(QStringLiteral("AddPopupNote"));
                     addPopupNoteAction->setEnabled(d->document->isAllowed(Okular::AllowNotes));
-                    if (drawingsVisible() && !hiddenAnswerArea().contains(QPointF(eventPos))) {
-                        addFeedbackAction = menu->addAction(QIcon::fromTheme(QStringLiteral("draw-text")), i18n("Add Feedback"));
-                        addFeedbackAction->setObjectName(QStringLiteral("AddFeedbackTextBox"));
-                    }
+                    // In place of Add Feedback (11 Dec 2026): the clicked page as a new agent note, as the
+                    // selection menu offers it.
+                    agentNoteAction = menu->addAction(i18n("Open an Agent Note with this page"));
+                    agentNoteAction->setObjectName(QStringLiteral("AgentNoteFromPage"));
                     // A section heading of a Library PDF: a card that hides the whole section.
                     const QUrl documentUrl = d->document->currentDocument();
                     const QFileInfo documentInfo(documentUrl.toLocalFile());
@@ -8528,8 +8548,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                     const QAction *choice = menu->exec(e->globalPosition().toPoint());
                     if (choice == addPopupNoteAction) {
                         addPopupNote(item, eventPos);
-                    } else if (choice && choice == addFeedbackAction) {
-                        addTextBoxAt(eventPos);
+                    } else if (choice && choice == agentNoteAction) {
+                        Q_EMIT agentNoteFromPageRequested(item->pageNumber() + 1, {});
                     } else if (choice && choice == addSectionCardAction) {
                         Q_EMIT sectionReviewCardRequested(QFileInfo(d->document->currentDocument().toLocalFile()).absoluteFilePath(), item->pageNumber() + 1,
                                                           {sectionHeading.left(), sectionHeading.top(), sectionHeading.right(), sectionHeading.bottom()});
@@ -10797,7 +10817,8 @@ void PageView::slotSetMouseTextSelect()
 
 void PageView::slotSetMouseDraw()
 {
-    // On an HTML page the pencil draws on a snapshot of the page; the PDF keeps the tool it had.
+    // On an HTML page the pencil draws on the page where it is shown (and, pressed again while it
+    // does, saves the drawing); the PDF keeps the tool it had.
     if (d->shownInstead == ShownInstead::HtmlPage && d->htmlPagePencil) {
         if (QAction *inUse = mouseModeAction()) inUse->setChecked(true);
         else d->aMouseDraw->setChecked(false);
@@ -11120,7 +11141,10 @@ void PageView::slotTrimToSelectionToggled(bool on)
         updateTrimMode(d->aTrimToSelection->data().toInt());
 
         if (!d->aPrevAction) {
-            d->aPrevAction = d->aMouseTextSelect->isChecked() ? d->aMouseTextSelect : d->aMouseNormal;
+            // Back to the tool in use before trimming; Text Selection when there was none (Browse is no
+            // longer offered, 18 Dec 2026).
+            QAction *current = d->mouseModeActionGroup->checkedAction();
+            d->aPrevAction = current ? current : d->aMouseTextSelect;
         }
         // Change the mouse mode
         d->mouseMode = Okular::Settings::EnumMouseMode::TrimSelect;
@@ -11142,7 +11166,7 @@ void PageView::slotTrimToSelectionToggled(bool on)
                 d->aPrevAction->trigger();
                 d->aPrevAction = nullptr;
             } else {
-                d->aMouseNormal->trigger();
+                d->aMouseTextSelect->trigger();
             }
         }
 

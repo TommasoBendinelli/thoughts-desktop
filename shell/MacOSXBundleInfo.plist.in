@@ -34,6 +34,19 @@
         <key>NSAllowsArbitraryLoadsInWebContent</key>
         <true/>
     </dict>
+    <!-- The To-dos tab shows today's calendar entries and adds reminders (shell/todaycalendarmac.mm). -->
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Thoughts shows today's calendar entries beside your to-dos, and adds the reminders you create there.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Thoughts shows today's calendar entries beside your to-dos, and adds the reminders you create there.</string>
+
+    <key>NSCameraUsageDescription</key>
+    <string>Thoughts uses the camera when you choose Camera to attach a picture to a note.</string>
+
+    <!-- The glasses camera of an agent note's reply (part/glassescamera.h) is on the local
+         network: macOS asks once whether Thoughts may reach it, with this text. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Thoughts takes a picture with your glasses on this network when you ask for one in an agent note.</string>
 
     <key>CFBundleIconFile</key>
     <string>${MACOSX_BUNDLE_ICON_FILE}</string>

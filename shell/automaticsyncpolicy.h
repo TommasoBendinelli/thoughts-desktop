@@ -103,8 +103,32 @@ public:
         return qMin(wait, MaximumRetryWaitMs);
     }
 
+    // The state watch checks at most once per two seconds. Let the next check
+    // join this one, but do not starve Sync when a device keeps writing.
+    static constexpr int RemoteQuietMs = 2500;
+    static constexpr int RemoteMaximumWaitMs = 5000;
+
+    int queueRemoteChange(const QString &key, qint64 nowMs)
+    {
+        if (m_queuedKey.isEmpty()) m_remoteDeadlineMs = nowMs + RemoteMaximumWaitMs;
+        if (key != m_queuedKey) {
+            m_queuedKey = key;
+            m_remoteDueMs = qMin(nowMs + RemoteQuietMs, m_remoteDeadlineMs);
+        }
+        return int(qBound(qint64(0), m_remoteDueMs - nowMs, qint64(RemoteQuietMs)));
+    }
+
+    QString takeRemoteChange()
+    {
+        QString key;
+        key.swap(m_queuedKey);
+        return key;
+    }
+
     void syncStarted(Initiation initiation)
     {
+        // Any Sync checks the latest server state itself.
+        m_queuedKey.clear();
         m_running = initiation;
         m_checkAfterSyncPending = false;
         if (initiation == Initiation::User) {
@@ -228,6 +252,9 @@ private:
     int m_consecutiveFailures = 0;
     qint64 m_notBeforeMs = 0;
     bool m_needsUser = false;
+    QString m_queuedKey;
+    qint64 m_remoteDeadlineMs = 0;
+    qint64 m_remoteDueMs = 0;
     QString m_lastStartedKey;
     QString m_coveredKey;
     bool m_checkAfterSyncPending = false;

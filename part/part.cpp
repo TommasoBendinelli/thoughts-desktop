@@ -63,6 +63,7 @@
 #include <QCryptographicHash>
 #include <QKeySequence>
 #include <QCursor>
+#include <QMouseEvent>
 #include <QDate>
 #include <QDateTime>
 #include <QDomDocument>
@@ -524,6 +525,46 @@ namespace Okular
 {
 static QProcessEnvironment docsToolEnvironment();
 
+// On macOS a click as the reader becomes active can press the banner button but
+// deliver the release to the window. Only complete a press still over that button.
+class NewerVersionMessage final : public KMessageWidget
+{
+public:
+    using KMessageWidget::KMessageWidget;
+
+protected:
+    void showEvent(QShowEvent *event) override
+    {
+        KMessageWidget::showEvent(event);
+        window()->installEventFilter(this);
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        window()->removeEventFilter(this);
+        KMessageWidget::hideEvent(event);
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::MouseButtonRelease && watched == window() && isVisible()) {
+            const auto *release = static_cast<QMouseEvent *>(event);
+            if (release->button() != Qt::LeftButton) return false;
+            for (auto *button : findChildren<QToolButton *>()) {
+                if (!button->isDown() || !button->defaultAction() || button->defaultAction()->objectName() != QLatin1String("showNewestVersion")) continue;
+                button->setDown(false);
+                // The native title bar sometimes reports a release above the client area.
+                const QPoint position = release->position().y() < 0 ? QCursor::pos() : release->globalPosition().toPoint();
+                if (isActiveWindow() && button->isVisible() && button->isEnabled() && button->rect().contains(button->mapFromGlobal(position))) {
+                    button->click();
+                    return true;
+                }
+            }
+        }
+        return KMessageWidget::eventFilter(watched, event);
+    }
+};
+
 Part::Part(QObject *parent, const QVariantList &args)
     : KParts::ReadWritePart(parent)
     , m_tempfile(nullptr)
@@ -713,7 +754,7 @@ Part::Part(QObject *parent, const QVariantList &args)
     //	KToolBar * rtb = new KToolBar( rightContainer, "mainToolBarSS" );
     //	rightLayout->addWidget( rtb );
     // A newer version of the Library PDF on screen is ready; the tab keeps this one (keepShownVersion).
-    m_newerVersionMessage = new KMessageWidget(rightContainer);
+    m_newerVersionMessage = new NewerVersionMessage(rightContainer);
     m_newerVersionMessage->setObjectName(QStringLiteral("newerVersionMessage"));
     m_newerVersionMessage->setVisible(false);
     m_newerVersionMessage->setWordWrap(true);
@@ -726,13 +767,6 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_showNewestVersionAction, &QAction::triggered, this, [this] { showNewestVersion(); });
     m_newerVersionMessage->addAction(m_showNewestVersionAction);
     rightLayout->addWidget(m_newerVersionMessage);
-    // Show Newest Version during a Sync: the reload waits for its end, never longer than this.
-    m_newestVersionTimer = new QTimer(this);
-    m_newestVersionTimer->setSingleShot(true);
-    m_newestVersionTimer->setInterval(30000);
-    connect(m_newestVersionTimer, &QTimer::timeout, this, [this] {
-        if (m_newestVersionRequested) reloadNewestVersion();
-    });
     m_migrationMessage = new KMessageWidget(rightContainer);
     m_migrationMessage->setVisible(false);
     m_migrationMessage->setWordWrap(true);
@@ -1179,6 +1213,14 @@ Part::Part(QObject *parent, const QVariantList &args)
             return;
         }
         m_libraryActivationWatchSuspended = false;
+        // A failed swap, missing file or different document must leave the button usable
+        // without replaying this request on an unrelated generation.
+        const auto finishRequest = qScopeGuard([this] {
+            if (std::exchange(m_newestVersionRequested, false)) {
+                m_cardAfterNewestVersion.clear();
+                updateNewerVersionBar();
+            }
+        });
         const QString filename = std::exchange(m_libraryActivationPdfFilename, QString());
         if (filename.isEmpty()) {
             return;
@@ -1223,6 +1265,7 @@ Part::Part(QObject *parent, const QVariantList &args)
         // A Library PDF read in the page view keeps the version on screen, with the bar.
         if (keepShownVersion(currentPath)) {
             setFileToWatch(localFilePath());
+            if (m_newestVersionRequested) showNewestVersion();
             return;
         }
 
@@ -1252,8 +1295,6 @@ Part::Part(QObject *parent, const QVariantList &args)
             }
             scheduleDocsCommentRefresh();
         }
-        // Show Newest Version waited for the Sync: its end, or the start of another, shows it now.
-        if (m_newestVersionRequested) reloadNewestVersion();
         Q_EMIT fedoraManualSyncStateChanged(static_cast<int>(state), message, details);
     });
     // A build that a Sync left running on the server has ended: what checkFedoraRemoteWork would
@@ -3419,7 +3460,6 @@ void Part::stopKeepingShownVersion()
     const bool stopped = std::exchange(m_keepingShownVersion, false);
     m_newestVersionRequested = false;
     m_cardAfterNewestVersion.clear();
-    if (m_newestVersionTimer) m_newestVersionTimer->stop();
     if (!m_heldLibraryGeneration.isEmpty()) FedoraRepository::releaseLibraryGeneration(std::exchange(m_heldLibraryGeneration, QString()));
     if (m_reviewsWidget) m_reviewsWidget->setNewestVersionSha256(QString());
     updateNewerVersionBar();
@@ -3429,12 +3469,11 @@ void Part::stopKeepingShownVersion()
 void Part::updateNewerVersionBar()
 {
     if (!m_newerVersionMessage) return;
-    // Over the page view only: an HTML view or page in front shows no PDF version. A running Sync
-    // never hides it: the reload asked for meanwhile waits for its end, and the bar says so.
-    m_newerVersionMessage->setText(m_newestVersionRequested ? i18n("Showing the newest version when the Sync ends…")
+    // Over the page view only: an HTML view or page in front shows no PDF version.
+    m_newerVersionMessage->setText(m_newestVersionRequested ? i18n("Opening the newest version…")
                                                             : i18n("A newer version of this document is ready."));
     if (m_showNewestVersionAction) m_showNewestVersionAction->setEnabled(!m_newestVersionRequested);
-    m_newerVersionMessage->setVisible(m_keepingShownVersion && !m_attachmentShown && !htmlViewActive() && QFileInfo::exists(localFilePath()));
+    m_newerVersionMessage->setVisible(m_keepingShownVersion && !m_attachmentShown && !htmlViewActive() && (m_libraryActivationWatchSuspended || QFileInfo::exists(localFilePath())));
 }
 
 QString Part::shownFilePath() const
@@ -3449,26 +3488,20 @@ bool Part::keepsEarlierVersion() const
 
 bool Part::showNewestVersion()
 {
-    if (!m_keepingShownVersion || !QFileInfo::exists(localFilePath())) return false;
+    if (!m_keepingShownVersion) return false;
     m_dirtyHandler->stop();
-    // During a Sync the reload waits for its end, as every reload does then, with the bar saying
-    // so; it happens at the latest when another Sync starts or after m_newestVersionTimer.
-    if (m_syncUiDeferred) {
+    // The banner already points to a published local PDF. Only the switch of current_pdfs
+    // itself needs to finish before opening it, even if the rest of Sync is still running.
+    if (m_libraryActivationWatchSuspended) {
         m_newestVersionRequested = true;
-        if (!m_newestVersionTimer->isActive()) m_newestVersionTimer->start();
         updateNewerVersionBar();
         return true;
     }
-    return reloadNewestVersion();
-}
-
-bool Part::reloadNewestVersion()
-{
-    if (!m_keepingShownVersion) {
-        m_newestVersionRequested = false;
+    if (!QFileInfo::exists(localFilePath())) {
+        m_cardAfterNewestVersion.clear();
+        updateNewerVersionBar();
         return false;
     }
-    m_newestVersionTimer->stop();
     // Taken now: the reload closes the version kept (stopKeepingShownVersion) and the Cards list.
     const QString card = std::exchange(m_cardAfterNewestVersion, QString());
     const QJsonArray cards = m_sidebarReviewCards;
@@ -3482,6 +3515,12 @@ bool Part::reloadNewestVersion()
         m_newestVersionRequested = false;
         updateNewerVersionBar();
         return false;
+    }
+    // A file watcher may have scheduled this same reload for the end of Sync.
+    if (m_syncPdfReloadPending && m_syncPdfReloadSource == url() && (m_syncPdfReloadTarget.isEmpty() || m_syncPdfReloadTarget == url())) {
+        m_syncPdfReloadPending = false;
+        m_syncPdfReloadSource.clear();
+        m_syncPdfReloadTarget.clear();
     }
     if (!card.isEmpty() && m_reviewsWidget) {
         // The Shell gives the cards again once the document has opened; without one, those it gave.
@@ -4763,7 +4802,6 @@ KConfigDialog *Part::realSlotPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -4787,7 +4825,6 @@ void Part::slotAccessibilityPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -4800,7 +4837,6 @@ void Part::slotAnnotationPreferences()
 {
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
-    m_document->fillConfigDialog(dialog);
 
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -5091,11 +5127,7 @@ void Part::addReadingActions(QMenu *menu)
     menu->addAction(m_sidebarContentsAction);
     menu->addAction(m_sidebarHistoryAction);
     menu->addAction(m_sidebarAgentNotesAction);
-    menu->addSeparator();
-    menu->addAction(actionCollection()->action(QStringLiteral("comments_overview")));
-    if (auto *review = findActionInKPartHierarchy<QAction>(QStringLiteral("review_overview"))) {
-        menu->addAction(review);
-    }
+    // Thoughts Overview and Review stay in the toolbar and the File menu, not on the page (11 Dec 2026).
 }
 
 template<class Action> Action *Part::findActionInKPartHierarchy(const QString &actionName)
@@ -5205,7 +5237,6 @@ void Part::slotUpdateHamburgerMenu()
     menu->addAction(findActionInKPartHierarchy(KStandardAction::name(KStandardAction::Open)));
     menu->addAction(findActionInKPartHierarchy(KStandardAction::name(KStandardAction::OpenRecent)));
     menu->addSeparator();
-    menu->addAction(ac->action(QStringLiteral("mouse_drag")));
     menu->addAction(m_copy);
     menu->addAction(m_copyWithoutLineBreaks);
     menu->addAction(m_find);
@@ -9191,6 +9222,20 @@ void Part::checkFedoraRemoteWork()
     });
 }
 
+void Part::checkFedoraSourcesCurrent(const QString &requestId)
+{
+    if (!m_fedoraRepository) {
+        Q_EMIT fedoraSourcesCurrentChecked(requestId, false, QStringLiteral("unknown"));
+        return;
+    }
+    QPointer<Part> self(this);
+    m_fedoraRepository->checkSourcesCurrent([self, requestId](bool current, const QString &reason) {
+        if (self) {
+            Q_EMIT self->fedoraSourcesCurrentChecked(requestId, current, reason);
+        }
+    });
+}
+
 bool Part::publishAcceptedFedoraSources(const QStringList &paths, const QString &traceId)
 {
     return m_fedoraRepository && m_fedoraRepository->publishAcceptedSources(paths, traceId);
@@ -10648,6 +10693,11 @@ bool Part::setHistorySidebarPanel(QWidget *panel)
     m_sidebarHistoryAction->setVisible(true);
     updateSidebarDisplayActions();
     return true;
+}
+
+QWidget *Part::historySidebarPanel() const
+{
+    return m_historyPanel.data();
 }
 
 bool Part::showHistorySidebar()

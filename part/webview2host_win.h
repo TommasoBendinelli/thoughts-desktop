@@ -18,6 +18,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
+#include <QRectF>
 #include <QString>
 #include <QUrl>
 
@@ -178,6 +179,10 @@ public:
     void devTools(const QString &method, const QJsonObject &params, std::function<void(bool ok, const QJsonObject &reply, const QString &error)> reply);
     // The page as the web view draws it; a null image when it cannot.
     void capture(std::function<void(const QImage &)> done);
+    // A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too)
+    // at @p scale pixels per CSS pixel (the DevTools protocol's Page.captureScreenshot); a null
+    // image when it cannot be taken.
+    void captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
     // prefers-color-scheme: 0 follows Windows, 1 light, 2 dark.
     void setColorScheme(int mode);
     // Milliseconds since the session's last input while the window that shows the web view is in

@@ -56,6 +56,8 @@
 #include <QDBusConnectionInterface>
 #endif // HAVE_DBUS
 #include <QClipboard>
+#include <QMessageBox>
+#include <QMimeData>
 #include <QComboBox>
 #include "../shell/reviewcardeditor.h"
 #include <QCryptographicHash>
@@ -159,6 +161,7 @@
 #include "../shell/commentsoverview.h"
 #include "../shell/updatecheck.h"
 #include "../shell/developerlog.h"
+#include "../shell/documentshare.h"
 #include "../shell/documentsyncpresentation.h"
 #include "../shell/okular_main.h"
 #include "../shell/reviewoverview.h"
@@ -577,6 +580,8 @@ private Q_SLOTS:
     void testTabRevealInFinderAction();
     void testKeptEarlierVersionInCopyForAgentAndHistory();
     void testTabCopyDocumentNameAction();
+    void testTabShareMenu();
+    void testTabShareThoughtsLink();
     void testLibraryProjectNameForPdf();
     void testAgentDocumentDescription();
     void testTabCloseOtherTabsAction();
@@ -594,6 +599,7 @@ private Q_SLOTS:
     void testSidebarShortcut();
     void testPdfPlaceLinkOpensThePassage();
     void testHistoryOfAnImportedLibraryPdf();
+    void testCardHistoryOfALibraryPdfUnderReview();
     void testMergeDialogsBelongToTheWindowInUse();
     void testDeleteCommentCommand();
     void testTodoCommands();
@@ -699,6 +705,9 @@ private Q_SLOTS:
     void testReviewTagsApplyCommand();
     void testReviewBarStartsWithLastAnswerTags();
     void testReviewInTwoSteps();
+    void testBeforeNoteWrittenAfterwardsMovesToTheAnswer();
+    void testReviewBeforeSetupIsSeparateChoices();
+    void testReviewBeforeVoiceReviewWithGiulio();
     void testReviewAsksForARecallPrediction();
     void testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep();
     void testReviewBeforeStepIsLiveOnEveryDevice();
@@ -1605,7 +1614,7 @@ void MainShellTest::testReviewCardLinkOpensLibraryOnCard()
     QTRY_VERIFY(Shell::s_commentsOverview && Shell::s_commentsOverview->isVisible());
     auto *tabs = Shell::s_commentsOverview->findChild<QTabWidget *>(QStringLiteral("thoughtsOverviewTabs"));
     QVERIFY(tabs);
-    QCOMPARE(KLocalizedString::removeAcceleratorMarker(tabs->tabText(tabs->currentIndex())), QStringLiteral("Review"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(tabs->tabText(tabs->currentIndex())), QStringLiteral("Review cards"));
     auto *table = Shell::s_commentsOverview->findChild<QTreeWidget *>(QStringLiteral("reviewBrowseTable"));
     QVERIFY(table);
     QCOMPARE(table->property("preferredCardId").toString(), card);
@@ -1661,6 +1670,11 @@ void MainShellTest::testConnectLinkOpensSignIn()
     QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInServer"))->text(), QStringLiteral("https://thoughts.example.org"));
     QCOMPARE(dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsSignInUsername"))->text(), QStringLiteral("alex"));
     QVERIFY(dialog->inviteMode());
+    // The invite (or a username and password) is the way in: nothing offers to type a device token.
+    QVERIFY(!dialog->findChild<QPushButton *>(QStringLiteral("thoughtsSignInUseToken")));
+    for (QPushButton *button : dialog->findChildren<QPushButton *>()) {
+        QVERIFY2(!button->text().contains(QLatin1String("token"), Qt::CaseInsensitive), qPrintable(button->text()));
+    }
     dialog->reject();
 
     // THOUGHTS_SERVER_URL chooses the server of this session: a link cannot change it, and says so.
@@ -1790,7 +1804,9 @@ void MainShellTest::testApplicationUtilities()
     auto *server = shell->actionCollection()->action(QStringLiteral("thoughts_storage"));
     auto *logs = shell->actionCollection()->action(QStringLiteral("thoughts_logs"));
     auto *developerLogs = shell->actionCollection()->action(QStringLiteral("thoughts_developer_logs"));
+    auto *webApp = shell->actionCollection()->action(QStringLiteral("thoughts_open_web_app"));
     QVERIFY(developerLogs);
+    QVERIFY(webApp);
     QVERIFY(server);
     QCOMPARE(server->text(), QStringLiteral("Server…"));
     QVERIFY(logs);
@@ -1798,10 +1814,11 @@ void MainShellTest::testApplicationUtilities()
     QCOMPARE(server->menuRole(), QAction::ApplicationSpecificRole);
     QCOMPARE(logs->menuRole(), QAction::ApplicationSpecificRole);
     QCOMPARE(developerLogs->menuRole(), QAction::ApplicationSpecificRole);
+    QCOMPARE(webApp->menuRole(), QAction::ApplicationSpecificRole);
 #endif
     shell->setActiveTab(0);
     shell->setActiveTab(0);
-    for (QAction *action : {server, logs, developerLogs}) {
+    for (QAction *action : {server, logs, developerLogs, webApp}) {
         bool inMenu = false;
         for (QAction *menu : shell->menuBar()->actions()) {
             inMenu = inMenu || (menu->menu() && menu->menu()->actions().contains(action));
@@ -1835,6 +1852,11 @@ void MainShellTest::testApplicationUtilities()
     for (const QString &field : {QStringLiteral("Storage"), QStringLiteral("System"), QStringLiteral("Memory"), QStringLiteral("Services"), QStringLiteral("Builds"), QStringLiteral("Backup"), QStringLiteral("Integrity")}) {
         QVERIFY(dialog->findChild<QLabel *>(QStringLiteral("thoughtsOverviewFedoraDetails") + field));
     }
+    // Sign In… is the way in; no device token is typed in Server.
+    QVERIFY(dialog->findChild<QPushButton *>(QStringLiteral("thoughtsServerAccountSignIn")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerUseToken")));
+    QVERIFY(!dialog->findChild<QWidget *>(QStringLiteral("thoughtsOverviewServerTokenRow")));
+    QVERIFY(dialog->findChildren<QLineEdit *>().isEmpty());
     dialog->close();
     logs->trigger();
     auto *logsDialog = shell->findChild<QDialog *>(QStringLiteral("syncOperationsDialog"));
@@ -1981,7 +2003,7 @@ void MainShellTest::testDocumentTitleOpensTheTabMenu()
     QContextMenuEvent event(QContextMenuEvent::Mouse, mainToolBar->mapFromGlobal(global), global);
     QApplication::sendEvent(mainToolBar, &event);
     QVERIFY(names.contains(QStringLiteral("tabContextMenu")));
-    QVERIFY(names.contains(QStringLiteral("copyForAgentAction")));
+    QVERIFY(names.contains(QStringLiteral("tabCopyAction")));
     shell->closeUrl();
 }
 
@@ -2363,6 +2385,10 @@ void MainShellTest::testLibraryWindowHasTheApplicationMenus()
     QVERIFY(logsEntry);
     logsEntry->trigger();
     QCOMPARE(ran.count(), 1);
+    // Open Web App is in the Library window's File menu too, right after Server….
+    QStringList fileEntries;
+    for (QAction *action : file->actions()) fileEntries << action->objectName();
+    QCOMPARE(fileEntries.indexOf(QStringLiteral("library_thoughts_open_web_app")), fileEntries.indexOf(QStringLiteral("library_thoughts_storage")) + 1);
     Q_EMIT settings->aboutToShow();
     QAction *configure = nullptr;
     for (QAction *action : settings->actions()) if (action->objectName().startsWith(QLatin1String("library_"))) configure = action;
@@ -2429,6 +2455,11 @@ void MainShellTest::testOpenAnAgentNoteWithThisPage()
     QTRY_VERIFY((composer = shell->findChild<Thoughts::AgentNoteComposer *>(QStringLiteral("agentNotePageComposer"))));
     QVERIFY(composer->isPage());
     QVERIFY(composer->hasPage());
+    // To: one of the agents running now (the app's list), never an automatic choice.
+    QVERIFY(composer->choosesRecipient());
+    QCOMPARE(composer->sessionList(), Thoughts::AgentSessionList::instance());
+    QVERIFY(!composer->findChild<QAction *>(QStringLiteral("agentNoteComposerToAutomatic")));
+    QCOMPARE(composer->recipient().has_value(), !Thoughts::AgentNotes::availableRecipients(composer->sessionList()->sessions()).isEmpty());
     QCOMPARE(composer->m_page.page, 2);
     QVERIFY(composer->m_page.title.endsWith(QStringLiteral("page 2")));
     const QImage plain = composer->m_page.image;
@@ -2494,8 +2525,8 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     oldMenu.replace("  <Action name=\"view_zoom_out\"/>\n", "");
     QVERIFY(oldMenu.contains("<Action name=\"view_zoom_in\"/>"));
     oldMenu.replace("  <Action name=\"view_zoom_in\"/>\n", "");
-    QVERIFY(oldMenu.contains("<gui version=\"51\""));
-    oldMenu.replace("<gui version=\"51\"", "<gui version=\"42\"");
+    QVERIFY(oldMenu.contains("<gui version=\"52\""));
+    oldMenu.replace("<gui version=\"52\"", "<gui version=\"42\"");
     // A layout saved while "A/B testing" existed (v36-v45) has it in the toolbar and the File menu.
     QVERIFY(!oldMenu.contains("ab_testing"));
     oldMenu.replace("  <Action name=\"review_overview\"/>\n", "  <Action name=\"review_overview\"/>\n  <Action name=\"ab_testing\"/>\n");
@@ -2523,7 +2554,9 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     savedMenu.close();
     QVERIFY(migrated.contains("name=\"copy_for_agent\""));
     QVERIFY(migrated.indexOf("copy_for_agent") > migrated.indexOf("review_overview"));
-    QVERIFY(migrated.contains("version=\"51\""));
+    QVERIFY(migrated.contains("version=\"52\""));
+    // v52: Open Web App after Server… in the File menu (the Thoughts menu on the Mac).
+    QVERIFY(migrated.indexOf("\"thoughts_open_web_app\"") > migrated.indexOf("\"thoughts_storage\""));
     // v50: Zoom Out before the zoom field, Zoom In after it.
     QCOMPARE(migrated.count("name=\"view_zoom_out\""), 1);
     QCOMPARE(migrated.count("name=\"view_zoom_in\""), 1);
@@ -2577,11 +2610,9 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     // The same text as the tab menu's Copy for agent.
     QMenu menu;
     shell->addTabContextMenuActions(&menu, shell->m_tabWidget->currentIndex());
-    QAction *tabCopy = menu.findChild<QAction *>(QStringLiteral("copyForAgentAction"));
-    if (!tabCopy) {
-        for (QAction *action : menu.actions())
-            if (action->objectName() == QStringLiteral("copyForAgentAction")) tabCopy = action;
-    }
+    QMenu *copyMenu = menu.findChild<QMenu *>(QStringLiteral("tabCopyMenu"));
+    QVERIFY(copyMenu);
+    QAction *tabCopy = copyMenu->findChild<QAction *>(QStringLiteral("copyForAgentAction"));
     QVERIFY(tabCopy);
     QApplication::clipboard()->clear();
     tabCopy->trigger();
@@ -2598,7 +2629,11 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
         if (action->objectName() == QStringLiteral("sendToAgentAction")) tabSend = action;
     QVERIFY(tabSend && tabSend->menu());
     QCOMPARE(tabSend->text(), QStringLiteral("Send to Agent"));
-    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(tabCopy) + 1);
+    // Copy, Share, then Send to Agent.
+    QMenu *shareMenu = menu.findChild<QMenu *>(QStringLiteral("tabShareMenu"));
+    QVERIFY(shareMenu);
+    QCOMPARE(menu.actions().indexOf(shareMenu->menuAction()), menu.actions().indexOf(copyMenu->menuAction()) + 1);
+    QCOMPARE(menu.actions().indexOf(tabSend), menu.actions().indexOf(shareMenu->menuAction()) + 1);
     struct NotesServer {
         QTcpServer server;
         QHash<QTcpSocket *, QByteArray> buffers;
@@ -2721,6 +2756,16 @@ void MainShellTest::testCopyForAgentInTheFileMenu()
     QVERIFY(!ok);
     QVERIFY2(notice.startsWith(QStringLiteral("Not sent to Thought Editor · example-server: ")), qPrintable(notice));
     notes.postStatus = 201;
+    // Proofreading uses a distinct text-only prompt and keeps the chosen session.
+    notice.clear();
+    shell->sendTabToSession(tab, session, [&](bool sent, const QString &text) {
+        ok = sent;
+        notice = text;
+    }, Shell::AgentTextMode::Polish);
+    QTRY_VERIFY(!notice.isEmpty());
+    QVERIFY(ok);
+    QVERIFY(!notes.pages.last().contains(QStringLiteral("image")));
+    QVERIFY(notes.pages.last().value(QStringLiteral("message")).toString().contains(QStringLiteral("Polish my recent edits.")));
     // File > Send to Last Agent (⌘⇧A): to the session sent to last, at once.
     const int before = int(notes.pages.size());
     fileLast->trigger();
@@ -2774,7 +2819,9 @@ void MainShellTest::testReaderDisplayTitlesRefreshInactiveTabs()
     QCOMPARE(shell->m_tabWidget->currentIndex(), 1);
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 0);
-    QCOMPARE(menu.actions().at(1)->data().toString(), QStringLiteral("OLMo 3.1"));
+    auto *copyName = menu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyName);
+    QCOMPARE(copyName->data().toString(), QStringLiteral("OLMo 3.1"));
     shell->setActiveTab(0);
     shell->setCaption(QStringLiteral("A PDF metadata title"));
     QCOMPARE(tabTitle(0), QStringLiteral("OLMo 3.1"));
@@ -2819,19 +2866,29 @@ void MainShellTest::testTabRevealInFinderAction()
 #endif
     QVERIFY(revealInFinderAction->isEnabled());
     QCOMPARE(revealInFinderAction->data().toUrl(), secondUrl);
-    QAction *copyDocumentNameAction = menu.actions().at(1);
+    QMenu *copy = menu.actions().at(1)->menu();
+    QVERIFY(copy);
+    QCOMPARE(copy->title(), QStringLiteral("Copy"));
+    QCOMPARE(copy->actions().size(), 3);
+    QAction *copyDocumentNameAction = copy->actions().at(0);
     QCOMPARE(copyDocumentNameAction->objectName(), QStringLiteral("copyDocumentNameAction"));
-    QCOMPARE(copyDocumentNameAction->text(), QStringLiteral("Copy document name"));
+    QCOMPARE(copyDocumentNameAction->text(), QStringLiteral("Document name"));
     QVERIFY(copyDocumentNameAction->isEnabled());
     QCOMPARE(copyDocumentNameAction->data().toString(), QStringLiteral("file2.pdf"));
     // No Copy project name (removed 24 Nov).
     QVERIFY(std::none_of(menu.actions().cbegin(), menu.actions().cend(), [](const QAction *action) { return action->text() == QStringLiteral("Copy project name"); }));
-    QAction *copyForAgentAction = menu.actions().at(2);
+    QAction *copyUrl = copy->actions().at(1);
+    QCOMPARE(copyUrl->text(), QStringLiteral("Thoughts URL"));
+    QVERIFY(!copyUrl->isEnabled()); // outside the Library
+    QAction *copyForAgentAction = copy->actions().at(2);
     QCOMPARE(copyForAgentAction->objectName(), QStringLiteral("copyForAgentAction"));
-    QCOMPARE(copyForAgentAction->text(), QStringLiteral("Copy for agent"));
+    QCOMPARE(copyForAgentAction->text(), QStringLiteral("For agent"));
     QVERIFY(copyForAgentAction->isEnabled());
     // Whole-document review cards are gone: a document note in a card's Tags window replaces them.
     QVERIFY(!menu.findChild<QAction *>(QStringLiteral("wholeDocumentReviewCardAction")));
+    // Share, after Copy (testTabShareMenu).
+    QCOMPARE(menu.actions().at(2)->objectName(), QStringLiteral("tabShareAction"));
+    QCOMPARE(menu.actions().at(2)->text(), QStringLiteral("Share"));
     QAction *sendToAgentAction = menu.actions().at(3);
     QCOMPARE(sendToAgentAction->objectName(), QStringLiteral("sendToAgentAction"));
     QCOMPARE(sendToAgentAction->text(), QStringLiteral("Send to Agent"));
@@ -2862,10 +2919,11 @@ void MainShellTest::testTabRevealInFinderAction()
     QVERIFY(Thoughts::LibraryProjectStore::recordSourceLink(library.path(), QStringLiteral("file2.pdf"), link));
     QMenu linkedMenu;
     shell->addTabContextMenuActions(&linkedMenu, 1);
-    QCOMPARE(linkedMenu.actions().size(), 10);
-    QAction *copyLinkAction = linkedMenu.actions().at(2);
+    QCOMPARE(linkedMenu.actions().size(), 9);
+    QAction *copyLinkAction = linkedMenu.findChild<QAction *>(QStringLiteral("copyLinkAction"));
+    QVERIFY(copyLinkAction);
     QCOMPARE(copyLinkAction->objectName(), QStringLiteral("copyLinkAction"));
-    QCOMPARE(copyLinkAction->text(), QStringLiteral("Copy link"));
+    QCOMPARE(copyLinkAction->text(), QStringLiteral("Original link"));
     QCOMPARE(copyLinkAction->data().toUrl(), link);
     copyLinkAction->trigger();
     QCOMPARE(QApplication::clipboard()->text(), link.toString());
@@ -3137,7 +3195,20 @@ void MainShellTest::testSidebarShortcut()
 void MainShellTest::testTabCopyDocumentNameAction()
 {
     const QUrl firstUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
-    const QUrl secondUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file2.pdf"));
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/A & B+100% #2.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QUrl secondUrl = QUrl::fromLocalFile(file);
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        qputenv("THOUGHTS_SERVER_URL", savedServer);
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
     const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
 
     Okular::Settings::self()->setShellOpenFileInTabs(true);
@@ -3146,6 +3217,17 @@ void MainShellTest::testTabCopyDocumentNameAction()
     Shell *shell = findShell();
     QVERIFY(shell);
     QCOMPARE(shell->m_tabs.size(), 2);
+    shell->setActiveTab(0);
+
+    // Open Web App: a PDF outside the Library opens Thoughts Web's Library; a Library PDF opens
+    // there itself, at its page (the browser is not opened here, only the address is checked).
+    QAction *webApp = shell->actionCollection()->action(QStringLiteral("thoughts_open_web_app"));
+    QVERIFY(webApp);
+    QCOMPARE(webApp->text(), QStringLiteral("Open Web App"));
+    QCOMPARE(shell->webAppUrl().toString(QUrl::FullyEncoded), QStringLiteral("https://test.example.org/prefix/app/"));
+    shell->setActiveTab(1);
+    QCOMPARE(shell->webAppUrl().toString(QUrl::FullyEncoded),
+             QStringLiteral("https://test.example.org/prefix/app/#/library/doc?file=A%20%26%20B%2B100%25%20%232.pdf&page=1"));
     shell->setActiveTab(0);
 
     // A narrow tab bar elides the painted label but the full document name must
@@ -3157,7 +3239,13 @@ void MainShellTest::testTabCopyDocumentNameAction()
     QApplication::clipboard()->setText(QStringLiteral("sentinel"));
     QMenu menu;
     shell->addTabContextMenuActions(&menu, 1);
-    QAction *copyDocumentNameAction = menu.actions().at(1);
+    QAction *copyUrl = menu.findChild<QAction *>(QStringLiteral("copyThoughtsUrlAction"));
+    QVERIFY(copyUrl && copyUrl->isEnabled());
+    copyUrl->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("https://test.example.org/prefix/app/#/library/doc?file=A%20%26%20B%2B100%25%20%232.pdf&page=1"));
+    QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
+    QAction *copyDocumentNameAction = menu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
     QCOMPARE(copyDocumentNameAction->objectName(), QStringLiteral("copyDocumentNameAction"));
     QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
     copyDocumentNameAction->trigger();
@@ -3168,13 +3256,328 @@ void MainShellTest::testTabCopyDocumentNameAction()
     shell->m_tabWidget->setTabText(1, fullDocumentName + QStringLiteral(" *"));
     QMenu modifiedMenu;
     shell->addTabContextMenuActions(&modifiedMenu, 1);
-    QCOMPARE(modifiedMenu.actions().at(1)->data().toString(), fullDocumentName);
+    copyDocumentNameAction = modifiedMenu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
+    QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
 
     // Neither is the mnemonic KDE's accelerator manager adds to tab labels.
     shell->m_tabWidget->setTabText(1, QStringLiteral("&") + fullDocumentName);
     QMenu mnemonicMenu;
     shell->addTabContextMenuActions(&mnemonicMenu, 1);
-    QCOMPARE(mnemonicMenu.actions().at(1)->data().toString(), fullDocumentName);
+    copyDocumentNameAction = mnemonicMenu.findChild<QAction *>(QStringLiteral("copyDocumentNameAction"));
+    QVERIFY(copyDocumentNameAction);
+    QCOMPARE(copyDocumentNameAction->data().toString(), fullDocumentName);
+}
+
+// Share › As PDF… and As Thoughts Link, right after Copy: the PDF for the system's share UI
+// (replaced here: the Mac's picker cannot be driven offscreen), a link only for a Library PDF
+// with a Thoughts server configured.
+void MainShellTest::testTabShareMenu()
+{
+    const QUrl outsideUrl = QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf"));
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/shared paper.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setFileSharerForTesting({});
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+    const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    Okular::Settings::self()->setShellOpenFileInTabs(true);
+    QCOMPARE(Okular::main({outsideUrl.toLocalFile(), file}, serializedOptions), Okular::Success);
+    Shell *shell = findShell();
+    QVERIFY(shell);
+    QCOMPARE(shell->m_tabs.size(), 2);
+    shell->setActiveTab(0);
+    shell->m_tabWidget->setTabText(1, QStringLiteral("Shared paper"));
+
+    QMenu menu;
+    shell->addTabContextMenuActions(&menu, 1);
+    const QList<QAction *> items = menu.actions();
+    const auto at = [&items](const QString &name) {
+        return std::find_if(items.cbegin(), items.cend(), [&name](const QAction *action) { return action->objectName() == name; }) - items.cbegin();
+    };
+    // Right after Copy, before Send to Agent.
+    QCOMPARE(at(QStringLiteral("tabShareAction")), at(QStringLiteral("tabCopyAction")) + 1);
+    QCOMPARE(at(QStringLiteral("sendToAgentAction")), at(QStringLiteral("tabShareAction")) + 1);
+    QAction *share = items.at(at(QStringLiteral("tabShareAction")));
+    QCOMPARE(share->text(), QStringLiteral("Share"));
+    QVERIFY(share->isEnabled());
+    QMenu *shareMenu = share->menu();
+    QVERIFY(shareMenu);
+    QCOMPARE(shareMenu->objectName(), QStringLiteral("tabShareMenu"));
+    QCOMPARE(shareMenu->actions().size(), 2);
+    QAction *asPdf = shareMenu->actions().at(0);
+    QCOMPARE(asPdf->objectName(), QStringLiteral("shareAsPdfAction"));
+    QCOMPARE(asPdf->text(), QStringLiteral("As PDF…"));
+    QVERIFY(asPdf->isEnabled());
+    QAction *asLink = shareMenu->actions().at(1);
+    QCOMPARE(asLink->objectName(), QStringLiteral("shareAsThoughtsLinkAction"));
+    QCOMPARE(asLink->text(), QStringLiteral("As Thoughts Link"));
+    QVERIFY(asLink->isEnabled());
+
+    // As PDF… gives the system the tab's file (the clicked tab, not the active one) and its name.
+    struct Shared {
+        QWidget *window = nullptr;
+        QString path;
+        QString title;
+        QRect anchor;
+    };
+    QList<Shared> shared;
+    Thoughts::DocumentShare::setFileSharerForTesting([&shared](QWidget *window, const QString &path, const QString &title, const QRect &anchor) {
+        shared.append({window, path, title, anchor});
+        return Thoughts::DocumentShare::FileShared::Shown;
+    });
+    asPdf->trigger();
+    QTRY_COMPARE(shared.size(), 1);
+    QCOMPARE(shared.at(0).window, shell);
+    QCOMPARE(shared.at(0).path, file);
+    QCOMPARE(shared.at(0).title, QStringLiteral("Shared paper"));
+    QVERIFY(!shared.at(0).anchor.isEmpty());
+    QCOMPARE(shell->m_tabWidget->currentIndex(), 0);
+
+    // A PDF outside the Library: As PDF… only.
+    QMenu outsideMenu;
+    shell->addTabContextMenuActions(&outsideMenu, 0);
+    QAction *outsidePdf = outsideMenu.findChild<QAction *>(QStringLiteral("shareAsPdfAction"));
+    QAction *outsideLink = outsideMenu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+    QVERIFY(outsidePdf && outsideLink);
+    QVERIFY(outsidePdf->isEnabled());
+    QVERIFY(!outsideLink->isEnabled());
+    QCOMPARE(outsideLink->toolTip(), QStringLiteral("Requires a Library PDF and a configured Thoughts server"));
+    outsidePdf->trigger();
+    QTRY_COMPARE(shared.size(), 2);
+    QCOMPARE(shared.at(1).path, outsideUrl.toLocalFile());
+
+    // No Thoughts server: no link either.
+    qputenv("THOUGHTS_SERVER_URL", "");
+    QMenu noServerMenu;
+    shell->addTabContextMenuActions(&noServerMenu, 1);
+    QAction *noServerLink = noServerMenu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+    QVERIFY(noServerLink);
+    QVERIFY(!noServerLink->isEnabled());
+    QVERIFY(noServerMenu.findChild<QAction *>(QStringLiteral("shareAsPdfAction"))->isEnabled());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+
+    // Where the system has no share UI (Linux, a Windows without its panel): the file on the
+    // clipboard, to paste as an attachment or a copy, and a word saying so.
+    Thoughts::DocumentShare::setFileSharerForTesting({});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    Thoughts::DocumentShare::copyFileToClipboard(file);
+    const QMimeData *copied = QApplication::clipboard()->mimeData();
+    QVERIFY(copied);
+    QCOMPARE(copied->urls(), QList<QUrl>{QUrl::fromLocalFile(file)});
+    QCOMPARE(Thoughts::DocumentShare::copiedFileMessage(), QStringLiteral("PDF copied. Paste it into an email, chat or folder."));
+    // A file that is gone is not shared.
+    QCOMPARE(Thoughts::DocumentShare::shareFile(shell, library.filePath(QStringLiteral("current_pdfs/gone.pdf")), QString(), {}),
+             Thoughts::DocumentShare::FileShared::Failed);
+}
+
+// As Thoughts Link: POST /v1/document-shares without blocking the reader, the link on the
+// clipboard and in its dialog, Stop Sharing… as DELETE, and what each refusal says.
+void MainShellTest::testTabShareThoughtsLink()
+{
+    struct ShareServer {
+        struct Request {
+            QByteArray method;
+            QByteArray path;
+            QByteArray authorization;
+            QByteArray body;
+        };
+        QTcpServer server;
+        QList<Request> requests;
+        QList<QPair<int, QByteArray>> answers;
+    } fake;
+    QVERIFY(fake.server.listen(QHostAddress::LocalHost));
+    QObject::connect(&fake.server, &QTcpServer::newConnection, &fake.server, [&fake] {
+        while (QTcpSocket *socket = fake.server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&fake, socket] {
+                const QByteArray all = socket->peek(socket->bytesAvailable());
+                const qsizetype end = all.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                const QList<QByteArray> lines = all.left(end).split('\n');
+                ShareServer::Request request;
+                const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+                request.method = first.value(0);
+                request.path = first.value(1);
+                qsizetype length = 0;
+                for (const QByteArray &line : lines) {
+                    const QByteArray lower = line.trimmed().toLower();
+                    if (lower.startsWith("content-length:")) length = lower.mid(15).trimmed().toLongLong();
+                    if (lower.startsWith("authorization:")) request.authorization = line.trimmed().mid(14).trimmed();
+                }
+                if (all.size() < end + 4 + length) return;
+                socket->readAll();
+                request.body = all.mid(end + 4, length);
+                fake.requests.append(request);
+                const QPair<int, QByteArray> answer = fake.answers.isEmpty() ? qMakePair(500, QByteArray("{}")) : fake.answers.takeFirst();
+                socket->write("HTTP/1.1 " + QByteArray::number(answer.first) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(answer.second.size()) + "\r\nConnection: close\r\n\r\n" + answer.second);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    QVERIFY(QDir(library.path()).mkpath(QStringLiteral("current_pdfs")));
+    const QString file = library.filePath(QStringLiteral("current_pdfs/shared paper.pdf"));
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/file2.pdf"), file));
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        qputenv("THOUGHTS_HOME", savedRoot);
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setServerForTesting({}, {});
+    });
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(fake.server.serverPort())), "secret");
+    const QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    Okular::Settings::self()->setShellOpenFileInTabs(true);
+    QCOMPARE(Okular::main({QStringLiteral(KDESRCDIR "data/file1.pdf"), file}, serializedOptions), Okular::Success);
+    Shell *shell = findShell();
+    QVERIFY(shell);
+    QCOMPARE(shell->m_tabs.size(), 2);
+    shell->m_tabWidget->setTabText(1, QStringLiteral("Shared paper"));
+    const auto shareLink = [shell] {
+        QMenu menu;
+        shell->addTabContextMenuActions(&menu, 1);
+        QAction *asLink = menu.findChild<QAction *>(QStringLiteral("shareAsThoughtsLinkAction"));
+        QVERIFY(asLink && asLink->isEnabled());
+        asLink->trigger();
+    };
+    const auto errorText = [shell]() -> QString {
+        auto *box = shell->findChild<QMessageBox *>(QStringLiteral("thoughtsLinkError"));
+        return box ? box->text() : QString();
+    };
+    const auto closeError = [shell] {
+        delete shell->findChild<QMessageBox *>(QStringLiteral("thoughtsLinkError"));
+    };
+
+    const QByteArray link = "https://test.example.org/prefix/app/#/shared/Ab-12_x";
+    fake.answers.append({200,
+                         R"({"share_id":"Ab-12_x","link":")" + link
+                             + R"(","filename":"shared paper.pdf","title":"Shared paper","shared_by":"alex","created_at":"2026-12-15T12:00:00Z"})"});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    shareLink();
+    // Nothing waits for the server: the menu returned before it answered.
+    QVERIFY(fake.requests.isEmpty());
+    QTRY_VERIFY(shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+    auto *dialog = shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog"));
+    QCOMPARE(fake.requests.size(), 1);
+    QCOMPARE(fake.requests.at(0).method, QByteArray("POST"));
+    QCOMPARE(fake.requests.at(0).path, QByteArray("/v1/document-shares"));
+    QCOMPARE(fake.requests.at(0).authorization, QByteArray("Bearer secret"));
+    const QJsonObject sent = QJsonDocument::fromJson(fake.requests.at(0).body).object();
+    QCOMPARE(sent, (QJsonObject {{QStringLiteral("filename"), QStringLiteral("shared paper.pdf")}, {QStringLiteral("title"), QStringLiteral("Shared paper")}}));
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(link));
+    QCOMPARE(dialog->windowTitle(), QStringLiteral("Thoughts Link Copied"));
+    auto *text = dialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"));
+    QVERIFY(text);
+    QCOMPARE(text->text(), QStringLiteral("People with an account on test.example.org can open “Shared paper” with this link. It always shows the newest version."));
+    auto *field = dialog->findChild<QLineEdit *>(QStringLiteral("thoughtsLinkField"));
+    QVERIFY(field);
+    QCOMPARE(field->text(), QString::fromLatin1(link));
+    QVERIFY(field->isReadOnly());
+    auto *copyButton = dialog->findChild<QPushButton *>(QStringLiteral("copyThoughtsLinkButton"));
+    auto *stopButton = dialog->findChild<QPushButton *>(QStringLiteral("stopSharingButton"));
+    auto *doneButton = dialog->findChild<QPushButton *>(QStringLiteral("thoughtsLinkDoneButton"));
+    QVERIFY(copyButton && stopButton && doneButton);
+    // (KDE's accelerator manager may have given them mnemonics.)
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(copyButton->text()), QStringLiteral("Copy Link"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(stopButton->text()), QStringLiteral("Stop Sharing…"));
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(doneButton->text()), QStringLiteral("Done"));
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    copyButton->click();
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(link));
+
+    // Stop Sharing… asks first; Cancel sends nothing.
+    stopButton->click();
+    QTRY_VERIFY(dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    auto *confirmation = dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"));
+    confirmation->button(QMessageBox::Cancel)->click();
+    QTest::qWait(200);
+    QCOMPARE(fake.requests.size(), 1);
+    QTRY_VERIFY(!dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    stopButton->click();
+    QTRY_VERIFY(dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    confirmation = dialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"));
+    auto *confirm = confirmation->findChild<QPushButton *>(QStringLiteral("confirmStopSharingButton"));
+    QVERIFY(confirm);
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(confirm->text()), QStringLiteral("Stop Sharing"));
+    fake.answers.append({204, QByteArray()});
+    confirm->click();
+    QTRY_COMPARE(text->text(), QStringLiteral("This link no longer opens anything."));
+    QCOMPARE(fake.requests.size(), 2);
+    QCOMPARE(fake.requests.at(1).method, QByteArray("DELETE"));
+    QCOMPARE(fake.requests.at(1).path, QByteArray("/v1/document-shares/Ab-12_x"));
+    QCOMPARE(fake.requests.at(1).authorization, QByteArray("Bearer secret"));
+    QVERIFY(!copyButton->isEnabled());
+    // The stopped link is not left on the clipboard.
+    QVERIFY(QApplication::clipboard()->text() != QString::fromLatin1(link));
+    doneButton->click();
+    QTRY_VERIFY(!shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+
+    // Refusals, each in a message box; the clipboard keeps what it had.
+    const struct {
+        int status;
+        QByteArray body;
+        QString text;
+    } refusals[] = {
+        {404, R"({"detail":"This PDF is not in the Library"})", QStringLiteral("This PDF is not on the Thoughts server yet. Sync, then try again.")},
+        {404, R"({"detail":"Not Found"})", QStringLiteral("The Thoughts server is too old for Thoughts links. Ask the person who runs it to update it.")},
+        {405, R"({"detail":"Method Not Allowed"})", QStringLiteral("The Thoughts server is too old for Thoughts links. Ask the person who runs it to update it.")},
+        {401, R"({"detail":"Invalid token"})", QStringLiteral("The server no longer accepts this computer's token. Sign in again.")},
+    };
+    for (const auto &refusal : refusals) {
+        QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+        fake.answers.append({refusal.status, refusal.body});
+        const qsizetype before = fake.requests.size();
+        shareLink();
+        QTRY_COMPARE(errorText(), refusal.text);
+        QCOMPARE(fake.requests.size(), before + 1);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("sentinel"));
+        QVERIFY(!shell->findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+        closeError();
+    }
+
+    // No answer at all: the server cannot be reached.
+    quint16 closedPort = 0;
+    {
+        QTcpServer gone;
+        QVERIFY(gone.listen(QHostAddress::LocalHost));
+        closedPort = gone.serverPort();
+    }
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(closedPort)), "secret");
+    shareLink();
+    QTRY_COMPARE(errorText(), QStringLiteral("Could not reach the Thoughts server. Check the connection and try again."));
+    closeError();
+
+    // The answers' wording, without a window.
+    QString error;
+    const QByteArray noSuchLink = R"({"detail":"No such link"})";
+    const QByteArray notAWebLink = R"({"share_id":"x","link":"javascript:void"})";
+    const QByteArray noShareId = R"({"link":"https://h/app/#/shared/x"})";
+    QVERIFY(Thoughts::DocumentShare::stoppedFromAnswer(204, {}, &error));
+    QVERIFY(Thoughts::DocumentShare::stoppedFromAnswer(404, noSuchLink, &error));
+    QVERIFY(!Thoughts::DocumentShare::stoppedFromAnswer(401, {}, &error));
+    QCOMPARE(error, QStringLiteral("The server no longer accepts this computer's token. Sign in again."));
+    QVERIFY(!Thoughts::DocumentShare::linkFromAnswer(notAWebLink));
+    QVERIFY(!Thoughts::DocumentShare::linkFromAnswer(noShareId));
+    QCOMPARE(Thoughts::DocumentShare::linkRequestBody(QStringLiteral("a.pdf"), QString()), (QJsonObject {{QStringLiteral("filename"), QStringLiteral("a.pdf")}}));
 }
 
 void MainShellTest::testAgentDocumentDescription()
@@ -3468,25 +3871,28 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     QVERIFY(tableSelectionAction);
     QVERIFY(!mouseModeAction->isVisible());
     QVERIFY(!mainToolBar->actions().contains(mouseModeAction));
-    QMenu *toolsMenu = nullptr;
-    QAction *magnifierAction = firstPart->actionCollection()->action(QStringLiteral("mouse_magnifier"));
+    // No Tools menu (18 Dec 2026): Text Selection, in the toolbar, is the reader's pointer; Browse, Zoom,
+    // Magnifier and Speak were left over from Okular. The old modes have no shortcut either.
+    QStringList menuTitles;
     for (QAction *menuAction : shell->menuBar()->actions()) {
+        menuTitles << KLocalizedString::removeAcceleratorMarker(menuAction->text());
         QMenu *menu = menuAction->menu();
-        if (menu && menu->actions().contains(magnifierAction)) {
-            toolsMenu = menu;
-            break;
+        if (!menu) {
+            continue;
+        }
+        for (const char *name : {"mouse_drag", "mouse_zoom", "mouse_magnifier", "mouse_textselect", "speak_document", "speak_from_current_page", "speak_current_page", "speak_stop_all", "speak_pause_resume"}) {
+            QAction *action = firstPart->actionCollection()->action(QLatin1String(name));
+            QVERIFY2(!action || !menu->actions().contains(action), qPrintable(menuAction->text() + QLatin1String(" has ") + QLatin1String(name)));
         }
     }
-    QVERIFY(toolsMenu);
-    QVERIFY(!toolsMenu->actions().contains(areaSelectionAction));
-    // Text Selection, the reader's default pointer, is in Tools right after Browse (9 Dec 2026: with
-    // only Browse, Zoom and Magnifier there, the way back to it was hard to find).
-    QAction *toolsBrowseAction = firstPart->actionCollection()->action(QStringLiteral("mouse_drag"));
-    QVERIFY(toolsBrowseAction);
-    QCOMPARE(toolsMenu->actions().count(textSelectionAction), 1);
-    QCOMPARE(toolsMenu->actions().indexOf(textSelectionAction), toolsMenu->actions().indexOf(toolsBrowseAction) + 1);
+    QVERIFY2(!menuTitles.contains(QStringLiteral("Tools")), qPrintable(menuTitles.join(QLatin1String(", "))));
+    for (const char *name : {"mouse_drag", "mouse_zoom", "mouse_magnifier"}) {
+        QAction *action = firstPart->actionCollection()->action(QLatin1String(name));
+        QVERIFY2(action, name);
+        QVERIFY2(action->shortcuts().isEmpty(), name);
+    }
     QCOMPARE(textSelectionAction->text(), QStringLiteral("&Text Selection"));
-    QVERIFY(!toolsMenu->actions().contains(tableSelectionAction));
+    QCOMPARE(textSelectionAction->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_4));
     QAction *undoAction = firstPart->actionCollection()->action(QStringLiteral("edit_undo"));
     QAction *redoAction = firstPart->actionCollection()->action(QStringLiteral("edit_redo"));
     QAction *overviewProxy = shell->m_activePartToolbar->action(QStringLiteral("comments_overview"));
@@ -3651,10 +4057,10 @@ void MainShellTest::testTrackedCommentActivatesExistingTab()
     QVERIFY(overviewTabs);
     const auto overviewTabTitle = [overviewTabs](int index) { return KLocalizedString::removeAcceleratorMarker(overviewTabs->tabText(index)); };
     QCOMPARE(overviewTabTitle(0), QStringLiteral("Projects"));
-    QCOMPARE(overviewTabTitle(1), QStringLiteral("To-dos"));
+    QCOMPARE(overviewTabTitle(1), QStringLiteral("Agenda"));
     QCOMPARE(overviewTabTitle(2), QStringLiteral("Diary"));
     QCOMPARE(overviewTabTitle(3), QStringLiteral("Annotations"));
-    QCOMPARE(overviewTabTitle(4), QStringLiteral("Review"));
+    QCOMPARE(overviewTabTitle(4), QStringLiteral("Review cards"));
     QCOMPARE(overviewTabs->currentIndex(), 0);
 
     Q_EMIT Shell::s_commentsOverview->documentActivated(secondUrl.toLocalFile());
@@ -3977,6 +4383,10 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     QVERIFY(mainToolBar);
     shell->resize(1700, 800);
     QVERIFY(QTest::qWaitForWindowExposed(shell));
+    // The sidebar shown, as in a new window (an earlier test of this run may have hidden it). Before the
+    // layout below is set: showing it saves the Part settings.
+    shell->m_sidebar->show();
+    QTRY_VERIFY(shell->m_sidebar->isVisible());
 
     QDomDocument customizedToolbar = shell->domDocument();
     QDomElement mainToolBarElement;
@@ -4074,8 +4484,15 @@ void MainShellTest::testToolbarCustomizationPersistsAcrossTabChanges()
     shell->updatePdfLibraryWidget(false);
     QTest::qWait(150);
     verifyCustomizedToolbar(firstViewModeAction, secondViewModeAction);
+    // A tab switch must not save the Part settings: every Part's slotNewConfig() then reloads the window's
+    // XML GUI from disk, and the layout set above, never saved there, was lost while the sidebar was shown
+    // (12 Dec 2026). A hidden sidebar hides this: the shared test home used before 1 Oct kept the
+    // ShowSidebar=false an earlier test left there.
+    QVERIFY(shell->m_sidebar->isVisible());
+    QSignalSpy partSettingsSaved(Okular::Settings::self(), &KCoreConfigSkeleton::configChanged);
     shell->setActiveTab(1);
     QTest::qWait(150);
+    QCOMPARE(partSettingsSaved.count(), 0);
     verifyCustomizedToolbar(secondViewModeAction, firstViewModeAction);
     verifyLateOverviewIsNormalized(secondPartCommentsAction, secondViewModeAction, firstViewModeAction);
     shell->setActiveTab(0);
@@ -4293,6 +4710,101 @@ void MainShellTest::testHistoryOfAnImportedLibraryPdf()
     QVERIFY(historyShown(partOf(pdf)));
     // A PDF from outside the Library still has none.
     QVERIFY(!historyShown(partOf(elsewhere)));
+}
+
+// The card menu's Show history during a review opens its document's History in the sidebar,
+// with the sidebar open or closed ("This document has no History: it is not a Library PDF." on a
+// Library PDF, 11 Dec 2026).
+void MainShellTest::testCardHistoryOfALibraryPdfUnderReview()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    QVERIFY(root.mkpath(QStringLiteral("current_pdfs")));
+    QVERIFY(root.mkpath(QStringLiteral("reviews/cards")));
+    const QString filename = QStringLiteral("document_0123456789abcdef0abc.pdf");
+    const QString pdf = root.filePath(QStringLiteral("current_pdfs/") + filename);
+    QVERIFY(QFile::copy(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"), pdf));
+    QFile bytes(pdf);
+    QVERIFY(bytes.open(QIODevice::ReadOnly));
+    const QString sha256 = QString::fromLatin1(QCryptographicHash::hash(bytes.readAll(), QCryptographicHash::Sha256).toHex());
+    bytes.close();
+    const QString documentId = QStringLiteral("00000000-0000-4000-8000-0000000000d7");
+    QFile index(root.filePath(QStringLiteral("current_pdfs/.thoughts-library-index.json")));
+    QVERIFY(index.open(QIODevice::WriteOnly));
+    index.write(QJsonDocument(QJsonObject {{QStringLiteral("schema_version"), 1},
+                                           {QStringLiteral("pdfs"), QJsonArray {QJsonObject {{QStringLiteral("filename"), filename},
+                                                                                             {QStringLiteral("document_id"), documentId},
+                                                                                             {QStringLiteral("pdf_sha256"), sha256}}}}})
+                    .toJson());
+    index.close();
+    const QString cardId = QStringLiteral("00000000-0000-4000-8000-0000000000c7");
+    const QJsonObject primary {{QStringLiteral("pdf_stem"), QFileInfo(filename).completeBaseName()}, {QStringLiteral("pdf_sha256"), sha256},
+                               {QStringLiteral("document_id"), documentId}, {QStringLiteral("pdf_document_id"), documentId},
+                               {QStringLiteral("page"), 1}, {QStringLiteral("rect"), QJsonArray {0.1, 0.2, 0.5, 0.4}},
+                               {QStringLiteral("page_visual_sha256"), QString(64, QLatin1Char('a'))},
+                               {QStringLiteral("question"), QStringLiteral("What does the figure on this page show?")}};
+    const QJsonObject record {{QStringLiteral("schema_version"), 3}, {QStringLiteral("card_type"), QStringLiteral("visual_region")},
+                              {QStringLiteral("card_id"), cardId}, {QStringLiteral("status"), QStringLiteral("approved")}, {QStringLiteral("primary"), primary}};
+    QFile cardFile(root.filePath(QStringLiteral("reviews/cards/%1.json").arg(cardId)));
+    QVERIFY(cardFile.open(QIODevice::WriteOnly));
+    cardFile.write(QJsonDocument(record).toJson(QJsonDocument::Compact));
+    cardFile.close();
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    const auto closeShell = qScopeGuard([shell] { shell->close(); delete shell; });
+    shell->show();
+    // Any message box is closed and remembered: none is expected.
+    QStringList messages;
+    QTimer closer;
+    connect(&closer, &QTimer::timeout, &closer, [&messages] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *box = qobject_cast<QDialog *>(widget);
+            if (!box || !box->isVisible() || box->windowTitle() != QLatin1String("History")) continue;
+            const auto labels = box->findChildren<QLabel *>();
+            QStringList texts;
+            for (const QLabel *label : labels) texts << label->text();
+            messages << texts.join(QLatin1Char(' '));
+            box->reject();
+        }
+    });
+    closer.start(50);
+    QString error;
+    Thoughts::ReviewCard card;
+    card.record = record;
+    QVERIFY2(shell->presentReviewCard(card, false, &error), qPrintable(error));
+    QVERIFY(QTest::qWaitFor([&] { return shell->findTabIndex(QUrl::fromLocalFile(pdf)) >= 0; }));
+    KParts::ReadOnlyPart *part = shell->m_tabs.at(shell->findTabIndex(QUrl::fromLocalFile(pdf))).part;
+    QAction *sidebar = part->actionCollection()->action(QStringLiteral("show_leftpanel"));
+    QAction *historyDisplay = part->actionCollection()->action(QStringLiteral("sidebar_display_history"));
+    QVERIFY(sidebar && historyDisplay);
+    // One panel, however often the History is attached (each refresh of the sidebar's cards
+    // added another one before).
+    const auto panels = [] {
+        int count = 0;
+        for (QWidget *widget : QApplication::allWidgets()) count += widget->objectName() == QLatin1String("documentHistoryPanel") ? 1 : 0;
+        return count;
+    };
+    shell->attachDocumentHistory(part);
+    shell->attachDocumentHistory(part);
+    QCOMPARE(panels(), 1);
+    for (const bool open : {true, false}) {
+        if (sidebar->isChecked() != open) sidebar->trigger();
+        QCOMPARE(sidebar->isChecked(), open);
+        shell->showCardHistory(cardId);
+        QTest::qWait(200);
+        QVERIFY2(messages.isEmpty(), qPrintable(messages.join(QStringLiteral(" | "))));
+        QVERIFY(sidebar->isChecked());
+        QVERIFY(historyDisplay->isChecked());
+    }
+    QCOMPARE(panels(), 1);
 }
 
 // A page link from a chat (thoughts://open/document/<id>?page=N&first=F&version=<sha256>)
@@ -4577,6 +5089,8 @@ void MainShellTest::testAskAboutReadingOverlayMark()
         if (composer) composer->close();
     });
     QVERIFY(composer->isPage());
+    // It names its session: no To: to choose.
+    QVERIFY(!composer->choosesRecipient());
     // Named as Send Page names the page: the reader's title for the document, page 2 of its pages.
     const auto &page = composer->m_page;
     const QString name = Shell::readerDocumentTitle(part, pdf, documentId);
@@ -6627,15 +7141,15 @@ void MainShellTest::testReaderBarHoldsTitleAndTools()
     QCOMPARE(shell->m_documentTitle->toolTip(), longTitle);
     QVERIFY(shell->m_documentTitle->testAttribute(Qt::WA_TransparentForMouseEvents));
 
-    // Right-clicking the page reaches the panels and both windows.
+    // Right-clicking the page reaches the panels; Thoughts Overview and Review are not on it.
     KParts::ReadWritePart *part = shell->m_tabs.at(0).part;
     auto *pageView = part->widget()->findChild<QAbstractScrollArea *>(QStringLiteral("okular::pageView"));
     QVERIFY(pageView);
     QMenu menu;
     QVERIFY(QMetaObject::invokeMethod(pageView, "contextMenuReady", Qt::DirectConnection, Q_ARG(QMenu *, &menu)));
     QVERIFY(menu.actions().contains(part->actionCollection()->action(QStringLiteral("sidebar_display_annotations"))));
-    QVERIFY(menu.actions().contains(part->actionCollection()->action(QStringLiteral("comments_overview"))));
-    QVERIFY(menu.actions().contains(shell->actionCollection()->action(QStringLiteral("review_overview"))));
+    QVERIFY(!menu.actions().contains(part->actionCollection()->action(QStringLiteral("comments_overview"))));
+    QVERIFY(!menu.actions().contains(shell->actionCollection()->action(QStringLiteral("review_overview"))));
 
     // Cmd+S syncs, says so in its tooltip, and nothing else claims the key.
     const QKeySequence syncKey(Qt::CTRL | Qt::Key_S);
@@ -8401,8 +8915,31 @@ void MainShellTest::testSyncCommandServiceSurvivesMultipleWindows()
     QVERIFY(response.object().value(QStringLiteral("accepted")).toBool());
     QCOMPARE(response.object().value(QStringLiteral("operation_id")).toString(), operationId);
     QCOMPARE(response.object().value(QStringLiteral("state")).toString(), QStringLiteral("syncing"));
+    // thoughtsctl sources-current, on its own connection as thoughtsctl sends it: not current
+    // while a Sync runs (the proposal command then waits for that Sync).
+    const auto askSourcesCurrent = [] {
+        QLocalSocket asking;
+        asking.connectToServer(Thoughts::syncCommandSocketPath());
+        if (!asking.waitForConnected(2000)) return QJsonObject();
+        asking.write(QByteArrayLiteral("{\"schema_version\":1,\"command\":\"sources-current\"}\n"));
+        asking.flush();
+        QElapsedTimer waited;
+        waited.start();
+        while (!asking.canReadLine() && waited.elapsed() < 8000) QTest::qWait(20);
+        return QJsonDocument::fromJson(asking.readLine()).object();
+    };
+    QJsonObject sourcesCurrent = askSourcesCurrent();
+    QVERIFY(sourcesCurrent.value(QStringLiteral("accepted")).toBool());
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("current")).toBool(true), false);
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("reason")).toString(), QStringLiteral("sync_running"));
 
     QVERIFY(emitManualSyncState(Okular::FedoraRepository::ManualSyncState::Succeeded));
+    // After it, the gateway part answers later (here without a server: not known, so not current).
+    sourcesCurrent = askSourcesCurrent();
+    QVERIFY(sourcesCurrent.value(QStringLiteral("accepted")).toBool());
+    QCOMPARE(sourcesCurrent.value(QStringLiteral("current")).toBool(true), false);
+    QVERIFY2(QStringList({QStringLiteral("unknown"), QStringLiteral("remote_changes")}).contains(sourcesCurrent.value(QStringLiteral("reason")).toString()),
+             QJsonDocument(sourcesCurrent).toJson(QJsonDocument::Compact).constData());
     state.finish();
     state.prepare(QStringLiteral("SELECT status, phase FROM sync_runs WHERE id = ?"));
     state.addBindValue(operationId);
@@ -8968,10 +9505,13 @@ void MainShellTest::testAServerChangeRunsTheCheckAtOnce()
         QTest::qWait(500);
         QCOMPARE(probe.remoteWorkChecks, 1);
 
-        // Another device writes: the check runs at once, and its answer starts a Sync.
+        // Several answers during one burst start a single Sync for the latest state.
         fake.change("\"s2\"");
         QTRY_COMPARE_WITH_TIMEOUT(probe.remoteWorkChecks, 2, 3000);
         Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("301/aa/1"));
+        QTest::qWait(50);
+        QCOMPARE(probe.conditionalFullSyncs, 0);
+        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("302/aa/1"));
         QTRY_COMPARE(probe.conditionalFullSyncs, 1);
         shell->updateCommentsOverviewManualSyncState(1, QString(), QString());
         shell->updateCommentsOverviewManualSyncState(2, QString(), QString());
@@ -8980,7 +9520,7 @@ void MainShellTest::testAServerChangeRunsTheCheckAtOnce()
         QTRY_COMPARE(int(fake.held.size()), 1);
         fake.change("\"s3\"");
         QTRY_COMPARE_WITH_TIMEOUT(probe.remoteWorkChecks, 3, 3000);
-        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("301/aa/1"));
+        Q_EMIT probe.fedoraRemoteWorkChecked(true, QStringLiteral("302/aa/1"));
         QTest::qWait(50);
         QCOMPARE(probe.conditionalFullSyncs, 1);
 
@@ -14360,6 +14900,58 @@ QWidget *beforeScale(QWidget *panel, const QString &groupId)
 // review-phases spec, section 2: before the answer the groups asked before it and a before note,
 // locked once the answer is shown; the after step leaves out the before-only groups and starts
 // the groups asked before and after at the prediction; the answer records both steps.
+// "Written after completing the card": Reveal moves the before note to the answer's Note.
+void MainShellTest::testBeforeNoteWrittenAfterwardsMovesToTheAnswer()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 2, &pdfSha256);
+    QCOMPARE(ids.size(), 2);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QVERIFY2(store.saveTagGroups(twoStepGroups(), &error), qPrintable(error));
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+
+    // The tick sits under the before note, off for every card.
+    QVERIFY(overview.m_beforeNoteAfterwards->isVisible());
+    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
+    overview.m_groupNotes.insert(QStringLiteral("note"), QStringLiteral("typed after"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("did it with help, still unsure"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("did it with help, still unsure"));
+    overview.m_beforeNoteAfterwards->setChecked(true);
+    if (const auto screenshot = qEnvironmentVariable("THOUGHTS_BEFORE_NOTE_SCREENSHOT"); !screenshot.isEmpty()) {
+        QTest::qWait(100);
+        QVERIFY(overview.m_beforePanel->grab().save(screenshot));
+    }
+
+    // Reveal: the note goes after the answer's Note; the before step keeps none, and the tick hides.
+    overview.revealAnswer();
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), QStringLiteral("typed after\n\ndid it with help, still unsure"));
+    QVERIFY(overview.m_before.note.isEmpty());
+    QVERIFY(overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(!overview.m_beforeNoteAfterwards->isVisible());
+    QVERIFY(!overview.m_beforeSummary->text().contains(QStringLiteral("did it with help")));
+
+    // Without the tick the note stays the before note.
+    overview.reviewCard(ids.at(1));
+    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
+    const QString answerNote = overview.m_groupNotes.value(QStringLiteral("note"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("expect the chain rule"));
+    overview.revealAnswer();
+    QCOMPARE(overview.m_before.note, QStringLiteral("expect the chain rule"));
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), answerNote);
+}
+
 void MainShellTest::testReviewInTwoSteps()
 {
     QTemporaryDir temporary;
@@ -15159,6 +15751,207 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
 // the step picked, and the note shortened; the pencil opens the rows again as the phone's "Before:
 // … · Tap to change" does (the answer covered again until it is shown again). The answer records
 // the changed picks with the time the answer was first shown, nothing else, as the phone does.
+// A group of tags without steps asked before the answer (Setup since 14 Dec 2026: Computer, Phone,
+// Glasses, Voice, with no slider between them) is a row of separate buttons, one picked, as on the phone;
+// before the fix the Mac left the row out, so answers given here lost their Setup.
+// 21 Dec 2026 (as on the phone since 14 Dec): with Setup Voice picked the before step offers Review with
+// Giulio. The card's Copy for agent text, headed by what Giulio does, goes to Giulio's app as a file; the
+// rows and the note stay to fill in here; without Giulio's app it says so.
+void MainShellTest::testReviewBeforeVoiceReviewWithGiulio()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QList<Thoughts::ReviewTags::TagGroup> groups = twoStepGroups();
+    const QStringList choices{QStringLiteral("Computer"), QStringLiteral("Phone"), QStringLiteral("Glasses"), QStringLiteral("Voice")};
+    Thoughts::ReviewTags::TagGroup setup{QStringLiteral("g-s"), QStringLiteral("Setup"), choices, {}};
+    setup.phase = Thoughts::ReviewTags::beforePhase();
+    groups.insert(1, setup);
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+    QStringList opened;
+    QStringList texts;
+    bool appThere = true;
+    Thoughts::setGiulioOpenerForTesting([&](const QString &file, QObject *, std::function<void(bool)> done) {
+        opened.append(file);
+        QFile read(file);
+        texts.append(read.open(QIODevice::ReadOnly) ? QString::fromUtf8(read.readAll()) : QString());
+        done(appThere);
+    });
+    const auto restore = qScopeGuard([] { Thoughts::setGiulioOpenerForTesting({}); });
+
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+    auto *panel = overview.m_beforePanel;
+    QVERIFY(panel->isVisible());
+    auto *row = beforeScale(panel, QStringLiteral("g-s"));
+    QVERIFY(row);
+    QTRY_COMPARE(row->property("tickCenters").toList().size(), 4);
+    const auto clickChoice = [row](int index) {
+        QTest::mouseClick(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(index).toInt(), row->height() / 2));
+    };
+    auto *voiceRow = panel->findChild<QWidget *>(QStringLiteral("reviewBeforeVoiceRow"));
+    QVERIFY(voiceRow);
+    QVERIFY(!voiceRow->isVisible());
+
+    // Voice: the row comes, under the rows and the note, which stay.
+    clickChoice(3);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Voice")});
+    QVERIFY(voiceRow->isVisible());
+    QVERIFY(overview.m_beforeNote->isVisible());
+    QVERIFY(row->isVisible());
+    QCOMPARE(voiceRow->findChild<QLabel *>(QStringLiteral("reviewBeforeVoiceHint"))->text(),
+             QStringLiteral("Fill it in here, or Giulio asks by voice and records it."));
+    auto *button = voiceRow->findChild<QPushButton *>(QStringLiteral("reviewWithGiulioButton"));
+    QVERIFY(button);
+    QCOMPARE(KLocalizedString::removeAcceleratorMarker(button->text()), QStringLiteral("Review with Giulio"));
+    overview.m_beforeNote->setPlainText(QStringLiteral("Talked it through with Giulio yesterday"));
+
+    // Review with Giulio: the card's text in a file only this user reads, opened with Giulio's app.
+    button->click();
+    QCOMPARE(opened.size(), 1);
+    QVERIFY2(texts.at(0).startsWith(QStringLiteral("Review this card with me by voice (thoughts-review card %1); my setup is Voice. Ask me the questions "
+                                                   "before the answer, wait for my answer, then ask the ones after it, and record my review.\n\n")
+                                        .arg(ids.at(0))),
+             qPrintable(texts.at(0).left(300)));
+    QVERIFY2(texts.at(0).contains(QStringLiteral("Question 1?")), qPrintable(texts.at(0)));
+    QVERIFY(opened.at(0).endsWith(QLatin1String(".txt")));
+    QCOMPARE(QFileInfo(opened.at(0)).permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+    QVERIFY(QFile::exists(opened.at(0)));
+    // The before step is kept as it is, not sent: it can still be filled in here.
+    QCOMPARE(overview.m_before.note, QStringLiteral("Talked it through with Giulio yesterday"));
+    QVERIFY(!overview.m_before.locked());
+    QVERIFY(voiceRow->isVisible());
+    const auto message = []() -> QMessageBox * {
+        for (QWidget *widget : QApplication::allWidgets())
+            if (widget->objectName() == QLatin1String("reviewWithGiulioMessage")) return qobject_cast<QMessageBox *>(widget);
+        return nullptr;
+    };
+    QVERIFY(!message());
+
+    // Without Giulio's app: it says so, and its file goes.
+    appThere = false;
+    button->click();
+    QCOMPARE(opened.size(), 2);
+    QTRY_VERIFY(message());
+    QCOMPARE(message()->text(), QStringLiteral("Giulio's app is not on this computer."));
+    QVERIFY(!QFile::exists(opened.at(1)));
+    delete message();
+
+    // Another setup: the row goes; Voice again brings it; the answer shown, it goes.
+    clickChoice(0);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Computer")});
+    QVERIFY(!voiceRow->isVisible());
+    clickChoice(3);
+    QVERIFY(voiceRow->isVisible());
+    overview.revealAnswer();
+    QVERIFY(!voiceRow->isVisible());
+    QCOMPARE(overview.m_beforeSummary->text().section(QStringLiteral(" — "), 0, 0), QStringLiteral("Setup: Voice"));
+    QFile::remove(opened.at(0));
+}
+
+void MainShellTest::testReviewBeforeSetupIsSeparateChoices()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QString pdfSha256;
+    const QStringList ids = twoStepCards(temporary.path(), 1, &pdfSha256);
+    QCOMPARE(ids.size(), 1);
+    Thoughts::ReviewStore store(temporary.path());
+    QString error;
+    QList<Thoughts::ReviewTags::TagGroup> groups = twoStepGroups();
+    const QStringList choices{QStringLiteral("Computer"), QStringLiteral("Phone"), QStringLiteral("Glasses"), QStringLiteral("Voice")};
+    Thoughts::ReviewTags::TagGroup setup{QStringLiteral("g-s"), QStringLiteral("Setup"), choices, {}};
+    setup.phase = Thoughts::ReviewTags::beforePhase();
+    groups.insert(1, setup);
+    QVERIFY(Thoughts::ReviewTags::isChoiceGroup(setup));
+    QVERIFY(!Thoughts::ReviewTags::isChoiceGroup(groups.at(0)));
+    QCOMPARE(Thoughts::ReviewTags::beforeSteps(setup), choices);
+    QVERIFY2(store.saveTagGroups(groups, &error), qPrintable(error));
+
+    const QString pdfPath = QStringLiteral(KDESRCDIR "data/file1.pdf");
+    const QVariantMap document{{QStringLiteral("pdf_path"), pdfPath}, {QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), pdfSha256},
+                               {QStringLiteral("page_count"), 1}};
+    QWidget reviewHost;
+    reviewHost.resize(1000, 700);
+    reviewHost.show();
+    Thoughts::ReviewOverview overview(
+        temporary.path(), [document] { return document; }, [](const Thoughts::ReviewCard &, bool, QString *) { return true; }, [] {}, nullptr, {}, {},
+        [&reviewHost] { return &reviewHost; });
+    overview.reviewCard(ids.at(0));
+    QCOMPARE(overview.m_dueCards.at(overview.m_currentReview).id(), ids.at(0));
+
+    // Feeling is a slider, Setup the four choices between Feeling and Recall, nothing picked.
+    auto *panel = overview.m_beforePanel;
+    QVERIFY(panel->isVisible());
+    auto *feeling = beforeScale(panel, QStringLiteral("g-f"));
+    auto *row = beforeScale(panel, QStringLiteral("g-s"));
+    QVERIFY(feeling && row);
+    QVERIFY(!feeling->property("reviewTagChoices").toBool());
+    QVERIFY(row->property("reviewTagChoices").toBool());
+    QCOMPARE(row->property("reviewTagSteps").toStringList(), choices);
+    QCOMPARE(row->property("reviewTagScaleValue").toInt(), -1);
+    QStringList order;
+    for (auto *scale : panel->findChildren<QWidget *>(QStringLiteral("reviewBeforeTagScale"))) {
+        if (scale->parentWidget()->objectName() == QLatin1String("reviewBeforeGroupList")) order.append(scale->property("reviewTagGroup").toString());
+    }
+    QCOMPARE(order, (QStringList{QStringLiteral("g-f"), QStringLiteral("g-s"), QStringLiteral("g-r")}));
+    QTRY_COMPARE(row->property("tickCenters").toList().size(), 4);
+    const auto clickChoice = [row](int index) {
+        QTest::mouseClick(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(index).toInt(), row->height() / 2));
+    };
+
+    // A click picks one; a click on another moves the pick; a click on the picked one clears it.
+    clickChoice(2);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Glasses")});
+    clickChoice(0);
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Computer")});
+    clickChoice(0);
+    QVERIFY(overview.m_before.tags.isEmpty());
+    QCOMPARE(row->property("reviewTagScaleValue").toInt(), -1);
+    // Dragging does not move along the buttons as on a slider.
+    QTest::mousePress(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(1).toInt(), row->height() / 2));
+    QMouseEvent move(QEvent::MouseMove, QPointF(row->property("tickCenters").toList().at(3).toInt(), row->height() / 2), row->mapToGlobal(QPointF(0, 0)),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(row, &move);
+    QTest::mouseRelease(row, Qt::LeftButton, {}, QPoint(row->property("tickCenters").toList().at(3).toInt(), row->height() / 2));
+    QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Phone")});
+    // Recorded in group order with the others, and kept from another device's step.
+    QTest::keyClick(feeling, Qt::Key_Home);
+    QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Phone")}));
+    QCOMPARE(overview.askedBeforeTags({QStringLiteral("Glasses"), QStringLiteral("Lost"), QStringLiteral("Good")}),
+             (QStringList{QStringLiteral("Glasses"), QStringLiteral("Good")}));
+    clickChoice(2);
+    QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Glasses")}));
+
+    // Reveal names it on the before line; the answer keeps it, before only.
+    overview.revealAnswer();
+    QCOMPARE(overview.m_beforeSummary->text(), QStringLiteral("Feeling: Meh · Setup: Glasses"));
+    overview.m_selectedTags = {QStringLiteral("Recalled"), QStringLiteral("I get it")};
+    overview.m_nextButton->click();
+    QVERIFY(overview.m_sessionComplete);
+    Thoughts::ReviewCard card;
+    for (const auto &candidate : store.cards())
+        if (candidate.id() == ids.at(0)) card = candidate;
+    QVERIFY(!card.history.isEmpty());
+    const QJsonObject event = card.history.constLast();
+    QCOMPARE(event.value(QStringLiteral("review_tags")).toArray(),
+             (QJsonArray{QStringLiteral("Meh"), QStringLiteral("Glasses"), QStringLiteral("Recalled"), QStringLiteral("I get it")}));
+    QCOMPARE(event.value(QStringLiteral("review_phases")).toObject().value(QStringLiteral("before")).toObject().value(QStringLiteral("tags")).toArray(),
+             (QJsonArray{QStringLiteral("Meh"), QStringLiteral("Glasses")}));
+}
+
 void MainShellTest::testReviewBeforeLineAndPencil()
 {
     QTemporaryDir temporary;
@@ -18990,6 +19783,18 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
     QVERIFY(state.value(QStringLiteral("live")).toBool());
     QCOMPARE(state.value(QStringLiteral("live_url")).toString(), address.toString());
     QCOMPARE(KLocalizedString::removeAcceleratorMarker(shell->m_tabWidget->tabText(1)), QStringLiteral("Training curves"));
+    // No Edit Source on a page's tab: it opened the PDF's LaTeX (12 Dec 2026); the document's tab has it.
+    QAction *editSource = shell->actionCollection()->action(QStringLiteral("edit_source"));
+    QVERIFY(editSource);
+    shell->setActiveTab(1);
+    QVERIFY(!editSource->isVisible());
+    shell->setActiveTab(0);
+    QVERIFY(editSource->isVisible());
+    shell->setActiveTab(1);
+    // Its tab shows what it is, as the Library does (12 Dec 2026): a live page (asked, not loaded here).
+    const auto pageIcon = [shell](Thoughts::LivePage::PageKind kind) { return Thoughts::LivePage::pageKindIcon(kind, shell->m_tabWidget->palette()).cacheKey(); };
+    QCOMPARE(shell->m_tabWidget->tabIcon(1).cacheKey(), pageIcon(Thoughts::LivePage::PageKind(state.value(QStringLiteral("page_kind")).toInt())));
+    QVERIFY(state.value(QStringLiteral("page_kind")).toInt() != int(Thoughts::LivePage::PageKind::Saved));
     const auto menuNames = [shell](QMenu *menu) {
         QStringList names;
         for (QAction *action : menu->actions()) {
@@ -18998,15 +19803,64 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
         return names;
     };
     {
-        // The menu of any page (no Go Live Again: it is live), and Copy for agent says so.
+        // The menu of a live page (no Go Live Again: it is live): its site's address and that
+        // address as a link that opens it in Thoughts, instead of its name and Copy for agent
+        // (12 Dec 2026).
         QMenu menu;
         shell->addTabContextMenuActions(&menu, 1);
         QCOMPARE(menuNames(&menu),
-                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyNameAction"),
-                              QStringLiteral("htmlPageCopyForAgentAction"), QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"),
-                              QStringLiteral("closeOtherTabsAction")}));
+                 QStringList({QStringLiteral("htmlPageOpenInBrowserAction"), QStringLiteral("htmlPageShowDocumentAction"), QStringLiteral("htmlPageCopyAction"),
+                              QStringLiteral("htmlPageSendToAgentAction"), QStringLiteral("moveTabToNewWindowAction"), QStringLiteral("closeOtherTabsAction")}));
+        // Copy > Thoughts URL, URL, For agent (15 Dec 2026), as the Library's page row has them.
+        QMenu *copyMenu = menu.findChild<QMenu *>(QStringLiteral("htmlPageCopyMenu"));
+        QVERIFY(copyMenu);
+        QCOMPARE(menuNames(copyMenu),
+                 QStringList({QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageCopyUrlAction"), QStringLiteral("htmlPageCopyForAgentLiveAction")}));
         QApplication::clipboard()->clear();
-        menu.actions().at(3)->trigger();
+        copyMenu->actions().at(1)->trigger();
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("http://localhost:18770/"));
+        copyMenu->actions().at(2)->trigger();
+        const QString brief = QApplication::clipboard()->text();
+        QVERIFY2(brief.startsWith(QStringLiteral("Live web page in my Thoughts Library: \"Training curves\"\n")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("\nAddress: http://localhost:18770/\n")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("\nLibrary entry: ")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("port 18770")), qPrintable(brief));
+        QVERIFY2(brief.contains(QStringLiteral("- Never overwrite, revert or delete work you did not make.")), qPrintable(brief));
+        copyMenu->actions().at(0)->trigger();
+        // The page inside Thoughts Web, a link any browser opens (html-live-pages.md §6.4).
+        QString server = Thoughts::ServerAddress::configured();
+        while (server.endsWith(QLatin1Char('/'))) server.chop(1);
+        QCOMPARE(QApplication::clipboard()->text(), server + QStringLiteral("/app/?url=http%3A%2F%2Flocalhost%3A18770%2F"));
+        // A thoughts://open/web link of the site opens it in Thoughts, in a web tab, not in the browser.
+        const QString thoughtsUrl = Thoughts::webPageLink(address).toString(QUrl::FullyEncoded);
+        QCOMPARE(thoughtsUrl, QStringLiteral("thoughts://open/web?url=http%3A%2F%2Flocalhost%3A18770%2F"));
+        WebLinkCatcher browser;
+        QDesktopServices::setUrlHandler(QStringLiteral("http"), &browser, "open");
+        const auto unsetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler(QStringLiteral("http")); });
+        Shell::openPageLink(QUrl(thoughtsUrl));
+        QTRY_COMPARE(shell->m_tabs.size(), 3);
+        int webTab = -1;
+        for (int i = 0; i < shell->m_tabs.size(); ++i) {
+            if (shell->isWebTab(i)) webTab = i;
+        }
+        QVERIFY(webTab >= 0);
+        auto *web = qobject_cast<Okular::Part *>(shell->m_tabs.at(webTab).part);
+        QVERIFY(web);
+        QCOMPARE(QUrl(web->htmlAttachmentState().value(QStringLiteral("live_url")).toString()), address);
+        QVERIFY(browser.opened.isEmpty());
+        // A web tab offers the same two.
+        QMenu webMenu;
+        shell->addTabContextMenuActions(&webMenu, webTab);
+        QMenu *webCopy = webMenu.findChild<QMenu *>(QStringLiteral("htmlPageCopyMenu"));
+        QVERIFY(webCopy);
+        // A web tab is no Library page: no For agent of a live page.
+        QCOMPARE(menuNames(webCopy), QStringList({QStringLiteral("htmlPageCopyThoughtsUrlAction"), QStringLiteral("htmlPageCopyUrlAction")}));
+        QVERIFY(!menuNames(&webMenu).contains(QStringLiteral("htmlPageCopyNameAction")));
+        shell->closeTab(webTab);
+        QCOMPARE(shell->m_tabs.size(), 2);
+        // Send to Agent still says what the page is.
+        QApplication::clipboard()->clear();
+        shell->copyTabForAgent(1);
         const QString copied = QApplication::clipboard()->text();
         QVERIFY2(copied.contains(QStringLiteral("\nHTML page: \"Training curves\"\nLive page: it shows http://localhost:18770/ as that address serves it now")), qPrintable(copied));
         QVERIFY2(copied.contains(QStringLiteral("(the live page's stub;")), qPrintable(copied));
@@ -19026,6 +19880,8 @@ void MainShellTest::testHtmlLivePageTabAndGoLiveAgain()
     QVERIFY(snapshotDocument->openHtmlAttachmentLink(QUrl(QStringLiteral("thoughts-html:") + PageTabPath)));
     const int pageTab = shell->findHtmlAttachmentTab(QUrl::fromLocalFile(snapshotPdf), PageTabPath);
     QVERIFY(pageTab >= 0);
+    // A snapshot is a saved copy: the sheet on its tab.
+    QTRY_COMPARE(shell->m_tabWidget->tabIcon(pageTab).cacheKey(), pageIcon(Thoughts::LivePage::PageKind::Saved));
     page = qobject_cast<Okular::Part *>(shell->m_tabs.at(pageTab).part);
     QVERIFY(page);
     state = page->htmlAttachmentState();

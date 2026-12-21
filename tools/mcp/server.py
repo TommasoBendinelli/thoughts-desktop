@@ -30,6 +30,8 @@ from pydantic import BaseModel, ConfigDict, Field
 # agent_notes.py is installed next to this file (the plugin's scripts directory).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_notes  # noqa: E402
+import drawings  # noqa: E402
+import edit_context  # noqa: E402
 # conversation_identity.py too: shared with the prompt hook (tools/hooks/thoughts_card_link.py).
 from conversation_identity import (  # noqa: E402
     PROMPT_READ_BYTES, ROLLOUT, SESSION, UUID, claude_home, claude_session_by_id, claude_transcript, codex_home,
@@ -78,12 +80,19 @@ mcp = FastMCP(
     "because a hand-made project is never created on the server and its PDFs are never uploaded. "
     "When the user tells you to apply or accept your proposals yourself, accept them with accept_proposals, quoting their words; "
     "otherwise the user decides each proposal in Thoughts. "
+    "When the user refers to a drawing (\"my drawing\", \"what I drew\", \"check my latest drawing\") or pastes a Thoughts drawing link "
+    "(…/app/#/drawing/<id>), call get_drawing before answering: its picture is the page as they saw it with their strokes on top, "
+    "and the strokes are what they mean. "
     "To make a file a document of a Project (tick it in Manage documents) call add_document. "
     "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
     "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
     "because the Project keeps declaring them and every Sync then fails. "
+    "On Send to Agent, use get_note's edit_context directly. Otherwise use get_edit_context for a section or recent edits. "
+    "Use confirmed ranges only. Preserve surrounding lines and skip feedback already addressed by a pending proposal. "
+    "Ask for the passage if a recent edit cannot be attributed. "
     "Use create_proposal, create_proposals, revise_proposal or remove_proposal instead of hand-writing agentProposedEdit wrappers or editing the source. "
     "For several changes to one source, call create_proposals once with every range given in lines of the version you read. "
+    "To revise several pending proposals in one source, use revise_proposals once with their IDs and the same source hash. "
     "To move a review card's marked passage (between its \\ReviewCardMaskStart/End or <!-- thoughts:v1:start/end review:... --> marker lines) "
     "elsewhere, e.g. when merging notes, never cut and paste it with two proposals: call move_review_card with start_line equal to end_line, "
     "which proposes removing it here and inserting it there as one decision for the user. "
@@ -106,15 +115,16 @@ mcp = FastMCP(
     "an old [text](../../docs-<folder>/pdfKey.pdf#anchor) keeps working too); "
     "suggestions for Markdown sources are written as Markdown links. "
     "Other relative Markdown links and images must point to existing files in the folder. Links already in the replaced text are not checked. "
-    "Proposal commands Sync first (skipped if a proposal Sync succeeded in the last minute) and write nothing if that Sync leaves the sources unsynchronized "
+    "Proposal commands Sync first (skipped if a full proposal Sync succeeded in the last minute) and write nothing if that Sync leaves the sources unsynchronized "
     "(error_code sync_before_failed, e.g. a conflict); a failed PDF build does not block them and is reported in warnings (code pdf_build_failed), "
     "so a proposal can fix the build; "
-    "after saving, one Sync delivers the proposals about 10 seconds after the last one. They never accept proposals. "
+    "after saving, Sync starts about one second after the last proposal. They never accept proposals. "
     "If the first Sync changed the source, the call fails as stale: reread the file and call again with a new request_id. "
     "Use a fresh UUID request_id for each intended change; retry an uncertain proposal call only with identical arguments and the same request_id. "
     "Sync acceptance is not completion; read the returned status_uri to check progress. "
     "Never retry a timed-out Sync start automatically: the app may already have accepted it. "
-    "Calibrate to the user's knowledge: before explaining a concept, answering a technical question, or writing or editing a passage "
+    "For grammar-only proofreading preserve meaning and terminology. No extra topic or learner lookup is needed. "
+    "For substantive work calibrate to the user's knowledge: before explaining a concept, answering a technical question, or writing or editing a passage "
     "on a topic the user may have studied in their Thoughts Library, call knowledge_profile once for that topic (one call per topic, not per sentence). "
     "Then skip or compress what is solid, explain shaky and not-understood points carefully, treat not-yet-reviewed cards as read but untested, "
     "and mention a relevant card briefly when it helps. With few or no matching cards, the result also says what the user's cards show about them in general "
@@ -123,14 +133,19 @@ mcp = FastMCP(
     "When the user studies a review card with you and a picture would help (a diagram, a derivation, a sketch to annotate), "
     "send it to their phone with send_note (review_card_id from search_review_cards, list_review_cards or the user's \"Copy for agent\" text); "
     "then call get_note_reply to see what they drew on it. "
+    "For a multi-part answer, give a useful first part immediately. Use send_note(preview=true) for just one part, inspect it, "
+    "then publish_note(preview_id) before writing the next part. Do not batch previews or regenerate approved content. "
     "The user may reply after your turn ends: before you end a turn that sent a note, start thoughts-watch-replies as a background monitor "
     "(once per conversation; one line per reply or page), or the phone tells the user that no agent is listening for their reply. "
     "While you run, you answer the replies to your own notes and the pages of topics you own: get_note_reply and get_note claim the reply "
     "or page for this conversation (the first agent to claim it answers it, so nobody answers twice) and hand you the user's answering "
-    "rules (also note_rules); follow those rules whenever you answer a reply or page. A reply or page another agent covers is not yours "
+    "rules (the fixed part of their Mental Model; also note_rules); follow those rules whenever you answer a reply or page. A reply or "
+    "page another agent covers is not yours "
     "to answer; the Thoughts reply agent on the server answers what no running agent covers, and after 10 minutes what a covering agent "
     "left unanswered. When the user makes this conversation responsible for a topic (documents, cards or a title tag such as "
     "[Reading group]), call own_topic; it lasts while thoughts-watch-replies runs here, and release_topic ends it. "
+    "How to explain to the user (their own words, their words and notation, what loses them, how they draw) is in their Mental Model: "
+    "read it once with mental_model before you explain something or write a note for them, and follow it. "
     "When a conversation starts working on a Thoughts Library Project (reading, explaining, studying or editing its documents), "
     "call link_conversation once for that Project with a short title, so the user finds this conversation under the Project's Agent conversations; "
     "Thoughts tools that change a Project's documents also link it automatically. "
@@ -157,8 +172,8 @@ def cli_path() -> str:
 SUBPROCESS_OPTIONS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 
-# A proposal call waits for the Sync before it, which usually takes under a
-# minute but can take several. Keep this below the client's tool_timeout_sec.
+# A proposal call may wait for the Sync before it (when Thoughts lacks a change the
+# server holds), which usually takes under a minute but can take several. Keep this below the client's tool_timeout_sec.
 PROPOSAL_SYNC_SECONDS = 480
 
 
@@ -499,10 +514,12 @@ async def create_proposal(
     link that reopens this conversation when Thoughts can find one (a Claude Code Remote
     Control session or a Codex thread).
     Returns the captured original, proposed text, proposal ID and new source hash.
-    Runs a Sync first unless a proposal Sync succeeded in the last minute; writes nothing
-    if that Sync leaves the sources unsynchronized (sync_before_failed). A failed PDF build
+    Writes at once when Thoughts already has every change the server holds
+    (sync_before="skipped_current") or a full proposal Sync succeeded in the last minute;
+    otherwise runs a Sync first and writes nothing if that Sync leaves the sources
+    unsynchronized (sync_before_failed). A failed PDF build
     does not block it: warnings lists it (code pdf_build_failed, the build error in message),
-    so a proposal can fix the build. Afterwards one Sync delivers it about 10 seconds after the last
+    so a proposal can fix the build. Afterwards Sync starts about one second after the last
     proposal (sync_after="scheduled"). Never accepts the proposal.
     Generated files cannot receive proposals: a path with a tex/generated/ segment, or a
     first non-empty line starting with "% Generated artifact" or "% Generated by "
@@ -586,6 +603,33 @@ async def revise_proposal(
         source=source, expected_source_sha256=expected_source_sha256, proposal_id=proposal_id,
         replacement=replacement, explanation=explanation, conversation_id=conversation_id, request_id=request_id))),
         "revise_proposal", {"source": source}, conversation_id)
+
+
+class ProposalRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._:-]{0,127}$")]
+    replacement: Replacement
+    explanation: Explanation
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Revise several proposals in Thoughts", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def revise_proposals(
+    source: Source,
+    expected_source_sha256: SourceHash,
+    proposals: Annotated[list[ProposalRevision], Field(min_length=1, max_length=500)],
+    conversation_id: Conversation,
+    request_id: RequestId,
+) -> CallToolResult:
+    """Revise several pending proposals in one source in one transaction, preserving each ID,
+    original text, creation time and creation conversation. Provide each ID once with the entire
+    proposed replacement and explanation. All revisions use the same source hash and sync check.
+    Returns proposals in request order. A stale source, invalid_link or invalid revision leaves
+    the whole file unchanged. Generated files (tex/generated/ or the generated-artifact header)
+    cannot be revised. This never accepts proposals.
+    """
+    return linked(tool_result(await proposal_command("revise-proposals", payload=dict(
+        source=source, expected_source_sha256=expected_source_sha256, proposals=[p.model_dump() for p in proposals],
+        conversation_id=conversation_id, request_id=request_id))), "revise_proposals", {"source": source}, conversation_id)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Remove proposal in Thoughts", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
@@ -1285,7 +1329,8 @@ async def send_note(
     must not lead into hidden folders of the home directory, ~/Library or system folders.
     Check before you send, because the phone shows the note at once: call send_note with preview=true,
     which returns the picture without sending it, look at it (overlapping or cut-off labels, numbers,
-    notation, links), fix it, then send it once. Never send a second copy to fix a note: send the
+    notation, links), fix it if necessary, then call publish_note with its preview_id. For multiple parts,
+    publish each checked part immediately before drafting the next. Never send a second copy to fix a note: send the
     corrected note with replaces_note_id (the earlier note is deleted and the phone keeps only the new
     one). A note with the same title as one this conversation sent in the last 10 minutes that has no
     reply yet replaces it by itself; give a separate note a title of its own.
@@ -1307,14 +1352,14 @@ async def send_note(
       PDF: <a href="<Library filename>.pdf#page=53">p. 53</a> (the page as printed, 1-based; #page=N
       alone means document_filename's PDF); a paper or web page: <a href="https://arxiv.org/abs/…">.
       Links inside <svg> work too. Other links are dropped with a warning.
-    When the note answers a reply or a page, follow the user's answering rules (get_note_reply and
-    get_note hand them over with the reply or page; note_rules shows them).
+    When the note answers a reply or a page, follow the user's answering rules (the fixed part of their
+    Mental Model: get_note_reply and get_note hand them over with the reply or page; note_rules shows them).
     Attach the note to a review card
     (review_card_id; the server then fills document_id and the card's question) or a document,
     so the user finds it again from that card or document. The note records this conversation
     (its link opens from the phone's Agent notes); it does not list the conversation under the
     card's or document's Project.
-    With preview=true it returns preview, note_id, image_path, the picture, links, warnings and next_step,
+    With preview=true it returns preview, preview_id, note_id, image_path, the picture, links, warnings and next_step,
     and sends nothing. Otherwise it returns replaced_note_id (when it replaced a note), note_id, delivery.live (a phone is listening right now), listeners, deliveries (the
     phones that already stored this note; empty for a new note), reply_listening.state
     ("listening" when this conversation runs thoughts-watch-replies or waits in get_note_reply;
@@ -1340,6 +1385,17 @@ async def send_note(
         conversation_id=conversation_id, note_id=note_id, conversation=conversation, preview=preview,
         replaces_note_id=replaces_note_id)
     return tool_result(result, extra=preview_image(result))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Publish a checked note to the phone", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def publish_note(preview_id: Annotated[str, Field(pattern=UUID_PATTERN, description="The preview_id returned by send_note(preview=true) in this session.")]) -> CallToolResult:
+    """Send the exact picture, links, attachments and message you just inspected. Pass only preview_id.
+
+    Publish each checked part before composing the next. For corrections, preview again with the same
+    note_id and use the new preview_id. On an uncertain send retry with the same preview_id.
+    The local cache holds up to 12 recent previews for 30 minutes and expires on restart.
+    """
+    return tool_result(await agent_note_call(agent_notes.previews.publish, preview_id))
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List notes sent to the phone", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -1385,13 +1441,15 @@ def this_conversation_id() -> str | None:
     return conversation.get("conversation_id") if conversation else None
 
 
-def handling_for(item_id: str) -> dict:
+def handling_for(item_id: str, *, need_rules: bool = True) -> dict:
     """Claim a reply or page for this conversation (only when it covers it) and add the answering rules."""
     handling = agent_notes.claim_item(item_id, this_conversation_id())
     added = {"handling": handling}
-    if handling["state"] in ("yours", "unknown"):
+    if need_rules and handling["state"] in ("yours", "unknown"):
         rules = agent_notes.answering_rules()
         added["answering_rules"] = rules.get("text") or f"(not available: {rules.get('missing')})"
+        added["delivery"] = ("For multiple parts, preview only the first useful part, check the picture, "
+                             "call publish_note(preview_id) now, then repeat for each remaining part.")
     if handling.get("next_step"):
         added["next_step"] = handling["next_step"]
     return added
@@ -1429,24 +1487,59 @@ def reply_result(note_id: str, entry: dict | None, waited: float) -> CallToolRes
     return tool_result(result, is_error=False, extra=extra)
 
 
-@mcp.tool(annotations=ToolAnnotations(title="Get a page the phone sent", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
-async def get_note(note_id: NoteId) -> CallToolResult:
-    """A page the user sent: in study mode the phone (or the Thoughts app on the Mac) sends the PDF page on screen, marked up or as it is.
-    A page from the desktop's New Note may be words alone: then image_path is null and the message is all of it.
+@mcp.tool(annotations=ToolAnnotations(title="Locate passages in current Thoughts source", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def get_edit_context(
+    document: Annotated[str, Field(min_length=1, max_length=512, description="Library PDF filename or document ID")],
+    section: Annotated[str | None, Field(min_length=1, max_length=250, description="Section heading or inferred number, e.g. 2.2")] = None,
+    passage: Annotated[str | None, Field(min_length=1, max_length=3000, description="Exact selected words")] = None,
+    scope: Literal["passage", "my_recent_edits"] = "passage",
+) -> CallToolResult:
+    """Find current editable text, protected lines and source SHA-256 without Sync. Recent edits are
+    changes since the last local acceptance, not verified authorship. Missing or ambiguous evidence
+    needs clarification. Never infer ownership from the PDF alone."""
+    result = await run_blocking(edit_context.context, agent_notes.library_pdf_dir().parent, document,
+                                section=section, targets=[("selection", passage)] if passage else (),
+                                recent=scope == "my_recent_edits")
+    return tool_result(result, is_error=False)
 
-    The thoughts-watch-replies monitor announces each page of a topic this conversation owns as a PAGE
-    line. Returns its title, the user's comment (message), document_id, document_filename,
-    document_name, page and pages, stroke_count, review_card_id and review_question when a card was
-    open, image_path (written to the notes folder) and the image itself (when <= 4 MB). It also
-    claims the page for this conversation when this conversation covers it: handling.state is
-    "yours" (answer it with send_note on the same document and card, following answering_rules),
-    "taken" (another agent answers it) or "not_yours".
-    """
+
+@mcp.tool(annotations=ToolAnnotations(title="Get a page the phone sent", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def get_note(
+    note_id: NoteId,
+    include_note_image: Annotated[bool | None, Field(description="Auto by default. True fetches the picture, false requests text only.")] = None,
+) -> CallToolResult:
+    """Read and claim a page. Send to Agent includes the current edit_context for anchored text;
+    follow next_step. Call again with include_note_image=true for visual checks. Other pages keep
+    their image and answering rules. Respect handling.state and do not answer another session's page."""
     try:
-        entry = await run_blocking(agent_notes.get_page, note_id)
-        entry.update(await run_blocking(handling_for, note_id))
+        entry = await run_blocking(agent_notes.get_page, note_id, include_note_image=include_note_image)
+        entry.update(await run_blocking(handling_for, note_id, need_rules=not entry.get("copy_for_agent")))
     except agent_notes.AgentNoteError as error:
         return tool_result(error.as_dict())
+    if entry.get("copy_for_agent"):
+        # Only expand a handoff that this conversation may act on.
+        if (entry.get("handling") or {}).get("state") in ("taken", "not_yours"):
+            return tool_result(entry, is_error=False)
+        context = await run_blocking(edit_context.for_note, agent_notes.library_pdf_dir().parent, entry)
+        if context:
+            entry["edit_context"] = context
+            if "no_identifiable_recent_edits" in context.get("warnings", []):
+                entry["next_step"] = ("No recent edits could be isolated. Ask the user to select their passage. "
+                                      "Leave the rest of the document unchanged.")
+                return tool_result(entry, is_error=False)
+        if entry.get("image_deferred"):
+            entry["image_hint"] = "Call get_note again with include_note_image=true if layout, drawing or a mismatch matters."
+        # What its last line asks is done as for the same text pasted: proposals and notes
+        # change nothing until the user accepts or reads them; anything else waits for the user's yes. The
+        # connector's get_note says the same (COPY_FOR_AGENT_NEXT_STEP).
+        entry["next_step"] = ("This is the user's Copy for agent text from Thoughts (message: the document, where they are, "
+                              "the selection, their feedback), sent to this conversation as if pasted. Do what its last line "
+                              "asks now, as you would for the same text pasted here: proposals for the feedback (create_proposals) "
+                              "and agent notes for the questions (send_note, attached to this document, following note_rules). "
+                              "Proposals and notes change nothing until the user accepts or reads them. For anything else it asks "
+                              "(running jobs or commands that change things, deleting, sending messages, editing files directly), "
+                              "say what you would do and wait for the user's yes here. If it asks nothing, say in one line what "
+                              "you received and wait for the user's request.")
     extra = []
     path = Path(entry["image_path"]) if entry.get("image_path") else None
     size = path.stat().st_size if path and path.is_file() else 0
@@ -1499,13 +1592,31 @@ async def get_note_reply(
 @mcp.tool(annotations=ToolAnnotations(title="The user's answering rules", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 async def note_rules() -> CallToolResult:
     """The user's rules for answering their replies, pages and glasses captures, the same for every agent on every
-    computer: the Library note agent-note-rules.md as the user accepted it, served by the Thoughts server. Follow
-    them whenever you answer a reply or a page. The user changes them by editing that note."""
+    computer: the fixed part of their Mental Model (the Library note mental-model.md, above the part Refresh writes)
+    as the user accepted it, served by the Thoughts server; it also holds their own words. Follow them whenever you
+    answer a reply or a page. The user changes them by editing that part or by accepting proposals to it."""
     try:
         rules = await run_blocking(agent_notes.answering_rules)
     except agent_notes.AgentNoteError as error:
         return tool_result(error.as_dict())
     return tool_result(rules, is_error=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="The user's Mental Model", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def mental_model() -> CallToolResult:
+    """The user's Mental Model, the Library note mental-model.md served by the Thoughts server: the one copy every
+    agent on every computer reads. First its fixed part, which the user writes: their answering rules (note_rules
+    shows only these) and their own words. Then the learned part, which Review > Mental Model > Refresh writes from
+    their review cards, starred feedback and drawings: what they know well, their gaps, what loses them in an
+    explanation, their words and notation, how they draw, and how to explain a new topic to them. Read it before
+    explaining something, answering a technical question or writing a note for the user, then follow it. Card
+    citations link the card (thoughts-card:<card id>). Proposals go only into the fixed part: the learned part is
+    rewritten by Refresh."""
+    try:
+        page = await run_blocking(agent_notes.mental_model)
+    except agent_notes.AgentNoteError as error:
+        return tool_result(error.as_dict())
+    return tool_result(page, is_error=False)
 
 
 TopicList = Annotated[list[str] | None, Field(max_length=200)]
@@ -1547,6 +1658,25 @@ async def release_topic(
     except agent_notes.AgentNoteError as error:
         return tool_result(error.as_dict())
     return tool_result(released, is_error=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="A drawing the user made on a page", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+async def get_drawing(
+    drawing: Annotated[str, Field(max_length=2000, description="The drawing's link (…/app/#/drawing/<id>) or id, as the user gave it; empty for their newest drawing.")] = "",
+    count: Annotated[int, Field(ge=1, le=drawings.MAX_DRAWINGS, description="Without a drawing given: how many of the newest drawings, newest first.")] = 1,
+) -> CallToolResult:
+    """What the user drew in Thoughts: pencil strokes on a page of a PDF or of an HTML page (a live website too),
+    as a picture of the page as they saw it with their strokes on top, with the document, the page and the address
+    it showed. Call it whenever the user refers to a drawing ("my drawing", "what I drew", "check my latest
+    drawing", "the part I circled") or pastes a drawing link (…/app/#/drawing/<id>), before you answer: the
+    strokes are what they mean. Without a drawing given it returns their newest drawing in the whole Library
+    (count: the newest few). A drawing made moments ago reaches the server at the drawing device's next Sync."""
+    try:
+        text, structured, pictures, failed = await run_blocking(drawings.get_drawing, agent_notes.default_client(), drawing, count)
+    except agent_notes.AgentNoteError as error:
+        return tool_result(error.as_dict())
+    images = [ImageContent(type="image", data=base64.b64encode(png).decode("ascii"), mimeType="image/png") for png in pictures]
+    return CallToolResult(content=[TextContent(type="text", text=text), *images], structuredContent=structured, isError=failed)
 
 
 if __name__ == "__main__":

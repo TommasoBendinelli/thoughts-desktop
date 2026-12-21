@@ -27,6 +27,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
+#include <QRectF>
 #include <QUrl>
 #include <QWindow>
 
@@ -71,6 +72,9 @@ public:
     void callAsync(const QString &body, const QJsonObject &args, std::function<void(bool ok, const QString &result, const QString &error)> done);
     // The page as the web view draws it; a null image when it cannot.
     void snapshot(std::function<void(const QImage &)> done);
+    // A picture of @p region of the page (CSS pixels of its document, beyond what is on screen too)
+    // at @p scale pixels per CSS pixel; a null image when it cannot be taken.
+    void captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done);
     // The web view's own Copy of what is selected (any frame, a form field too).
     void copySelection();
     // Whether the WKWebView has the keyboard (its window's first responder).

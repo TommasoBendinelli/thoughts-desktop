@@ -8,6 +8,8 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 
+#include <algorithm>
+
 @interface ThoughtsScriptMessageHandler : NSObject <WKScriptMessageHandler>
 {
 @public
@@ -115,6 +117,86 @@ void snapshotView(void *webView, std::function<void(const QImage &)> done)
                         }
                         callback(result);
                     }];
+}
+
+namespace
+{
+// The pages of @p pdf one under the other, @p pixels in all (WebKit makes one page of the region).
+QImage rasterizedPdf(NSData *pdf, const QSize &pixels)
+{
+    if (!pdf || pixels.isEmpty()) {
+        return QImage();
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((CFDataRef)pdf);
+    CGPDFDocumentRef document = provider ? CGPDFDocumentCreateWithProvider(provider) : nullptr;
+    if (provider) {
+        CGDataProviderRelease(provider);
+    }
+    if (!document) {
+        return QImage();
+    }
+    const size_t count = CGPDFDocumentGetNumberOfPages(document);
+    CGFloat width = 0.0;
+    CGFloat height = 0.0;
+    for (size_t index = 1; index <= count; ++index) {
+        const CGRect box = CGPDFPageGetBoxRect(CGPDFDocumentGetPage(document, index), kCGPDFMediaBox);
+        width = std::max(width, box.size.width);
+        height += box.size.height;
+    }
+    QImage image;
+    if (count > 0 && width > 0.0 && height > 0.0) {
+        image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::white);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(image.bits(), size_t(pixels.width()), size_t(pixels.height()), 8, size_t(image.bytesPerLine()), space,
+                                                     kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+        CGColorSpaceRelease(space);
+        if (context) {
+            CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+            CGContextScaleCTM(context, pixels.width() / width, pixels.height() / height);
+            // The first page at the top: the context's origin is its bottom left.
+            CGFloat top = height;
+            for (size_t index = 1; index <= count; ++index) {
+                CGPDFPageRef page = CGPDFDocumentGetPage(document, index);
+                const CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+                top -= box.size.height;
+                CGContextSaveGState(context);
+                CGContextTranslateCTM(context, -box.origin.x, top - box.origin.y);
+                CGContextDrawPDFPage(context, page);
+                CGContextRestoreGState(context);
+            }
+            CGContextRelease(context);
+        } else {
+            image = QImage();
+        }
+    }
+    CGPDFDocumentRelease(document);
+    return image;
+}
+}
+
+void captureRegion(QWindow *webView, const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    captureRegionOfView(findWebView(webView), region, scale, std::move(done));
+}
+
+void captureRegionOfView(void *webView, const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    WKWebView *wk = (WKWebView *)webView;
+    const QSize pixels = (region.size() * scale).toSize();
+    if (!wk || region.isEmpty() || pixels.isEmpty()) {
+        done(QImage());
+        return;
+    }
+    // The region in the document's coordinates, which WebKit draws whether it is on screen or not.
+    WKPDFConfiguration *configuration = [[WKPDFConfiguration alloc] init];
+    configuration.rect = CGRectMake(region.x(), region.y(), region.width(), region.height());
+    auto callback = done;
+    [wk createPDFWithConfiguration:configuration
+                 completionHandler:^(NSData *pdf, NSError *error) {
+                     callback(error ? QImage() : rasterizedPdf(pdf, pixels));
+                 }];
+    [configuration release];
 }
 
 void *addMessageHandler(QWindow *webView, const QString &name, std::function<void(const QByteArray &)> callback)

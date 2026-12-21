@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import copy
 import datetime as dt
 import hashlib
 import html as html_escape
@@ -541,6 +542,9 @@ class Client:
 
     def rules(self) -> dict:
         return self.request("GET", "/v1/agent-notes/rules", allow=(404,))
+
+    def mental_model(self) -> dict:
+        return self.request("GET", "/v1/mental-model", allow=(404,))
 
     def own_topic(self, body: dict) -> dict:
         return self.request("POST", "/v1/agent-notes/owners", body=body)
@@ -1394,26 +1398,39 @@ def new_phone_pages(client: Client, after: int) -> list[dict]:
     return sorted((n for n in notes if is_phone_page(n) and n.get("sequence", 0) > after), key=lambda n: n.get("sequence", 0))
 
 
-def get_page(note_id: str, client: Client | None = None, root: Path | None = None) -> dict:
+def get_page(note_id: str, client: Client | None = None, root: Path | None = None, *, include_note_image: bool | None = None) -> dict:
     """A page the phone sent: downloaded into the notes folder once; its metadata and image_path."""
     client = client or default_client()
     root = root or notes_root()
     note = client.get_note(note_id)
     note = note.get("note", note)
-    directory = find_note_dir(root, note_id)
+    origin = note.get("origin") if isinstance(note.get("origin"), dict) else {}
+    handoff = is_phone_page(note) and origin.get("copy_for_agent") is True
+    message = note.get("message") or ""
+    # Preserve the visual path for ink, page marks, attachments and plain pages.
+    # A text-only handoff should not pay for a picture the agent may never need.
+    visual = (origin.get("stroke_count") or re.search(
+        r"(?m)^- (?:Drawing|Text box)\b|\[\d+ pictures?:|^HTML page:|^Web page:|^On screen: an earlier version",
+        message))
+    has_text = re.search(r'(?m)^(?:Selected text: "|- (?:Liked|Disliked|Question)\b|My question \(page )', message)
+    defer = (include_note_image is False or (handoff and not note.get("image_url"))
+             or (include_note_image is None and handoff and has_text and not visual))
+    directory = None if defer else find_note_dir(root, note_id)
     image = next(directory.glob("note.*g"), None) if directory else None
-    if image is None:
+    if image is None and not defer:
         data = client.download(note["image_url"]) if note.get("image_url") else None
         with folder_lock(root):
             directory = write_note(root, note, data)
         image = next(directory.glob("note.*g"), None)
-    origin = note.get("origin") if isinstance(note.get("origin"), dict) else {}
     return {"note_id": note_id, "title": note.get("title"), "message": note.get("message"), "created_at": note.get("created_at"),
             "phone_page": is_phone_page(note), "document_id": note.get("document_id"), "document_filename": note.get("document_filename"),
             "document_name": origin.get("document_name"), "page": origin.get("page"), "pages": origin.get("pages"),
             "stroke_count": origin.get("stroke_count"), "review_card_id": note.get("review_card_id"),
             "review_question": note.get("review_question"), "media_type": note.get("media_type", "image/png"),
-            "image_path": str(image) if image else None}
+            "image_path": str(image) if image else None,
+            # Thoughts' Send to Agent: Copy for agent's text for this conversation, as the user would paste it.
+            **({"copy_for_agent": True} if handoff else {}),
+            **({"image_deferred": True} if defer and note.get("image_url") else {})}
 
 
 def reply_files(directory: Path) -> dict:
@@ -1701,13 +1718,40 @@ def wait_for_reply(note_id: str, wait_seconds: float = 0, client: Client | None 
 CLAIMS_CAPABILITY = "agent_note_claims_v1"
 OWNERS_CAPABILITY = "agent_note_owners_v1"
 RULES_CAPABILITY = "agent_note_rules_v1"
+# Since 13 Dec 2026 the rules are the fixed part of the Mental Model note, which the user writes; the server serves
+# agent-note-rules.md, their earlier home, only while that note has no fixed part (mental_model_fixed_part_v1).
 RULES_NOTE = "agent-note-rules.md"
 _rules_cache: dict = {}
+# The user's Mental Model: the Library note mental-model.md, its fixed part and the learned part Review › Mental Model
+# › Refresh writes below it.
+MENTAL_MODEL_CAPABILITY = "mental_model_v1"
+MENTAL_MODEL_NOTE = "mental-model.md"
+_mental_model_cache: dict = {}
+
+
+def mental_model(client: Client | None = None, max_age: float = 60.0) -> dict:
+    """The user's Mental Model as every agent reads it (the Library note mental-model.md, served by the Thoughts
+    server): {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
+    client = client or default_client()
+    cached = _mental_model_cache.get(id(client))
+    if cached is not None and time.monotonic() - cached[0] < max_age:
+        return cached[1]
+    if MENTAL_MODEL_CAPABILITY not in client.capabilities():
+        found = {"text": None, "missing": "this Thoughts server does not serve the Mental Model yet"}
+    else:
+        answer = client.mental_model()
+        if answer.get("_status") == 404 or not isinstance(answer.get("text"), str):
+            found = {"text": None, "missing": f"the Library has no note named {MENTAL_MODEL_NOTE} yet"}
+        else:
+            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at")}
+    _mental_model_cache[id(client)] = (time.monotonic(), found)
+    return found
 
 
 def answering_rules(client: Client | None = None, max_age: float = 60.0) -> dict:
-    """The user's answering rules for every agent (the Library note agent-note-rules.md, served by the
-    Thoughts server): {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
+    """The user's answering rules for every agent: the fixed part of the Library note mental-model.md (on servers
+    before mental_model_fixed_part_v1, or while that note has none, the Library note agent-note-rules.md), served by
+    the Thoughts server: {"text", "sha256", "source_path", ...}, or {"text": None, "missing": why}."""
     client = client or default_client()
     cached = _rules_cache.get(id(client))
     if cached is not None and time.monotonic() - cached[0] < max_age:
@@ -1717,9 +1761,11 @@ def answering_rules(client: Client | None = None, max_age: float = 60.0) -> dict
     else:
         answer = client.rules()
         if answer.get("_status") == 404 or not isinstance(answer.get("text"), str):
-            found = {"text": None, "missing": f"the Library has no note named {RULES_NOTE} yet"}
+            found = {"text": None, "missing": f"the Library note {MENTAL_MODEL_NOTE} has no fixed part and there is "
+                                              f"no note named {RULES_NOTE} yet"}
         else:
-            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at")}
+            found = {key: answer.get(key) for key in ("text", "sha256", "source_path", "revision", "updated_at", "part")
+                     if key != "part" or answer.get(key)}
     _rules_cache[id(client)] = (time.monotonic(), found)
     return found
 
@@ -2156,24 +2202,106 @@ def retire_replaced_note(client: Client, root: Path, old: dict, new: dict) -> tu
     return old_id, []
 
 
-def preview_result(note_id: str, title: str, image: bytes, media_type: str, width: int, height: int,
+class NotePreviews:
+    """Short-lived drafts private to this stdio server. Never read a preview file back to send it."""
+
+    def __init__(self, limit=12, max_bytes=64 * 1024 * 1024, ttl=1800):
+        self.limit, self.max_bytes, self.ttl = limit, max_bytes, ttl
+        self.entries = {}
+        self.lock = threading.Lock()
+
+    def _prune(self):
+        now = time.monotonic()
+        for key, entry in list(self.entries.items()):
+            if entry["expires"] <= now and not entry["sending"]:
+                del self.entries[key]
+
+    def remember(self, draft):
+        size = len(draft["image"]) + (len(draft["source"][1].encode()) if draft["source"] else 0)
+        with self.lock:
+            self._prune()
+            for key, entry in list(self.entries.items()):
+                if entry["note_id"] == draft["note_id"]:
+                    if entry["sending"] or entry["sent"]:
+                        raise AgentNoteError("already_published", "This note is being sent or was sent. Use a new note ID for a correction.")
+                    del self.entries[key]
+            while len(self.entries) >= self.limit or sum(e["size"] for e in self.entries.values()) + size > self.max_bytes:
+                oldest = next((k for k, e in self.entries.items() if not e["sending"]), None)
+                if oldest is None:
+                    raise AgentNoteError("preview_capacity", "Cannot retain this preview. Try a smaller note or wait for delivery.")
+                del self.entries[oldest]
+            key = str(uuid.uuid4())
+            self.entries[key] = dict(note_id=draft["note_id"], draft=copy.deepcopy(draft), expires=time.monotonic() + self.ttl,
+                                     size=size, sending=False, sent=None)
+            return key
+
+    def publish(self, preview_id, *, client=None, root=None):
+        with self.lock:
+            self._prune()
+            entry = self.entries.get(preview_id)
+            if entry is None:
+                raise AgentNoteError("preview_unavailable", "Preview expired, replaced or from a different session. Preview again.")
+            if entry["sent"]:
+                return copy.deepcopy(entry["sent"])
+            if entry["sending"]:
+                raise AgentNoteError("preview_busy", "Already sending. Retry the same preview ID in a moment.")
+            entry["sending"] = True
+        try:
+            result = _publish_note(**entry["draft"], client=client, root=root)
+            result["preview_reused"] = True
+            result["next_step"] = ("If more parts remain, preview and publish the next part now. "
+                                   "Wait for replies only after the final part. " + result["next_step"])
+            with self.lock:
+                entry.update(sent=copy.deepcopy(result), draft=None, size=0)
+            return result
+        finally:
+            with self.lock:
+                entry["sending"] = False
+
+
+previews = NotePreviews()
+
+
+def preview_result(preview_id: str, note_id: str, title: str, image: bytes, media_type: str, width: int, height: int,
                    warnings: list, links: list, render_seconds: float | None) -> dict:
     """send_note(preview=True): the picture as it would be sent, written to a temporary file; nothing is sent."""
     directory = Path(tempfile.gettempdir()) / "thoughts-note-previews"
     directory.mkdir(parents=True, exist_ok=True)
-    image_file = directory / (note_id + extension(media_type))
+    image_file = directory / (preview_id + extension(media_type))
     atomic_write(image_file, image)
-    result = {"preview": True, "sent": False, "note_id": note_id, "title": title, "image_path": str(image_file),
+    result = {"preview": True, "preview_id": preview_id, "sent": False, "note_id": note_id, "title": title, "image_path": str(image_file),
               "image": {"media_type": media_type, "width": width, "height": height, "bytes": len(image)},
               "links": [{"href": link.get("href", ""), "label": link.get("label", "")} for link in links
                         if isinstance(link, dict)],
               "warnings": warnings,
               "next_step": ("Nothing was sent. Look at the picture: labels that overlap or are cut off, numbers, "
-                            "notation, the links. Fix what is wrong and preview again; when it is right, call "
-                            f"send_note with the same content and note_id=\"{note_id}\" and without preview.")}
+                            f'notation, the links. To correct it preview again with note_id="{note_id}". '
+                            f'When correct, call publish_note(preview_id="{preview_id}") immediately, before drafting '
+                            'the next part. It sends this exact preview. Do not repeat the content.')}
     if render_seconds is not None:
         result["render_seconds"] = render_seconds
     return result
+
+
+
+def waker_covering(client, conversation_id):
+    """The machine whose live reply waker wakes session @p conversation_id when the user replies (the waker
+    lists it as wakeable), else None. Such a session needs no thoughts-watch-replies watcher: a watcher only
+    costs it a turn every 30 minutes (12 Dec 2026)."""
+    if not conversation_id:
+        return None
+    try:
+        answer = client.request("GET", "/v1/agent-notes/wakers", read_timeout=10.0)
+    except Exception:
+        return None
+    for waker in (answer or {}).get("wakers") or []:
+        if not isinstance(waker, dict) or not waker.get("live"):
+            continue
+        for session in waker.get("sessions") or []:
+            if (isinstance(session, dict) and session.get("session_id") == conversation_id
+                    and session.get("wakeable", True) is not False):
+                return str(waker.get("machine") or "this computer")
+    return None
 
 
 def send_note(title: str, *, image_path: str | None = None, html: str | None = None, html_path: str | None = None,
@@ -2231,8 +2359,21 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
         links, link_warnings = note_links(rendered.links, rendered.css_height, document_filename)
         warnings.extend(link_warnings)
     media_type, width, height = check_image(image)
+    draft = dict(note_id=note_id, title=title, image=image, media_type=media_type, width=width, height=height,
+                 source=source, links=links, warnings=warnings, message=message, document_id=document_id, document_filename=document_filename,
+                 review_card_id=review_card_id, agent=agent, conversation=conversation,
+                 conversation_id=conversation_id, replaces_note_id=replaces_note_id)
     if preview:
-        return preview_result(note_id, title, image, media_type, width, height, warnings, links, render_seconds)
+        preview_id = previews.remember(draft)
+        return preview_result(preview_id, note_id, title, image, media_type, width, height, warnings, links, render_seconds)
+    return _publish_note(**draft, client=client, root=root, render_seconds=render_seconds)
+
+
+def _publish_note(*, note_id, title, image, media_type, width, height, source, links, warnings, message, document_filename,
+                  document_id, review_card_id, agent, conversation, conversation_id, replaces_note_id,
+                  client, root, render_seconds=None):
+    # Keep replacement checks at send time. A reply can arrive during review.
+    warnings = list(warnings)
     origin = {"agent": agent}
     if conversation:
         conversation_id = conversation.get("conversation_id") or conversation_id
@@ -2287,10 +2428,19 @@ def send_note(title: str, *, image_path: str | None = None, html: str | None = N
     ours = [row for row in reply_listening.get("listeners") or [] if isinstance(row, dict)
             and row.get("role", "sender") == "sender" and not row.get("responder")]
     if reply_listening.get("state") != "listening" or not ours:
-        next_step += (" Nothing in this conversation is listening for the user's reply yet, and the phone shows the user "
-                      "that no agent is listening. Before you end your turn, start thoughts-watch-replies as a background "
-                      "monitor (one line per reply or page; it listens for this conversation's notes), so a reply that "
-                      "comes after your turn still reaches you.")
+        waker = waker_covering(client, conversation_id)
+        if waker:
+            next_step += f" The reply waker on {waker} wakes this conversation when the user replies."
+            if not WINDOWS and (conversation or {}).get("agent") == "claude":
+                next_step += (" In an interactive session, run thoughts-watch-replies --direct as a Monitor once "
+                              "for immediate delivery. Skip this in one-shot or resumed-only sessions.")
+            else:
+                next_step += " No polling watcher is needed."
+        else:
+            next_step += (" Nothing in this conversation is listening for the user's reply yet, and no reply waker "
+                          "can wake it. Before you end your turn, start thoughts-watch-replies as a background "
+                          "monitor (one line per reply or page; it listens for this conversation's notes), so a reply that "
+                          "comes after your turn still reaches you.")
     next_step += (" You answer the replies to your notes while you run: get_note_reply claims a reply for this "
                   "conversation and hands you the user's answering rules; follow them.")
     result = {"note_id": note_id, "title": note.get("title", title), "created_at": note.get("created_at"),

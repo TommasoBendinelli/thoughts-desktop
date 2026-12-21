@@ -54,21 +54,30 @@ def test_the_lock_allows_only_pinned_files_from_python_org_and_pypi(cache):
         {**lock, "wheels": [{**lock["wheels"][0], "sha256": "abc"}]},
         {**lock, "wheels": [{**lock["wheels"][0], "file": "x-1-cp313-cp313-manylinux_x86_64.whl",
                              "url": "https://files.pythonhosted.org/packages/x-1-cp313-cp313-manylinux_x86_64.whl"}]},
+        {**lock, "wheels": [{**lock["wheels"][0], "file": "x-1-py3-none-macosx_11_0_arm64.whl",
+                             "url": "https://files.pythonhosted.org/packages/x-1-py3-none-macosx_11_0_arm64.whl"}]},
         {**lock, "python": {**lock["python"], "version": "latest"}},
         {**lock, "wheels": []},
     ):
         with pytest.raises(SystemExit):
             agent_tools.check_lock(broken)
+    # Any Python's wheel with a DLL of its own for Windows amd64 (pypdfium2's) is one.
+    agent_tools.check_lock({**lock, "wheels": [{**lock["wheels"][0], "file": "x-1-py3-none-win_amd64.whl",
+                                                "url": "https://files.pythonhosted.org/packages/x-1-py3-none-win_amd64.whl"}]})
 
 
 def test_the_repositorys_lock_is_valid():
     lock = agent_tools.read_lock()
     assert lock["python"]["file"] == f"python-{lock['python']['version']}-embed-amd64.zip"
     names = {wheel["name"].replace("_", "-").lower() for wheel in lock["wheels"]}
-    assert {"mcp", "pydantic-core", "pywin32"} <= names
-    pinned = (Path(agent_tools.__file__).parents[3] / "tools/mcp/requirements.txt").read_text()
-    mcp = next(wheel for wheel in lock["wheels"] if wheel["name"] == "mcp")
-    assert f"mcp=={mcp['version']}" in pinned  # the same mcp as the tools' requirements
+    assert {"mcp", "pydantic-core", "pywin32", "pillow", "pypdfium2"} <= names
+    # The same packages as the tools' own requirements (tools/mcp/requirements.txt), at the same versions.
+    locked = {wheel["name"].replace("_", "-").lower(): wheel["version"] for wheel in lock["wheels"]}
+    pinned = (Path(agent_tools.__file__).parents[3] / "tools/mcp/requirements.txt").read_text().splitlines()
+    required = dict(line.split("==") for line in pinned if line.strip() and not line.startswith("#"))
+    assert {"mcp", "pillow", "pypdfium2"} <= set(required)
+    for name, version in required.items():
+        assert locked.get(name.lower()) == version, name
     assert len(agent_tools.tools_id(lock)) == 12
 
 
@@ -111,7 +120,8 @@ def test_stage_builds_the_python_and_the_tools(cache, tmp_path):
     assert not (site / "pywin32-312.data").exists()  # its scripts are not needed
     for pruned in ("pythonwin", "PyWin32.chm", "win32/Demos", "mcp/__pycache__"):
         assert not (site / pruned).exists(), pruned
-    for tool in ("tools/mcp/server.py", "tools/mcp/agent_notes.py", "tools/mcp/conversation_identity.py", "tools/waker/thoughts_reply_waker.py"):
+    for tool in ("tools/mcp/server.py", "tools/mcp/agent_notes.py", "tools/mcp/conversation_identity.py", "tools/mcp/edit_context.py",
+                 "tools/mcp/drawings.py", "tools/waker/thoughts_reply_waker.py"):
         assert (out / tool).read_bytes() == (SOURCE / tool).read_bytes()
     assert {path.stat().st_mtime for path in out.rglob("*")} == {agent_tools.FIXED_TIME}
     # Again: the same folder, made afresh.

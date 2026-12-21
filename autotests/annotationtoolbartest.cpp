@@ -44,6 +44,8 @@ private Q_SLOTS:
 
     void testAnnotationToolsStayRemoved();
     void testAnnotationToolsStayRemoved_data();
+    void testOldMouseModesStartInTextSelection();
+    void testOldMouseModesStartInTextSelection_data();
 };
 
 Shell *findShell(Shell *ignore = nullptr)
@@ -143,6 +145,54 @@ void AnnotationToolBarTest::testAnnotationToolsStayRemoved_data()
     QTest::addRow("pdf") << QStringLiteral(KDESRCDIR "data/file1.pdf");
     QTest::addRow("protected-pdf") << QStringLiteral(KDESRCDIR "data/protected.pdf");
     QTest::addRow("image") << QStringLiteral(KDESRCDIR "data/potato.jpg");
+}
+
+// Browse, Zoom and Magnifier lost their Tools menu and shortcuts (18 Dec 2026): a reader whose saved
+// mode is one of them opens documents in Text Selection, the toolbar's pointer.
+void AnnotationToolBarTest::testOldMouseModesStartInTextSelection()
+{
+    QFETCH(int, mode);
+    QFETCH(int, expected);
+    QFETCH(QString, expectedAction);
+    Okular::Settings::setMouseMode(mode);
+    Okular::Settings::self()->save();
+
+    QString serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
+    QCOMPARE(Okular::main({QStringLiteral(KDESRCDIR "data/file1.pdf")}, serializedOptions), Okular::Success);
+    Shell *s = findShell();
+    QVERIFY(s);
+    QVERIFY(QTest::qWaitForWindowExposed(s));
+    Okular::Part *part = s->findChild<Okular::Part *>();
+    QVERIFY(part);
+    QVERIFY(partDocument(part)->pages() > 0);
+
+    QCOMPARE(Okular::Settings::mouseMode(), expected);
+    KActionCollection *ac = part->actionCollection();
+    QVERIFY(ac->action(expectedAction)->isChecked());
+    for (const char *name : {"mouse_drag", "mouse_zoom", "mouse_magnifier"}) {
+        QVERIFY2(!ac->action(QLatin1String(name))->isChecked(), name);
+        QVERIFY2(ac->action(QLatin1String(name))->shortcuts().isEmpty(), name);
+    }
+    // The old shortcuts do nothing now.
+    for (const Qt::Key key : {Qt::Key_1, Qt::Key_2, Qt::Key_6}) {
+        QTest::keyClick(part->widget(), key, Qt::ControlModifier);
+    }
+    QCOMPARE(Okular::Settings::mouseMode(), expected);
+}
+
+void AnnotationToolBarTest::testOldMouseModesStartInTextSelection_data()
+{
+    QTest::addColumn<int>("mode");
+    QTest::addColumn<int>("expected");
+    QTest::addColumn<QString>("expectedAction");
+
+    const int text = Okular::Settings::EnumMouseMode::TextSelect;
+    const int area = Okular::Settings::EnumMouseMode::RectSelect;
+    QTest::addRow("browse") << static_cast<int>(Okular::Settings::EnumMouseMode::Browse) << text << QStringLiteral("mouse_textselect");
+    QTest::addRow("zoom") << static_cast<int>(Okular::Settings::EnumMouseMode::Zoom) << text << QStringLiteral("mouse_textselect");
+    QTest::addRow("magnifier") << static_cast<int>(Okular::Settings::EnumMouseMode::Magnifier) << text << QStringLiteral("mouse_textselect");
+    // A toolbar tool still offered is kept.
+    QTest::addRow("area selection stays") << area << area << QStringLiteral("mouse_select");
 }
 
 QTEST_MAIN(AnnotationToolBarTest)

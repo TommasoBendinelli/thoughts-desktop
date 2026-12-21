@@ -8,7 +8,7 @@
 // The address of the Thoughts server, which this computer's device token
 // belongs to. THOUGHTS_SERVER_URL overrides it for one process; otherwise
 // Thoughts uses the address saved in server.json in the Thoughts data folder
-// (Server… in the app, or thoughtsctl set-server).
+// (by Sign In in the app, or thoughtsctl set-server).
 namespace Thoughts::ServerAddress
 {
 
@@ -63,9 +63,9 @@ QString configured(const std::function<bool()> &existingInstallation, const QStr
 // knows "the token of this computer", so the origin (scheme, host and port)
 // of the issuing server is recorded next to the address, in server.json, per
 // secret-store account. A stored token is sent to an address of that origin
-// only: when the address changes to another origin (Server… in the app,
-// thoughtsctl set-server or THOUGHTS_SERVER_URL), the old token stays here
-// and Thoughts asks for the new server's token. A token given for one
+// only: when the address changes to another origin (thoughtsctl set-server or
+// THOUGHTS_SERVER_URL), the old token stays here until this computer signs in
+// to the new server. A token given for one
 // process in THOUGHTS_TOKEN is not stored and goes where that process goes.
 
 // The secret store's service for the server's tokens.
@@ -77,8 +77,8 @@ QString origin(const QString &address);
 // if nothing is recorded yet.
 QString tokenOrigin(const QString &account, const QString &path = storePath());
 // Records that `token`, now stored for `account`, was issued by the server
-// at `address`: what thoughtsctl store-secret and Server… do after storing a
-// token the owner typed.
+// at `address`: what Sign In does after storing the tokens the server issued,
+// and thoughtsctl store-secret after storing one.
 bool bindToken(const QString &account, const QByteArray &token, const QString &address, QString *error = nullptr, const QString &path = storePath());
 // Whether `token`, read from the secret store for `account`, may be sent to
 // `address`. *issuedFor receives the origin it is bound to.

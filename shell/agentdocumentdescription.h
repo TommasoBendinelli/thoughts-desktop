@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStringList>
+#include <QSysInfo>
 #include <QUrl>
 
 namespace Thoughts
@@ -115,6 +116,64 @@ inline QString agentQuestionText(const QString &description, int page, const QSt
     lines.append(question.trimmed());
     lines.append(QStringLiteral("Answer my question with an agent note on this document. It is a question, not a change request: make no proposals unless I ask."));
     return description + lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+// Where a live page's site runs, as far as its address tells (15 Dec 2026), and how to find the
+// folder that serves it there: a machine of the tailnet (<machine>.<tailnet>.ts.net), the computer
+// the text was copied on (localhost), or another host. The Library keeps only the address.
+inline QString agentLivePageSiteLocation(const QUrl &address)
+{
+    const QString host = address.host().toLower();
+    const int port = address.port(address.scheme() == QLatin1String("https") ? 443 : 80);
+    if (host.endsWith(QLatin1String(".ts.net"))) {
+        const QString machine = host.section(QLatin1Char('.'), 0, 0);
+        return QStringLiteral("Where the site runs: the tailnet machine \"%1\", port %2. Its files are on that machine: `tailscale serve status` there names the "
+                              "local port behind port %2, `ss -ltnp 'sport = :<local port>'` the process serving it, and that process's command line "
+                              "(/proc/<pid>/cmdline) or working directory is the site's folder. If that process is a tunnel (ssh -L), follow it to the machine and "
+                              "port it forwards to.")
+            .arg(machine)
+            .arg(port);
+    }
+    if (host == QLatin1String("localhost") || host == QLatin1String("127.0.0.1") || host == QLatin1String("::1")) {
+        return QStringLiteral("Where the site runs: the computer this was copied on (%1), port %2: `lsof -nP -iTCP:%2 -sTCP:LISTEN` there names the process "
+                              "serving it, and its command line or working directory is the site's folder.")
+            .arg(QSysInfo::machineHostName())
+            .arg(port);
+    }
+    return QStringLiteral("Where the site runs: %1, port %2. Find the process that serves this address on that machine: its command line or working "
+                          "directory is the site's folder.")
+        .arg(host)
+        .arg(port);
+}
+
+// Copy > For agent on a live page (15 Dec 2026): what the page is and where its site runs, then
+// the rules for changing it: build on the site as it is, keep it at its address, never overwrite
+// another agent's work. @p stubPath is the page's file in the Library, which only names the address.
+inline QString agentLivePageWorkBrief(const QString &title, const QUrl &address, const QString &thoughtsLink, const QString &stubPath, const QString &projectName)
+{
+    const QString shown = address.toString(QUrl::FullyEncoded);
+    QStringList lines{QStringLiteral("Live web page in my Thoughts Library: \"%1\"").arg(title.isEmpty() ? address.host() : title)};
+    if (!projectName.isEmpty()) lines.append(QStringLiteral("Project: %1").arg(projectName));
+    lines.append(QStringLiteral("Address: %1").arg(shown));
+    if (!thoughtsLink.isEmpty()) lines.append(QStringLiteral("In Thoughts Web: %1").arg(thoughtsLink));
+    if (!stubPath.isEmpty())
+        lines.append(QStringLiteral("Library entry: %1 (a stub that only names the address; what the page shows comes from the site)").arg(stubPath));
+    lines.append(agentLivePageSiteLocation(address));
+    lines.append(QString());
+    lines.append(QStringLiteral("Working on this page:"));
+    lines.append(QStringLiteral("- Build on the site as it is now: change the files that serve this address. Don't start a new site, port or address for it, "
+                                "and keep everything it shows today working."));
+    lines.append(QStringLiteral("- Other agents may be changing the same site. Before you edit, look for changes you did not make (git status and git log "
+                                "if the folder is a repository, else the files' modification times) and keep them. Read a file again right before you "
+                                "write it and change only the parts you need; never rewrite a whole file from an older copy."));
+    lines.append(QStringLiteral("- Never overwrite, revert or delete work you did not make. If another change is half done in a file you need, ask me first."));
+    lines.append(QStringLiteral("- If the folder is a git repository, commit each change you make, and only yours, with a message saying what changed."));
+    lines.append(QStringLiteral("- Keep it served at this address: the Thoughts page points there. If the server has to restart, start it again the way it "
+                                "runs now (same command, same port)."));
+    lines.append(QStringLiteral("- Don't make the Library page a snapshot or an embedded page (Take Snapshot, add_html_page with replace) unless I ask: "
+                                "that ends the live page."));
+    lines.append(QStringLiteral("- After a change, load the address and check that it answers and shows the change, then tell me what changed."));
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
 
 // "Copy for agent" on a web tab, after the description of the document whose link opened it: the

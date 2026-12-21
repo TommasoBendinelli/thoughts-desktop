@@ -133,6 +133,11 @@ void HtmlPageWebView::snapshot(std::function<void(const QImage &)> done)
     m_host->capture(std::move(done));
 }
 
+void HtmlPageWebView::captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    m_host->captureRegion(region, scale, std::move(done));
+}
+
 void HtmlPageWebView::setAppearance(int mode)
 {
     m_host->setColorScheme(mode);

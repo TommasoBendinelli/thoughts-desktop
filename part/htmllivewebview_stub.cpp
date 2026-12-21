@@ -64,6 +64,11 @@ void HtmlLiveWebView::snapshot(std::function<void(const QImage &)> done)
     done(QImage());
 }
 
+void HtmlLiveWebView::captureRegion(const QRectF &, qreal, std::function<void(const QImage &)> done)
+{
+    done(QImage());
+}
+
 void HtmlLiveWebView::copySelection()
 {
 }

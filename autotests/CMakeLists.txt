@@ -29,7 +29,7 @@ if(Poppler_Qt6_FOUND)
     if (BUILD_DESKTOP)
         ecm_add_test(parttest.cpp closedialoghelper.cpp
             TEST_NAME "parttest"
-            LINK_LIBRARIES Qt6::Widgets Qt6::Test Qt6::Xml okularcore okularpart
+            LINK_LIBRARIES Qt6::Widgets Qt6::Test Qt6::Xml okularcore okularpart thoughtsglassescamera
         )
         # The Sync state machine against a scripted local server.
         ecm_add_test(syncflowtest.cpp
@@ -241,9 +241,31 @@ if(BUILD_DESKTOP)
         LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test Poppler::Qt6 KF6::I18n
     )
 
-    ecm_add_test(commentsoverviewtest.cpp ../shell/serverlink.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/developerlog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/reviewstore.cpp ../shell/reviewdocumenttools.cpp
+    # The Library's Add Live Page…: the dialog (an address from the clipboard, the name, the folder,
+    # the page's title looked up, a live page the Project has already) and the page it writes.
+    ecm_add_test(addlivepagetest.cpp ../shell/addlivepagedialog.cpp
+        TEST_NAME "addlivepagetest"
+        LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n okularcore
+    )
+
+    ecm_add_test(commentsoverviewtest.cpp ../shell/serverlink.cpp ../shell/documentshare.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/addlivepagedialog.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/developerlog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/reviewstore.cpp ../shell/reviewdocumenttools.cpp
         TEST_NAME "commentsoverviewtest"
-        LINK_LIBRARIES Qt6::Widgets Qt6::Sql Qt6::Test Poppler::Qt6 okularcore okulardocscommentsync thoughtsdesktopsync KF6::ConfigCore KF6::I18n KF6::WidgetsAddons thoughtsgitclone
+        LINK_LIBRARIES thoughtstodos Qt6::Widgets Qt6::Sql Qt6::Test Poppler::Qt6 okularcore okulardocscommentsync thoughtsdesktopsync KF6::ConfigCore KF6::I18n KF6::WidgetsAddons thoughtsgitclone
+    )
+    # Share… of a web page shares the reader's Share code (documentshare.cpp), with the system's share UI.
+    if(APPLE)
+        enable_language(OBJCXX)
+        target_sources(commentsoverviewtest PRIVATE ../shell/documentsharemac.mm)
+        target_link_libraries(commentsoverviewtest "-framework AppKit")
+    endif()
+    if(WIN32)
+        target_sources(commentsoverviewtest PRIVATE ../shell/documentsharewin.cpp)
+        target_link_libraries(commentsoverviewtest runtimeobject ole32 user32)
+    endif()
+
+    ecm_add_test(todospagetest.cpp
+        TEST_NAME "todospagetest"
+        LINK_LIBRARIES thoughtstodos Qt6::Test KF6::ConfigCore KF6::WidgetsAddons
     )
 
     ecm_add_test(htmleditiontest.cpp
@@ -266,8 +288,14 @@ if(BUILD_DESKTOP)
     ecm_add_test(agentnotestest.cpp ../shell/agentnotes.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/developerlog.cpp ../shell/serverlink.cpp
         ../shell/sessionstarter.cpp ../shell/commentcodexlauncher.cpp
         TEST_NAME "agentnotestest"
-        LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n KF6::ConfigCore thoughtsplatform thoughtsclaudecode
+        LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n KF6::ConfigCore thoughtsplatform thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        enable_language(OBJCXX)
+        set_source_files_properties(../shell/agentnotepicturesmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_sources(agentnotestest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(agentnotestest "-framework AppKit" "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
 
     # The phone's Start a new study session on this computer: which pages are acted on, the
     # consent, the claude/codex command lines and their answers, and against a fake server with a
@@ -275,6 +303,13 @@ if(BUILD_DESKTOP)
     ecm_add_test(sessionstartertest.cpp ../shell/sessionstarter.cpp ../shell/agentnotes.cpp ../shell/agentnotedrawing.cpp ../shell/commentcodexlauncher.cpp ../shell/developerlog.cpp ../shell/serverlink.cpp
         TEST_NAME "sessionstartertest"
         LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n KF6::ConfigCore thoughtsplatform thoughtsclaudecode
+    )
+
+    # The glasses camera of an agent note's reply against a fake camera server: the address, a
+    # picture from the gallery or the trash, a busy camera, a refusal and no answer.
+    ecm_add_test(glassescameratest.cpp
+        TEST_NAME "glassescameratest"
+        LINK_LIBRARIES Qt6::Network Qt6::Test thoughtsglassescamera
     )
 
     # Claude Code on the person's own computer: the tools an installation brings, Set up Claude Code
@@ -341,10 +376,14 @@ if(BUILD_DESKTOP)
         LINK_LIBRARIES Qt6::Core Qt6::Test okulardocscommentsync
     )
 
-    ecm_add_test(mainshelltest.cpp ../shell/activeparttoolbarcontroller.cpp ../shell/agentnotes.cpp ../shell/serverlink.cpp ../shell/syncstatewatch.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/okular_main.cpp ../shell/buildterminallauncher.cpp ../shell/sessionstarter.cpp ../shell/wakersupervisor.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewstore.cpp ../shell/reviewtagplan.cpp ../shell/reviewdocumenttools.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/syncjournal.cpp ../shell/todocommands.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/developerlog.cpp ../shell/developerlogdialog.cpp ../shell/thoughtscommandprotocol.cpp ../shell/welcomescreen.cpp ../shell/updatecheck.cpp ../shell/visualstudiocode.cpp ../shell/shell.qrc ../gui/recentitemsmodel.cpp closedialoghelper.cpp
+    ecm_add_test(mainshelltest.cpp ../shell/activeparttoolbarcontroller.cpp ../shell/agentnotes.cpp ../shell/serverlink.cpp ../shell/syncstatewatch.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/okular_main.cpp ../shell/buildterminallauncher.cpp ../shell/sessionstarter.cpp ../shell/wakersupervisor.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/addlivepagedialog.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewstore.cpp ../shell/reviewtagplan.cpp ../shell/reviewdocumenttools.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/syncjournal.cpp ../shell/todocommands.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/developerlog.cpp ../shell/developerlogdialog.cpp ../shell/documentshare.cpp ../shell/thoughtscommandprotocol.cpp ../shell/welcomescreen.cpp ../shell/updatecheck.cpp ../shell/visualstudiocode.cpp ../shell/shell.qrc ../gui/recentitemsmodel.cpp closedialoghelper.cpp
         TEST_NAME "mainshelltest"
-        LINK_LIBRARIES OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode
+        LINK_LIBRARIES thoughtstodos OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        target_sources(mainshelltest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(mainshelltest "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
     target_compile_definitions(mainshelltest PRIVATE OKULAR_BINARY="$<TARGET_FILE:thoughts>")
     # thoughts generates shell/ui_welcomescreen.h, which the test compiles. The
     # generators the test opens documents with (PDF, EPUB, ...) must load from
@@ -358,10 +397,14 @@ if(BUILD_DESKTOP)
     endforeach()
     if(APPLE)
         enable_language(OBJCXX)
-        target_sources(mainshelltest PRIVATE nativeapplicationmenutest.mm ../shell/readerchromemac.mm ../shell/visualstudiocodemac.mm)
+        target_sources(mainshelltest PRIVATE nativeapplicationmenutest.mm ../shell/readerchromemac.mm ../shell/visualstudiocodemac.mm ../shell/documentsharemac.mm)
         target_link_libraries(mainshelltest "-framework AppKit")
     else()
         target_sources(mainshelltest PRIVATE ../shell/readerchrome.cpp)
+    endif()
+    if(WIN32)
+        target_sources(mainshelltest PRIVATE ../shell/documentsharewin.cpp)
+        target_link_libraries(mainshelltest runtimeobject ole32 user32)
     endif()
     if(APPLE)
         ecm_add_test(macquiteventtest.mm ../shell/macquitevent.mm
@@ -380,16 +423,24 @@ if(BUILD_DESKTOP)
 endif()
 
 if(BUILD_DESKTOP)
-    ecm_add_test(annotationtoolbartest.cpp ../shell/activeparttoolbarcontroller.cpp ../shell/agentnotes.cpp ../shell/serverlink.cpp ../shell/syncstatewatch.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/okular_main.cpp ../shell/buildterminallauncher.cpp ../shell/sessionstarter.cpp ../shell/wakersupervisor.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewstore.cpp ../shell/reviewtagplan.cpp ../shell/reviewdocumenttools.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/syncjournal.cpp ../shell/todocommands.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/developerlog.cpp ../shell/developerlogdialog.cpp ../shell/thoughtscommandprotocol.cpp ../shell/welcomescreen.cpp ../shell/updatecheck.cpp ../shell/visualstudiocode.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp ../shell/welcomescreen.ui
+    ecm_add_test(annotationtoolbartest.cpp ../shell/activeparttoolbarcontroller.cpp ../shell/agentnotes.cpp ../shell/serverlink.cpp ../shell/syncstatewatch.cpp ../shell/agentnoteswindow.cpp ../shell/agentnotecomposer.cpp ../shell/agentnotedrawing.cpp ../shell/okular_main.cpp ../shell/buildterminallauncher.cpp ../shell/sessionstarter.cpp ../shell/wakersupervisor.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/addlivepagedialog.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewstore.cpp ../shell/reviewtagplan.cpp ../shell/reviewdocumenttools.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/syncjournal.cpp ../shell/todocommands.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/developerlog.cpp ../shell/developerlogdialog.cpp ../shell/documentshare.cpp ../shell/thoughtscommandprotocol.cpp ../shell/welcomescreen.cpp ../shell/updatecheck.cpp ../shell/visualstudiocode.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp ../shell/welcomescreen.ui
         TEST_NAME "annotationtoolbartest"
-        LINK_LIBRARIES OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode
+        LINK_LIBRARIES thoughtstodos OpenSSL::Crypto Qt6::Concurrent Qt6::Network Qt6::Sql Qt6::Test Poppler::Qt6 okularpart okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera
     )
+    if(APPLE)
+        target_sources(annotationtoolbartest PRIVATE ../shell/agentnotepicturesmac.mm)
+        target_link_libraries(annotationtoolbartest "-framework Quartz" "-framework AVFoundation" "-weak_framework PhotosUI")
+    endif()
 
     if(APPLE)
-        target_sources(annotationtoolbartest PRIVATE ../shell/readerchromemac.mm ../shell/visualstudiocodemac.mm)
+        target_sources(annotationtoolbartest PRIVATE ../shell/readerchromemac.mm ../shell/visualstudiocodemac.mm ../shell/documentsharemac.mm)
         target_link_libraries(annotationtoolbartest "-framework AppKit")
     else()
         target_sources(annotationtoolbartest PRIVATE ../shell/readerchrome.cpp)
+    endif()
+    if(WIN32)
+        target_sources(annotationtoolbartest PRIVATE ../shell/documentsharewin.cpp)
+        target_link_libraries(annotationtoolbartest runtimeobject ole32 user32)
     endif()
 
     if (HAVE_X11)

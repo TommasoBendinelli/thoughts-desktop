@@ -84,7 +84,6 @@ class HtmlDocumentView;
 class HtmlReader;
 class HtmlAttachmentReader;
 struct HtmlAttachmentTarget;
-class SnapshotDrawingDialog;
 namespace HtmlEdition
 {
 class Store;
@@ -236,6 +235,8 @@ public:
     Q_INVOKABLE bool setHistorySidebarPanel(QWidget *panel);
     // Shows the sidebar on History; false when this document has none.
     Q_INVOKABLE bool showHistorySidebar();
+    // The History panel setHistorySidebarPanel gave this part (null when it has none).
+    Q_INVOKABLE QWidget *historySidebarPanel() const;
     // The agents' notes, an "Agent Notes" choice of the Sidebar menu (for every document);
     // the choice is named by the panel's window title.
     Q_INVOKABLE bool setAgentNotesSidebarPanel(QWidget *panel);
@@ -283,6 +284,9 @@ public:
     // Asks the server whether it holds work this computer has not pulled; answers with
     // fedoraRemoteWorkChecked.
     Q_INVOKABLE void checkFedoraRemoteWork();
+    // Whether this computer's sources are current (FedoraRepository::checkSourcesCurrent); answers
+    // with fedoraSourcesCurrentChecked for @p requestId.
+    Q_INVOKABLE void checkFedoraSourcesCurrent(const QString &requestId);
     // The app signed in or out, or stored a token by hand: this part's requests and the
     // repository's read the address and tokens again (FedoraRepository::reloadServerConnection).
     // The part is a plugin with its own copy of ServerAddress, so the app asks it here.
@@ -392,6 +396,9 @@ public:
     {
         return m_attachmentTitle;
     }
+    // What the page shown is (12 Dec 2026), a Thoughts::LivePage::PageKind: a saved copy, or a live
+    // page with the state of its site; -1 without a page. htmlAttachmentKindChanged when it changes.
+    Q_INVOKABLE int htmlAttachmentKind() const;
     // A web tab's page is a web address a link opened (no page of the Library).
     Q_INVOKABLE bool isWebTab() const
     {
@@ -544,6 +551,7 @@ Q_SIGNALS:
     void requestWebTab(const QUrl &address);
     // A web tab's page has its title, or its tab's page path changed (a link followed in it).
     void htmlAttachmentTitleChanged();
+    void htmlAttachmentKindChanged();
     // Feedback on the PDF chosen in a page's tab: shown in the document's tab (Shell::openTrackedFeedback).
     void requestOpenDocumentFeedback(const QString &pdfPath, const QString &feedbackId);
     void requestEditReviewCard(const QString &cardId);
@@ -576,6 +584,8 @@ Q_SIGNALS:
     void fedoraBuildSourceDiffReady(const QString &buildId, const QJsonObject &diff, const QString &error);
     // The answer to checkFedoraRemoteWork.
     void fedoraRemoteWorkChecked(bool pending, const QString &stateKey);
+    // The answer to checkFedoraSourcesCurrent.
+    void fedoraSourcesCurrentChecked(const QString &requestId, bool current, const QString &reason);
     // The same kind of answer, given without having been asked: a PDF build that a Sync left
     // running on the server has ended and the server holds a PDF this computer lacks. Kept apart
     // from the answers, so that whoever asked can tell its own answer from this news.
@@ -730,8 +740,6 @@ private:
     // the file was replaced): true when this tab keeps the version on screen and shows the
     // newer-version bar, false when it should reload as before.
     bool keepShownVersion(const QString &newestPath);
-    // Show Newest Version now (also during a Sync), then the card asked for (m_cardAfterNewestVersion).
-    bool reloadNewestVersion();
     void stopKeepingShownVersion();
     void updateNewerVersionBar();
     // The Library identity of the bytes on screen (DocumentIdentityStore::forVersion).
@@ -1048,6 +1056,7 @@ private:
     // A live page: "consent" (asking), "loading", "loaded", "unreachable", "unavailable" (no web
     // view for it here); empty for an embedded page.
     QString m_liveState;
+    int m_shownPageKind = -1;
     // When the live page shown last loaded (RFC 3339 UTC, ms): the version its feedback is given on.
     QString m_liveLoadedAt;
     // Why it could not be loaded, as the web view said (said with the unreachable message).
@@ -1055,6 +1064,8 @@ private:
     bool m_liveSnapshotBusy = false;
     void showLiveMessage();
     void updateLivePageBar();
+    // The page's symbol and "Saved copy · <date>" in its bar (htmlAttachmentKind).
+    void updatePageKind();
     void liveMessageAction();
     void liveMessageCancel();
     // Take Snapshot after the page's serializer answered (@p serialized: its JSON): confirms,
@@ -1087,16 +1098,62 @@ private:
     void replaceShownPage(const Thoughts::HtmlAttachmentTarget &newest, bool announce);
     void setNewerPageVersion(const Thoughts::HtmlAttachmentTarget *newest);
     void updateNewerPageNotice();
-    // Draw on This Page (document-feedback.md 10.1): the pencil on an HTML attachment page takes a
-    // snapshot of the page as the user sees it and opens it to draw on; Save keeps the picture on
-    // this computer and queues the drawing, which the next Sync uploads after its picture. A
-    // drawing's row opens its snapshot with its strokes, to add strokes or delete it. Never drawn on
-    // the live page.
+    // Drawing on an HTML attachment page (document-feedback.md 10.1), where the page is shown (12 Dec
+    // 2026; before, in a window with a picture of what was on screen): the pencil puts a drawing
+    // layer over the page's whole length (part/html-live/draw.js), the page scrolls under it as
+    // usual, and the drawing bar under the page's bar has the pencil's colours, Eraser, Undo, Clear,
+    // Cancel and Save. Save takes a picture of the part of the page the strokes cover (with a screen's
+    // height around them), keeps it on this computer and queues the drawing, its strokes normalized
+    // to the picture and the picture's place in the page, which the next Sync uploads after its
+    // picture. The pencil pressed again saves too. A drawing's row opens its page and shows its
+    // strokes there, to add to, erase or delete; one made on another version of the page, or before
+    // its place was kept, shows on its picture, laid on the page where it was (or where the page is).
     void drawOnAttachmentPage();
-    void openNewAttachmentDrawing(QImage snapshot, const Thoughts::HtmlAttachmentTarget &target, const QJsonObject &pageState);
     void openAttachmentDrawing(const QString &feedbackId);
-    Thoughts::SnapshotDrawingDialog *newSnapshotDrawingDialog(const QImage &snapshot, const QJsonObject &record);
-    QPointer<Thoughts::SnapshotDrawingDialog> m_snapshotDrawing;
+    void showPendingPageDrawing();
+    void startPageDrawing(const QString &feedbackId, const QJsonObject &args, const QRectF &placed, bool onPicture);
+    void endPageDrawing(const QString &message = QString());
+    void savePageDrawing();
+    void writePageDrawing(const QJsonObject &answer, const QRectF &region, const QImage &picture);
+    void pollPageDrawing();
+    void choosePageDrawingPen(const QString &colour, bool eraser);
+    QJsonObject pageDrawingPen() const;
+    // The part of the page a drawing's picture shows: the strokes (@p strokes, CSS pixels of the
+    // document) with a screen's height around them (@p view: what was on screen), across the page's
+    // width (or a screen's width around them on a page much wider than the screen); all of a page
+    // up to two screens tall.
+    static QRectF pageDrawingRegion(const QRectF &strokes, const QSizeF &page, const QRectF &view);
+    struct PageDrawing {
+        bool active = false;
+        bool ready = false;
+        bool saving = false;
+        bool eraser = false;
+        // Empty for a new drawing.
+        QString feedbackId;
+        // The page drawn on (path and version) and its page state then.
+        QString path;
+        QString sha256;
+        QJsonObject pageState;
+        // Where the drawing's picture lies in the page (CSS pixels); empty for a new one.
+        QRectF placed;
+        // Drawn on its earlier picture, laid on the page, and not on the page itself.
+        bool onPicture = false;
+        int failures = 0;
+    } m_pageDrawing;
+    QTimer *m_pageDrawingPoll = nullptr;
+    // Shift taps (14 Dec 2026, in place of Shift held; Thoughts::ShiftTap): on the PDF's pages or an
+    // HTML page shown here, a tap is the pencil's button, and so is the next one, which saves what
+    // was drawn on a page (or, with nothing new drawn, just stops); Escape drops it, in the page or
+    // with the keys in Thoughts (PageDrawingEscape in partattachment.cpp). Only in the
+    // document in front, never in a text field or with a dialog or menu open, and on a page only where
+    // its drawings are kept. An HTML page with the keyboard hears its own taps
+    // (part/html-live/shift-tap.js): it is asked for them often while it is shown.
+    void shiftTapped();
+    void askPageForShiftTaps();
+    QTimer *m_pageShiftTaps = nullptr;
+    bool m_askingPageForShiftTaps = false;
+    // A drawing to show once its page is ready (its row was opened).
+    QString m_pendingPageDrawing;
     // The PDF's tools for what is shown: greyed out on an HTML page or the HTML edition.
     void updateToolsForShownView();
     QPointer<TOC> m_toc;
@@ -1184,10 +1241,8 @@ private:
     QPointer<KMessageWidget> m_newerVersionMessage;
     QPointer<QAction> m_showNewestVersionAction;
     bool m_keepingShownVersion = false;
-    // Show Newest Version was chosen: the reload waits for the Sync that is running, at the latest
-    // until another Sync starts or this timer ends (reloadNewestVersion).
+    // Show Newest Version was chosen while current_pdfs was being replaced.
     bool m_newestVersionRequested = false;
-    QTimer *m_newestVersionTimer = nullptr;
     // A reload asked for by the user that a running Sync does not defer.
     bool m_reloadDuringSync = false;
     // A card of the Cards list placed on the newest version: shown there once that version is.

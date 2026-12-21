@@ -5,5 +5,8 @@
 # builder's own platform markers, so the Windows-only ones are named here too. lock.json pins the
 # exact win_amd64 files of all of them; `lock.py` writes it (see README.md).
 mcp==1.30.0
+# get_drawing's pictures (tools/mcp/drawings.py): Pillow draws the strokes, pypdfium2 renders PDF pages.
+pillow==12.0.0
+pypdfium2==5.0.0
 # mcp needs it on Windows (sys_platform == 'win32'); pip on Linux does not see that.
 pywin32==312

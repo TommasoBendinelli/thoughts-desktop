@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_notes  # noqa: E402
+from measure_note_delivery import measure  # noqa: E402
 
 TOKEN = 'test-token-0123456789'
 
@@ -337,6 +338,24 @@ class FakeServerCase(unittest.TestCase):
         args = dict(image_path=str(image), client=self.client, root=self.root)
         args.update(kwargs)
         return agent_notes.send_note(args.pop('title', 'Group mean'), **args)
+
+
+class DeliveryTimingTest(unittest.TestCase):
+    def test_requires_the_requested_phone_and_all_parts(self):
+        q = dict(note_id='q', created_at='2026-12-17T12:00:00Z')
+        first = dict(note_id='a', created_at='2026-12-17T12:00:01Z', delivered_device_id='other',
+                     delivered_at='2026-12-17T12:00:02Z')
+        last = dict(note_id='b', created_at='2026-12-17T12:00:02Z', delivered_device_id='phone',
+                    delivered_at='2026-12-17T12:00:03Z')
+        with self.assertRaisesRegex(ValueError, 'no confirmed delivery'):
+            measure(q, [first, last], 'phone')
+        first['deliveries'] = [dict(device_id='phone', delivered_at='2026-12-17T13:00:04.050+01:00')]
+        result = measure(q, [first, last], 'phone')
+        self.assertEqual(result['first_part_s'], 4.05)
+        self.assertEqual(result['first_arrival_s'], 3.0)
+        self.assertEqual(result['complete_s'], 4.05)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            measure(q, [first, first], 'phone')
 
 
 class ConfigTest(unittest.TestCase):
@@ -999,6 +1018,42 @@ class ReplyListeningTest(FakeServerCase):
         self.assertIn('start thoughts-watch-replies', result['next_step'])
         self.assertIn("answering rules", result['next_step'])
 
+    def cover(self, sessions, live=True):
+        """GET /v1/agent-notes/wakers answers one waker, "mac", with @p sessions."""
+        wakers = {'wakers': [{'machine': 'mac', 'live': live, 'sessions': sessions}], 'checked_at': now_iso()}
+        original = self.fake.route
+        self.fake.route = lambda method, path, query, body: (
+            (200, wakers, 'application/json') if path == '/v1/agent-notes/wakers' else original(method, path, query, body))
+        return wakers
+
+    def test_a_session_a_reply_waker_wakes_starts_no_watcher(self):
+        # protocol/agent-notes.md "Wakers": the live waker of its machine wakes the session for its replies, so a
+        # watcher would only cost it a turn every 30 minutes.
+        self.fake.reply_listening = {'state': 'not_listening', 'listeners': []}
+        wakers = self.cover([{'session_id': CONVERSATION, 'state': 'idle', 'wakeable': True}])
+        result = self.send(conversation_id=CONVERSATION)
+        self.assertIn('reply waker on mac wakes this conversation', result['next_step'])
+        self.assertNotIn('start thoughts-watch-replies', result['next_step'])
+        # Another session, an offline waker, a session it cannot wake, no conversation: the watcher, as before.
+        for sessions, live, conversation in (([{'session_id': 'another', 'state': 'idle'}], True, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'idle'}], False, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'closed', 'wakeable': False}], True, CONVERSATION),
+                                             ([{'session_id': CONVERSATION, 'state': 'idle'}], True, None)):
+            wakers['wakers'][0].update(sessions=sessions, live=live)
+            self.assertIn('start thoughts-watch-replies', self.send(conversation_id=conversation)['next_step'])
+
+    def test_the_watcher_stops_when_a_reply_waker_wakes_its_conversation(self):
+        self.cover([{'session_id': CONVERSATION, 'state': 'idle', 'wakeable': True}])
+        process, lines = self.watcher('--conversation', CONVERSATION)
+        self.assertEqual(process.wait(20), 0)
+        self.wait_until(lambda: lines)
+        self.assertTrue(lines and lines[0].startswith('NOT NEEDED: the reply waker on mac'), lines)
+        self.assertFalse(any(line.startswith('LISTENING') for line in lines), lines)
+        # --force listens anyway.
+        process, lines = self.watcher('--conversation', CONVERSATION, '--force')
+        self.wait_until(lambda: any(line.startswith('LISTENING') for line in lines))
+        self.assertIsNone(process.poll())
+
     def test_feed_cursor_is_the_newest_reply_not_the_first_page(self):
         ours = self.fake.add_note(title='Ours', origin={'agent': 'mcp', 'conversation_id': CONVERSATION})
         other = self.fake.add_note(title='Other')
@@ -1082,17 +1137,23 @@ class WhoAnswersFake:
         self.fake, self.claims, self.owners, self.pages = fake, {}, {}, []
         self.rules = {'text': '# Answering rules\nAnswer in plain words.\n', 'sha256': 'r1',
                       'source_path': 'docs-notes/agent-note-rules.md', 'revision': 3, 'updated_at': now_iso()}
+        self.model = None
         self.covering = set()  # item ids this Mac's conversation covers
         original = fake.route
 
         def route(method, path, query, body):
             if path == '/v1/health':
                 return 200, {'capabilities': ['agent_notes_v1', 'agent_note_claims_v1', 'agent_note_owners_v1',
-                                              'agent_note_rules_v1']}, 'application/json'
+                                              'agent_note_rules_v1', 'mental_model_v1',
+                                              'mental_model_fixed_part_v1']}, 'application/json'
             if path == '/v1/agent-notes/rules':
                 if self.rules is None:
                     return 404, {'detail': 'none', 'error_code': 'agent_note_not_found'}, 'application/json'
                 return 200, {**self.rules, 'others': []}, 'application/json'
+            if path == '/v1/mental-model':
+                if self.model is None:
+                    return 404, {'detail': 'none', 'error_code': 'agent_note_not_found'}, 'application/json'
+                return 200, {**self.model, 'others': []}, 'application/json'
             claim = re.fullmatch(r'/v1/agent-notes/handling/([0-9a-f-]{36})/claim', path)
             if claim and method == 'POST':
                 item = claim.group(1)
@@ -1155,13 +1216,28 @@ class WhoAnswersTest(FakeServerCase):
         self.assertEqual(handling['state'], 'not_yours')
         self.assertNotIn(other['reply_id'], self.extra.claims)
 
+    def test_the_rules_are_the_fixed_part_of_the_mental_model(self):
+        self.extra.rules = {'text': '# Mental Model\n\n# Fixed part\n\nAnswer in plain words.\n', 'sha256': 'f1',
+                            'source_path': 'docs-notes/mental-model.md', 'revision': 4, 'updated_at': now_iso(),
+                            'part': 'fixed'}
+        self.extra.model = {'text': '# Mental Model\n\n# Fixed part\n\nAnswer in plain words.\n\n# Learned part\n\nKL.\n',
+                            'sha256': 'm1', 'source_path': 'docs-notes/mental-model.md', 'revision': 4,
+                            'updated_at': now_iso()}
+        rules = agent_notes.answering_rules(self.client)
+        self.assertEqual((rules['source_path'], rules['part']), ('docs-notes/mental-model.md', 'fixed'))
+        self.assertNotIn('Learned part', rules['text'])
+        model = agent_notes.mental_model(self.client)
+        self.assertTrue(model['text'].startswith(rules['text'].rstrip()) and 'Learned part' in model['text'])
+
     def test_missing_rules_and_older_servers_are_said(self):
         self.extra.rules = None
         self.assertIn('agent-note-rules.md', agent_notes.answering_rules(self.client)['missing'])
+        self.assertIn('mental-model.md', agent_notes.mental_model(self.client)['missing'])
         older = agent_notes.Client(agent_notes.Config(self.fake.url, TOKEN))
         older._capabilities = (time.monotonic(), set())
         self.assertEqual(agent_notes.claim_item(str(uuid.uuid4()), CONVERSATION, client=older)['state'], 'unknown')
         self.assertIn('does not serve', agent_notes.answering_rules(older)['missing'])
+        self.assertIn('does not serve', agent_notes.mental_model(older)['missing'])
 
     def test_an_existing_reply_to_another_devices_note_comes_from_the_note(self):
         note = self.fake.add_note(title='[Reading group] Variant B', sender='server')
@@ -1185,7 +1261,10 @@ class WhoAnswersTest(FakeServerCase):
         self.assertTrue(ReplyListeningTest.wait_until(self, lambda: any(
             r['path'] == '/v1/agent-notes/pages' and r['query'].get('conversation_id') == CONVERSATION
             for r in self.fake.requests)), lines)
-        self.assertIn('RULES| Answer in plain words.', lines)
+        # Rules are intentionally emitted as one line so Monitor never buffers the last line.
+        rules = [line for line in lines if line.startswith("RULES ")]
+        self.assertEqual(len(rules), 1, lines)
+        self.assertIn("Answer in plain words.", rules[0])
         self.extra.pages.append({'note_id': str(uuid.uuid4()), 'sequence': 5, 'title': 'Not mine', 'origin': {},
                                  'owned_by': 'another-conversation'})
         mine = str(uuid.uuid4())
@@ -1262,12 +1341,6 @@ def read_lines(stream):
             lines.append(line.rstrip('\n'))
     threading.Thread(target=read, daemon=True).start()
     return lines
-
-
-def child_pids():
-    """This test process's own child processes."""
-    done = subprocess.run(['pgrep', '-P', str(os.getpid())], capture_output=True, text=True, timeout=30)
-    return {int(pid) for pid in done.stdout.split()}
 
 
 def alive(pid):
@@ -1568,14 +1641,16 @@ class ToolProcessesTest(unittest.IsolatedAsyncioTestCase):
         """An MCP server as an agent session starts it, and its process ID (a child of this process)."""
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
-        params = StdioServerParameters(command=sys.executable, args=[str(server)], env=self.env)
-        before = await asyncio.to_thread(child_pids)
+        # Record just this server's PID, including where pgrep is unavailable.
+        pid_file = self.directory / str(uuid.uuid4())
+        launch = ("import os,sys,runpy; from pathlib import Path; "
+                  "Path(sys.argv.pop(1)).write_text(str(os.getpid())); sys.argv.pop(0); "
+                  "sys.path.insert(0,str(Path(sys.argv[0]).parent)); runpy.run_path(sys.argv[0],run_name='__main__')")
+        params = StdioServerParameters(command=sys.executable, args=['-c', launch, str(pid_file), str(server)], env=self.env)
         read, write = await stack.enter_async_context(stdio_client(params, errlog=self.errors))
         session = await stack.enter_async_context(ClientSession(read, write))
         await session.initialize()
-        started = await asyncio.to_thread(child_pids) - before
-        self.assertEqual(len(started), 1, started)
-        return session, started.pop()
+        return session, int(pid_file.read_text())
 
     async def test_one_holder_every_process_sees_a_reply_and_a_killed_holder_hands_over(self):
         note = sent_note(self.fake, self.root)
@@ -2219,6 +2294,16 @@ class McpToolsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([r['reply_id'] for r in replies.structuredContent['replies']], [reply['reply_id'], with_photo['reply_id']])
                     bad = await session.call_tool('get_note_reply', {'note_id': note['note_id'], 'wait_seconds': 601})
                     self.assertTrue(bad.isError)
+                    checked = await session.call_tool('send_note', {'title': 'Part 1', 'image_path': str(picture), 'preview': True})
+                    self.assertFalse(checked.isError, checked.content)
+                    key = {'preview_id': checked.structuredContent['preview_id']}
+                    sent = await session.call_tool('publish_note', key)
+                    self.assertFalse(sent.isError, sent.content)
+                    self.assertEqual(sent.structuredContent['note_id'], checked.structuredContent['note_id'])
+                    self.assertTrue(sent.structuredContent['preview_reused'])
+                    self.assertEqual((await session.call_tool('publish_note', key)).structuredContent, sent.structuredContent)
+                    missing = await session.call_tool('publish_note', {'preview_id': str(uuid.uuid4())})
+                    self.assertEqual(missing.structuredContent['error_code'], 'preview_unavailable')
                 started = time.monotonic()
             self.assertLess(time.monotonic() - started, 10, 'the server exits promptly despite a pending long-poll')
             self.assertTrue(all(r['authorization'] == 'Bearer ' + TOKEN for r in fake.requests))
@@ -2351,6 +2436,49 @@ class NoteCorrectionTest(FakeServerCase):
         sent = self.send(title='Check me', note_id=result['note_id'], conversation=self.CONVERSATION)
         self.assertEqual(sent['note_id'], result['note_id'])
         self.assertNotIn('replaced_note_id', sent)
+
+    def test_publish_uses_reviewed_bytes_metadata_and_stable_id_once(self):
+        preview = self.send(preview=True, title="Part one", conversation=self.CONVERSATION,
+                            document_filename="math.pdf", message="Look here")
+        Path(preview['image_path']).write_bytes(b'changed after preview')
+        with unittest.mock.patch.object(agent_notes, 'render', side_effect=AssertionError('rendered twice')):
+            result = agent_notes.previews.publish(preview['preview_id'], client=self.client, root=self.root)
+            again = agent_notes.previews.publish(preview['preview_id'], client=self.client, root=self.root)
+        self.assertEqual(result, again)
+        self.assertEqual(result['note_id'], preview['note_id'])
+        self.assertTrue(result['preview_reused'])
+        posts = [r['body'] for r in self.fake.requests if r['method'] == 'POST']
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(base64.b64decode(posts[0]['image']['data_base64']), png())
+        self.assertEqual(posts[0]['document_filename'], 'math.pdf')
+        self.assertEqual(posts[0]['origin']['conversation_id'], self.CONVERSATION['conversation_id'])
+
+    def test_old_preview_cannot_publish_a_different_revision(self):
+        with unittest.mock.patch.object(agent_notes, 'previews', agent_notes.NotePreviews(limit=1)):
+            one = self.send(preview=True)
+            two = self.send(preview=True, title='Revised', note_id=one['note_id'])
+            self.assertNotEqual(one['preview_id'], two['preview_id'])
+            with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                agent_notes.previews.publish(one['preview_id'], client=self.client, root=self.root)
+            three = self.send(preview=True)
+            with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                agent_notes.previews.publish(two['preview_id'], client=self.client, root=self.root)
+            with unittest.mock.patch.object(agent_notes.time, 'monotonic', return_value=time.monotonic()+2000):
+                with self.assertRaisesRegex(agent_notes.AgentNoteError, 'preview_unavailable'):
+                    agent_notes.previews.publish(three['preview_id'], client=self.client, root=self.root)
+        self.assertFalse(self.fake.requests)
+
+    def test_checked_markdown_keeps_its_source_and_can_retry_a_failed_publish(self):
+        picture = agent_notes.Rendered(png(), 60, [], 1.1)
+        with unittest.mock.patch.object(agent_notes, 'render', return_value=picture) as render:
+            draft = agent_notes.send_note('Ratios', markdown='One $x$', preview=True)
+            with unittest.mock.patch.object(self.client, 'create_note', side_effect=agent_notes.AgentNoteError('offline', 'Offline')):
+                with self.assertRaisesRegex(agent_notes.AgentNoteError, 'offline'):
+                    agent_notes.previews.publish(draft['preview_id'], client=self.client, root=self.root)
+            sent = agent_notes.previews.publish(draft['preview_id'], client=self.client, root=self.root)
+            render.assert_called_once()
+        self.assertEqual((Path(sent['folder']) / 'note.md').read_text(), 'One $x$')
+        self.assertEqual(sent['note_id'], draft['note_id'])
 
 
 class LinksTest(FakeServerCase):

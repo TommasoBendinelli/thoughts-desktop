@@ -281,6 +281,34 @@ QJsonObject snapshotJson(const QString &objectSha256, const QString &mediaType, 
     return {{QStringLiteral("object_sha256"), objectSha256.toLower()}, {QStringLiteral("media_type"), mediaType}, {QStringLiteral("width"), width}, {QStringLiteral("height"), height}};
 }
 
+QJsonObject withPagePlace(const QJsonObject &snapshot, const QRectF &rect, const QSizeF &page)
+{
+    const auto rounded = [](double value) {
+        return std::round(value * 100.0) / 100.0;
+    };
+    QJsonObject placed = snapshot;
+    placed.insert(QStringLiteral("page_rect"), QJsonArray{rounded(rect.x()), rounded(rect.y()), rounded(rect.width()), rounded(rect.height())});
+    placed.insert(QStringLiteral("page_size"), QJsonArray{rounded(page.width()), rounded(page.height())});
+    return placed;
+}
+
+QRectF snapshotPageRect(const QJsonObject &record)
+{
+    const QJsonArray rect = snapshotOf(record).value(QStringLiteral("page_rect")).toArray();
+    if (rect.size() != 4 || !std::all_of(rect.cbegin(), rect.cend(), [](const QJsonValue &value) { return value.isDouble() && std::isfinite(value.toDouble()); })) return {};
+    const QRectF place(rect.at(0).toDouble(), rect.at(1).toDouble(), rect.at(2).toDouble(), rect.at(3).toDouble());
+    return place.width() > 0.0 && place.height() > 0.0 && place.x() >= 0.0 && place.y() >= 0.0 ? place : QRectF();
+}
+
+QJsonObject withSnapshot(const QJsonObject &record, const QJsonObject &snapshot, const QList<Stroke> &strokes, const QString &originId, const QDateTime &now)
+{
+    QJsonObject next = withStrokes(record, strokes, originId, now);
+    QJsonObject drawn = next.value(drawing()).toObject();
+    drawn.insert(QStringLiteral("snapshot"), snapshot);
+    next.insert(drawing(), drawn);
+    return next;
+}
+
 // The server's rules for drawing.snapshot (§10.1): an object, a picture type and its size in pixels.
 static bool validSnapshot(const QJsonValue &value)
 {

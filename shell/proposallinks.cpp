@@ -312,6 +312,17 @@ private:
 
     QString absolute(const QString &relative) const { return QDir(m_root).filePath(relative); }
 
+    // The file a link to a Project's PDF is checked against: the Project's own
+    // copy, else the Library's copy in current_pdfs/. A PDF imported on another
+    // device (or by the server from a URL) reaches this computer only there.
+    std::optional<QString> readablePdf(const QString &projectCopy, const QString &filename) const
+    {
+        if (QFileInfo(projectCopy).isFile()) return projectCopy;
+        const QString library = absolute(QStringLiteral("current_pdfs/") + filename);
+        if (QFileInfo(library).isFile()) return library;
+        return std::nullopt;
+    }
+
     // pdf_link_pdf(docs_root, ..., key, source_project=owner): the Project's
     // selected attachment, or nothing when it does not select key.pdf.
     std::optional<QString> attachedPdf(const QString &owner, const QString &key, bool *checked) const
@@ -366,15 +377,20 @@ private:
     // one that no longer holds the PDF (it moved). Only a PDF no Project
     // selects leaves the link inactive. Another Project's PDF opens by its
     // filename: only a named anchor needs its file, and one this Library does
-    // not hold is left to the build. anchorFix is the link with document-start.
+    // not hold is left to the build. A PDF whose Project folder has no copy on
+    // this computer is checked against the Library's copy (readablePdf).
+    // anchorFix is the link with document-start.
     std::optional<ProposalLinkIssue> libraryPdfLink(const QString &link, const QString &key, const QString &anchor, const QString &text,
                                                     const QString &namedFolder, const QString &anchorFix) const
     {
         bool checked = false;
         if (const auto own = attachedPdf(m_owner, key, &checked)) {
-            if (!QFileInfo(*own).isFile())
-                return issue(QStringLiteral("pdf_unavailable"), QStringLiteral("%1: the Project selects %2.pdf, but its file is missing (%3).").arg(link, key, QDir(m_root).relativeFilePath(*own)));
-            if (const auto problem = anchorProblem(*own, anchor)) return issue(QStringLiteral("anchor_not_found"), link + QStringLiteral(": ") + *problem, anchorFix);
+            const auto file = readablePdf(*own, key + QStringLiteral(".pdf"));
+            if (!file)
+                return issue(QStringLiteral("pdf_unavailable"),
+                             QStringLiteral("%1: the Project selects %2.pdf, but its file is missing (%3) and the Library has no copy of it in current_pdfs/; Sync, then try again.")
+                                 .arg(link, key, QDir(m_root).relativeFilePath(*own)));
+            if (const auto problem = anchorProblem(*file, anchor)) return issue(QStringLiteral("anchor_not_found"), link + QStringLiteral(": ") + *problem, anchorFix);
             return std::nullopt;
         }
         if (!checked) return std::nullopt;
@@ -395,9 +411,9 @@ private:
                 break;
             }
         }
-        const QString file = absolute(holder->path);
-        if (anchor == documentStart || !QFileInfo(file).isFile()) return std::nullopt;
-        if (const auto problem = anchorProblem(file, anchor)) return issue(QStringLiteral("anchor_not_found"), link + QStringLiteral(": ") + *problem, anchorFix);
+        const auto file = readablePdf(absolute(holder->path), filename);
+        if (anchor == documentStart || !file) return std::nullopt;
+        if (const auto problem = anchorProblem(*file, anchor)) return issue(QStringLiteral("anchor_not_found"), link + QStringLiteral(": ") + *problem, anchorFix);
         return std::nullopt;
     }
 

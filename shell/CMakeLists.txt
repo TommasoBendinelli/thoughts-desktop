@@ -4,6 +4,21 @@ include_directories(
   ${CMAKE_CURRENT_BINARY_DIR}/../
 )
 
+# The To-dos tab (todospage.h): the page, the to-dos it reads, calendar addresses and the phone's
+# icons. A library, so that the tests that build the Library window link it too; the Mac's
+# calendar (todaycalendarmac.mm, EventKit) is the app's own.
+add_library(thoughtstodos STATIC
+    icscalendar.cpp
+    thoughtsicons.cpp
+    todaycalendar.cpp
+    todos.cpp
+    todospage.cpp
+)
+target_link_libraries(thoughtstodos
+    PUBLIC Qt6::Widgets Qt6::Network
+    PRIVATE Qt6::Svg KF6::ConfigCore KF6::I18n KF6::WidgetsAddons thoughtsplatform
+)
+
 # okular
 
 set(okular_SRCS
@@ -19,10 +34,12 @@ set(okular_SRCS
    main.cpp
    developerlog.cpp
    developerlogdialog.cpp
+   documentshare.cpp
    okular_main.cpp
    buildterminallauncher.cpp
    commentcodexlauncher.cpp
    commentsoverview.cpp
+   addlivepagedialog.cpp
    librarysearch.cpp
    websiteimportdialog.cpp
    documentstyleinformation.cpp
@@ -96,22 +113,31 @@ list(APPEND okular_SRCS "${CMAKE_CURRENT_BINARY_DIR}/mental-model.qrc")
 
 if(APPLE)
     enable_language(OBJCXX)
-    list(APPEND okular_SRCS macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm)
+    set_source_files_properties(agentnotepicturesmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(todaycalendarmac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND okular_SRCS agentnotepicturesmac.mm macquitevent.mm readerchromemac.mm agentnotesnotifiermac.mm visualstudiocodemac.mm documentsharemac.mm todaycalendarmac.mm)
 else()
     list(APPEND okular_SRCS readerchrome.cpp)
+endif()
+# Share › As PDF… in Windows' share panel (the Mac's picker is documentsharemac.mm).
+if(WIN32)
+    list(APPEND okular_SRCS documentsharewin.cpp)
 endif()
 
 add_executable(thoughts ${okular_SRCS})
 
-target_link_libraries(thoughts okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode OpenSSL::Crypto Poppler::Qt6 Qt6::Concurrent Qt6::Network Qt6::Sql KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui)
+target_link_libraries(thoughts okularcore okulardocscommentsync thoughtsclient thoughtsdesktopsync thoughtsgitclone thoughtsclaudecode thoughtsglassescamera thoughtstodos OpenSSL::Crypto Poppler::Qt6 Qt6::Concurrent Qt6::Network Qt6::Sql KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui)
 if (TARGET Qt6::DBus)
     target_link_libraries(thoughts Qt6::DBus)
 endif()
 if(APPLE)
-    target_link_libraries(thoughts "-framework UserNotifications")
+    target_link_libraries(thoughts "-framework UserNotifications" "-framework Quartz" "-framework AVFoundation" "-framework EventKit" "-weak_framework PhotosUI")
 endif()
 if (HAVE_X11)
     target_link_libraries(thoughts Qt6::GuiPrivate)
+endif()
+if(WIN32)
+    target_link_libraries(thoughts runtimeobject ole32 user32)
 endif()
 
 # Release builds (tools/windows/cross, tools/macos/release.py) name their version and
@@ -187,6 +213,11 @@ if(APPLE)
     # run from a temporary copy once Thoughts has quit.
     target_sources(thoughts PRIVATE ../tools/macos/install-update.sh)
     set_source_files_properties(../tools/macos/install-update.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    # The reply waker, which the app runs for this Mac's agent sessions (wakersupervisor.cpp) with a
+    # Python of the Mac's own, and the sign-in it reads (claudecode.h, bundledTools).
+    target_sources(thoughts PRIVATE ../tools/waker/thoughts_reply_waker.py ../tools/mcp/agent_notes.py)
+    set_source_files_properties(../tools/waker/thoughts_reply_waker.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/tools/waker)
+    set_source_files_properties(../tools/mcp/agent_notes.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/tools/mcp)
     # Keep macOS privacy permissions associated with the same app across builds:
     # sign with the persistent local identity of tools/macos/setup-signing.py.
     # On by default where that identity exists; signing then fails rather than

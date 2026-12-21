@@ -460,7 +460,7 @@ void SyncFlowTest::testSyncEndsWhileTheServerBuilds()
         return never;
     });
     bool done = false;
-    repository->evaluateRemoteWork(true, [&](bool p, const QString &) {
+    repository->evaluateRemoteWork(FedoraRepository::RemoteWorkCheck::Poll, [&](bool p, const QString &) {
         done = true;
         pendingWork = p;
     });

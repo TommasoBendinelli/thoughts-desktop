@@ -9,6 +9,8 @@
 #include "../part/pdfversions.h"
 #include "../part/reviewcardfeedback.h"
 #include "../part/thoughtsserveraddress.h"
+#include "agentdocumentdescription.h"
+#include "thoughtspagelinkurl.h"
 #include "../part/sourceannotationindex.h"
 #include "../part/verifiedartifactcache.h"
 #include "../part/fileidentitycache.h"
@@ -43,10 +45,17 @@
 #include <QStringDecoder>
 #include <QClipboard>
 #include "websiteimportdialog.h"
+#include "addlivepagedialog.h"
 #include "signindialog.h"
 #include "projectsharedialog.h"
 #include "agentproposalparser.h"
 #include "developerlog.h"
+#include "documentshare.h"
+#include "icscalendar.h"
+#include "thoughtsicons.h"
+#include "todaycalendar.h"
+#include "todos.h"
+#include "todospage.h"
 #include "librarysearch.h"
 #include "readerdisplaytitle.h"
 #include "reviewdocumenttools.h"
@@ -77,6 +86,11 @@
 #include <QTimeZone>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#if QT_CONFIG(ssl)
+#include <QSslError>
+#endif
 
 #include "../part/docscommentsynchronizer.h"
 #include "../part/proposalhistory.h"
@@ -150,6 +164,8 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QUrl>
+
+#include <memory>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -160,7 +176,6 @@
 #include <utility>
 
 #ifdef Q_OS_MACOS
-#include <sys/attr.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -393,6 +408,11 @@ constexpr int LibraryBuiltStampRole = Qt::UserRole + 165;
 constexpr int LibraryImportedDateRole = Qt::UserRole + 166;
 // A web page row: every PDF of its folder, to open it beside one that carries the page.
 constexpr int LibraryHtmlPagePdfsRole = Qt::UserRole + 167;
+// A live web page row: the address its stub names, asked whether it answers (Qt::UserRole + 168).
+constexpr int LibraryLivePageAddressRole = Qt::UserRole + 168;
+// A short grey word after a row's title ("saved copy", "live"), and its colour when it is not grey.
+constexpr int LibraryTrailingNoteRole = Qt::UserRole + 169;
+constexpr int LibraryTrailingNoteColorRole = Qt::UserRole + 170;
 enum LibraryDateTooltip { PlainDateTooltip = 0, BuiltDateTooltip = 1, ModifiedDateTooltip = 2, ChangedDateTooltip = 3 };
 
 QString libraryDateTooltip(qint64 stamp, int kind, qint64 builtStamp = -1)
@@ -450,11 +470,28 @@ protected:
     }
 };
 
-enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, LivePage, Shared, SharingEnded };
+enum class LibrarySymbol { Folder, PendingImport, Documents, Source, Pdf, Linked, Unlinked, LinkUnknown, MissingSource, WebPage, SavedPage, LivePage, LivePageAnswering,
+                           LivePageSilent, Shared, SharingEnded };
+
+// The green of a live page that answers: legible on a light and on a dark Library.
+QColor livePageAnsweringColor(const QPalette &palette, bool text)
+{
+    return Thoughts::LivePage::answeringColor(palette, text);
+}
 
 // Small palette-aware outlines stay legible even when the platform PDF icon is tiny.
 QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
 {
+    // Pages: the same symbols as their tabs and bars (Thoughts::LivePage::pageKindIcon).
+    using Thoughts::LivePage::PageKind;
+    switch (symbol) {
+    case LibrarySymbol::SavedPage: return Thoughts::LivePage::pageKindIcon(PageKind::Saved, palette);
+    case LibrarySymbol::WebPage: return Thoughts::LivePage::pageKindIcon(PageKind::Web, palette);
+    case LibrarySymbol::LivePage: return Thoughts::LivePage::pageKindIcon(PageKind::Live, palette);
+    case LibrarySymbol::LivePageAnswering: return Thoughts::LivePage::pageKindIcon(PageKind::LiveAnswering, palette);
+    case LibrarySymbol::LivePageSilent: return Thoughts::LivePage::pageKindIcon(PageKind::LiveSilent, palette);
+    default: break;
+    }
     QIcon icon;
     QColor ink = palette.color(QPalette::Text);
     if (symbol == LibrarySymbol::MissingSource) { ink = QColor(180, 105, 0); }
@@ -500,22 +537,6 @@ QIcon librarySymbol(LibrarySymbol symbol, const QPalette &palette)
                 painter.drawLine(QPointF(3, 3), QPointF(21, 21));
                 painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
                 painter.drawLine(QPointF(3, 3), QPointF(21, 21));
-            }
-            painter.end();
-            icon.addPixmap(pixmap);
-            continue;
-        }
-        if (symbol == LibrarySymbol::WebPage || symbol == LibrarySymbol::LivePage) {
-            // A globe; a live page (a site shown as it is now) has a dot in the accent colour.
-            painter.drawEllipse(QPointF(12, 12), 8.5, 8.5);
-            painter.drawEllipse(QPointF(12, 12), 3.6, 8.5);
-            painter.drawLine(QPointF(3.5, 12), QPointF(20.5, 12));
-            painter.drawLine(QPointF(5.2, 7.5), QPointF(18.8, 7.5));
-            painter.drawLine(QPointF(5.2, 16.5), QPointF(18.8, 16.5));
-            if (symbol == LibrarySymbol::LivePage) {
-                painter.setPen(QPen(palette.color(QPalette::Base), 1.5));
-                painter.setBrush(palette.color(QPalette::Highlight));
-                painter.drawEllipse(QPointF(18.5, 18.5), 4, 4);
             }
             painter.end();
             icon.addPixmap(pixmap);
@@ -659,6 +680,11 @@ public:
                                                               (selectionBase.blue() * 7 + accent.blue()) / 8));
         softened.palette.setColor(QPalette::HighlightedText, option.palette.color(QPalette::Text));
         const QStringList lines = index.data().toString().split(QLatin1Char('\n'));
+        const QString note = index.column() == 0 ? index.data(LibraryTrailingNoteRole).toString() : QString();
+        if (lines.size() < 2 && !note.isEmpty()) {
+            paintWithTrailingNote(painter, softened, index, note);
+            return;
+        }
         if (index.column() != 0 || lines.size() < 2) {
             QStyledItemDelegate::paint(painter, softened, index);
             return;
@@ -690,6 +716,46 @@ public:
             top += lineHeight;
             painter->drawText(QRect(textRect.left(), top, textRect.width(), lineHeight), Qt::AlignVCenter,
                               QFontMetrics(detailFont).elidedText(lines.at(i), Qt::ElideMiddle, textRect.width()));
+        }
+        painter->restore();
+    }
+
+private:
+    // The title, then a short word in a smaller grey ("saved copy", "live"): the title is shortened
+    // first, the word goes when there is no room for it.
+    void paintWithTrailingNote(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index, const QString &note) const
+    {
+        QStyleOptionViewItem styled(option);
+        initStyleOption(&styled, index);
+        QStyle *style = styled.widget ? styled.widget->style() : QApplication::style();
+        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &styled, styled.widget).adjusted(2, 0, -3, 0);
+        const QString title = styled.text;
+        styled.text.clear();
+        style->drawControl(QStyle::CE_ItemViewItem, &styled, painter, styled.widget);
+        painter->save();
+        const bool selected = styled.state.testFlag(QStyle::State_Selected);
+        const QColor text = styled.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
+        QFont noteFont = styled.font;
+        noteFont.setPointSizeF(qMax(9.0, noteFont.pointSizeF() - 1.0));
+        const QFontMetrics titleMetrics(styled.font);
+        const QFontMetrics noteMetrics(noteFont);
+        constexpr int gap = 8;
+        const int noteWidth = noteMetrics.horizontalAdvance(note);
+        const bool noteFits = titleMetrics.horizontalAdvance(title.left(1)) + gap + noteWidth <= textRect.width();
+        const QString shown = titleMetrics.elidedText(title, Qt::ElideRight, noteFits ? textRect.width() - gap - noteWidth : textRect.width());
+        painter->setPen(text);
+        painter->setFont(styled.font);
+        painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, shown);
+        if (noteFits) {
+            QColor noteColor = index.data(LibraryTrailingNoteColorRole).value<QColor>();
+            if (!noteColor.isValid()) {
+                const QColor base = styled.palette.color(QPalette::Base);
+                noteColor = QColor((text.red() * 3 + base.red() * 2) / 5, (text.green() * 3 + base.green() * 2) / 5, (text.blue() * 3 + base.blue() * 2) / 5);
+            }
+            painter->setFont(noteFont);
+            painter->setPen(noteColor);
+            const int left = textRect.left() + titleMetrics.horizontalAdvance(shown) + gap;
+            painter->drawText(QRect(left, textRect.top(), textRect.right() - left + 1, textRect.height()), Qt::AlignVCenter | Qt::AlignLeft, note);
         }
         painter->restore();
     }
@@ -1020,32 +1086,6 @@ QByteArray rawFileContentSha256(const QString &path)
     return hash.addData(&file) ? hash.result() : QByteArray();
 }
 
-// The APFS clone ID of a file: files that are pure clones of one another share
-// it, and a write to any of them gives that file a new one (getattrlist(2),
-// ATTR_CMNEXT_CLONEID). Empty where the volume does not report it.
-QString fileCloneId(const QString &path)
-{
-#ifdef Q_OS_MACOS
-    struct Reply {
-        quint32 length;
-        attribute_set_t returned;
-        quint64 cloneId;
-    } __attribute__((aligned(4), packed));
-    attrlist request {};
-    request.bitmapcount = ATTR_BIT_MAP_COUNT;
-    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
-    request.forkattr = ATTR_CMNEXT_CLONEID;
-    Reply reply {};
-    if (::getattrlist(QFile::encodeName(path).constData(), &request, &reply, sizeof(reply), FSOPT_ATTR_CMN_EXTENDED) != 0
-        || !(reply.returned.forkattr & ATTR_CMNEXT_CLONEID) || reply.cloneId == 0)
-        return {};
-    return QString::number(reply.cloneId);
-#else
-    Q_UNUSED(path)
-    return {};
-#endif
-}
-
 namespace
 {
 // The SHA-256 of each Library PDF checked so far, by path, kept in
@@ -1098,12 +1138,7 @@ QByteArray clonedPdfDigest(const QJsonObject &entry, const QString &path)
         || Thoughts::artifactFileIdentity(verifiedFile) != entry.value(QStringLiteral("file_identity")).toString())
         return {};
 #ifdef Q_OS_MACOS
-    struct stat verified {};
-    struct stat current {};
-    if (::stat(QFile::encodeName(verifiedFile).constData(), &verified) != 0 || ::stat(QFile::encodeName(path).constData(), &current) != 0
-        || current.st_size != verified.st_size || current.st_mtimespec.tv_sec != verified.st_mtimespec.tv_sec
-        || current.st_mtimespec.tv_nsec != verified.st_mtimespec.tv_nsec || fileCloneId(verifiedFile) != cloneId || fileCloneId(path) != cloneId)
-        return {};
+    if (Thoughts::fileCloneId(verifiedFile) != cloneId || !Thoughts::sameArtifactClone(verifiedFile, path, cloneId)) return {};
     return hash;
 #else
     Q_UNUSED(path)
@@ -1119,7 +1154,7 @@ QByteArray rememberedPdfDigest(const QString &path, const QString &identity, con
     // generation) and its clone ID, for the next generation's clone of it.
     const QString file = QFileInfo(path).canonicalFilePath();
     QString fileIdentity = file.isEmpty() ? QString() : Thoughts::artifactFileIdentity(file);
-    QString cloneId = fileCloneId(path);
+    QString cloneId = Thoughts::fileCloneId(path);
     // Taken after the digest: unless the file is still exactly the one that was
     // read (the same identity), no clone may reuse its digest.
     if (fileIdentity.isEmpty() || fileIdentity.mid(file.size()) != identity.mid(path.size())) {
@@ -4183,9 +4218,10 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         }
     });
     syncAgeTimer->start();
-    m_reviewCardsButton = new QPushButton(QIcon::fromTheme(QStringLiteral("view-task")), i18n("Review cards"), this);
+    // Going through the due cards; its icon follows light and dark mode (updateTabIcons).
+    m_reviewCardsButton = new QPushButton(i18n("Start Review"), this);
     m_reviewCardsButton->setObjectName(QStringLiteral("commentsOverviewReviewCards"));
-    m_reviewCardsButton->setToolTip(i18n("Open Review cards"));
+    m_reviewCardsButton->setToolTip(i18n("Start reviewing your cards"));
     m_reviewCardsButton->setAutoDefault(false);
     m_agentNotesButton = new QPushButton(QIcon::fromTheme(QStringLiteral("mail-message")), i18n("Agent notes"), this);
     m_agentNotesButton->setObjectName(QStringLiteral("commentsOverviewAgentNotes"));
@@ -4236,7 +4272,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     m_summaryPage = new QWidget(m_tabs);
     m_summaryPage->setObjectName(QStringLiteral("thoughtsOverviewSummaryPage"));
     auto *summaryGrid = new QGridLayout(m_summaryPage);
-    summaryGrid->setContentsMargins(8, 12, 8, 8);
+    summaryGrid->setContentsMargins(10, 8, 10, 8);
     summaryGrid->setHorizontalSpacing(12);
     summaryGrid->setVerticalSpacing(12);
     const auto summaryGroup = [this, summaryGrid](const QString &title, const QString &objectName, int row, int column) {
@@ -4254,9 +4290,12 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         return qMakePair(group, label);
     };
 
-    auto *libraryGroup = new QGroupBox(i18n("Library"), m_summaryPage);
+    // No frame or title: the tab names it, and a titled frame left an empty band above the list.
+    auto *libraryGroup = new QWidget(m_summaryPage);
     libraryGroup->setObjectName(QStringLiteral("thoughtsOverviewLibrarySummaryGroup"));
     auto *libraryLayout = new QVBoxLayout(libraryGroup);
+    libraryLayout->setContentsMargins(0, 0, 0, 0);
+    libraryLayout->setSpacing(6);
     m_librarySummary = new QLabel(libraryGroup);
     m_librarySummary->setObjectName(QStringLiteral("thoughtsOverviewLibrarySummary"));
     m_librarySummary->setTextFormat(Qt::PlainText);
@@ -4399,7 +4438,8 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
     connect(m_reviewCardsWidget, &ReviewCardsWidget::pdfVersionOpenRequested, this, &CommentsOverview::pdfVersionOpenRequested);
     updateReviewCardsButton(m_reviewCardsWidget->activeCardCount(), m_reviewCardsWidget->dueCardCount());
     m_tabs->addTab(m_summaryPage, i18n("Projects"));
-    m_tabs->addTab(m_notesPage, i18n("To-dos"));
+    // Today's calendar, reminders and the to-dos: more than a to-do list.
+    m_tabs->addTab(m_notesPage, i18nc("@title:tab calendar, reminders and to-dos", "Agenda"));
     m_diaryPage = new QWidget(m_tabs);
     m_diaryPage->setObjectName(QStringLiteral("thoughtsOverviewDiaryPage"));
     m_tabs->addTab(m_diaryPage, i18n("Diary"));
@@ -4415,7 +4455,14 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         if (m_reviewPage->currentWidget() == m_reviewCardsWidget) m_reviewCardsWidget->ensureLoaded();
         else m_mentalModelView->reload();
     });
-    m_tabs->addTab(m_reviewPage, i18n("Review"));
+    // Browsing the cards; going through the due ones is Start Review.
+    m_tabs->addTab(m_reviewPage, i18nc("@title:tab browse review cards and the Mental Model", "Review cards"));
+    // The phone's tab icons, with their names beside them, on a flat bar.
+    m_tabs->setDocumentMode(true);
+    m_tabs->setIconSize(QSize(18, 18));
+    m_tabs->tabBar()->setDrawBase(false);
+    m_tabs->tabBar()->setExpanding(false);
+    updateTabIcons();
     // Preserve the comments surface for direct callers; the application entry
     // point explicitly selects Projects before presenting Thoughts Overview.
     m_tabs->setCurrentWidget(m_commentsPage);
@@ -4576,8 +4623,32 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
             }
         }
     };
-    createBrowser(m_notesPage, true);
+    // The comment browser the To-dos tab had before the To-dos page: kept, out of sight, because
+    // the overview's selection, editor and history code still reads both browsers.
+    auto *legacyNotes = new QWidget(m_notesPage);
+    legacyNotes->setObjectName(QStringLiteral("notesOverviewLegacyBrowser"));
+    new QVBoxLayout(legacyNotes);
+    legacyNotes->hide();
+    createBrowser(legacyNotes, true);
     createBrowser(m_commentsPage, false);
+    {
+        // Tests never read the Keychain or the Mac's calendars.
+        const bool test = QStandardPaths::isTestModeEnabled();
+        auto addresses = std::make_shared<QStringList>();
+        auto *feed = test ? new CalendarAddressFeed(this, [addresses] { return *addresses; },
+                                                    [addresses](const QStringList &list, QString *) {
+                                                        *addresses = list;
+                                                        return true;
+                                                    })
+                          : new CalendarAddressFeed(this);
+        m_todosPage = new TodosPage(test ? new TodayCalendar(this) : TodayCalendar::create(this), feed, m_notesPage);
+        notesPageLayout->addWidget(m_todosPage);
+        connect(m_todosPage, &TodosPage::createRequested, this, &CommentsOverview::createTodo);
+        connect(m_todosPage, &TodosPage::changeRequested, this, &CommentsOverview::changeTodo);
+        connect(m_todosPage, &TodosPage::attachmentOpenRequested, this, [this](const QJsonObject &attachment) {
+            Q_EMIT noteAttachmentOpenRequested(attachment.toVariantMap());
+        });
+    }
     applyBrowserColumns(m_notesBrowser);
     applyBrowserColumns(m_commentsBrowser);
 
@@ -5253,16 +5324,7 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
             return;
         }
         if (const QString page = item->data(0, LibraryHtmlPageRole).toString(); !page.isEmpty()) {
-            // Beside a PDF of the folder whose build carries the page, else the first (a page this
-            // computer wrote opens beside any of them).
-            QString pdf = item->data(0, Qt::UserRole).toString();
-            for (const QString &candidate : item->data(0, LibraryHtmlPagePdfsRole).toStringList()) {
-                if (Thoughts::resolveHtmlAttachment(page, candidate, nullptr).isValid()) {
-                    pdf = candidate;
-                    break;
-                }
-            }
-            if (!pdf.isEmpty()) Q_EMIT htmlPageActivated(pdf, page);
+            openLibraryWebPage(page, item->data(0, Qt::UserRole).toString(), item->data(0, LibraryHtmlPagePdfsRole).toStringList());
             return;
         }
         const QString sourcePath = item->data(0, Qt::UserRole + 1).toString();
@@ -5304,15 +5366,19 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
         if (m_tabs->widget(index) == m_reviewPage) {
             if (m_reviewPage->currentWidget() == m_reviewCardsWidget) m_reviewCardsWidget->ensureLoaded();
             else m_mentalModelView->reload();
-        } else if (m_tabs->widget(index) == m_commentsPage || m_tabs->widget(index) == m_notesPage) {
-            const bool notes = m_tabs->widget(index) == m_notesPage;
-            if (notes != m_notesActive) {
+        } else if (m_tabs->widget(index) == m_notesPage) {
+            m_todosPage->activate();
+        } else if (m_tabs->widget(index) == m_commentsPage) {
+            if (m_notesActive) {
                 if (m_operationPending || !resolveDirtyEditor()) {
                     const QSignalBlocker blocker(m_tabs);
-                    m_tabs->setCurrentWidget(m_notesActive ? m_notesPage : m_commentsPage);
+                    m_tabs->setCurrentWidget(m_notesPage);
                     return;
                 }
-                activateBrowser(notes ? m_notesBrowser : m_commentsBrowser);
+                activateBrowser(m_commentsBrowser);
+            } else if (!m_editorDirty && !m_operationPending) {
+                // Back from another tab: the editor shows the selected annotation as it is now.
+                loadComment(m_table->currentIndex());
             }
             m_search->setFocus(Qt::OtherFocusReason);
         } else if (m_tabs->widget(index) == m_diaryPage) {
@@ -5336,6 +5402,9 @@ CommentsOverview::CommentsOverview(const QString &docsRoot,
 CommentsOverview::~CommentsOverview()
 {
     m_shuttingDown = true;
+    // Live-page questions still out: gone now, while the rows and answers they would update exist.
+    delete m_livePageNetwork;
+    m_livePageNetwork = nullptr;
     if (m_persistencePool) {
         m_persistencePool->waitForDone();
     }
@@ -5371,8 +5440,18 @@ QString CommentsOverview::selectedDocument() const
     return item && (kind == DocumentListEntry || kind == ComponentListEntry) ? item->data(0, Qt::UserRole).toString() : QString();
 }
 
-void CommentsOverview::setFedoraProjections(const QJsonObject &projections)
+void CommentsOverview::setFedoraProjections(const QJsonObject &received)
 {
+    // A to-do saved here and not yet in the durable queue keeps its newer revision: a snapshot taken
+    // before the save would otherwise show the old text and let the next change reuse its revision.
+    QJsonObject projections = received;
+    for (auto it = m_pendingTodoSaves.cbegin(); it != m_pendingTodoSaves.cend(); ++it) {
+        const QString key = QStringLiteral("logical_comment\ncomments\n") + it.key();
+        const QJsonObject mine = m_fedoraProjections.value(key).toObject();
+        if (!mine.isEmpty() && mine.value(QStringLiteral("revision")).toInteger() > projections.value(key).toObject().value(QStringLiteral("revision")).toInteger()) {
+            projections.insert(key, mine);
+        }
+    }
     const QJsonObject sourceLocations = Thoughts::sourceLocationIndex(m_docsRoot);
     const bool sourceLocationsChanged = sourceLocations != m_reviewSourceLocationIndex;
     m_reviewSourceLocationIndex = sourceLocations;
@@ -5397,6 +5476,7 @@ void CommentsOverview::setFedoraProjections(const QJsonObject &projections)
     const bool onlyConversations = !alreadyDisplayed && Thoughts::AgentConversations::onlyConversationChanges(previous, incoming);
     m_fedoraProjections = projections;
     ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
     if (alreadyDisplayed) {
         if (sourceLocationsChanged) reloadReviewCards();
         return;
@@ -5549,10 +5629,10 @@ void CommentsOverview::updateReviewCardsButton(int activeCards, int dueCards)
     if (!m_reviewCardsButton) {
         return;
     }
-    m_reviewCardsButton->setText(dueCards > 0 ? i18n("Review cards (%1)", dueCards) : i18n("Review cards"));
+    m_reviewCardsButton->setText(dueCards > 0 ? i18n("Start Review (%1)", dueCards) : i18n("Start Review"));
     m_reviewCardsButton->setToolTip(dueCards > 0
-                                        ? i18np("Open Review cards; %1 card is due", "Open Review cards; %1 cards are due", dueCards)
-                                        : i18n("Open Review cards"));
+                                        ? i18np("Start reviewing: %1 card is due", "Start reviewing: %1 cards are due", dueCards)
+                                        : i18n("Start reviewing your cards"));
 }
 
 bool CommentsOverview::sourceMonitoringRefreshNeeded(const QString &pdfPath) const
@@ -5619,11 +5699,7 @@ void CommentsOverview::showServerDetails()
 
 Thoughts::AppSignIn::Hooks CommentsOverview::serverAccountHooks() const
 {
-    AppSignIn::Hooks hooks = m_serverAccountHooks;
-    if (!hooks.writeToken && m_serverTokenWriter) {
-        hooks.writeToken = m_serverTokenWriter;
-    }
-    return hooks;
+    return m_serverAccountHooks;
 }
 
 void CommentsOverview::showSignIn(const std::optional<AppSignIn::ConnectLink> &link)
@@ -5649,15 +5725,6 @@ void CommentsOverview::showSignIn(const std::optional<AppSignIn::ConnectLink> &l
             // Not found again while it waits to be deleted.
             dialog->setObjectName(QString());
             dialog->deleteLater();
-        });
-        connect(dialog, &Thoughts::SignInDialog::deviceTokenRequested, this, [this, dialog] {
-            dialog->reject();
-            showServerDetails();
-            if (auto *server = findChild<QDialog *>(QStringLiteral("thoughtsOverviewFedoraDetailsDialog"))) {
-                if (auto *useToken = server->findChild<QToolButton *>(QStringLiteral("thoughtsOverviewServerUseToken"))) {
-                    useToken->setChecked(true);
-                }
-            }
         });
         connect(dialog, &Thoughts::SignInDialog::signedIn, this, [this] {
             Q_EMIT serverConnectionChanged();
@@ -5707,7 +5774,8 @@ void CommentsOverview::showFedoraDetails()
     layout->addWidget(summary);
 
     // Signing in with a username and password (protocol/app-sign-in.md) is how this computer
-    // connects; the devices of the Library are listed here too.
+    // connects, and the only one: Sign In… chooses the server too. The devices of the Library are
+    // listed here as well.
     auto *account = new Thoughts::ServerAccountSection(serverAccountHooks(), dialog);
     layout->addWidget(account);
     connect(account, &Thoughts::ServerAccountSection::signInRequested, this, [this] {
@@ -5717,141 +5785,6 @@ void CommentsOverview::showFedoraDetails()
         Q_EMIT serverConnectionChanged();
         showSignIn();
     });
-
-    // A device token entered by hand, as before signing in existed: behind a disclosure, open
-    // by itself when the server is too old for signing in.
-    auto *useToken = new QToolButton(dialog);
-    useToken->setObjectName(QStringLiteral("thoughtsOverviewServerUseToken"));
-    useToken->setText(i18n("Use a device token instead"));
-    useToken->setCheckable(true);
-    useToken->setAutoRaise(true);
-    useToken->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    useToken->setArrowType(Qt::RightArrow);
-    layout->addWidget(useToken, 0, Qt::AlignLeft);
-    auto *tokenFields = new QWidget(dialog);
-    tokenFields->setObjectName(QStringLiteral("thoughtsOverviewServerTokenFields"));
-    auto *tokenFieldsLayout = new QVBoxLayout(tokenFields);
-    tokenFieldsLayout->setContentsMargins(0, 0, 0, 0);
-    tokenFields->hide();
-    layout->addWidget(tokenFields);
-    connect(useToken, &QToolButton::toggled, tokenFields, [useToken, tokenFields](bool open) {
-        useToken->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
-        tokenFields->setVisible(open);
-    });
-    connect(account, &Thoughts::ServerAccountSection::serverChecked, useToken, [useToken](Thoughts::AppSignIn::ServerCheck check) {
-        if (check == Thoughts::AppSignIn::ServerCheck::TooOld) {
-            useToken->setChecked(true);
-        }
-    });
-
-    // The address this computer's device token is used with. A new one is used at once.
-    auto *addressRow = new QHBoxLayout;
-    auto *addressLabel = new QLabel(i18n("Address:"), tokenFields);
-    auto *address = new QLineEdit(tokenFields);
-    address->setObjectName(QStringLiteral("thoughtsOverviewServerAddress"));
-    address->setPlaceholderText(Thoughts::ServerAddress::defaultUrl());
-    address->setText(Thoughts::ServerAddress::configured());
-    address->setAccessibleName(i18n("Server address"));
-    addressLabel->setBuddy(address);
-    auto *saveAddress = new QPushButton(i18n("Save"), tokenFields);
-    saveAddress->setObjectName(QStringLiteral("thoughtsOverviewServerAddressSave"));
-    saveAddress->setAutoDefault(false);
-    addressRow->addWidget(addressLabel);
-    addressRow->addWidget(address, 1);
-    addressRow->addWidget(saveAddress);
-    tokenFieldsLayout->addLayout(addressRow);
-    auto *addressStatus = new QLabel(tokenFields);
-    addressStatus->setObjectName(QStringLiteral("thoughtsOverviewServerAddressStatus"));
-    addressStatus->setWordWrap(true);
-    addressStatus->setTextFormat(Qt::PlainText);
-    tokenFieldsLayout->addWidget(addressStatus);
-    // The device token belongs to the server that issued it. When the address
-    // names another server, the stored token is not sent there and the
-    // owner is asked for that server's token.
-    auto *tokenStatus = new QLabel(tokenFields);
-    tokenStatus->setObjectName(QStringLiteral("thoughtsOverviewServerTokenStatus"));
-    tokenStatus->setWordWrap(true);
-    tokenStatus->setTextFormat(Qt::PlainText);
-    tokenFieldsLayout->addWidget(tokenStatus);
-    auto *tokenRow = new QWidget(tokenFields);
-    tokenRow->setObjectName(QStringLiteral("thoughtsOverviewServerTokenRow"));
-    auto *tokenLayout = new QHBoxLayout(tokenRow);
-    tokenLayout->setContentsMargins(0, 0, 0, 0);
-    auto *tokenLabel = new QLabel(i18n("Device token:"), tokenRow);
-    auto *token = new QLineEdit(tokenRow);
-    token->setObjectName(QStringLiteral("thoughtsOverviewServerToken"));
-    token->setEchoMode(QLineEdit::Password);
-    token->setAccessibleName(i18n("Device token of the server"));
-    tokenLabel->setBuddy(token);
-    auto *storeToken = new QPushButton(i18n("Store Token"), tokenRow);
-    storeToken->setObjectName(QStringLiteral("thoughtsOverviewServerTokenStore"));
-    storeToken->setAutoDefault(false);
-    storeToken->setEnabled(false);
-    tokenLayout->addWidget(tokenLabel);
-    tokenLayout->addWidget(token, 1);
-    tokenLayout->addWidget(storeToken);
-    tokenFieldsLayout->addWidget(tokenRow);
-    const bool addressFromEnvironment = Thoughts::ServerAddress::overriddenByEnvironment();
-    const auto updateToken = [tokenStatus, tokenRow, addressFromEnvironment] {
-        const QString configured = Thoughts::ServerAddress::configured();
-        const QString issuedFor = Thoughts::ServerAddress::tokenOrigin(Thoughts::Platform::desktopDeviceAccount());
-        const QString target = Thoughts::ServerAddress::origin(configured);
-        const bool otherServer = !issuedFor.isEmpty() && !target.isEmpty() && issuedFor != target;
-        tokenStatus->setVisible(otherServer);
-        // A token for a THOUGHTS_SERVER_URL address is given with THOUGHTS_TOKEN, not stored.
-        tokenRow->setVisible(otherServer && !addressFromEnvironment);
-        if (otherServer) {
-            tokenStatus->setText(addressFromEnvironment
-                    ? i18n("This computer's device token was issued for %1 and is not sent to %2. Give the token for this session in THOUGHTS_TOKEN.", issuedFor, target)
-                    : i18n("This computer's device token was issued for %1 and is not sent to %2. Enter the device token of %2:", issuedFor, target));
-        }
-    };
-    updateToken();
-    connect(token, &QLineEdit::textChanged, storeToken, [token, storeToken] { storeToken->setEnabled(!token->text().trimmed().isEmpty()); });
-    connect(token, &QLineEdit::returnPressed, storeToken, &QPushButton::click);
-    connect(storeToken, &QPushButton::clicked, dialog, [this, token, tokenStatus, tokenRow, account] {
-        const QByteArray secret = Thoughts::Platform::cleanSecret(token->text().toUtf8());
-        const QString saved = Thoughts::ServerAddress::saved();
-        const QString deviceAccount = Thoughts::Platform::desktopDeviceAccount();
-        QString error;
-        const bool stored = !secret.isEmpty() && Thoughts::AppSignIn::writeToken(serverAccountHooks(), deviceAccount, secret, &error);
-        if (!stored || !Thoughts::ServerAddress::bindToken(deviceAccount, secret, saved, &error)) {
-            tokenStatus->setText(error.isEmpty() ? i18n("The token could not be stored.") : i18n("The token could not be stored: %1", error));
-            return;
-        }
-        token->clear();
-        tokenRow->setVisible(false);
-        tokenStatus->setText(i18n("Stored the device token of %1. Thoughts connects with it now.", Thoughts::ServerAddress::origin(saved)));
-        Q_EMIT serverConnectionChanged();
-        account->refresh();
-    });
-    if (addressFromEnvironment) {
-        address->setReadOnly(true);
-        saveAddress->setEnabled(false);
-        addressStatus->setText(i18n("THOUGHTS_SERVER_URL sets the address for this session."));
-    } else {
-        const auto updateSave = [address, saveAddress] {
-            saveAddress->setEnabled(Thoughts::ServerAddress::normalized(address->text()) != Thoughts::ServerAddress::saved());
-        };
-        updateSave();
-        connect(address, &QLineEdit::textEdited, saveAddress, updateSave);
-        connect(address, &QLineEdit::returnPressed, saveAddress, &QPushButton::click);
-        connect(saveAddress, &QPushButton::clicked, dialog, [this, address, addressStatus, saveAddress, updateToken, account] {
-            QString error;
-            if (!Thoughts::ServerAddress::save(address->text(), &error)) {
-                addressStatus->setText(error);
-                return;
-            }
-            const QString saved = Thoughts::ServerAddress::saved();
-            address->setText(saved);
-            saveAddress->setEnabled(false);
-            addressStatus->setText(i18n("Saved. Thoughts now connects to %1.", saved));
-            // Another server: ask for its token.
-            updateToken();
-            Q_EMIT serverConnectionChanged();
-            account->refresh();
-        });
-    }
 
     auto *details = new QFormLayout;
     details->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -6405,7 +6338,12 @@ bool CommentsOverview::revealComment(const QString &pdfPath, const QString &anno
             return true;
         }
     }
-    m_tabs->setCurrentWidget(note ? m_notesPage : m_commentsPage);
+    if (note) {
+        m_tabs->setCurrentWidget(m_notesPage);
+        m_todosPage->selectTodo(annotationId);
+        return true;
+    }
+    m_tabs->setCurrentWidget(m_commentsPage);
     resetBrowserFilters();
     selectComment(pdfPath, annotationId);
     if (m_currentComment.isValid() && m_currentPdfPath == pdfPath && m_currentAnnotationId == annotationId) {
@@ -6451,6 +6389,9 @@ void CommentsOverview::showEvent(QShowEvent *event)
 void CommentsOverview::changeEvent(QEvent *event)
 {
     QDialog::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange) {
+        if (m_tabs) updateTabIcons();
+    }
     if (event->type() == QEvent::WindowStateChange && m_libraryTreeDirty && libraryTreeOnScreen()) {
         m_libraryTreeDirtySince.start();
         m_libraryTreeTimer->start();
@@ -7824,6 +7765,70 @@ QJsonObject CommentsOverview::standaloneNotePayload(const QString &contents, con
         {QStringLiteral("project"), QJsonValue(QJsonValue::Null)},
         {QStringLiteral("scope"), QJsonObject {{QStringLiteral("state"), QStringLiteral("standalone")}}},
     };
+}
+
+void CommentsOverview::createTodo(const QJsonObject &values)
+{
+    const QJsonObject blank = standaloneNotePayload(values.value(QStringLiteral("contents")).toString(), QDateTime::currentDateTime());
+    const QJsonObject payload = Todos::created(blank, values, QString::fromUtf8(QTimeZone::systemTimeZoneId()));
+    const QString id = payload.value(QStringLiteral("comment_id")).toString();
+    // Shown at once; the durable queue publishes it at the next Sync.
+    m_fedoraProjections.insert(QStringLiteral("logical_comment\ncomments\n") + id, payload);
+    ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
+    ++m_pendingTodoSaves[id];
+    Q_EMIT logicalCommentMutationRequested(payload.toVariantMap(), CreateOperation, QString(), id);
+}
+
+void CommentsOverview::changeTodo(const QString &todoId, const QJsonObject &values)
+{
+    // A copy: the page passes its selection, which showing the change can move.
+    const QString id = todoId;
+    const QString key = QStringLiteral("logical_comment\ncomments\n") + id;
+    const QJsonObject previous = m_fedoraProjections.value(key).toObject();
+    const QJsonObject payload = Todos::changed(previous, values, Thoughts::Platform::desktopOriginId(), QDateTime::currentDateTime(),
+                                               QString::fromUtf8(QTimeZone::systemTimeZoneId()));
+    if (payload.isEmpty()) return;
+    m_fedoraProjections.insert(key, payload);
+    ++m_commentGeneration;
+    m_todosPage->setProjections(m_fedoraProjections);
+    // The comment list behind the Library's search follows: an edit at once, done and undone after a reload.
+    const bool doneOrBack = payload.value(QStringLiteral("deleted")).toBool() != previous.value(QStringLiteral("deleted")).toBool();
+    if (!doneOrBack) {
+        for (TrackedCommentDocument &document : m_documents) {
+            for (TrackedComment &comment : document.comments) {
+                if (comment.logicalComment && comment.id == id) {
+                    comment.contents = payload.value(QStringLiteral("contents")).toString();
+                    comment.logicalPayload = payload;
+                }
+            }
+        }
+    }
+    ++m_pendingTodoSaves[id];
+    if (doneOrBack) m_reloadAfterTodoSave.insert(id);
+    Q_EMIT logicalCommentMutationRequested(payload.toVariantMap(), EditOperation, QString(), id);
+}
+
+void CommentsOverview::updateTabIcons()
+{
+    const QPalette palette = m_tabs->palette();
+    const QColor text = palette.color(QPalette::WindowText);
+    const QColor muted = QColor::fromRgbF(float(text.redF() * 0.62 + palette.color(QPalette::Window).redF() * 0.38),
+                                          float(text.greenF() * 0.62 + palette.color(QPalette::Window).greenF() * 0.38),
+                                          float(text.blueF() * 0.62 + palette.color(QPalette::Window).blueF() * 0.38));
+    const QColor accent = palette.color(QPalette::Highlight);
+    const QList<QPair<QWidget *, Icons::Name>> tabs {{m_summaryPage, Icons::Name::Projects}, {m_notesPage, Icons::Name::Todos}, {m_diaryPage, Icons::Name::Diary},
+                                                     {m_commentsPage, Icons::Name::Annotations}, {m_reviewPage, Icons::Name::Review}};
+    for (const auto &[page, name] : tabs) {
+        const int index = m_tabs->indexOf(page);
+        if (index >= 0) m_tabs->setTabIcon(index, Icons::icon(name, muted, accent));
+    }
+    if (m_reviewCardsButton) m_reviewCardsButton->setIcon(Icons::icon(Icons::Name::StartReview, m_reviewCardsButton->palette().color(QPalette::ButtonText)));
+    m_tabs->tabBar()->setStyleSheet(QStringLiteral(
+        "QTabBar::tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 6px 14px 5px 10px; margin: 0px 3px; color: %1; }"
+        "QTabBar::tab:selected { color: %2; border-bottom: 2px solid %3; }"
+        "QTabBar::tab:hover:!selected { color: %2; }")
+        .arg(muted.name(), text.name(), accent.name()));
 }
 
 void CommentsOverview::createDiaryEntry()
@@ -9507,6 +9512,92 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
         menu.exec(view->viewport()->mapToGlobal(position));
         return;
     }
+    // The Project a row belongs to, as the catalogue lists it.
+    const auto projectOf = [this](QTreeWidgetItem *row) {
+        auto *root = row;
+        while (root && root->parent()) root = root->parent();
+        QJsonObject project = root ? root->data(0, Qt::UserRole + 140).value<QJsonObject>() : QJsonObject();
+        if (project.isEmpty() && root) {
+            const QString identity = root->data(0, LibraryIdentityRole).toString();
+            for (const auto &value : LibraryProjectStore(m_docsRoot).projects(false)) {
+                if (value.toObject().value(QStringLiteral("id")).toString() == identity) return value.toObject();
+            }
+        }
+        return project;
+    };
+    // Add Live Page… for a Project: a web address as a page of its own folder.
+    const auto addLivePageAction = [this](QMenu &menu, const QJsonObject &project, const QString &folder) {
+        auto *add = menu.addAction(QIcon::fromTheme(QStringLiteral("internet-web-browser")), i18n("Add Live Page…"));
+        add->setObjectName(QStringLiteral("libraryAddLivePageAction"));
+        add->setEnabled(!project.isEmpty());
+        add->setToolTip(i18n("Add a web page that opens live, as the site is now"));
+        connect(add, &QAction::triggered, this, [this, project, folder] { addLivePage(project, folder); });
+    };
+    // A Project's Web pages group and its pages have menus of their own (until 2026.12.11.2 they had
+    // the Project PDF's Open PDF and Information…).
+    const QString webPage = item ? item->data(0, LibraryHtmlPageRole).toString() : QString();
+    if (item && (!webPage.isEmpty() || item->data(0, LibraryIdentityRole).toString().endsWith(QLatin1String("/web-pages")))) {
+        const QJsonObject project = projectOf(item);
+        QMenu menu(view);
+        if (!webPage.isEmpty()) {
+            // The row can be deleted by a refresh while the menu is open: its data, not the row.
+            const QString pdf = item->data(0, Qt::UserRole).toString();
+            const QStringList pdfs = item->data(0, LibraryHtmlPagePdfsRole).toStringList();
+            auto *open = menu.addAction(QIcon::fromTheme(QStringLiteral("document-open")), i18n("Open"));
+            open->setObjectName(QStringLiteral("libraryOpenWebPageAction"));
+            open->setEnabled(!pdf.isEmpty());
+            connect(open, &QAction::triggered, this, [this, webPage, pdf, pdfs] { openLibraryWebPage(webPage, pdf, pdfs); });
+            const QUrl address(item->data(0, LibraryLivePageAddressRole).toString());
+            if (!address.isEmpty()) {
+                // Copy > Thoughts URL, URL, For agent (15 Dec 2026; until then Copy Address): the page
+                // inside Thoughts Web, the site's own address, and what an agent needs to work on the
+                // site: where it runs and how to change it without overwriting anyone's work.
+                auto *copyMenu = menu.addMenu(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy"));
+                copyMenu->setObjectName(QStringLiteral("libraryCopyLivePageMenu"));
+                copyMenu->menuAction()->setObjectName(QStringLiteral("libraryCopyLivePageAction"));
+                const QString thoughtsLink = Thoughts::thoughtsWebPageLink(Thoughts::ServerAddress::configured(), address).toString(QUrl::FullyEncoded);
+                auto *copyThoughtsUrl = copyMenu->addAction(i18n("Thoughts URL"));
+                copyThoughtsUrl->setObjectName(QStringLiteral("libraryCopyLivePageThoughtsUrlAction"));
+                copyThoughtsUrl->setEnabled(!thoughtsLink.isEmpty());
+                copyThoughtsUrl->setToolTip(thoughtsLink.isEmpty() ? i18n("Requires a configured Thoughts server")
+                                                                   : i18n("A link that opens this page inside Thoughts Web, in any browser"));
+                connect(copyThoughtsUrl, &QAction::triggered, this, [thoughtsLink] { QApplication::clipboard()->setText(thoughtsLink); });
+                auto *copyUrl = copyMenu->addAction(i18n("URL"));
+                copyUrl->setObjectName(QStringLiteral("libraryCopyLivePageAddressAction"));
+                copyUrl->setToolTip(i18n("The site's own address"));
+                const QString shown = address.toString();
+                connect(copyUrl, &QAction::triggered, this, [shown] { QApplication::clipboard()->setText(shown); });
+                auto *copyForAgent = copyMenu->addAction(i18n("For agent"));
+                copyForAgent->setObjectName(QStringLiteral("libraryCopyLivePageForAgentAction"));
+                copyForAgent->setToolTip(i18n("Where the site runs and how to build on it without overwriting other agents' work"));
+                const QString brief = Thoughts::agentLivePageWorkBrief(item->text(0), address, thoughtsLink, QDir(m_docsRoot).filePath(webPage),
+                                                                       project.value(QStringLiteral("name")).toString());
+                connect(copyForAgent, &QAction::triggered, this, [brief] { QApplication::clipboard()->setText(brief); });
+            }
+            // Share… (21 Dec 2026, as on the phone): a secret link for people on Thoughts or for anyone.
+            auto *share = menu.addAction(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share…"));
+            share->setObjectName(QStringLiteral("libraryShareWebPageAction"));
+            const bool hasServer = !Thoughts::ServerAddress::configured().isEmpty();
+            share->setEnabled(hasServer);
+            share->setToolTip(hasServer ? i18n("A link for people on Thoughts, or a secret link for anyone") : i18n("Requires a configured Thoughts server"));
+            const QString shareTitle = item->text(0);
+            const bool shareLive = !address.isEmpty();
+            connect(share, &QAction::triggered, this, [this, webPage, shareTitle, shareLive] { Thoughts::DocumentShare::sharePage(this, webPage, shareTitle, shareLive); });
+            menu.addSeparator();
+        }
+        addLivePageAction(menu, project, Thoughts::htmlSourceFolder(webPage));
+        if (!webPage.isEmpty()) {
+            // 11 Dec 2026: until then a page went only by deleting its file by hand, then Sync.
+            menu.addSeparator();
+            const QString title = item->text(0);
+            const bool live = !item->data(0, LibraryLivePageAddressRole).toString().isEmpty();
+            auto *remove = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), i18n("Remove Page…"));
+            remove->setObjectName(QStringLiteral("libraryRemoveWebPageAction"));
+            connect(remove, &QAction::triggered, this, [this, project, webPage, title, live] { removeLibraryWebPage(project, webPage, title, live); });
+        }
+        menu.exec(view->viewport()->mapToGlobal(position));
+        return;
+    }
     const QString sourcePath = item ? item->data(0, Qt::UserRole + 1).toString() : QString();
     // A row marked for a failed PDF build offers the failure's details first.
     const auto addBuildFailureAction = [this, item](QMenu &menu) {
@@ -9945,6 +10036,8 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 const auto folders = project.value(QStringLiteral("source_folders")).toArray();
                 if (folders.size() == 1) addHtmlImport(menu, folders.first().toObject().value(QStringLiteral("project")).toString(), root->data(0, LibraryFilenameRole).toString());
             }
+            // Also here: a Project without pages has no Web pages group to offer it.
+            if (item == root) addLivePageAction(menu, project, {});
             if (item == root) {
                 auto *exportPdf = menu.addAction(i18n("Export combined PDF…"));
                 exportPdf->setEnabled(!project.value(QStringLiteral("reading_revision")).toString().isEmpty());
@@ -11303,6 +11396,18 @@ void CommentsOverview::completeOperation(Operation operation, const QString &pdf
         } else {
             // The text stays in the field, so it can be saved again.
             m_diarySummary->setText(error.isEmpty() ? i18n("The diary entry could not be saved.") : error);
+        }
+        return;
+    }
+    // To-dos are saved from the To-dos tab; the comment browsers are not involved.
+    if ((operation == CreateOperation || operation == EditOperation) && m_pendingTodoSaves.contains(annotationId)) {
+        if (--m_pendingTodoSaves[annotationId] <= 0) m_pendingTodoSaves.remove(annotationId);
+        if (!result.value(QStringLiteral("success")).toBool()) {
+            const QString error = result.value(QStringLiteral("error")).toString();
+            m_todosPage->showProblem(error.isEmpty() ? i18n("The to-do could not be saved.") : error);
+            requestReload();
+        } else if (operation == CreateOperation || m_reloadAfterTodoSave.remove(annotationId)) {
+            requestReload();
         }
         return;
     }
@@ -13302,6 +13407,268 @@ void CommentsOverview::updateCommentSummary()
     }
 }
 
+QString CommentsOverview::livePageKey(const QUrl &address)
+{
+    return address.adjusted(QUrl::RemoveFragment).toString();
+}
+
+QStringList CommentsOverview::webPageFolderPdfs(const QJsonObject &project, const QString &folder) const
+{
+    QJsonArray entries = project.value(QStringLiteral("documents")).toArray();
+    for (const auto &entry : project.value(QStringLiteral("unpublished_documents")).toArray()) entries.append(entry);
+    QStringList pdfs;
+    for (const auto &value : std::as_const(entries)) {
+        const QJsonObject doc = value.toObject();
+        if (!doc.value(QStringLiteral("published")).toBool(true) || !doc.value(QStringLiteral("source_file")).toString().startsWith(folder + QLatin1Char('/'))) continue;
+        QString path = doc.value(QStringLiteral("local_path")).toString();
+        if (path.isEmpty() && !doc.value(QStringLiteral("filename")).toString().isEmpty())
+            path = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + doc.value(QStringLiteral("filename")).toString());
+        if (!path.isEmpty() && !pdfs.contains(path) && QFileInfo::exists(path)) pdfs.append(path);
+    }
+    return pdfs;
+}
+
+void CommentsOverview::openLibraryWebPage(const QString &page, const QString &pdf, const QStringList &pdfs)
+{
+    // Beside a PDF of the folder whose build carries the page, else the first (a page this
+    // computer wrote opens beside any of them).
+    QString beside = pdf;
+    for (const QString &candidate : pdfs) {
+        if (Thoughts::resolveHtmlAttachment(page, candidate, nullptr).isValid()) {
+            beside = candidate;
+            break;
+        }
+    }
+    if (!beside.isEmpty()) Q_EMIT htmlPageActivated(beside, page);
+}
+
+// 11 Dec 2026: the user adds a live page from the Library; until
+// then only agents could. The stub goes into the folder as a snapshot
+// does, and Sync publishes it as a new page of the folder's list (html-pages.md §4).
+void CommentsOverview::addLivePage(const QJsonObject &project, const QString &preferredFolder)
+{
+    const QString projectName = project.value(QStringLiteral("name")).toString();
+    QStringList paths;
+    for (const auto &entry : project.value(QStringLiteral("project_configuration")).toObject().value(QStringLiteral("source_folders")).toArray()) {
+        const QString folder = entry.toObject().value(QStringLiteral("path")).toString();
+        if (folder.isEmpty() || paths.contains(folder) || Thoughts::htmlSourceFolder(folder + QStringLiteral("/tex/x.html")) != folder
+            || !QFileInfo(QDir(m_docsRoot).filePath(folder)).isDir())
+            continue;
+        paths.append(folder);
+    }
+    if (paths.isEmpty()) {
+        KMessageBox::information(this, i18n("%1 has no source folder on this computer yet. Sync the Library, then try again.", projectName), i18n("Add Live Page"));
+        return;
+    }
+    // The folder offered first: the one asked for, else one whose pages can open (it has a PDF), the
+    // one with the most pages among those.
+    QString chosen = paths.contains(preferredFolder) ? preferredFolder : QString();
+    if (chosen.isEmpty()) {
+        qsizetype best = -1;
+        for (const QString &folder : std::as_const(paths)) {
+            const qsizetype pages = QDir(QDir(m_docsRoot).filePath(folder + QStringLiteral("/tex/support/html"))).entryList({QStringLiteral("*.html")}, QDir::Files).size();
+            const qsizetype score = (webPageFolderPdfs(project, folder).isEmpty() ? 0 : 100000) + pages;
+            if (score > best) {
+                best = score;
+                chosen = folder;
+            }
+        }
+    }
+    QList<Thoughts::AddLivePageDialog::Folder> folders;
+    const QJsonArray sources = project.value(QStringLiteral("sources")).toArray();
+    for (const QString &folder : std::as_const(paths)) {
+        QString label;
+        for (const auto &value : sources)
+            if (value.toObject().value(QStringLiteral("id")).toString() == folder) label = value.toObject().value(QStringLiteral("name")).toString();
+        if (label.isEmpty()) label = Thoughts::SourceOwner::isConnectedFolder(folder) ? folder : i18n("Project folder");
+        folders.append({folder, label});
+    }
+    Thoughts::AddLivePageDialog dialog(projectName, m_docsRoot, folders, chosen, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const Thoughts::LivePage::AddedLivePage added = Thoughts::LivePage::addLivePage(m_docsRoot, dialog.folder(), paths, dialog.address(), dialog.name());
+    if (!added.error.isEmpty()) {
+        KMessageBox::error(this, i18n("The live page could not be added: %1", added.error), i18n("Add Live Page"));
+        return;
+    }
+    const QString page = added.existing.isEmpty() ? added.path : added.existing;
+    // The dialog said so already when it knew of the page.
+    if (!added.existing.isEmpty() && dialog.existingPage() != added.existing)
+        KMessageBox::information(this, i18n("%1 already has a live page for this address. It opens instead.", projectName), i18n("Add Live Page"));
+    if (added.existing.isEmpty()) {
+        // In the Web pages group at once; Sync sends it to the server.
+        updateLibraryTree();
+        const QString identity = project.value(QStringLiteral("id")).toString() + QStringLiteral("/web-page/") + page;
+        for (QTreeWidgetItemIterator it(m_libraryTree); *it; ++it) {
+            if ((*it)->data(0, LibraryIdentityRole).toString() != identity) continue;
+            for (auto *parent = (*it)->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+            m_libraryTree->setCurrentItem(*it);
+            m_libraryTree->scrollToItem(*it);
+            break;
+        }
+        Q_EMIT syncRequested();
+    }
+    const QStringList pdfs = webPageFolderPdfs(project, Thoughts::htmlSourceFolder(page));
+    if (pdfs.isEmpty()) {
+        KMessageBox::information(this,
+                                 added.existing.isEmpty() ? i18n("The live page was added. It opens beside a PDF of its folder, and the folder has none yet.")
+                                                          : i18n("The page opens beside a PDF of its folder, and the folder has none yet."),
+                                 i18n("Add Live Page"));
+        return;
+    }
+    openLibraryWebPage(page, pdfs.first(), pdfs);
+}
+
+// Remove Page… of a page row (11 Dec 2026): the file goes to the Trash, the removal is recorded for
+// Sync, which deletes the page on the server and so on the other devices (html-pages.md §4: a page
+// deleted here). It warns first about the notes whose links to the page stop working, and about the
+// people the Project is shared with, for whom the page goes too.
+void CommentsOverview::removeLibraryWebPage(const QJsonObject &project, const QString &page, const QString &title, bool live)
+{
+    const QString file = page.section(QLatin1Char('/'), -1);
+    QString text = live ? i18n("Remove the live page “%1” (%2) from the Project?", title, file)
+                        : i18n("Remove the saved copy “%1” (%2) from the Project?", title, file);
+#ifdef Q_OS_WIN
+    text += QStringLiteral("\n\n") + i18n("Its file goes to the Recycle Bin, and Sync removes the page from the server and your other devices.");
+#else
+    text += QStringLiteral("\n\n") + i18n("Its file goes to the Trash, and Sync removes the page from the server and your other devices.");
+#endif
+    QStringList notes = Thoughts::LivePage::notesLinkingPage(m_docsRoot, page);
+    const QString folder = Thoughts::htmlSourceFolder(page);
+    for (QString &note : notes) note = note.mid(folder.size() + 1);
+    if (!notes.isEmpty()) {
+        text += QStringLiteral("\n\n")
+            + i18np("This note links to the page, and its link will no longer open:", "These notes link to the page, and their links will no longer open:", notes.size());
+        for (const QString &note : std::as_const(notes).mid(0, 12)) text += QStringLiteral("\n  • ") + note;
+        if (notes.size() > 12) text += QStringLiteral("\n  • ") + i18np("and %1 more", "and %1 more", notes.size() - 12);
+    }
+    const auto link = m_projectLinks.constFind(project.value(QStringLiteral("id")).toString());
+    if (link != m_projectLinks.constEnd() && link->live()) {
+        const QStringList people = link->peers;
+        text += QStringLiteral("\n\n")
+            + (people.isEmpty() ? i18n("This Project is shared: the page goes for the people it is shared with too.")
+                                : i18n("This Project is shared with %1: the page goes for them too.", QLocale().createSeparatedList(people)));
+    }
+    if (KMessageBox::warningContinueCancel(this, text, i18n("Remove Page"), KGuiItem(i18n("Remove Page"), QStringLiteral("edit-delete")),
+                                           KStandardGuiItem::cancel(), QString(), KMessageBox::Notify | KMessageBox::Dangerous)
+        != KMessageBox::Continue) {
+        return;
+    }
+    QString error;
+    if (!Thoughts::LivePage::removeLibraryPage(m_docsRoot, page, &error)) {
+        KMessageBox::error(this, error);
+        return;
+    }
+    dropLibraryWebPageRows(page);
+    updateLibraryTree();
+    Q_EMIT syncRequested();
+}
+
+// The row of a removed page goes at once. While a Sync runs the Library list is redrawn only when it
+// ends (18 Dec 2026: removed pages stayed for the ~20 s of the Sync the first removal started, and
+// Remove Page… again said the page was not on this computer).
+void CommentsOverview::dropLibraryWebPageRows(const QString &page)
+{
+    for (QTreeWidget *tree : {m_libraryTree, m_syncLibraryTree}) {
+        if (!tree) continue;
+        QList<QTreeWidgetItem *> rows;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            if ((*it)->data(0, LibraryHtmlPageRole).toString() == page) rows.append(*it);
+        for (QTreeWidgetItem *row : std::as_const(rows)) {
+            QTreeWidgetItem *group = row->parent();
+            delete row;
+            if (!group) continue;
+            if (group->childCount() == 0) {
+                delete group;
+                continue;
+            }
+            qint64 total = 0;
+            for (int i = 0; i < group->childCount(); ++i) total += group->child(i)->data(3, LibrarySortValueRole).toLongLong();
+            group->setText(0, i18n("Web pages (%1)", group->childCount()));
+            group->setText(3, formattedDocumentBytes(total));
+            group->setData(3, LibrarySortValueRole, total);
+        }
+    }
+    if (m_librarySelectionDetails && m_libraryTree) {
+        m_librarySelectionDetails->setText(librarySelectionDetail(m_libraryTree->currentItem()));
+        m_librarySelectionDetails->setVisible(!m_librarySelectionDetails->text().isEmpty());
+    }
+}
+
+// A live page's row: the globe with a dot (green: the site answered, grey: it did not, a ring until
+// it was asked), "live" after the title, and what the last answer was in the tooltip.
+void CommentsOverview::showLivePageState(QTreeWidgetItem *row)
+{
+    const QUrl address(row->data(0, LibraryLivePageAddressRole).toString());
+    if (!address.isValid()) return;
+    const LivePageCheck check = m_livePageChecks.value(livePageKey(address));
+    const LibrarySymbol symbol = check.state == LivePageState::Answering ? LibrarySymbol::LivePageAnswering
+        : check.state == LivePageState::NotAnswering                    ? LibrarySymbol::LivePageSilent
+                                                                        : LibrarySymbol::LivePage;
+    row->setIcon(0, librarySymbol(symbol, palette()));
+    const QString live = i18nc("a live web page, after its title in the Library", "live");
+    row->setData(0, LibraryTrailingNoteRole,
+                 check.state == LivePageState::NotAnswering ? i18nc("a live web page whose site did not answer, after its title in the Library", "live · not answering") : live);
+    row->setData(0, LibraryTrailingNoteColorRole, check.state == LivePageState::Answering ? QVariant(livePageAnsweringColor(palette(), true)) : QVariant());
+    QString tip = i18n("%1\nA live page: the site as it is now.", address.toDisplayString());
+    const QString at = QLocale().toString(QDateTime::fromMSecsSinceEpoch(check.checkedAtMs).time(), QLocale::ShortFormat);
+    if (check.state == LivePageState::Answering) tip += QLatin1Char('\n') + i18n("The site answered at %1.", at);
+    else if (check.state == LivePageState::NotAnswering)
+        tip += QLatin1Char('\n') + (check.problem.isEmpty() ? i18n("The site did not answer at %1.", at) : i18n("The site did not answer at %1: %2", at, check.problem));
+    else tip += QLatin1Char('\n') + i18n("Asking whether the site answers…");
+    // The folder has no PDF yet: that sentence stays first.
+    const QString current = row->toolTip(0);
+    if (current.contains(QLatin1Char('\n')) && !current.section(QLatin1Char('\n'), 1, 1).startsWith(i18n("A live page: the site as it is now.")))
+        tip = current.section(QLatin1Char('\n'), 0, 1) + QLatin1Char('\n') + tip.section(QLatin1Char('\n'), 2);
+    row->setToolTip(0, tip);
+}
+
+// Asks a live page's site whether it answers: a HEAD request, at most LivePageAnswerMs, at most once
+// per LivePageRecheckMs. Any HTTP answer counts (even 404 or 401): the server is there. A TLS
+// problem counts too: the server answered, and the reader says what is wrong with it.
+void CommentsOverview::checkLivePage(const QUrl &address)
+{
+    if (address.scheme() != QLatin1String("http") && address.scheme() != QLatin1String("https")) return;
+    const QString key = livePageKey(address);
+    LivePageCheck &check = m_livePageChecks[key];
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (check.asking || (check.checkedAtMs > 0 && now - check.checkedAtMs < LivePageRecheckMs)) return;
+    check.asking = true;
+    if (!m_livePageNetwork) m_livePageNetwork = new QNetworkAccessManager(this);
+    QNetworkRequest request(address.adjusted(QUrl::RemoveFragment));
+    request.setTransferTimeout(LivePageAnswerMs);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    QNetworkReply *reply = m_livePageNetwork->head(request);
+    auto settled = std::make_shared<bool>(false);
+    const auto settle = [this, key, reply, settled](bool answered, const QString &problem) {
+        if (*settled) return;
+        *settled = true;
+        LivePageCheck &done = m_livePageChecks[key];
+        done.asking = false;
+        done.state = answered ? LivePageState::Answering : LivePageState::NotAnswering;
+        done.problem = answered ? QString() : problem;
+        done.checkedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (!reply->isFinished()) reply->abort();
+        reply->deleteLater();
+        if (m_shuttingDown || !m_libraryTree) return;
+        for (QTreeWidgetItemIterator it(m_libraryTree); *it; ++it)
+            if (const QString row = (*it)->data(0, LibraryLivePageAddressRole).toString(); !row.isEmpty() && livePageKey(QUrl(row)) == key) showLivePageState(*it);
+    };
+    connect(reply, &QNetworkReply::metaDataChanged, this, [reply, settle] {
+        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) settle(true, QString());
+    });
+#if QT_CONFIG(ssl)
+    connect(reply, &QNetworkReply::sslErrors, this, [settle](const QList<QSslError> &) { settle(true, QString()); });
+#endif
+    connect(reply, &QNetworkReply::finished, this, [reply, settle] {
+        const bool answered = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid();
+        settle(answered, reply->error() == QNetworkReply::OperationCanceledError || reply->error() == QNetworkReply::TimeoutError
+                             ? i18n("no answer within %1 seconds", LivePageAnswerMs / 1000.0)
+                             : reply->errorString());
+    });
+}
+
 void CommentsOverview::refreshProjectLinks()
 {
     if (m_projectLinksPending || (m_projectLinksAsked.isValid() && m_projectLinksAsked.elapsed() < 60 * 1000)) {
@@ -13539,17 +13906,18 @@ void CommentsOverview::updateLibraryTree()
         // The web pages of the project's folders (<folder>/tex/support/html/*.html, embedded pages
         // and live pages), each opened in a tab beside a PDF of its folder, as a link in it opens it.
         const QIcon webPageIcon = librarySymbol(LibrarySymbol::WebPage, palette());
-        const QIcon livePageIcon = librarySymbol(LibrarySymbol::LivePage, palette());
+        const QIcon savedPageIcon = librarySymbol(LibrarySymbol::SavedPage, palette());
         // Names inside a group sort as people read them: "math500" after "livecodebench", "RL Notes"
         // among the r's, "page 2" before "page 10".
         QCollator libraryNameCollator;
         libraryNameCollator.setCaseSensitivity(Qt::CaseInsensitive);
         libraryNameCollator.setNumericMode(true);
-        const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id, const QJsonArray &documentEntries) {
+        const auto populateWebPages = [&](QTreeWidgetItem *root, const QJsonObject &project, const QString &id) {
             struct Page {
                 QString path, title, detail, pdf;
                 QStringList pdfs; // every published PDF of the folder, pdf first
                 QFileInfo file;
+                QUrl address; // a live page's site
                 bool live = false;
             };
             QList<Page> pages;
@@ -13559,15 +13927,7 @@ void CommentsOverview::updateLibraryTree()
                 // A published PDF of the folder carries its pages (protocol/html-pages.md). Each PDF
                 // carries the pages its last build had, so a double click looks for one that has the
                 // page (9 Dec 2026: the first PDF of docs-template carried 2 of its 7 pages).
-                QStringList pdfs;
-                for (const auto &value : documentEntries) {
-                    const QJsonObject doc = value.toObject();
-                    if (!doc.value(QStringLiteral("published")).toBool(true) || !doc.value(QStringLiteral("source_file")).toString().startsWith(folder + QLatin1Char('/'))) continue;
-                    QString path = doc.value(QStringLiteral("local_path")).toString();
-                    if (path.isEmpty() && !doc.value(QStringLiteral("filename")).toString().isEmpty())
-                        path = QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs/") + doc.value(QStringLiteral("filename")).toString());
-                    if (!path.isEmpty() && !pdfs.contains(path) && QFileInfo::exists(path)) pdfs.append(path);
-                }
+                const QStringList pdfs = webPageFolderPdfs(project, folder);
                 const QString pdf = pdfs.value(0);
                 const QDir html(QDir(m_docsRoot).filePath(folder + QStringLiteral("/tex/support/html")));
                 for (const QFileInfo &file : html.entryInfoList({QStringLiteral("*.html")}, QDir::Files, QDir::Name)) {
@@ -13583,6 +13943,7 @@ void CommentsOverview::updateLibraryTree()
                     page.title = Thoughts::LivePage::title(head).simplified();
                     if (page.title.isEmpty()) page.title = page.live ? address.host() : file.completeBaseName();
                     page.detail = page.live ? address.toDisplayString() : page.path;
+                    page.address = address;
                     pages.append(page);
                 }
             }
@@ -13600,17 +13961,24 @@ void CommentsOverview::updateLibraryTree()
             for (const Page &page : std::as_const(pages)) {
                 auto *row = add(group, page.title, id + QStringLiteral("/web-page/") + page.path, page.file.size(), QString());
                 total += page.file.size();
-                row->setIcon(0, page.live ? livePageIcon : webPageIcon);
+                row->setIcon(0, savedPageIcon);
                 row->setData(0, LibraryOrderRole, order++);
                 row->setData(0, LibraryHtmlPageRole, page.path);
                 row->setData(0, Qt::UserRole, page.pdf);
                 row->setData(0, LibraryHtmlPagePdfsRole, page.pdfs);
-                row->setData(0, LibraryTypeRole, page.live ? i18n("Live web page") : i18n("Web page"));
+                row->setData(0, LibraryTypeRole, page.live ? i18n("Live web page") : i18n("Saved web page"));
                 row->setData(0, LibraryDetailRole, page.detail);
                 row->setData(0, LibraryRecordedDateRole, page.file.lastModified());
                 row->setToolTip(0, page.pdf.isEmpty() ? i18n("%1\nIt opens beside a PDF of its folder, and this folder has none yet.", page.detail)
-                                                      : page.live ? i18n("%1\nA live page: the site as it is now.", page.detail) : page.detail);
+                                                      : page.live ? i18n("%1\nA live page: the site as it is now.", page.detail)
+                                                                  : i18n("%1\nA saved copy: it opens without the network.", page.detail));
+                row->setData(0, LibraryTrailingNoteRole, i18nc("a saved copy of a web page, after its title in the Library", "saved copy"));
                 if (page.pdf.isEmpty()) row->setForeground(0, palette().color(QPalette::Disabled, QPalette::Text));
+                if (page.live) {
+                    row->setData(0, LibraryLivePageAddressRole, page.address.toString());
+                    showLivePageState(row);
+                    checkLivePage(page.address);
+                }
             }
             setSize(group, total);
         };
@@ -13780,7 +14148,7 @@ void CommentsOverview::updateLibraryTree()
             setSize(documents, project.value(QStringLiteral("pdf_size_bytes")).toInteger(bytes)); setSize(root, project.value(QStringLiteral("pdf_size_bytes")).toInteger(bytes));
             populateSources(root, project, id);
             populateConversations(root, id);
-            populateWebPages(root, project, id, allEntries);
+            populateWebPages(root, project, id);
         }
         for (auto it = roots.cbegin(); it != roots.cend(); ++it) if (!visible.contains(it.key())) { topLevel.removeOne(it.value()); delete it.value(); }
         const QString summary = !store.error().isEmpty() ? store.error()

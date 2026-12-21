@@ -8,9 +8,10 @@
 //   address); a link elsewhere or to a new window is stopped and reported as linkRequested, a
 //   user gesture as WebView2 says (a server's redirect is none).
 //
-// Thoughts' own scripts (callAsync: Take Snapshot, reading the selection) run through the DevTools
-// protocol in an isolated world of their own ("thoughts"), which the page's scripts cannot reach,
-// as WKContentWorld.defaultClientWorld on the Mac. The web view's own right-click menu of selected
+// Thoughts' own scripts (callAsync: Take Snapshot, reading the selection, drawing on the page) run
+// through the DevTools protocol in an isolated world of their own ("thoughts"), which the page's
+// scripts cannot reach, as WKContentWorld.defaultClientWorld on the Mac: one world per document, so
+// what a script keeps in it (the drawing layer) is there for the next. The web view's own right-click menu of selected
 // text shows Thoughts' Like, Dislike, Question… and Comment… with the web view's Copy (one menu);
 // every other menu stays the web view's.
 #include "htmllivewebview.h"
@@ -62,6 +63,9 @@ class LiveState : public QObject
 {
 public:
     std::unique_ptr<Host> host;
+    // The isolated world of the document shown (its loader) and its execution context.
+    QString worldLoader;
+    int worldContext = 0;
     // Whether the reader's own click asked for the link being reported (WebView2's
     // IsUserInitiated); -1 when unknown.
     int linkGesture = -1;
@@ -142,58 +146,87 @@ void selectionMenu(Thoughts::HtmlLiveWebView *view, Host *host, ICoreWebView2Con
     }
 }
 
-// The main frame's isolated world "thoughts" (one per document, made again after a navigation).
-void callIsolated(Host *host, const QString &expression, std::function<void(bool, const QString &, const QString &)> done)
+// The main frame's isolated world "thoughts": one per document, made again after a navigation.
+void evaluateIn(LiveState *state, int context, const QString &expression, std::function<void(bool, bool, const QString &, const QString &)> done)
 {
-    QPointer<Host> guard(host);
+    QPointer<LiveState> guard(state);
+    const QJsonObject evaluate{{QStringLiteral("expression"), expression},
+                               {QStringLiteral("contextId"), context},
+                               {QStringLiteral("awaitPromise"), true},
+                               {QStringLiteral("returnByValue"), true}};
+    state->host->devTools(QStringLiteral("Runtime.evaluate"), evaluate, [guard, done](bool evaluated, const QJsonObject &answer, const QString &failure) {
+        // done(reached, ok, result, error): not reached when the context is gone.
+        if (!guard || !guard->host || !guard->host->isReady()) {
+            done(true, false, QString(), QStringLiteral("the page was closed"));
+            return;
+        }
+        if (!evaluated) {
+            done(false, false, QString(), failure);
+            return;
+        }
+        const QJsonObject exception = answer.value(QStringLiteral("exceptionDetails")).toObject();
+        if (!exception.isEmpty()) {
+            QString thrown = exception.value(QStringLiteral("exception")).toObject().value(QStringLiteral("description")).toString();
+            if (thrown.isEmpty()) thrown = exception.value(QStringLiteral("text")).toString();
+            done(true, false, QString(), thrown.isEmpty() ? QStringLiteral("A JavaScript exception occurred") : thrown);
+            return;
+        }
+        const QJsonObject value = answer.value(QStringLiteral("result")).toObject();
+        done(true, true, value.value(QStringLiteral("type")).toString() == QLatin1String("string") ? value.value(QStringLiteral("value")).toString() : QString(), QString());
+    });
+}
+
+void callIsolated(LiveState *state, const QString &expression, std::function<void(bool, const QString &, const QString &)> done)
+{
+    QPointer<LiveState> guard(state);
     const auto closed = [guard] {
-        return !guard || !guard->isReady();
+        return !guard || !guard->host || !guard->host->isReady();
     };
-    host->devTools(QStringLiteral("Page.getFrameTree"), {}, [guard, closed, expression, done](bool ok, const QJsonObject &reply, const QString &error) {
+    state->host->devTools(QStringLiteral("Page.getFrameTree"), {}, [guard, closed, expression, done](bool ok, const QJsonObject &reply, const QString &error) {
         if (closed()) {
             done(false, QString(), QStringLiteral("the page was closed"));
             return;
         }
-        const QString frame = reply.value(QStringLiteral("frameTree")).toObject().value(QStringLiteral("frame")).toObject().value(QStringLiteral("id")).toString();
-        if (!ok || frame.isEmpty()) {
+        const QJsonObject frame = reply.value(QStringLiteral("frameTree")).toObject().value(QStringLiteral("frame")).toObject();
+        const QString frameId = frame.value(QStringLiteral("id")).toString();
+        const QString loader = frame.value(QStringLiteral("loaderId")).toString();
+        if (!ok || frameId.isEmpty()) {
             done(false, QString(), error.isEmpty() ? QStringLiteral("the page has no document") : error);
             return;
         }
-        const QJsonObject world{{QStringLiteral("frameId"), frame}, {QStringLiteral("worldName"), QStringLiteral("thoughts")}};
-        guard->devTools(QStringLiteral("Page.createIsolatedWorld"), world, [guard, closed, expression, done](bool created, const QJsonObject &made, const QString &why) {
-            if (closed()) {
-                done(false, QString(), QStringLiteral("the page was closed"));
-                return;
-            }
-            const int context = made.value(QStringLiteral("executionContextId")).toInt();
-            if (!created || context == 0) {
-                done(false, QString(), why.isEmpty() ? QStringLiteral("no script world for Thoughts in this page") : why);
-                return;
-            }
-            const QJsonObject evaluate{{QStringLiteral("expression"), expression},
-                                       {QStringLiteral("contextId"), context},
-                                       {QStringLiteral("awaitPromise"), true},
-                                       {QStringLiteral("returnByValue"), true}};
-            guard->devTools(QStringLiteral("Runtime.evaluate"), evaluate, [guard, done](bool evaluated, const QJsonObject &answer, const QString &failure) {
-                if (!guard) {
+        const auto create = [guard, closed, expression, done, frameId, loader] {
+            const QJsonObject world{{QStringLiteral("frameId"), frameId}, {QStringLiteral("worldName"), QStringLiteral("thoughts")}};
+            guard->host->devTools(QStringLiteral("Page.createIsolatedWorld"), world, [guard, closed, expression, done, loader](bool created, const QJsonObject &made, const QString &why) {
+                if (closed()) {
                     done(false, QString(), QStringLiteral("the page was closed"));
                     return;
                 }
-                if (!evaluated) {
-                    done(false, QString(), failure);
+                const int context = made.value(QStringLiteral("executionContextId")).toInt();
+                if (!created || context == 0) {
+                    done(false, QString(), why.isEmpty() ? QStringLiteral("no script world for Thoughts in this page") : why);
                     return;
                 }
-                const QJsonObject exception = answer.value(QStringLiteral("exceptionDetails")).toObject();
-                if (!exception.isEmpty()) {
-                    QString thrown = exception.value(QStringLiteral("exception")).toObject().value(QStringLiteral("description")).toString();
-                    if (thrown.isEmpty()) thrown = exception.value(QStringLiteral("text")).toString();
-                    done(false, QString(), thrown.isEmpty() ? QStringLiteral("A JavaScript exception occurred") : thrown);
-                    return;
-                }
-                const QJsonObject value = answer.value(QStringLiteral("result")).toObject();
-                done(true, value.value(QStringLiteral("type")).toString() == QLatin1String("string") ? value.value(QStringLiteral("value")).toString() : QString(), QString());
+                guard->worldLoader = loader;
+                guard->worldContext = context;
+                evaluateIn(guard.data(), context, expression, [done](bool, bool ok, const QString &result, const QString &error) {
+                    done(ok, result, error);
+                });
             });
-        });
+        };
+        // The world this document already has, if it is still there.
+        if (!loader.isEmpty() && guard->worldLoader == loader && guard->worldContext != 0) {
+            evaluateIn(guard.data(), guard->worldContext, expression, [guard, closed, create, done](bool reached, bool ok, const QString &result, const QString &error) {
+                if (reached || closed()) {
+                    done(ok, result, error);
+                    return;
+                }
+                guard->worldLoader.clear();
+                guard->worldContext = 0;
+                create();
+            });
+            return;
+        }
+        create();
     });
 }
 }
@@ -364,7 +397,7 @@ void HtmlLiveWebView::callAsync(const QString &body, const QJsonObject &args, st
     // As callAsyncJavaScript: the body of an async function of argsJson, its promise awaited.
     const QString json = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
     const QString expression = QStringLiteral("(async function (argsJson) {\n") + body + QStringLiteral("\n})(") + jsString(json) + QStringLiteral(")");
-    callIsolated(state->host.get(), expression, std::move(done));
+    callIsolated(state, expression, std::move(done));
 }
 
 void HtmlLiveWebView::snapshot(std::function<void(const QImage &)> done)
@@ -375,6 +408,16 @@ void HtmlLiveWebView::snapshot(std::function<void(const QImage &)> done)
         return;
     }
     state->host->capture(std::move(done));
+}
+
+void HtmlLiveWebView::captureRegion(const QRectF &region, qreal scale, std::function<void(const QImage &)> done)
+{
+    LiveState *state = liveState(m_native);
+    if (!state) {
+        done(QImage());
+        return;
+    }
+    state->host->captureRegion(region, scale, std::move(done));
 }
 
 void HtmlLiveWebView::copySelection()

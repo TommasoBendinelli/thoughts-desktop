@@ -23,6 +23,8 @@
 #endif
 #ifdef Q_OS_MACOS
 #include <CommonCrypto/CommonDigest.h>
+#include <sys/attr.h>
+#include <unistd.h>
 #endif
 
 namespace Thoughts {
@@ -142,8 +144,9 @@ struct THOUGHTS_ARTIFACT_CACHE_SHARED VerifiedArtifactCacheState {
 
 THOUGHTS_ARTIFACT_CACHE_SHARED inline VerifiedArtifactCacheState &verifiedArtifactCacheState()
 {
-    static VerifiedArtifactCacheState state;
-    return state;
+    // Detached Library cleanup can still verify files during static teardown.
+    static auto *const state = new VerifiedArtifactCacheState;
+    return *state;
 }
 
 // What the caches hold now, for the developer log and for tests.
@@ -273,6 +276,104 @@ inline bool readVerified(const QString &path, const QString &digest, QByteArray 
     }
     return true;
 }
+}
+
+// The APFS clone ID of a file: files that are pure clones of one another share
+// it, and a write to any of them gives that file a new one (getattrlist(2),
+// ATTR_CMNEXT_CLONEID). Empty where the volume does not report it.
+inline QString fileCloneId(const QString &path)
+{
+#ifdef Q_OS_MACOS
+    struct Reply {
+        quint32 length;
+        attribute_set_t returned;
+        quint64 cloneId;
+    } __attribute__((aligned(4), packed));
+    attrlist request {};
+    request.bitmapcount = ATTR_BIT_MAP_COUNT;
+    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    request.forkattr = ATTR_CMNEXT_CLONEID;
+    Reply reply {};
+    if (::getattrlist(QFile::encodeName(path).constData(), &request, &reply, sizeof(reply), FSOPT_ATTR_CMN_EXTENDED) != 0
+        || !(reply.returned.forkattr & ATTR_CMNEXT_CLONEID) || reply.cloneId == 0)
+        return {};
+    return QString::number(reply.cloneId);
+#else
+    Q_UNUSED(path)
+    return {};
+#endif
+}
+
+#ifdef Q_OS_MACOS
+// Compare both files on the same volume. Filesystems that do not expose a
+// pure clone ID must use ordinary byte verification.
+inline bool sameArtifactClone(const QString &source, const QString &destination, const QString &sourceCloneId)
+{
+    struct stat from {};
+    struct stat to {};
+    return !sourceCloneId.isEmpty() && ::lstat(QFile::encodeName(source).constData(), &from) == 0
+        && ::lstat(QFile::encodeName(destination).constData(), &to) == 0
+        && S_ISREG(from.st_mode) && S_ISREG(to.st_mode) && from.st_dev == to.st_dev
+        && from.st_size == to.st_size && from.st_mtimespec.tv_sec == to.st_mtimespec.tv_sec
+        && from.st_mtimespec.tv_nsec == to.st_mtimespec.tv_nsec && fileCloneId(destination) == sourceCloneId;
+}
+#endif
+
+inline QString streamedArtifactKey(const QString &path, const QString &digest)
+{
+    const QString identity = artifactFileIdentity(path);
+    if (identity.isEmpty() || digest.size() != 64) return {};
+#ifdef Q_OS_MACOS
+    // current_pdfs is a symlink to the staging directory after activation.
+    // Match that file by device, inode, size and both nanosecond timestamps.
+    return QStringLiteral("stream") + identity.sliced(path.size()) + QLatin1Char(':') + digest;
+#else
+    return identity + QLatin1Char(':') + digest;
+#endif
+}
+
+#ifdef Q_OS_MACOS
+// Called only after clonefile succeeded. An expected digest from a manifest
+// alone is never sufficient. Require the exact source to be verified, both
+// files to be pure clones and both identities to be stable across the check.
+inline void rememberVerifiedClone(const QString &source, const QString &destination, const QString &digest)
+{
+    const auto sourceKey = streamedArtifactKey(source, digest);
+    if (sourceKey.isEmpty()) return;
+    auto &state = verifiedArtifactCacheState();
+    {
+        QMutexLocker lock(&state.mutex);
+        if (!state.verified.contains(sourceKey)) return;
+    }
+    const auto destinationKey = streamedArtifactKey(destination, digest);
+    if (destinationKey.isEmpty() || !sameArtifactClone(source, destination, fileCloneId(source))
+        || streamedArtifactKey(source, digest) != sourceKey || streamedArtifactKey(destination, digest) != destinationKey) return;
+    QMutexLocker lock(&state.mutex);
+    if (state.verified.size() >= VerifiedArtifactIdentityLimit) state.verified.clear();
+    state.verified.insert(destinationKey);
+}
+#endif
+
+// Project PDFs and packages may exceed the in-memory reader's size limit.
+// Stream them once per identity, retaining only the verification result.
+inline bool verifyArtifactFile(const QString &path, const QString &digest)
+{
+    const auto key = streamedArtifactKey(path, digest);
+    if (key.isEmpty()) return false;
+    auto &state = verifiedArtifactCacheState();
+    {
+        QMutexLocker lock(&state.mutex);
+        if (state.verified.contains(key)) {
+            ++fileReadCounts().hits;
+            return true;
+        }
+    }
+    ++fileReadCounts().reads;
+    if (artifactFileSha256(path) != digest.toLatin1() || streamedArtifactKey(path, digest) != key) return false;
+    QMutexLocker lock(&state.mutex);
+    if (state.verified.size() >= VerifiedArtifactIdentityLimit) state.verified.clear();
+    state.verified.insert(key);
+    return true;
 }
 
 // Whether the file at `path` has the SHA-256 `digest`, and its bytes when

@@ -87,10 +87,15 @@ public Q_SLOTS:
 
 // The plugin exports only the methods the app's callers use, so signals are
 // observed by signature, as parttest does.
-bool runSync(FedoraRepository *repository, int timeoutSeconds)
+bool runSync(FedoraRepository *repository, int timeoutSeconds, const QString &target = {})
 {
     QSignalSpy states(repository, SIGNAL(manualSyncStateChanged(Okular::FedoraRepository::ManualSyncState,QString,QString)));
-    repository->syncNow(QUuid::createUuid().toString(QUuid::WithoutBraces), true);
+    const auto trace = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (target.isEmpty()) {
+        repository->syncNow(trace, true);
+    } else {
+        repository->syncDocument(target, true, trace);
+    }
     const QDeadlineTimer deadline(qint64(timeoutSeconds) * 1000);
     while (!deadline.hasExpired()) {
         const auto state = repository->manualSyncState();
@@ -130,6 +135,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName(QStringLiteral("thoughts-e2e-mac"));
     QCommandLineParser parser;
     parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("sync, conflict, or resolve"));
+    parser.addOption({QStringLiteral("target"), QStringLiteral("Sync one source-linked PDF"), QStringLiteral("filename")});
     parser.addOption({QStringLiteral("docs"), QStringLiteral("Docs root"), QStringLiteral("path")});
     parser.addOption({QStringLiteral("contents"), QStringLiteral("Resolution contents file"), QStringLiteral("path")});
     parser.addOption({QStringLiteral("timeout"), QStringLiteral("Seconds"), QStringLiteral("seconds"), QStringLiteral("1800")});
@@ -166,7 +172,7 @@ int main(int argc, char **argv)
     QObject::connect(repository, SIGNAL(syncJournalEvent(QString,QJsonObject)), &tracer, SLOT(journal(QString,QJsonObject)));
     const int timeout = parser.value(QStringLiteral("timeout")).toInt();
     if (command == QLatin1String("sync")) {
-        const bool finished = runSync(repository, timeout);
+        const bool finished = runSync(repository, timeout, parser.value(QStringLiteral("target")));
         QJsonObject result = report(repository, docsRoot);
         result.insert(QStringLiteral("finished"), finished);
         return print(result);
