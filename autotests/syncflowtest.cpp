@@ -6,6 +6,7 @@
 #include "../part/desktopsyncstore.h"
 #include "../part/fedorarepository.h"
 #include "../part/sourcechangetracker.h"
+#include "../tools/publisher/managedsource.h"
 
 #include <thoughts/syncclient.h>
 
@@ -329,6 +330,7 @@ void SyncFlowTest::prepareSyncedLibrary()
                                           {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(manifestBytes, QCryptographicHash::Sha256).toHex())},
                                           {QStringLiteral("project_sources_v1"), true}});
     frontier.metadata.insert(QStringLiteral("materialized_source_manifest"), frontier.metadata.value(QStringLiteral("source_manifest")));
+    frontier.metadata.insert(QStringLiteral("materialized_installer_rules"), Thoughts::Publisher::sourceInstallerRules);
     QVERIFY2(store->setFrontier(frontier, &error), qPrintable(error));
     QVERIFY(repository->m_outbox->advanceCursor(0, 4));
 

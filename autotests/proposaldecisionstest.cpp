@@ -390,6 +390,7 @@ private Q_SLOTS:
     void testFedoraMergeOfAConflictingSourceIsInstalled();
     void testSourceSentAloneCarriesItsClaims();
     void testFolderAddedOnAnotherDeviceInstalls();
+    void testMarkdownNoteAddedOnAnotherDeviceInstalls();
     void testUnansweredSourceApplyIsRepeated();
     void testEditDuringFedoraMergeKeepsItsBase();
     void testFrozenCopyOnDesktopsEarlierBase_data();
@@ -1153,6 +1154,35 @@ void ProposalDecisionsTest::testFolderAddedOnAnotherDeviceInstalls()
     QVERIFY2(workspace.install(server, &failure), qPrintable(failure));
     QCOMPARE(read(QDir(workspace.root()).filePath(added)), QByteArray("Added on the server.\n"));
     QCOMPARE(ProjectConfiguration::missingConnectedFolders(workspace.root()), QStringList());
+}
+
+// A Markdown note another device published at the top of a connected folder,
+// or in a subfolder of it, installs here: discovery publishes such notes, so
+// the installer takes them by the same rule. A tex/generated/ file does not.
+void ProposalDecisionsTest::testMarkdownNoteAddedOnAnotherDeviceInstalls()
+{
+    Workspace workspace;
+    QVERIFY(workspace.prepare());
+    FakeSourceServer server;
+    QString failure;
+    QVERIFY2(workspace.publish(server, &failure), qPrintable(failure));
+    const QString owner = SourceOwner::of(Relative);
+    const QString meeting = owner + QStringLiteral("/meeting_2026-10-20.md");
+    const QString related = owner + QStringLiteral("/notes/related-work.md");
+    const QString generated = owner + QStringLiteral("/tex/generated/out.txt");
+    server.commit(meeting, "# Meeting\n\nNotes.\n");
+    server.commit(related, "# Related work\n");
+    server.commit(generated, "Generated.\n");
+    QVERIFY2(workspace.install(server, &failure), qPrintable(failure));
+    QCOMPARE(read(QDir(workspace.root()).filePath(meeting)), QByteArray("# Meeting\n\nNotes.\n"));
+    QCOMPARE(read(QDir(workspace.root()).filePath(related)), QByteArray("# Related work\n"));
+    QVERIFY(!QFileInfo::exists(QDir(workspace.root()).filePath(generated)));
+    // The rule Sync publishes by agrees.
+    QCOMPARE(Publisher::isManagedLibrarySource(workspace.root(), meeting), std::optional<bool>(true));
+    QCOMPARE(Publisher::isManagedLibrarySource(workspace.root(), generated), std::optional<bool>(false));
+    const std::optional<QStringList> discovered = Publisher::discoveredFolderSources(workspace.root(), owner);
+    QVERIFY(discovered.has_value());
+    QVERIFY2(discovered->contains(meeting) && discovered->contains(related), qPrintable(discovered->join(QLatin1Char(','))));
 }
 
 // Fedora committed the source sent alone but its answer was lost, or came
