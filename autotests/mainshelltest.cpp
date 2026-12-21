@@ -3358,7 +3358,9 @@ void MainShellTest::testTabShareMenu()
     QTRY_COMPARE(shared.size(), 2);
     QCOMPARE(shared.at(1).path, outsideUrl.toLocalFile());
 
-    // No Thoughts server: no link either.
+    // No Thoughts server: no link either. Not on Windows, where an empty value removes the variable,
+    // so the saved or the build's default server is used instead.
+#ifndef Q_OS_WIN
     qputenv("THOUGHTS_SERVER_URL", "");
     QMenu noServerMenu;
     shell->addTabContextMenuActions(&noServerMenu, 1);
@@ -3367,6 +3369,7 @@ void MainShellTest::testTabShareMenu()
     QVERIFY(!noServerLink->isEnabled());
     QVERIFY(noServerMenu.findChild<QAction *>(QStringLiteral("shareAsPdfAction"))->isEnabled());
     qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/prefix/");
+#endif
 
     // Where the system has no share UI (Linux, a Windows without its panel): the file on the
     // clipboard, to paste as an attachment or a copy, and a word saying so.
