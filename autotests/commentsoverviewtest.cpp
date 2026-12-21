@@ -30,6 +30,7 @@
 #include "../shell/librarysearch.h"
 #include "../shell/signindialog.h"
 #include "../part/thoughtsserveraddress.h"
+#include "../shell/documentshare.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -83,6 +84,8 @@
 #include <QTemporaryDir>
 #include <QTcpSocket>
 #include <QTcpServer>
+#include <QCommandLinkButton>
+#include <QUrlQuery>
 #include <QTemporaryFile>
 #include "../part/sourcedocumentmove.h"
 #include <QUuid>
@@ -585,6 +588,7 @@ private Q_SLOTS:
     // Early too: it runs modal dialogs.
     void testLibraryAddLivePage();
     void testLibraryRemoveWebPage();
+    void testLibraryShareWebPage();
     void testProjectAttachmentManifestMutation();
     void testMentalModelFixedPart();
     void testEmptyLibraryProjectPersistence();
@@ -14480,9 +14484,9 @@ void CommentsOverviewTest::testLibraryAddLivePage()
     };
     // The group: only what belongs to it.
     QCOMPARE(menuOf(group()), QStringList {QStringLiteral("Add Live Page…")});
-    // A live page: open it, copy it, add another; a saved copy has no address.
+    // A live page: open it, copy it, share it (21 Dec 2026), add another; a saved copy has no address.
     QCOMPARE(menuOf(row(QStringLiteral("Training curves"))),
-             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Copy"), QStringLiteral("Share…"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
     // Copy > Thoughts URL, URL, For agent (15 Dec 2026; until then Copy Address).
     const auto copyOf = [&](QTreeWidgetItem *item, const QString &entry) {
         QStringList entries;
@@ -14514,7 +14518,8 @@ void CommentsOverviewTest::testLibraryAddLivePage()
     QVERIFY2(brief.contains(QStringLiteral("port 9: `lsof -nP -iTCP:9 -sTCP:LISTEN`")), qPrintable(brief));
     QVERIFY2(brief.contains(QStringLiteral("- Build on the site as it is now")), qPrintable(brief));
     QVERIFY2(brief.contains(QStringLiteral("- Never overwrite, revert or delete work you did not make.")), qPrintable(brief));
-    QCOMPARE(menuOf(row(QStringLiteral("Results table"))), (QStringList {QStringLiteral("Open"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
+    QCOMPARE(menuOf(row(QStringLiteral("Results table"))),
+             (QStringList {QStringLiteral("Open"), QStringLiteral("Share…"), QStringLiteral("Add Live Page…"), QStringLiteral("Remove Page…")}));
     // The Project, which has no Web pages group while it has no page.
     QVERIFY(menuOf(tree->topLevelItem(0)).contains(QStringLiteral("Add Live Page…")));
 
@@ -14727,6 +14732,218 @@ void CommentsOverviewTest::testLibraryRemoveWebPage()
     QVERIFY(!group());
     Thoughts::LivePage::setTrashForTests({});
     QFile::remove(Thoughts::LivePage::pageRemovalsFile());
+}
+
+// 21 Dec 2026: Share… of a page row, as on the phone (thoughts-server protocol/page-shares.md). It shows
+// which links the page has, makes the link for People on Thoughts or Anyone with the link (on the
+// clipboard, in the link dialog), stops one or both, and says why when the server refuses.
+void CommentsOverviewTest::testLibraryShareWebPage()
+{
+    struct Request {
+        QByteArray method, path, authorization, body;
+    };
+    QTcpServer server;
+    QList<Request> requests;
+    QList<QPair<int, QByteArray>> answers;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                const QByteArray all = socket->peek(socket->bytesAvailable());
+                const qsizetype end = all.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                const QList<QByteArray> lines = all.left(end).split('\n');
+                Request request;
+                const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+                request.method = first.value(0);
+                request.path = first.value(1);
+                qsizetype length = 0;
+                for (const QByteArray &line : lines) {
+                    const QByteArray lower = line.trimmed().toLower();
+                    if (lower.startsWith("content-length:")) length = lower.mid(15).trimmed().toLongLong();
+                    if (lower.startsWith("authorization:")) request.authorization = line.trimmed().mid(14).trimmed();
+                }
+                if (all.size() < end + 4 + length) return;
+                socket->readAll();
+                request.body = all.mid(end + 4, length);
+                requests.append(request);
+                const QPair<int, QByteArray> answer = answers.isEmpty() ? qMakePair(500, QByteArray("{}")) : answers.takeFirst();
+                socket->write("HTTP/1.1 " + QByteArray::number(answer.first) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(answer.second.size()) + "\r\nConnection: close\r\n\r\n" + answer.second);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+    const QByteArray savedServer = qgetenv("THOUGHTS_SERVER_URL");
+    const bool hadServer = qEnvironmentVariableIsSet("THOUGHTS_SERVER_URL");
+    const auto restore = qScopeGuard([&] {
+        if (hadServer) qputenv("THOUGHTS_SERVER_URL", savedServer);
+        else qunsetenv("THOUGHTS_SERVER_URL");
+        Thoughts::DocumentShare::setServerForTesting({}, {});
+    });
+    qputenv("THOUGHTS_SERVER_URL", "https://test.example.org/");
+    Thoughts::DocumentShare::setServerForTesting(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())), "secret");
+
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString projectId = QStringLiteral("new:shared-pages");
+    const QJsonObject project {{QStringLiteral("id"), projectId}, {QStringLiteral("name"), QStringLiteral("Pages")},
+                              {QStringLiteral("revision"), 1}, {QStringLiteral("documents"), QJsonArray {}}};
+    Thoughts::LibraryProjectStore store(temporary.path());
+    QVERIFY(store.receive({{QStringLiteral("projects"), QJsonArray {project}}}).isEmpty());
+    QVERIFY(registerCatalogueProject(temporary.path(), project));
+    const QString folder = defaultSourceFolder(temporary.path(), projectId).mid(QDir(temporary.path()).absolutePath().size() + 1);
+    const QString html = folder + QStringLiteral("/tex/support/html/");
+    const QString curves = html + QStringLiteral("curves.html");
+    const QString results = html + QStringLiteral("results table.html");
+    QVERIFY(writeFile(temporary.filePath(results), "<!doctype html><title>Results table</title><p>Every run.</p>"));
+    QVERIFY(writeFile(temporary.filePath(curves), Thoughts::LivePage::stubHtml(QUrl(QStringLiteral("http://127.0.0.1:9/curves")), QStringLiteral("Training curves"))));
+
+    Thoughts::CommentsOverview overview(temporary.path());
+    overview.resize(900, 600);
+    overview.show();
+    overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree"));
+    QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    constexpr int identityRole = Qt::UserRole + 107;
+    const auto row = [&](const QString &title) -> QTreeWidgetItem * {
+        auto *root = tree->topLevelItem(0);
+        for (int i = 0; root && i < root->childCount(); ++i) {
+            auto *group = root->child(i);
+            if (group->data(0, identityRole).toString() != projectId + QStringLiteral("/web-pages")) continue;
+            for (int j = 0; j < group->childCount(); ++j)
+                if (group->child(j)->text(0) == title) return group->child(j);
+        }
+        return nullptr;
+    };
+    QTRY_VERIFY(row(QStringLiteral("Training curves")) && row(QStringLiteral("Results table")));
+    const auto shareFromMenu = [&](const QString &title) {
+        bool chosen = false;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            menu->hide();
+            for (auto *action : menu->actions())
+                if (action->objectName() == QLatin1String("libraryShareWebPageAction") && action->isEnabled()) {
+                    chosen = true;
+                    action->trigger();
+                }
+        });
+        overview.showLibraryItemContextMenu(row(title), tree, {}, true);
+        return chosen;
+    };
+    const auto dialog = [&] { return overview.findChild<Thoughts::DocumentShare::PageShareDialog *>(QStringLiteral("sharePageDialog")); };
+    const auto button = [&](const char *name) { return dialog() ? dialog()->findChild<QCommandLinkButton *>(QLatin1String(name)) : nullptr; };
+    const auto status = [&]() -> QString {
+        auto *label = dialog() ? dialog()->findChild<QLabel *>(QStringLiteral("sharePageStatus")) : nullptr;
+        return label && label->isVisibleTo(dialog()) ? label->text() : QString();
+    };
+    const auto queried = [](const Request &request) { return QUrlQuery(QUrl(QString::fromLatin1(request.path)).query()).queryItemValue(QStringLiteral("path"), QUrl::FullyDecoded); };
+    const QByteArray anyoneLink = "https://test.example.org/s/Any-1";
+    const QByteArray thoughtsLink = "https://test.example.org/app/#/shared-page/Th-2";
+    const auto shareJson = [](const QByteArray &id, const QByteArray &link, const QString &path, const QByteArray &audience) {
+        return QByteArray(R"({"share_id":")") + id + R"(","link":")" + link + R"(","path":")" + path.toUtf8() + R"(","audience":")" + audience
+            + R"(","title":"Training curves","shared_by":"alex","created_at":"2026-12-21T09:00:00Z"})";
+    };
+
+    // The live page has a link for anyone: the dialog says so and offers Stop Sharing….
+    answers.append({200, "{\"shares\":[" + shareJson("Any-1", anyoneLink, curves, "anyone") + "]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Training curves")));
+    QTRY_VERIFY(dialog());
+    QCOMPARE(dialog()->windowTitle(), QStringLiteral("Share “Training curves”"));
+    QTRY_COMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link · shared"));
+    QCOMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts"));
+    QCOMPARE(button("sharePageThoughtsButton")->description(), QStringLiteral("They sign in to Thoughts to open it"));
+    // A live page's link shows the whole site (protocol/page-shares.md §3).
+    QCOMPARE(button("sharePageAnyoneButton")->description(), QStringLiteral("A secret link, no account needed; they can only look, at the page's whole site"));
+    QVERIFY(dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->isVisibleTo(dialog()));
+    QCOMPARE(requests.size(), 1);
+    QCOMPARE(requests.at(0).method, QByteArray("GET"));
+    QVERIFY2(requests.at(0).path.startsWith("/v1/page-shares?"), requests.at(0).path.constData());
+    QCOMPARE(queried(requests.at(0)), curves);
+    QCOMPARE(requests.at(0).authorization, QByteArray("Bearer secret"));
+
+    // People on Thoughts: the link is made, copied, and shown; the share dialog goes.
+    answers.append({200, shareJson("Th-2", thoughtsLink, curves, "thoughts")});
+    QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+    button("sharePageThoughtsButton")->click();
+    QTRY_VERIFY(overview.findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog")));
+    auto *linkDialog = overview.findChild<Thoughts::DocumentShare::LinkDialog *>(QStringLiteral("thoughtsLinkDialog"));
+    QCOMPARE(requests.size(), 2);
+    QCOMPARE(requests.at(1).method, QByteArray("POST"));
+    QCOMPARE(requests.at(1).path, QByteArray("/v1/page-shares"));
+    QCOMPARE(QJsonDocument::fromJson(requests.at(1).body).object(),
+             (QJsonObject {{QStringLiteral("path"), curves}, {QStringLiteral("audience"), QStringLiteral("thoughts")}, {QStringLiteral("title"), QStringLiteral("Training curves")}}));
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromLatin1(thoughtsLink));
+    QCOMPARE(linkDialog->windowTitle(), QStringLiteral("Link Copied"));
+    QCOMPARE(linkDialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"))->text(),
+             QStringLiteral("People who sign in to Thoughts on test.example.org can look at “Training curves” with this link."));
+    QCOMPARE(linkDialog->findChild<QLineEdit *>(QStringLiteral("thoughtsLinkField"))->text(), QString::fromLatin1(thoughtsLink));
+    QTRY_VERIFY(!dialog());
+    // Its Stop Sharing… stops this page link.
+    linkDialog->findChild<QPushButton *>(QStringLiteral("stopSharingButton"))->click();
+    QTRY_VERIFY(linkDialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation")));
+    answers.append({204, QByteArray()});
+    linkDialog->findChild<QMessageBox *>(QStringLiteral("stopSharingConfirmation"))->findChild<QPushButton *>(QStringLiteral("confirmStopSharingButton"))->click();
+    QTRY_COMPARE(linkDialog->findChild<QLabel *>(QStringLiteral("thoughtsLinkText"))->text(), QStringLiteral("This link no longer opens anything."));
+    QCOMPARE(requests.size(), 3);
+    QCOMPARE(requests.at(2).method, QByteArray("DELETE"));
+    QCOMPARE(requests.at(2).path, QByteArray("/v1/page-shares/Th-2"));
+    linkDialog->close();
+
+    // Both links: Stop Sharing… asks which; Stop Both Links stops each.
+    answers.append({200, "{\"shares\":[" + shareJson("Th-3", "https://test.example.org/app/#/shared-page/Th-3", curves, "thoughts") + ","
+                             + shareJson("Any-1", anyoneLink, curves, "anyone") + "]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Training curves")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts · shared"));
+    QCOMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link · shared"));
+    QApplication::clipboard()->setText(QString::fromLatin1(anyoneLink));
+    dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->click();
+    QTRY_VERIFY(dialog()->findChild<QMessageBox *>(QStringLiteral("stopSharingPageConfirmation")));
+    auto *which = dialog()->findChild<QMessageBox *>(QStringLiteral("stopSharingPageConfirmation"));
+    QVERIFY(which->findChild<QPushButton *>(QStringLiteral("stopThoughtsPageLinkButton")));
+    QVERIFY(which->findChild<QPushButton *>(QStringLiteral("stopAnyonePageLinkButton")));
+    answers.append({204, QByteArray()});
+    answers.append({204, QByteArray()});
+    which->findChild<QPushButton *>(QStringLiteral("stopBothPageLinksButton"))->click();
+    QTRY_COMPARE(status(), QStringLiteral("Sharing stopped."));
+    QCOMPARE(requests.size(), 6);
+    QStringList stopped {QString::fromLatin1(requests.at(4).method + ' ' + requests.at(4).path), QString::fromLatin1(requests.at(5).method + ' ' + requests.at(5).path)};
+    stopped.sort();
+    QCOMPARE(stopped, (QStringList {QStringLiteral("DELETE /v1/page-shares/Any-1"), QStringLiteral("DELETE /v1/page-shares/Th-3")}));
+    QCOMPARE(button("sharePageThoughtsButton")->text(), QStringLiteral("People on Thoughts"));
+    QCOMPARE(button("sharePageAnyoneButton")->text(), QStringLiteral("Anyone with the link"));
+    QVERIFY(!dialog()->findChild<QPushButton *>(QStringLiteral("stopSharingPageButton"))->isVisibleTo(dialog()));
+    // The stopped link is not left on the clipboard.
+    QVERIFY(QApplication::clipboard()->text() != QString::fromLatin1(anyoneLink));
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
+
+    // A saved copy the server does not have yet: Sync first. Nothing else changes.
+    answers.append({200, "{\"shares\":[]}"});
+    QVERIFY(shareFromMenu(QStringLiteral("Results table")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(requests.size(), 7);
+    QCOMPARE(queried(requests.at(6)), results);
+    QCOMPARE(button("sharePageAnyoneButton")->description(), QStringLiteral("A secret link, no account needed; they can only look"));
+    answers.append({404, R"({"detail":"The Library has no such page","error_code":"not_a_library_page"})"});
+    button("sharePageAnyoneButton")->click();
+    QTRY_COMPARE(status(), QStringLiteral("The server does not have this page yet. Sync, then try again."));
+    QCOMPARE(QJsonDocument::fromJson(requests.at(7).body).object().value(QStringLiteral("audience")).toString(), QStringLiteral("anyone"));
+    QVERIFY(button("sharePageAnyoneButton")->isEnabled());
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
+
+    // A server without page links (before its update): it says so.
+    answers.append({404, R"({"detail":"Not Found"})"});
+    QVERIFY(shareFromMenu(QStringLiteral("Results table")));
+    QTRY_VERIFY(dialog());
+    QTRY_COMPARE(status(), QStringLiteral("The Thoughts server cannot share pages yet: it needs its update."));
+    dialog()->close();
+    QTRY_VERIFY(!dialog());
 }
 
 // 11 Dec 2026: a saved copy and a live page look different in the Library. A saved copy has a sheet

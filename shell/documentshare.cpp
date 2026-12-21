@@ -10,13 +10,17 @@
 #endif
 
 #include <KLocalizedString>
+#include <QAbstractButton>
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCommandLinkButton>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -31,6 +35,9 @@
 #include <QThreadPool>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <algorithm>
+#include <memory>
 
 namespace Thoughts::DocumentShare
 {
@@ -282,14 +289,15 @@ LinkDialog::LinkDialog(const Link &link, const QString &serverHost, QWidget *par
 {
     setObjectName(QStringLiteral("thoughtsLinkDialog"));
     setAttribute(Qt::WA_DeleteOnClose);
-    setWindowTitle(i18n("Thoughts Link Copied"));
+    const QString headingText = link.heading.isEmpty() ? i18n("Thoughts Link Copied") : link.heading;
+    setWindowTitle(headingText);
     auto *layout = new QVBoxLayout(this);
-    auto *heading = new QLabel(i18n("Thoughts Link Copied"), this);
+    auto *heading = new QLabel(headingText, this);
     QFont bold = heading->font();
     bold.setBold(true);
     heading->setFont(bold);
     layout->addWidget(heading);
-    m_text = new QLabel(linkSentence(serverHost, link.title), this);
+    m_text = new QLabel(link.sentence.isEmpty() ? linkSentence(serverHost, link.title) : link.sentence, this);
     m_text->setObjectName(QStringLiteral("thoughtsLinkText"));
     m_text->setWordWrap(true);
     layout->addWidget(m_text);
@@ -348,7 +356,8 @@ void LinkDialog::stop()
             self->m_stop->setEnabled(true);
             return;
         }
-        const QString path = QStringLiteral("/v1/document-shares/") + QString::fromLatin1(QUrl::toPercentEncoding(self->m_link.shareId));
+        const QString path = !self->m_link.stopPath.isEmpty() ? self->m_link.stopPath
+                                                              : QStringLiteral("/v1/document-shares/") + QString::fromLatin1(QUrl::toPercentEncoding(self->m_link.shareId));
         send(*link, "DELETE", path, nullptr, self, [self](int status, const QByteArray &answer) {
             if (!self) return;
             QString error;
@@ -367,6 +376,291 @@ void LinkDialog::stop()
             if (QApplication::clipboard()->text() == self->m_link.link) QApplication::clipboard()->clear();
         });
     });
+}
+
+// ---------------------------------------------------------------- Page links
+
+QString pageAudienceThoughts()
+{
+    return QStringLiteral("thoughts");
+}
+
+QString pageAudienceAnyone()
+{
+    return QStringLiteral("anyone");
+}
+
+QString pageAudienceName(const QString &audience)
+{
+    return audience == pageAudienceAnyone() ? i18n("Anyone with the link") : i18n("People on Thoughts");
+}
+
+QJsonObject pageLinkRequestBody(const QString &path, const QString &audience, const QString &title)
+{
+    QJsonObject body {{QStringLiteral("path"), path}, {QStringLiteral("audience"), audience}};
+    // The server takes at most 512 characters.
+    if (!title.trimmed().isEmpty()) body.insert(QStringLiteral("title"), title.trimmed().left(512));
+    return body;
+}
+
+namespace
+{
+std::optional<PageLink> pageLinkFromJson(const QJsonObject &answer)
+{
+    PageLink link;
+    link.shareId = answer.value(QLatin1String("share_id")).toString();
+    link.link = answer.value(QLatin1String("link")).toString();
+    link.path = answer.value(QLatin1String("path")).toString();
+    link.audience = answer.value(QLatin1String("audience")).toString();
+    link.title = answer.value(QLatin1String("title")).toString();
+    const QUrl url(link.link, QUrl::StrictMode);
+    if (link.shareId.isEmpty() || !url.isValid() || (url.scheme() != QLatin1String("https") && url.scheme() != QLatin1String("http")) || url.host().isEmpty()) {
+        return std::nullopt;
+    }
+    return link;
+}
+}
+
+std::optional<PageLink> pageLinkFromAnswer(const QByteArray &body)
+{
+    return pageLinkFromJson(QJsonDocument::fromJson(body).object());
+}
+
+QList<PageLink> pageLinksFromAnswer(const QByteArray &body)
+{
+    QList<PageLink> links;
+    for (const QJsonValue &value : QJsonDocument::fromJson(body).object().value(QLatin1String("shares")).toArray()) {
+        if (const auto link = pageLinkFromJson(value.toObject())) links.append(*link);
+    }
+    return links;
+}
+
+QString pageLinkFailureText(int status, const QByteArray &body)
+{
+    const QString detail = detailOf(body);
+    const QString code = QJsonDocument::fromJson(body).object().value(QLatin1String("error_code")).toString();
+    if (status == 0) return notReachedText();
+    if (status == 401) return tokenRefusedText();
+    if (code == QLatin1String("not_a_library_page")) return i18n("The server does not have this page yet. Sync, then try again.");
+    // A server without the routes: the framework's own 404 or 405.
+    if ((status == 404 && code.isEmpty() && (detail.isEmpty() || detail == QLatin1String("Not Found"))) || status == 405) {
+        return i18n("The Thoughts server cannot share pages yet: it needs its update.");
+    }
+    if (!detail.isEmpty()) return detail;
+    return i18n("The Thoughts server could not share the page (HTTP %1). Try again later.", status);
+}
+
+QString pageLinkSentence(const QString &audience, const QString &serverHost, const QString &title, bool live)
+{
+    if (audience == pageAudienceAnyone()) {
+        const QString sentence = i18n("Anyone with this link can look at “%1”, without an account. Send it only to the people it is for.", title);
+        // protocol/page-shares.md §3: the server fetches a live page itself, for everyone with the link.
+        return live ? sentence + QLatin1Char(' ') + i18n("The server shows them the page's whole site, not only this page, even at a private address.") : sentence;
+    }
+    return i18n("People who sign in to Thoughts on %1 can look at “%2” with this link.", serverHost, title);
+}
+
+PageShareDialog::PageShareDialog(const QString &path, const QString &title, bool live, QWidget *parent)
+    : QDialog(parent)
+    , m_path(path)
+    , m_title(title)
+    , m_live(live)
+{
+    setObjectName(QStringLiteral("sharePageDialog"));
+    setAttribute(Qt::WA_DeleteOnClose);
+    setWindowTitle(i18n("Share “%1”", title));
+    auto *layout = new QVBoxLayout(this);
+    auto *heading = new QLabel(i18n("Share “%1”", title), this);
+    QFont bold = heading->font();
+    bold.setBold(true);
+    heading->setFont(bold);
+    heading->setWordWrap(true);
+    layout->addWidget(heading);
+    m_thoughts = new QCommandLinkButton(this);
+    m_thoughts->setObjectName(QStringLiteral("sharePageThoughtsButton"));
+    m_thoughts->setDescription(i18n("They sign in to Thoughts to open it"));
+    layout->addWidget(m_thoughts);
+    m_anyone = new QCommandLinkButton(this);
+    m_anyone->setObjectName(QStringLiteral("sharePageAnyoneButton"));
+    m_anyone->setDescription(live ? i18n("A secret link, no account needed; they can only look, at the page's whole site")
+                                  : i18n("A secret link, no account needed; they can only look"));
+    layout->addWidget(m_anyone);
+    m_status = new QLabel(this);
+    m_status->setObjectName(QStringLiteral("sharePageStatus"));
+    m_status->setWordWrap(true);
+    m_status->setVisible(false);
+    layout->addWidget(m_status);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+    m_stop = buttons->addButton(i18n("Stop Sharing…"), QDialogButtonBox::ResetRole);
+    m_stop->setObjectName(QStringLiteral("stopSharingPageButton"));
+    m_stop->setVisible(false);
+    connect(m_thoughts, &QPushButton::clicked, this, [this] { share(pageAudienceThoughts()); });
+    connect(m_anyone, &QPushButton::clicked, this, [this] { share(pageAudienceAnyone()); });
+    connect(m_stop, &QPushButton::clicked, this, &PageShareDialog::chooseStop);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    layout->addWidget(buttons);
+    showLinks();
+    refresh();
+}
+
+void PageShareDialog::showLinks()
+{
+    const auto has = [this](const QString &audience) {
+        return std::any_of(m_links.cbegin(), m_links.cend(), [&audience](const PageLink &link) { return link.audience == audience; });
+    };
+    const QString shared = QStringLiteral(" · ") + i18nc("a page that has a link for this audience", "shared");
+    m_thoughts->setText(pageAudienceName(pageAudienceThoughts()) + (has(pageAudienceThoughts()) ? shared : QString()));
+    m_anyone->setText(pageAudienceName(pageAudienceAnyone()) + (has(pageAudienceAnyone()) ? shared : QString()));
+    m_stop->setVisible(!m_links.isEmpty());
+}
+
+void PageShareDialog::showError(const QString &text)
+{
+    m_status->setText(text);
+    m_status->setVisible(!text.isEmpty());
+}
+
+void PageShareDialog::refresh()
+{
+    const QPointer<PageShareDialog> self(this);
+    withServer(this, [self](std::optional<ServerLink> link) {
+        if (!self) return;
+        if (!link) {
+            self->showError(ServerAddress::notSignedInMessage() + QLatin1Char(' ') + i18n("Sign in (Server…), then try again."));
+            return;
+        }
+        const QString path = QStringLiteral("/v1/page-shares?path=") + QString::fromLatin1(QUrl::toPercentEncoding(self->m_path));
+        send(*link, "GET", path, nullptr, self, [self](int status, const QByteArray &answer) {
+            if (!self) return;
+            if (status != 200) {
+                DeveloperLog::record(QStringLiteral("page_share.list_failed"), {{QStringLiteral("status"), status}});
+                self->showError(pageLinkFailureText(status, answer));
+                return;
+            }
+            self->m_links.clear();
+            for (const PageLink &made : pageLinksFromAnswer(answer))
+                if (made.path.isEmpty() || made.path == self->m_path) self->m_links.append(made);
+            self->showLinks();
+        });
+    });
+}
+
+void PageShareDialog::share(const QString &audience)
+{
+    m_thoughts->setEnabled(false);
+    m_anyone->setEnabled(false);
+    showError(QString());
+    const QPointer<PageShareDialog> self(this);
+    withServer(this, [self, audience](std::optional<ServerLink> link) {
+        if (!self) return;
+        const auto enable = [self] {
+            self->m_thoughts->setEnabled(true);
+            self->m_anyone->setEnabled(true);
+        };
+        if (!link) {
+            enable();
+            self->showError(ServerAddress::notSignedInMessage() + QLatin1Char(' ') + i18n("Sign in (Server…), then try again."));
+            return;
+        }
+        const QJsonObject body = pageLinkRequestBody(self->m_path, audience, self->m_title);
+        send(*link, "POST", QStringLiteral("/v1/page-shares"), &body, self, [self, audience, enable](int status, const QByteArray &answer) {
+            if (!self) return;
+            std::optional<PageLink> made = status == 200 ? pageLinkFromAnswer(answer) : std::nullopt;
+            if (!made) {
+                // The status only: never the link (it opens the page) or the token.
+                DeveloperLog::record(QStringLiteral("page_share.failed"), {{QStringLiteral("status"), status}});
+                enable();
+                self->showError(status == 200 ? i18n("The Thoughts server answered without a link. Try again later.") : pageLinkFailureText(status, answer));
+                return;
+            }
+            QApplication::clipboard()->setText(made->link);
+            const QString host = configuredHost();
+            Link shown;
+            shown.shareId = made->shareId;
+            shown.link = made->link;
+            shown.title = made->title.isEmpty() ? self->m_title : made->title;
+            shown.heading = i18n("Link Copied");
+            shown.sentence = pageLinkSentence(audience, host.isEmpty() ? QUrl(made->link).host() : host, shown.title, self->m_live);
+            shown.stopPath = QStringLiteral("/v1/page-shares/") + QString::fromLatin1(QUrl::toPercentEncoding(made->shareId));
+            auto *dialog = new LinkDialog(shown, host, self->parentWidget());
+            self->close();
+            dialog->open();
+        });
+    });
+}
+
+void PageShareDialog::chooseStop()
+{
+    if (m_links.isEmpty()) return;
+    auto *box = new QMessageBox(QMessageBox::Question, i18n("Stop Sharing?"), QString(), QMessageBox::Cancel, this);
+    box->setObjectName(QStringLiteral("stopSharingPageConfirmation"));
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    QHash<QAbstractButton *, QList<PageLink>> choices;
+    if (m_links.size() == 1) {
+        box->setText(i18n("The link for %1 stops opening “%2” at once, also for people who already have it. Sharing again makes a new link.",
+                          pageAudienceName(m_links.first().audience), m_title));
+        QPushButton *stop = box->addButton(i18n("Stop Sharing"), QMessageBox::DestructiveRole);
+        stop->setObjectName(QStringLiteral("confirmStopSharingPageButton"));
+        choices.insert(stop, m_links);
+    } else {
+        box->setText(i18n("Which link stops opening “%1”? It stops at once, also for people who already have it. Sharing again makes a new link.", m_title));
+        for (const PageLink &link : std::as_const(m_links)) {
+            QPushButton *one = box->addButton(i18n("Stop: %1", pageAudienceName(link.audience)), QMessageBox::DestructiveRole);
+            one->setObjectName(link.audience == pageAudienceAnyone() ? QStringLiteral("stopAnyonePageLinkButton") : QStringLiteral("stopThoughtsPageLinkButton"));
+            choices.insert(one, {link});
+        }
+        QPushButton *both = box->addButton(i18n("Stop Both Links"), QMessageBox::DestructiveRole);
+        both->setObjectName(QStringLiteral("stopBothPageLinksButton"));
+        choices.insert(both, m_links);
+    }
+    box->setDefaultButton(QMessageBox::Cancel);
+    connect(box, &QMessageBox::buttonClicked, this, [this, choices](QAbstractButton *clicked) {
+        if (choices.contains(clicked)) stop(choices.value(clicked));
+    });
+    box->open();
+}
+
+void PageShareDialog::stop(const QList<PageLink> &links)
+{
+    m_stop->setEnabled(false);
+    showError(QString());
+    const QPointer<PageShareDialog> self(this);
+    withServer(this, [self, links](std::optional<ServerLink> link) {
+        if (!self) return;
+        if (!link) {
+            self->m_stop->setEnabled(true);
+            self->showError(ServerAddress::notSignedInMessage());
+            return;
+        }
+        auto remaining = std::make_shared<int>(links.size());
+        auto failure = std::make_shared<QString>();
+        for (const PageLink &one : links) {
+            const QString path = QStringLiteral("/v1/page-shares/") + QString::fromLatin1(QUrl::toPercentEncoding(one.shareId));
+            send(*link, "DELETE", path, nullptr, self, [self, one, remaining, failure](int status, const QByteArray &answer) {
+                if (!self) return;
+                QString error;
+                if (stoppedFromAnswer(status, answer, &error)) {
+                    self->m_links.erase(std::remove_if(self->m_links.begin(), self->m_links.end(), [&one](const PageLink &link) { return link.shareId == one.shareId; }),
+                                        self->m_links.end());
+                    // A stopped link on the clipboard opens nothing now.
+                    if (QApplication::clipboard()->text() == one.link) QApplication::clipboard()->clear();
+                } else {
+                    DeveloperLog::record(QStringLiteral("page_share.stop_failed"), {{QStringLiteral("status"), status}});
+                    *failure = error;
+                }
+                if (--*remaining > 0) return;
+                self->m_stop->setEnabled(true);
+                self->showLinks();
+                self->showError(failure->isEmpty() ? i18n("Sharing stopped.") : *failure);
+            });
+        }
+    });
+}
+
+void sharePage(QWidget *parent, const QString &path, const QString &title, bool live)
+{
+    auto *dialog = new PageShareDialog(path, title, live, parent);
+    dialog->open();
 }
 
 }

@@ -248,10 +248,20 @@ if(BUILD_DESKTOP)
         LINK_LIBRARIES Qt6::Widgets Qt6::Network Qt6::Test KF6::I18n okularcore
     )
 
-    ecm_add_test(commentsoverviewtest.cpp ../shell/serverlink.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/addlivepagedialog.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/developerlog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/reviewstore.cpp ../shell/reviewdocumenttools.cpp
+    ecm_add_test(commentsoverviewtest.cpp ../shell/serverlink.cpp ../shell/documentshare.cpp ../shell/commentcodexlauncher.cpp ../shell/commentsoverview.cpp ../shell/addlivepagedialog.cpp ../shell/appsignin.cpp ../shell/signindialog.cpp ../shell/projectsharedialog.cpp ../shell/problemreportdialog.cpp ../shell/librarysearch.cpp ../shell/websiteimportdialog.cpp ../shell/developerlog.cpp ../shell/documentstyleinformation.cpp ../shell/documentsyncpresentation.cpp ../shell/reviewoverview.cpp ../shell/reviewdraftsync.cpp ../shell/reviewfeedbackpanel.cpp ../shell/reviewcardeditor.cpp ../shell/reviewcardmerge.cpp ../shell/reviewstore.cpp ../shell/reviewdocumenttools.cpp
         TEST_NAME "commentsoverviewtest"
         LINK_LIBRARIES thoughtstodos Qt6::Widgets Qt6::Sql Qt6::Test Poppler::Qt6 okularcore okulardocscommentsync thoughtsdesktopsync KF6::ConfigCore KF6::I18n KF6::WidgetsAddons thoughtsgitclone
     )
+    # Share… of a web page shares the reader's Share code (documentshare.cpp), with the system's share UI.
+    if(APPLE)
+        enable_language(OBJCXX)
+        target_sources(commentsoverviewtest PRIVATE ../shell/documentsharemac.mm)
+        target_link_libraries(commentsoverviewtest "-framework AppKit")
+    endif()
+    if(WIN32)
+        target_sources(commentsoverviewtest PRIVATE ../shell/documentsharewin.cpp)
+        target_link_libraries(commentsoverviewtest runtimeobject ole32 user32)
+    endif()
 
     ecm_add_test(todospagetest.cpp
         TEST_NAME "todospagetest"

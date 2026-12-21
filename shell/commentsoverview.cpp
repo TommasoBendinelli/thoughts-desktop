@@ -50,6 +50,7 @@
 #include "projectsharedialog.h"
 #include "agentproposalparser.h"
 #include "developerlog.h"
+#include "documentshare.h"
 #include "icscalendar.h"
 #include "thoughtsicons.h"
 #include "todaycalendar.h"
@@ -9573,6 +9574,15 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                                                                        project.value(QStringLiteral("name")).toString());
                 connect(copyForAgent, &QAction::triggered, this, [brief] { QApplication::clipboard()->setText(brief); });
             }
+            // Share… (21 Dec 2026, as on the phone): a secret link for people on Thoughts or for anyone.
+            auto *share = menu.addAction(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Share…"));
+            share->setObjectName(QStringLiteral("libraryShareWebPageAction"));
+            const bool hasServer = !Thoughts::ServerAddress::configured().isEmpty();
+            share->setEnabled(hasServer);
+            share->setToolTip(hasServer ? i18n("A link for people on Thoughts, or a secret link for anyone") : i18n("Requires a configured Thoughts server"));
+            const QString shareTitle = item->text(0);
+            const bool shareLive = !address.isEmpty();
+            connect(share, &QAction::triggered, this, [this, webPage, shareTitle, shareLive] { Thoughts::DocumentShare::sharePage(this, webPage, shareTitle, shareLive); });
             menu.addSeparator();
         }
         addLivePageAction(menu, project, Thoughts::htmlSourceFolder(webPage));

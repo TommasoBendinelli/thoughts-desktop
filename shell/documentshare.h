@@ -2,6 +2,8 @@
 // The reader's tab menu › Share (15 Dec 2026): the PDF itself through the system's share UI (As
 // PDF…), or a Thoughts link to a Library PDF that opens its newest version for anyone with an
 // account on the server (As Thoughts Link; thoughts-server protocol/document-shares.md).
+// A Library web page's Share… (21 Dec 2026): a secret link for people on Thoughts or for anyone
+// (thoughts-server protocol/page-shares.md), as on the phone.
 #pragma once
 
 #include <QByteArray>
@@ -13,6 +15,7 @@
 #include <functional>
 #include <optional>
 
+class QCommandLinkButton;
 class QJsonObject;
 class QLabel;
 class QLineEdit;
@@ -57,6 +60,10 @@ struct Link {
     QString link;
     QString title;
     QString filename;
+    // What LinkDialog says and where its Stop Sharing… goes; empty: a document link's.
+    QString heading;
+    QString sentence;
+    QString stopPath;
 };
 // {"filename": …, "title": …}; no title when @p title is empty.
 QJsonObject linkRequestBody(const QString &filename, const QString &title);
@@ -80,8 +87,9 @@ void setServerForTesting(const QUrl &baseUrl, const QByteArray &token);
 // a failure says why in a message box. The token and the link are never logged.
 void shareAsThoughtsLink(QWidget *parent, const QString &filename, const QString &title);
 
-// "Thoughts Link Copied": the link in a field, Copy Link, Stop Sharing… and Done. Not modal: the
-// reader stays usable while it is open; it deletes itself when closed.
+// "Thoughts Link Copied" (a page link: "Link Copied"): the link in a field, Copy Link, Stop
+// Sharing… and Done. Not modal: the reader stays usable while it is open; it deletes itself when
+// closed.
 class LinkDialog : public QDialog
 {
     Q_OBJECT
@@ -99,5 +107,64 @@ private:
     QPushButton *m_copy = nullptr;
     QPushButton *m_stop = nullptr;
 };
+
+// ---- Page links
+
+// The two audiences of a page link.
+QString pageAudienceThoughts();
+QString pageAudienceAnyone();
+// "People on Thoughts" / "Anyone with the link".
+QString pageAudienceName(const QString &audience);
+
+// A page link as POST /v1/page-shares (or its list) answers it.
+struct PageLink {
+    QString shareId;
+    QString link;
+    QString path;
+    QString audience;
+    QString title;
+};
+// {"path": …, "audience": …, "title": …}; no title when @p title is empty.
+QJsonObject pageLinkRequestBody(const QString &path, const QString &audience, const QString &title);
+// The link of a 200 answer; nothing without a share_id or an http(s) link.
+std::optional<PageLink> pageLinkFromAnswer(const QByteArray &body);
+// The links of a GET /v1/page-shares answer.
+QList<PageLink> pageLinksFromAnswer(const QByteArray &body);
+// What to say when the server made, listed or stopped no page link (status 0: no answer).
+QString pageLinkFailureText(int status, const QByteArray &body);
+// What LinkDialog says about a page link.
+QString pageLinkSentence(const QString &audience, const QString &serverHost, const QString &title, bool live);
+
+// "Share “<title>”" of the Library web page @p path: People on Thoughts or Anyone with the link,
+// each marked "· shared" when the page has that link, and Stop Sharing… when it has one. Choosing
+// an audience puts its link on the clipboard and shows it in a LinkDialog over @p parent. Not
+// modal; it deletes itself when closed.
+class PageShareDialog : public QDialog
+{
+    Q_OBJECT
+public:
+    PageShareDialog(const QString &path, const QString &title, bool live, QWidget *parent = nullptr);
+
+private:
+    // GET /v1/page-shares?path=…: which links the page has.
+    void refresh();
+    void share(const QString &audience);
+    void chooseStop();
+    void stop(const QList<PageLink> &links);
+    void showLinks();
+    void showError(const QString &text);
+
+    QString m_path;
+    QString m_title;
+    bool m_live = false;
+    QList<PageLink> m_links;
+    QCommandLinkButton *m_thoughts = nullptr;
+    QCommandLinkButton *m_anyone = nullptr;
+    QPushButton *m_stop = nullptr;
+    QLabel *m_status = nullptr;
+};
+
+// Share… of a Library web page: the PageShareDialog over @p parent.
+void sharePage(QWidget *parent, const QString &path, const QString &title, bool live);
 
 }
