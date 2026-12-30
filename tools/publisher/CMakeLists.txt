@@ -42,6 +42,7 @@ add_library(thoughtspublisher STATIC
     sourceconflictrecord.cpp
     sourceinventory.cpp
     sourcemerge.cpp
+    foldermoves.cpp
     sourcepublisher.cpp
     sourcereconciliation.cpp
     statelock.cpp

@@ -163,8 +163,8 @@ QList<ProjectAttachment> projectAttachments(const Py::Path &project)
         // uniform_manifest.input_path(project.name, source, "pdf")
         const QString path = Py::posixNormpath(owner + QLatin1Char('/') + source);
         const QStringList parts = path.split(QLatin1Char('/'));
-        if (parts.size() != 5 || parts.at(0) != QLatin1String(".thoughts") || parts.at(1) != QLatin1String("projects")
-            || !Py::isLowerHex(parts.at(2), 64) || (parts.at(3) != QLatin1String("documents") && parts.at(3) != QLatin1String("default")) || !Py::isSafePdfFilename(parts.at(4))) {
+        if (!SourceOwner::isFolderPdf(path) && (parts.size() != 5 || parts.at(0) != QLatin1String(".thoughts") || parts.at(1) != QLatin1String("projects")
+            || !Py::isLowerHex(parts.at(2), 64) || (parts.at(3) != QLatin1String("documents") && parts.at(3) != QLatin1String("default")) || !Py::isSafePdfFilename(parts.at(4)))) {
             Py::raiseValueError(QStringLiteral("PDF inputs must belong to a Project's managed documents directory"));
         }
         attachments.append({filename, source});
@@ -306,6 +306,13 @@ QList<QPair<Py::Path, QString>> supplementalContentCandidates(const Py::Path &do
                 candidates.append({path, asset});
             }
         }
+    }
+    // In a version 6 Project the imported PDFs lie among the folder's own files.
+    if (const QSet<QString> imported = folderPdfs(project); !imported.isEmpty()) {
+        candidates.removeIf([&](const QPair<Py::Path, QString> &candidate) {
+            const std::optional<QString> relative = candidate.first.relativeTo(docsRoot);
+            return relative && imported.contains(*relative);
+        });
     }
     for (const Py::Path &path : explicitExternalPdfCandidates(docsRoot, project)) {
         candidates.append({path, QStringLiteral("external_pdf")});

@@ -292,6 +292,9 @@ QPair<QByteArray, int> mergeFile(const QByteArray &current, const QByteArray &ba
 
 QPair<QByteArray, int> mergeSources(const QByteArray &base, const QByteArray &current, const QByteArray &incoming, const QString &path)
 {
+    if (holdsOtherVersion(path, current) || holdsOtherVersion(path, incoming)) {
+        Py::raiseValueError(QStringLiteral("Project configurations of version 5 and version 6 cannot be merged: ") + path);
+    }
     const std::optional<QByteArray> currentIdentity = semanticIdentity(path, current);
     const std::optional<QByteArray> incomingIdentity = semanticIdentity(path, incoming);
     if (currentIdentity && incomingIdentity) {

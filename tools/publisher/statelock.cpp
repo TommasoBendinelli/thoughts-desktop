@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "statelock.h"
 
+#include "../../part/longpath.h"
+
 #include "pyerror.h"
 
 #include <QElapsedTimer>
@@ -30,7 +32,7 @@ SourceStateLock::SourceStateLock(const Py::Path &state, double timeoutSeconds)
     clock.start();
 #ifdef Q_OS_WIN
     // open("a"): create if missing, share like the C runtime does.
-    HANDLE handle = CreateFileW(lockPath.str().toStdWString().c_str(), FILE_APPEND_DATA | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE handle = CreateFileW(extendedLengthPath(lockPath.str()).toStdWString().c_str(), FILE_APPEND_DATA | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         Py::raiseOsError(EACCES, lockPath.str());

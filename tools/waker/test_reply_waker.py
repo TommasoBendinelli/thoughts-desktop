@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tommaso Bendinelli
 """thoughts-reply-waker with a fake Thoughts server, a fake claude and a fake ~/.claude (made-up sessions and notes)."""
 
+import base64
 import datetime as dt
 import json
 import os
@@ -158,6 +159,9 @@ def make_config(home, **values):
         "antigravity_language_server": str(home / "language_server"),
         "codex_home": str(home / "codex"),
         "codex_cli": str(home / "codex-cli"),
+        # Only the fake OpenCode.
+        "opencode_database": str(home / "opencode.db"),
+        "opencode_service": str(home / "opencode-service.json"),
     }
     base.update(values)
     (home / "waker").mkdir(exist_ok=True)
@@ -2066,6 +2070,227 @@ def test_a_working_codex_chat_is_not_resumed_and_the_pointer_is_queued_once(home
     assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
     assert waker.post_codex(info, text, nonce, {"event": row["id"]})[0] == "retry"
     assert [call[0][0] for call in codex_calls(home)] == ["queue"]
+
+
+# --- OpenCode --------------------------------------------------------------------------------------------------
+
+OPC = "ses_d43aa6fa6ffdlFtReu7Entk3YE"
+OPC_OTHER = "ses_d43abafb5ffefg2i7M0HIXORc6"
+OPC_ARCHIVED = "ses_d4c3cf600ffddXzeIqMyNXaNET"
+
+
+@pytest.fixture
+def opencode_app(home):
+    """A fake OpenCode: its database (a Thoughts section and another one) and its service, which records prompts."""
+    import http.server
+
+    sections = [{"id": "a", "name": "Thoughts App", "sessions": [OPC_OTHER]},
+                {"id": "b", "name": "Thoughts", "sessions": [OPC, OPC_ARCHIVED]}]
+    now = int(time.time() * 1000)
+    with sqlite3.connect(home / "opencode.db") as db:
+        db.execute("create table space (space text, key text, value text, revision integer)")
+        db.execute("insert into space values ('sidebar.sections', 'desktop', ?, 1)", (json.dumps({"v": 1, "sections": sections}),))
+        db.execute("create table session_v2 (id text, title text, directory text, time_updated integer, time_archived integer, agent text, model text, parent_id text)")
+        db.execute("create table kv (key text, value text)")
+        db.executemany("insert into session_v2 (id, title, directory, time_updated, time_archived) values (?, ?, ?, ?, ?)", [
+            (OPC, "RL questions", str(home / "work"), now, None),
+            (OPC_OTHER, "Fix the app", str(home / "work"), now, None),
+            (OPC_ARCHIVED, "Old", str(home / "work"), now, now)])
+    prompts, active, created, models = [], {}, [], []
+
+    class Service(http.server.BaseHTTPRequestHandler):
+        def answer(self, value):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": value}).encode())
+
+        def do_GET(self):
+            self.answer({"/api/session/active": active, "/api/model": models,
+                         "/api/provider": [{"id": "antigravity", "name": "Google Antigravity"}]}[self.path])
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/session":
+                created.append(body)
+            elif self.path == "/api/experimental/space/write":
+                with sqlite3.connect(home / "opencode.db") as db:
+                    db.executemany("insert into space values (:space, :key, :value, 2)", body["changes"])
+            elif self.path.endswith("/model"):
+                with sqlite3.connect(home / "opencode.db") as db:
+                    db.execute("update session_v2 set model = ? where id = ?", (json.dumps(body["model"]), self.path.split("/")[3]))
+                prompts.append((self.path, None, body))
+                self.send_response(204)
+                self.end_headers()
+                return
+            else:
+                prompts.append((self.path, self.headers["Authorization"], body))
+            self.answer({})
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Service)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    (home / "opencode-service.json").write_text(json.dumps(
+        {"url": f"http://127.0.0.1:{server.server_port}", "pid": os.getpid(), "password": "secret"}))
+    yield types.SimpleNamespace(prompts=prompts, active=active, created=created, models=models)
+    server.shutdown()
+    server.server_close()
+
+
+def test_only_the_sessions_in_opencodes_thoughts_section_are_registered(home, opencode_app):
+    waker = make_waker(home, opencode_computer="Mac")
+    [new, record] = waker.registration()["sessions"]
+    assert (new["session_id"], new["kind"], new["title"]) == ("ses_new_laptop", "opencode_new", "New session on Mac")
+    assert new["wakeable"] is True and new["state"] == "closed"
+    assert record["session_id"] == OPC and record["kind"] == "opencode" and record["title"] == "RL questions"
+    assert record["wakeable"] is True and record["state"] == "idle"
+    opencode_app.active[OPC] = {"type": "running"}
+    assert waker.registration()["sessions"][1]["state"] == "busy"
+    # Not offered while OpenCode does not run.
+    (home / "opencode-service.json").unlink()
+    [new, record] = waker.registration()["sessions"]
+    assert new["wakeable"] is False
+    assert record["wakeable"] is False and waker.sessions.info(OPC).why_not == "OpenCode is not running"
+
+
+def test_a_page_is_posted_whole_into_the_opencode_session(home, opencode_app):
+    thoughts = FakeThoughts()
+    thoughts.notes_list = [{"note_id": PAGE, "title": "RL Notes · page 4", "message": "Why is this biased?",
+                            "media_type": "image/jpeg", "origin": {"own_page": True, "document_name": "RL Notes"}}]
+    thoughts.image = lambda note_id: b"picture"
+    waker = make_waker(home, thoughts)
+    row = copy_row(OPC)
+    waker.state.add_event({"id": row["id"], "kind": "page", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", OPC, "It is yours."))
+    # Answered in that chat: delivered is done, and no note is waited for.
+    assert waker.state.event(row["id"])["status"] == "done"
+    [(path, login, body)] = opencode_app.prompts
+    assert path == f"/api/session/{OPC}/prompt" and login == "Basic " + base64.b64encode(b"opencode:secret").decode()
+    assert body["id"] == "msg_" + PAGE.replace("-", "") and body["text"] == "RL Notes · page 4\n\nWhy is this biased?"
+    assert body["files"] == [{"uri": "data:image/jpeg;base64," + base64.b64encode(b"picture").decode(), "name": "page"}]
+
+
+def test_a_page_for_opencode_is_tried_again_while_it_does_not_run(home, opencode_app):
+    (home / "opencode-service.json").unlink()
+    waker = make_waker(home)
+    row = copy_row(OPC)
+    status, detail = waker.wake(row, json.loads(row["payload"]), Decision("deliver", OPC, "x"), {})
+    assert (status, detail) == ("retry", "OpenCode is not running") and opencode_app.prompts == []
+
+
+def new_session_page(waker, thoughts, page, **origin):
+    """A page for a new session, delivered; its status."""
+    thoughts.notes_list.append({"note_id": page, "title": "RL Notes · page 4", "message": "Why?",
+                                "origin": {"own_page": True, "document_name": "RL Notes", **origin}})
+    row = {**copy_row("ses_new_laptop"), "id": f"page:{page}"}
+    row["payload"] = json.dumps({**json.loads(row["payload"]), "note_id": page})
+    waker.state.add_event({"id": row["id"], "kind": "page", "payload": json.loads(row["payload"])})
+    waker.deliver(row, Decision("deliver", "ses_new_laptop", "It is yours."))
+    return waker.state.event(row["id"])["status"]
+
+
+def test_a_page_starts_a_session_in_the_thoughts_section(home, opencode_app):
+    model = {"id": "gemini-helium", "providerID": "antigravity", "variant": "high"}
+    with sqlite3.connect(home / "opencode.db") as db:
+        db.execute("update session_v2 set agent = 'build', model = ? where id = ?", (json.dumps(model), OPC))
+    (home / "work").mkdir(exist_ok=True)
+    thoughts = FakeThoughts()
+    thoughts.image = lambda note_id: b"picture"
+    waker = make_waker(home, thoughts)
+    chosen = "ses_0190a00000007000800000000000000b"
+    assert new_session_page(waker, thoughts, PAGE, new_session_id=chosen) == "done"
+    # As the group's last used session: its folder, agent and model.
+    assert opencode_app.created == [
+        {"id": chosen, "location": {"directory": str(home / "work")}, "agent": "build", "model": model}]
+    # In the group at once, before the desktop app takes the edit in.
+    assert waker.sessions.opencode.section() == [OPC, OPC_ARCHIVED, chosen]
+    # The next page of the same Send goes to the same session, which stays once in the group.
+    second = PAGE[:-1] + ("0" if PAGE[-1] != "0" else "1")
+    assert new_session_page(waker, thoughts, second, new_session_id=chosen) == "done"
+    assert [path for path, _, _ in opencode_app.prompts] == [f"/api/session/{chosen}/prompt"] * 2
+    assert waker.sessions.opencode.section() == [OPC, OPC_ARCHIVED, chosen]
+    assert len(thoughts.registrations) == 2
+
+
+def test_the_first_session_on_a_computer_makes_the_section(home, opencode_app):
+    with sqlite3.connect(home / "opencode.db") as db:
+        db.execute("delete from space")
+    thoughts = FakeThoughts()
+    thoughts.image = lambda note_id: b"picture"
+    waker = make_waker(home, thoughts, opencode_folder=str(home))
+    # An id that is none is not used: the page names the session.
+    assert new_session_page(waker, thoughts, PAGE, new_session_id="../x") == "done"
+    started = "ses_" + PAGE.replace("-", "")
+    assert opencode_app.created == [{"id": started, "location": {"directory": str(home)}}]
+    [group] = waker.sessions.opencode.groups()
+    assert group["name"] == "Thoughts" and group["sessions"] == [started]
+
+
+def test_the_phones_edits_count_before_the_desktop_app_takes_them_in(home, opencode_app):
+    opencode = make_waker(home).sessions.opencode
+    edits = [{"kind": "move", "group": "b", "sessions": [OPC_OTHER]}, {"kind": "remove", "group": "b", "sessions": [OPC]},
+             {"kind": "move", "group": "gone", "sessions": [OPC_ARCHIVED]}, {"kind": "create", "group": "b", "name": "x", "sessions": [OPC]}]
+    with sqlite3.connect(home / "opencode.db") as db:
+        for number, edit in enumerate(edits):
+            db.execute("insert into space values ('sidebar.sections', ?, ?, 2)", (f"phone.{number}.x", json.dumps(edit)))
+        db.execute("insert into space values ('sidebar.sections', 'phone.9.x', null, 2)")
+    assert opencode.groups() == [{"id": "b", "name": "Thoughts", "sessions": [OPC_ARCHIVED, OPC_OTHER]}]
+
+
+def offered(model, provider="antigravity", takes=("text", "image")):
+    return {"id": model, "providerID": provider, "name": model.title(), "enabled": True, "capabilities": {"input": list(takes)}}
+
+
+def test_the_phone_is_told_each_chats_model_its_conversations_and_the_models(home, opencode_app):
+    opencode_app.models[:] = [offered("opus", "claude-agent"), offered("words-only", takes=["text"]),
+                              offered("never-used", "openrouter"), offered("gemini"), offered("used/once", "openrouter")]
+    conversation = "0190a000-0000-4000-8000-0000000000c4"
+    with sqlite3.connect(home / "opencode.db") as db:
+        db.execute("update session_v2 set model = ? where id = ?", (json.dumps({"id": "gemini", "providerID": "antigravity"}), OPC))
+        db.execute("update session_v2 set model = ?, time_updated = 1 where id = ?",
+                   (json.dumps({"id": "used/once", "providerID": "openrouter"}), OPC_OTHER))
+        db.executemany("insert into kv values (?, ?)", [
+            (f"plugin:6e:session:{OPC}", json.dumps({"sid": conversation, "cwd": "/"})),
+            (f"plugin:6f:sessions/{OPC}", json.dumps({"claudeSessionID": STUDY})),
+            (f"plugin:6f:grant:{OPC}", json.dumps({"sid": CDX})), (f"plugin:6e:session:{OPC_OTHER}", json.dumps({"sid": CDX}))])
+    records = [record for record in make_waker(home).registration()["sessions"] if record["kind"] in ("opencode_chat", "opencode_model")]
+    assert not any(record["wakeable"] for record in records) and {record["state"] for record in records} == {"closed"}
+    chats = {record["session_id"]: (record["title"], record["folder"]) for record in records if record["kind"] == "opencode_chat"}
+    assert chats["ses_chat_ses_new_laptop"] == ("antigravity/gemini", None)
+    assert chats[f"ses_chat_{OPC}"] == ("antigravity/gemini", f"{conversation} {STUDY}")
+    # The ones used last first; no model that takes no picture, and OpenRouter's only when used before.
+    assert [(record["session_id"], record["title"], record["folder"]) for record in records if record["kind"] == "opencode_model"] == [
+        ("ses_model_antigravity/gemini", "Gemini", "Google Antigravity"), ("ses_model_openrouter/used/once", "Used/Once", "openrouter"),
+        ("ses_model_claude-agent/opus", "Opus", "claude-agent")]
+
+
+def test_a_page_switches_its_chat_to_the_model_it_names(home, opencode_app):
+    opencode_app.models[:] = [offered("opus", "claude-agent"), offered("gemini")]
+    high = {"id": "opus", "providerID": "claude-agent", "variant": "high"}
+    with sqlite3.connect(home / "opencode.db") as db:
+        db.execute("update session_v2 set model = ? where id = ?", (json.dumps({"id": "gemini", "providerID": "antigravity"}), OPC))
+        db.execute("update session_v2 set model = ? where id = ?", (json.dumps(high), OPC_OTHER))
+    thoughts = FakeThoughts()
+    thoughts.image = lambda note_id: b"picture"
+    waker = make_waker(home, thoughts)
+    row = copy_row(OPC)
+
+    def send(model):
+        thoughts.notes_list[:] = [{"note_id": PAGE, "title": "Page", "message": "Why?", "origin": {"own_page": True, "model": model}}]
+        opencode_app.prompts.clear()
+        status = waker.wake(row, json.loads(row["payload"]), Decision("deliver", OPC, "x"), {})
+        return status[0], [(path.rsplit("/", 1)[1], body.get("model")) for path, _, body in opencode_app.prompts]
+
+    # Before the message, with the effort it was last used with here; not again when the chat already uses it.
+    assert send("claude-agent/opus") == ("done", [("model", high), ("prompt", None)])
+    assert send("claude-agent/opus") == ("done", [("prompt", None)])
+    # A model that is gone: the message does not go to another one.
+    assert send("antigravity/gone") == ("retry", [])
+
+
+def test_no_new_session_is_offered_without_opencode(home):
+    assert make_waker(home).registration()["sessions"] == []
 
 
 def test_busy_reader_handoff_skips_wait_and_duplicate(home, monkeypatch):

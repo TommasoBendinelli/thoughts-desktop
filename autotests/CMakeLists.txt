@@ -180,6 +180,12 @@ if(BUILD_DESKTOP)
         LINK_LIBRARIES Qt6::Core Qt6::Sql Qt6::Test Qt6::Widgets thoughtsdesktopsync thoughtsplatform
     )
 
+    # Projects without a default folder (schema version 6), in the app and the publisher.
+    ecm_add_test(projectmanifestv6test.cpp
+        TEST_NAME "projectmanifestv6test"
+        LINK_LIBRARIES Qt6::Core Qt6::Sql Qt6::Test Qt6::Widgets thoughtsdesktopsync thoughtsplatform thoughtspublisher
+    )
+
     ecm_add_test(sourcefoldernamestest.cpp
         TEST_NAME "sourcefoldernamestest"
         LINK_LIBRARIES Qt6::Core Qt6::Test
@@ -195,6 +201,16 @@ if(BUILD_DESKTOP)
         TEST_NAME "sourcefoldermigrationtest"
         LINK_LIBRARIES Qt6::Core Qt6::Sql Qt6::Test Qt6::Widgets thoughtsdesktopsync thoughtsplatform thoughtspublisher
     )
+
+    # Following the server's move to one kind of source folder.
+    ecm_add_test(foldermovemigrationtest.cpp
+        TEST_NAME "foldermovemigrationtest"
+        LINK_LIBRARIES Qt6::Core Qt6::Sql Qt6::Test Qt6::Widgets thoughtsdesktopsync thoughtsplatform thoughtspublisher
+    )
+    # tools/publisher/tests/folder_moves_server.py runs it against a real server.
+    add_executable(foldermovescheck foldermovescheck.cpp)
+    ecm_mark_nongui_executable(foldermovescheck)
+    target_link_libraries(foldermovescheck Qt6::Core Qt6::Sql Qt6::Widgets thoughtsdesktopsync thoughtsplatform thoughtspublisher)
 
     ecm_add_test(pdflinkoverridetest.cpp
         TEST_NAME "pdflinkoverridetest"
@@ -620,7 +636,7 @@ ecm_add_test(projectconfigurationcachetest.cpp
 
 ecm_add_test(sourceownertest.cpp
     TEST_NAME "sourceownertest"
-    LINK_LIBRARIES Qt6::Core Qt6::Test
+    LINK_LIBRARIES Qt6::Core Qt6::Test thoughtsplatform
 )
 
 # A docs folder's HTML pages kept in step with Fedora's page list (tools/publisher/htmlpages.cpp).

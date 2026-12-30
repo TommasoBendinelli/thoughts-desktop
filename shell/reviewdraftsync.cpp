@@ -146,7 +146,6 @@ void ReviewDraftSync::write(const QString &cardId, const QStringList &tags, cons
     const QString cardKey = key(cardId);
     if (cardKey.isEmpty() || m_stopped) return;
     Card &card = m_cards[cardKey];
-    card.editing = false;
     const Write next{false, {}, tags, note, basedOnAnswerAt.isValid() ? basedOnAnswerAt.toUTC() : QDateTime()};
     // The same content is on its way already.
     if ((card.reply && card.sending == next && !card.pending) || (card.pending == next && !card.failed)) return;
@@ -160,7 +159,6 @@ void ReviewDraftSync::remove(const QString &cardId, const QString &reason)
     const QString cardKey = key(cardId);
     if (cardKey.isEmpty() || m_stopped) return;
     Card &card = m_cards[cardKey];
-    card.editing = false;
     const Write next{true, reason.isEmpty() ? clearedReason() : reason, {}, {}, {}};
     if ((card.reply && card.sending == next && !card.pending) || (card.pending == next && !card.failed)) return;
     card.pending = next;
@@ -175,13 +173,6 @@ void ReviewDraftSync::fetch(const QString &cardId)
     if (m_fetching.value(cardKey)) return;
     m_fetchWaiting.insert(cardKey);
     proceed();
-}
-
-void ReviewDraftSync::setEditing(const QString &cardId)
-{
-    const QString cardKey = key(cardId);
-    if (cardKey.isEmpty()) return;
-    m_cards[cardKey].editing = true;
 }
 
 bool ReviewDraftSync::busy(const QString &cardId) const
@@ -378,7 +369,7 @@ void ReviewDraftSync::dropWaiting(const QString &why)
         if (card.pending) ++dropped;
         card.pending.reset();
         card.failed = false;
-        if (!card.reply && !card.editing) card.held.reset();
+        if (!card.reply) card.held.reset();
     }
     dropped += int(m_fetchWaiting.size());
     m_fetchWaiting.clear();
@@ -614,7 +605,6 @@ void ReviewDraftSync::hear(const Draft &change)
         // What waits to be written is dropped (it would bring the draft of an answered card back).
         card.pending.reset();
         card.failed = false;
-        card.editing = false;
         card.held.reset();
         card.sequence = qMax(card.sequence, change.sequence);
         ++card.generation;

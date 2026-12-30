@@ -369,6 +369,7 @@ private Q_SLOTS:
     void updateCommentsOverviewPendingChanges(const QJsonObject &snapshot);
     void applyCommentsOverviewFedoraProjections();
     void applyCommentsOverviewPendingChanges();
+    void handleTabManualSyncState(int state, const QString &message, const QString &details);
     void updateCommentsOverviewManualSyncState(int state, const QString &message, const QString &details);
     void updateSyncOperationProgress(const QString &traceId, const QString &phase, qint64 transferredBytes, qint64 totalBytes, const QString &message);
     void updateSyncOperationTransferProgress(const QString &traceId, const QJsonObject &absoluteSnapshot);
@@ -426,8 +427,11 @@ private:
         QString toolTip;
         QIcon icon;
         bool sidebarVisible = false;
+        bool sidebarRefreshPending = false;
     };
 
+    void scheduleSidebarReviewCards(const QJsonObject &projections);
+    void startSidebarReviewCards();
     Shell(KParts::ReadWritePart *initialPart, const QString &serializedOptions);
     void saveRecents();
     void setupAccel();
@@ -663,6 +667,10 @@ private:
     // thoughtsctl link-conversation: links an agent conversation to a Project (part/agentconversations.h).
     QJsonObject linkConversationCommand(const QJsonObject &request);
     QJsonObject libraryProjectCommand(const QJsonObject &request);
+    // `thoughtsctl move-document`: the Library's Move to project… (and Move PDF to different project)
+    // for an agent the user asked. Answers once the server has planned the move, at the latest after
+    // MovePlanTimeoutMs; without confirm it only says what the move does.
+    void moveDocumentCommand(const QJsonObject &request, std::function<void(const QJsonObject &answer)> answer);
     // `thoughtsctl accept-proposals`: an agent the user told to apply its proposals accepts them as
     // Accept in the Comments view does (decide-proposal for each, found in the Library by id).
     QJsonObject acceptProposalsCommand(const QJsonObject &request);
@@ -783,6 +791,7 @@ private:
         KParts::ReadWritePart *part;
         bool printEnabled;
         bool closeEnabled;
+        QString sidebarRefreshPath;
     };
     QList<TabState> m_tabs;
     struct NavigationLocation {
@@ -806,6 +815,8 @@ private:
     bool m_fedoraProjectionsUpdateScheduled = false;
     // The projections last applied, to recognise changes that touch only agent conversations.
     QJsonObject m_appliedFedoraProjections;
+    std::optional<QJsonObject> m_pendingSidebarProjections;
+    bool m_sidebarRefreshRunning = false;
     bool m_agentConversationBackfillRunning = false;
     bool m_pendingChangesUpdateScheduled = false;
     QAction *m_pdfLibraryWidgetAction = nullptr;

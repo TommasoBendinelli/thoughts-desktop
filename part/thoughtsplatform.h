@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 class QFileInfo;
 
 // Operating-system services that Thoughts needs beyond Qt. Windows code lives
@@ -66,6 +68,12 @@ QString fileStamp(const QString &path);
 // antivirus, refuses the replace, so it retries for about half a second.
 bool replaceFileContents(const QString &path, const QByteArray &bytes);
 
+// Runs a rename or removal, on Windows again for up to two seconds while it fails: the indexer or
+// antivirus holds a file for a moment after it was written.
+bool withRetries(const std::function<bool()> &operation);
+// QFile::remove, also of a read-only file, which Windows refuses to remove.
+bool removeFile(const QString &path);
+
 // Flushes a file's data to stable storage (fsync or FlushFileBuffers).
 bool flushToDisk(int fileDescriptor);
 // Makes a directory's entries durable (fsync of the directory on Unix; NTFS
@@ -89,8 +97,10 @@ QString resolvedFilePath(const QString &path);
 // opened through the old target stay open.
 bool replaceDirectoryLink(const QString &link, const QString &target, QString *error = nullptr);
 
-// Whether another process has a file below directory open in a way that stops
-// it from being removed. Windows only; elsewhere open files can be unlinked
+// Whether a program (this one too) has the file open in a way that stops it from being moved or
+// removed. Windows only; false elsewhere.
+bool fileInUse(const QString &path);
+// The same for any file below directory. Windows only; elsewhere open files can be unlinked
 // and the answer is false.
 bool directoryHasFilesInUse(const QString &directory);
 

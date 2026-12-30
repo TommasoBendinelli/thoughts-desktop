@@ -127,13 +127,8 @@ bool isCut(const QString &id);
 QStringList newPair();
 }
 
-// The pending proposal `id` in the sources of the Library `docsRoot`: its
-// canonical path and parse, searched in the .tex/.md/.markdown files of the
-// docs-* folders and of the Projects' default folders (.thoughts/projects/
-// <hex>/default or /documents), outside their hidden and generated parts
-// (build/, tmp/, ...). Other hidden folders hold staging copies and
-// snapshots, never a pending half. `found` is false when none has it;
-// `ambiguous` when more than one valid wrapper does.
+// A wrapper in a Sync-managed source. A broken wrapper reserves its ID
+// (path is set) but cannot be decided (found is false).
 struct AgentProposalLocation {
     bool found = false;
     bool ambiguous = false;
@@ -141,7 +136,14 @@ struct AgentProposalLocation {
     QByteArray bytes;
     AgentProposedEdit proposal;
 };
-AgentProposalLocation locateAgentProposal(const QString &docsRoot, const QString &id, const QStringList &skipPaths = {});
+struct AgentProposalSearch {
+    QSet<QString> managedSources; // relative paths for history observations
+    QHash<QString, AgentProposalLocation> matches;
+    QString readError; // invalidates all matches
+};
+// One discovery for all IDs in a request. `skip` is the canonical path
+// already parsed by a writer or the source of a move's first half.
+AgentProposalSearch findManagedProposals(const QString &docsRoot, const QSet<QString> &ids, const QString &skip = {});
 
 // §3.2.
 bool isValidAgentProposalTimestamp(const QString &value);
@@ -192,8 +194,11 @@ int generatedAgentProposalPartLine(const QString &path, const QString &text);
 bool reachesGeneratedAgentProposalPart(int firstLine, int endLine, int generatedLine);
 
 // Observations are durable metadata; they never replace the live TeX proposal.
+// Writers supply the relative paths from their current Sync discovery so a
+// former source outside the Library cannot make an ID ambiguous.
 bool observeAgentProposalSource(const QString &docsRoot, const QString &sourcePath, const QByteArray &source,
-                                QString *error = nullptr, QHash<QString, QJsonObject> *latestBatch = nullptr);
+                                QString *error = nullptr, QHash<QString, QJsonObject> *latestBatch = nullptr,
+                                const QSet<QString> *managedSources = nullptr);
 
 // How a local decision is recorded (§10.5): every decided wrapper gets a
 // decision claim in the desktop sync database, written before the source.

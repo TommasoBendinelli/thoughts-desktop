@@ -1909,27 +1909,47 @@ std::optional<DesktopVerifiedObject> DesktopSyncStore::verifiedObject(const QStr
 
 bool DesktopSyncStore::upsertVerifiedObject(const DesktopVerifiedObject &object, QString *error)
 {
+    return upsertVerifiedObjects({object}, error);
+}
+
+bool DesktopSyncStore::upsertVerifiedObjects(const QList<DesktopVerifiedObject> &objects, QString *error)
+{
     clearError(error);
-    if (!validSha256(object.sha256) || object.sizeBytes < 0 || object.kind.trimmed().isEmpty()) {
-        return fail(error, QStringLiteral("invalid verified desktop object"));
-    }
+    if (objects.isEmpty()) return true;
     QSqlDatabase database = databaseFor(m_connectionName);
     if (!database.isValid() || !database.isOpen()) {
         return fail(error, QStringLiteral("desktop synchronization store is not open"));
     }
+    // SQLite already wraps one statement in a transaction. A generation
+    // needs just one durable commit as well, even with hundreds of PDFs.
+    const bool batch = objects.size() > 1;
+    if (batch && !database.transaction()) return fail(error, database.lastError().text());
+    const auto rollback = [&](const QString &message) {
+        if (batch) database.rollback();
+        return fail(error, message);
+    };
     QSqlQuery query(database);
-    query.prepare(
+    if (!query.prepare(
         QStringLiteral("INSERT INTO desktop_verified_objects(sha256, size_bytes, kind, semantic_role, owning_publication, verified_at_ms, metadata_json) VALUES(?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT(sha256) DO UPDATE SET size_bytes=excluded.size_bytes, kind=excluded.kind, semantic_role=excluded.semantic_role, owning_publication=excluded.owning_publication, verified_at_ms=excluded.verified_at_ms, "
-                       "metadata_json=excluded.metadata_json"));
-    query.addBindValue(object.sha256);
-    query.addBindValue(object.sizeBytes);
-    query.addBindValue(object.kind.trimmed());
-    query.addBindValue(object.semanticRole.isNull() ? QStringLiteral("") : object.semanticRole.trimmed());
-    query.addBindValue(object.owningPublication.isNull() ? QStringLiteral("") : object.owningPublication.trimmed());
-    query.addBindValue(object.verifiedAtMs > 0 ? object.verifiedAtMs : QDateTime::currentMSecsSinceEpoch());
-    query.addBindValue(jsonText(object.metadata));
-    return query.exec() || fail(error, query.lastError().text());
+                       "metadata_json=excluded.metadata_json"))) {
+        return rollback(query.lastError().text());
+    }
+    for (const DesktopVerifiedObject &object : objects) {
+        if (!validSha256(object.sha256) || object.sizeBytes < 0 || object.kind.trimmed().isEmpty()) {
+            return rollback(QStringLiteral("invalid verified desktop object"));
+        }
+        query.bindValue(0, object.sha256);
+        query.bindValue(1, object.sizeBytes);
+        query.bindValue(2, object.kind.trimmed());
+        query.bindValue(3, object.semanticRole.isNull() ? QStringLiteral("") : object.semanticRole.trimmed());
+        query.bindValue(4, object.owningPublication.isNull() ? QStringLiteral("") : object.owningPublication.trimmed());
+        query.bindValue(5, object.verifiedAtMs > 0 ? object.verifiedAtMs : QDateTime::currentMSecsSinceEpoch());
+        query.bindValue(6, jsonText(object.metadata));
+        if (!query.exec()) return rollback(query.lastError().text());
+    }
+    if (batch && !database.commit()) return rollback(database.lastError().text());
+    return true;
 }
 
 QList<DesktopLogicalOperation> DesktopSyncStore::logicalOperations(bool includeAcknowledged, QString *error) const

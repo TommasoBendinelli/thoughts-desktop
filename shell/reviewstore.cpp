@@ -2212,11 +2212,15 @@ QString ReviewStore::rootPath() const
     return QDir(m_docsRoot).filePath(QStringLiteral("reviews"));
 }
 
-QList<QJsonObject> ReviewStore::records(const QString &entityType, const QString &collection, const QString &idField, QStringList *errors, const QString &pdfStem,
+QList<QJsonObject> ReviewStore::records(const QString &entityType, const QString &collection, const QString &idField, QStringList *errors, const QSet<QString> &pdfStems,
                                        const QJsonObject *projectionSnapshot) const
 {
     if (!m_readOnly) flushQueueActions();
     QList<QJsonObject> source;
+    const auto selected = [&](const QJsonObject &record) {
+        return pdfStems.isEmpty() || entityType != QLatin1String("review_card")
+            || pdfStems.contains(objectString(primaryObject(record), QStringLiteral("pdf_stem")));
+    };
     if (m_projectionProvider) {
         const QJsonObject projections = projectionSnapshot ? *projectionSnapshot : m_projectionProvider();
         const QString prefix = entityType + QLatin1Char('\n') + collection + QLatin1Char('\n');
@@ -2225,8 +2229,7 @@ QList<QJsonObject> ReviewStore::records(const QString &entityType, const QString
                 continue;
             }
             const QJsonObject record = iterator.value().toObject();
-            if (!pdfStem.isEmpty() && entityType == QLatin1String("review_card")
-                && objectString(primaryObject(record), QStringLiteral("pdf_stem")) != pdfStem) continue;
+            if (!selected(record)) continue;
             const QString entityId = objectString(record, idField);
             if (entityId.isEmpty() || iterator.key().mid(prefix.size()) != entityId) {
                 if (errors) {
@@ -2246,9 +2249,7 @@ QList<QJsonObject> ReviewStore::records(const QString &entityType, const QString
                 if (operation.value(QStringLiteral("entity_type")).toString() != entityType
                     || operation.value(QStringLiteral("collection")).toString() != collection) continue;
                 const auto record = operation.value(QStringLiteral("payload")).toObject();
-                if (entityType != QLatin1String("review_card") || pdfStem.isEmpty()
-                    || objectString(primaryObject(record), QStringLiteral("pdf_stem")) == pdfStem)
-                    source.append(record);
+                if (selected(record)) source.append(record);
             }
         } else if (!m_outbox && entityType == QLatin1String("review_event")) {
             source.append(readObjectsBelow(QDir(rootPath()).filePath(collection), errors));
@@ -2256,11 +2257,7 @@ QList<QJsonObject> ReviewStore::records(const QString &entityType, const QString
     } else {
         // Tag groups share the review-tags collection with merges but not their local folder.
         source = readObjectsBelow(QDir(rootPath()).filePath(entityType == ReviewTags::groupsEntityType() ? groupsFolder() : collection), errors);
-        if (!pdfStem.isEmpty() && entityType == QLatin1String("review_card")) {
-            source.removeIf([&](const QJsonObject &record) {
-                return objectString(primaryObject(record), QStringLiteral("pdf_stem")) != pdfStem;
-            });
-        }
+        if (!pdfStems.isEmpty()) source.removeIf([&](const QJsonObject &record) { return !selected(record); });
     }
 
     if (entityType == QLatin1String("review_event")) {
@@ -2991,7 +2988,13 @@ quint64 ReviewStore::guiThreadFullLoads()
 QList<ReviewCard> ReviewStore::cards(QStringList *errors, const QString &pdfStem) const
 {
     if (pdfStem.isEmpty() && QThread::isMainThread()) ++guiThreadFullCardLoads;
-    return loadCards(errors, pdfStem, nullptr);
+    return loadCards(errors, pdfStem.isEmpty() ? QSet<QString>{} : QSet<QString>{pdfStem}, nullptr);
+}
+
+QList<ReviewCard> ReviewStore::cardsForDocuments(const QSet<QString> &pdfStems, QStringList *errors) const
+{
+    if (pdfStems.isEmpty()) return {};
+    return loadCards(errors, pdfStems, nullptr);
 }
 
 QList<ReviewCard> ReviewStore::cardsWithIds(const QSet<QString> &cardIds, QStringList *errors) const
@@ -3000,9 +3003,9 @@ QList<ReviewCard> ReviewStore::cardsWithIds(const QSet<QString> &cardIds, QStrin
     return loadCards(errors, {}, &cardIds);
 }
 
-QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QString &pdfStem, const QSet<QString> *onlyIds) const
+QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QSet<QString> &pdfStems, const QSet<QString> *onlyIds) const
 {
-    QList<QJsonObject> cardRecords = records(QStringLiteral("review_card"), QStringLiteral("cards"), QStringLiteral("card_id"), errors, pdfStem);
+    QList<QJsonObject> cardRecords = records(QStringLiteral("review_card"), QStringLiteral("cards"), QStringLiteral("card_id"), errors, pdfStems);
     if (onlyIds) cardRecords.removeIf([onlyIds](const QJsonObject &record) { return !onlyIds->contains(objectString(record, QStringLiteral("card_id"))); });
     QSet<QString> cardIds;
     for (const auto &record : cardRecords) cardIds.insert(objectString(record, QStringLiteral("card_id")));
@@ -3011,7 +3014,7 @@ QList<ReviewCard> ReviewStore::loadCards(QStringList *errors, const QString &pdf
     const QJsonObject *shared = m_projectionProvider ? &snapshot : nullptr;
     QList<QJsonObject> allEvents = records(QStringLiteral("review_event"), QStringLiteral("events"), QStringLiteral("event_id"), errors, {}, shared);
     allEvents.removeIf(isInferredSourceDeletion);
-    if (!pdfStem.isEmpty() || onlyIds) allEvents.removeIf([&](const QJsonObject &event) {
+    if (!pdfStems.isEmpty() || onlyIds) allEvents.removeIf([&](const QJsonObject &event) {
         return !cardIds.contains(objectString(event, QStringLiteral("card_id")));
     });
     // History includes queue actions; scheduling deliberately folds only review marks.

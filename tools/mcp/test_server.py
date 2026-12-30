@@ -80,7 +80,7 @@ print(json.dumps(result))
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
+                    self.assertEqual({t.name for t in tools}, {'open_document', 'open_agent_notes', 'start_sync', 'create_proposal', 'create_proposals', 'revise_proposal', 'revise_proposals', 'remove_proposal', 'create_review_card', 'create_pdf_review_card', 'move_review_card', 'merge_review_cards', 'create_project', 'import_pdf', 'add_document', 'remove_document', 'move_document', 'set_document_published', 'accept_proposals', 'list_review_cards',
                                                                'search_review_cards', 'knowledge_profile',
                                                                'send_note', 'list_notes', 'list_note_replies', 'get_note_reply', 'get_note', 'get_edit_context', 'link_conversation',
                                                                'note_rules', 'mental_model', 'own_topic', 'release_topic',
@@ -1460,6 +1460,21 @@ class AgentConversationTest(unittest.IsolatedAsyncioTestCase):
         result = await self.server.remove_document(project='Distillation', document='notes.md', user_request='please delete notes.md')
         self.assertEqual(result.structuredContent['error_code'], 'app_update_required')
         self.assertIn('Do not change the files', result.structuredContent['message'])
+
+    async def test_move_document_goes_through_the_app(self):
+        """move_document previews, then confirms with the preview's digest; never remove_document and add_document."""
+        self.fake_command({'schema_version': 1, 'accepted': True, 'terminal': True, 'state': 'preview', 'plan_digest': 'd1', 'warnings': []})
+        move = dict(project='Concepts', document='notes.md', destination='Course', user_request='move notes to Course')
+        result = await self.server.move_document(**move)
+        self.assertEqual(result.structuredContent['plan_digest'], 'd1')
+        await self.server.move_document(**move, confirm=True, plan_digest='d1', destination_path='notes/n2.md')
+        requests = [(args[0], payload) for args, payload in self.calls if args[0] != 'link-conversation']
+        self.assertEqual(requests, [('move-document', {**move, 'confirm': False}),
+                                    ('move-document', {**move, 'confirm': True, 'plan_digest': 'd1', 'destination_path': 'notes/n2.md'})])
+        # An app from before the command: update it, never move the files by hand.
+        self.fake_command(error=RuntimeError('error: usage: thoughtsctl <open PDF ...>'))
+        result = await self.server.move_document(**move)
+        self.assertEqual(result.structuredContent['error_code'], 'app_update_required')
 
     async def test_project_tools_go_through_the_app(self):
         """create_project and import_pdf use the app's Add project and Import document, never the files."""

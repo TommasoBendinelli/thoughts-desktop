@@ -8258,6 +8258,21 @@ QVariantMap Part::documentSyncStatus(const QString &target) const
     return status.toVariantMap();
 }
 
+QVariantMap Part::documentSyncOverview(const QStringList &targets) const
+{
+    QVariantMap rows;
+    if (!m_fedoraRepository || targets.isEmpty()) return rows;
+    const auto builds = m_fedoraRepository->documentBuildStatuses(targets);
+    for (auto it = builds.cbegin(); it != builds.cend(); ++it) {
+        rows.insert(it.key(), QVariantMap {
+            {QStringLiteral("pending"), documentSyncStatus(it.key())},
+            {QStringLiteral("activity"), it->activity.toVariantMap()},
+            {QStringLiteral("render"), it->renderStatus.toVariantMap()},
+        });
+    }
+    return rows;
+}
+
 QVariantMap Part::globalPendingChanges() const
 {
     QJsonObject status = m_fedoraRepository ? m_fedoraRepository->pendingChanges() : QJsonObject();

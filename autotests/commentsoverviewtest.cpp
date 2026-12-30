@@ -623,6 +623,7 @@ private Q_SLOTS:
     void testImportedIgnoreFilesStayWithTheirRepositories();
     void testFailedProjectShowsWarningInLibrary();
     void testSourceFileRenameAndDelete();
+    void testVersion6ProjectWithoutFolders();
     void testWebsiteImportPersistence();
     void testRefusedImportIsTakenBack();
     void testServerImportSourceLink();
@@ -5238,6 +5239,84 @@ void CommentsOverviewTest::testSourceFileRenameAndDelete()
     QVERIFY(!overview.createSourceFile(folder, QStringLiteral(".hidden"), QStringLiteral("md")).isEmpty());
     QVERIFY(!overview.createSourceFile(folder, QStringLiteral(" "), QStringLiteral("md")).isEmpty());
     QVERIFY(!QFileInfo::exists(QFileInfo(folder).dir().filePath(QStringLiteral("escape.md"))));
+}
+
+void CommentsOverviewTest::testVersion6ProjectWithoutFolders()
+{
+    // docs/one-folder-kind.md of the server: a version 6 Project has docs-* folders only, and none
+    // before its first document. Its first note asks for the folder and arrives in it.
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString id = QStringLiteral("new:reading"), folder = QStringLiteral("docs-reading-aaaaaa");
+    const auto uid = [] { return QUuid::createUuid().toString(QUuid::WithoutBraces); };
+    QJsonObject configuration{{QStringLiteral("schema_version"), 6}, {QStringLiteral("kind"), QStringLiteral("thoughts-project")}, {QStringLiteral("id"), id},
+        {QStringLiteral("name"), QStringLiteral("Reading")}, {QStringLiteral("source_folders"), QJsonArray{}}, {QStringLiteral("documents"), QJsonArray{}},
+        {QStringLiteral("rendering"), QJsonObject{}}, {QStringLiteral("document_names"), QJsonObject{}}};
+    const auto catalogue = [&](int revision) {
+        const auto bytes = QJsonDocument(configuration).toJson();
+        QJsonArray folders;
+        for (const auto &value : configuration.value(QStringLiteral("source_folders")).toArray())
+            folders.append(QJsonObject{{QStringLiteral("project"), value.toObject().value(QStringLiteral("path"))}, {QStringLiteral("folder"), QStringLiteral("Reading")}});
+        return QJsonObject{{QStringLiteral("projects"), QJsonArray{QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), QStringLiteral("Reading")},
+            {QStringLiteral("revision"), revision}, {QStringLiteral("documents"), QJsonArray{}}, {QStringLiteral("source_folders"), folders},
+            {QStringLiteral("source_manifests"), QJsonArray{QJsonObject{{QStringLiteral("path"), Thoughts::ProjectConfiguration::configuredPath(configuration)},
+                {QStringLiteral("content"), QString::fromLatin1(bytes.toBase64())},
+                {QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())}}}}}}}};
+    };
+    const Thoughts::LibraryProjectStore store(temporary.path());
+    QCOMPARE(store.receive(catalogue(1)), QString());
+    Thoughts::CommentsOverview overview(temporary.path()); overview.resize(1200, 760); overview.show(); overview.showSummary();
+    auto *tree = overview.findChild<QTreeWidget *>(QStringLiteral("thoughtsOverviewLibraryTree")); QVERIFY(tree);
+    QTRY_COMPARE(tree->topLevelItemCount(), 1);
+    const auto rootMenu = [&] {
+        QStringList names;
+        QTimer::singleShot(0, &overview, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions()) if (action->menu()) names.append(action->menu()->objectName());
+            menu->close();
+        });
+        overview.showLibraryItemContextMenu(tree->topLevelItem(0), tree, {}, true);
+        return names;
+    };
+    const auto texts = [&] {
+        QStringList result;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) result.append((*it)->text(0) + (*it)->toolTip(0));
+        return result.join(QLatin1Char('\n'));
+    };
+    QVERIFY(rootMenu().contains(QStringLiteral("libraryNewSourceMenu")));
+    QVERIFY2(!texts().contains(QStringLiteral("default"), Qt::CaseInsensitive), qPrintable(texts()));
+
+    QSignalSpy changed(&overview, &Thoughts::CommentsOverview::projectAttachmentChangedLocally);
+    QVERIFY(!overview.createFirstSourceFile(id, QStringLiteral("../escape"), QStringLiteral("md")).isEmpty());
+    QVERIFY(store.pending().isEmpty());
+    QCOMPARE(overview.createFirstSourceFile(id, QStringLiteral("first"), QStringLiteral("md")), QString());
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(store.pending().size(), 1);
+    const auto operation = store.pending().first().toObject();
+    QCOMPARE(operation.value(QStringLiteral("action")).toString(), QStringLiteral("add_source_folder"));
+
+    // Sync: the server's folder, then its first file.
+    configuration.insert(QStringLiteral("source_folders"), QJsonArray{QJsonObject{{QStringLiteral("folder_id"), uid()}, {QStringLiteral("path"), folder}, {QStringLiteral("document_id"), uid()}}});
+    QCOMPARE(store.receive(catalogue(2), operation.value(QStringLiteral("operation_id")).toString()), QString());
+    QVERIFY(writeFile(temporary.filePath(folder + QStringLiteral("/.ThoughtIgnore")), QByteArrayLiteral("tmp/\n")));
+    overview.updateLibraryTree();
+    const QString note = temporary.filePath(folder + QStringLiteral("/first.md"));
+    QCOMPARE(readFile(note), QByteArrayLiteral("# First\n\n"));
+    QVERIFY(store.pending().isEmpty());
+    QTRY_VERIFY(!rootMenu().contains(QStringLiteral("libraryNewSourceMenu")));
+    QVERIFY2(!texts().contains(QStringLiteral("default"), Qt::CaseInsensitive), qPrintable(texts()));
+
+    // Manage documents offers the note and declares it in its folder.
+    QString error;
+    const auto project = store.projects(false).first().toObject();
+    QCOMPARE(Thoughts::DocumentManagementDialog::includeDocument(temporary.path(), project, folder + QStringLiteral("/first.md"), &error), QStringLiteral("added"));
+    QCOMPARE(error, QString());
+    const auto declared = Thoughts::ProjectConfiguration::read(Thoughts::ProjectConfiguration::path(temporary.path(), id));
+    QCOMPARE(declared.value(QStringLiteral("schema_version")).toInt(), 6);
+    QCOMPARE(Thoughts::ProjectConfiguration::location(declared, declared.value(QStringLiteral("documents")).toArray().first().toObject()), folder + QStringLiteral("/first.md"));
+    Thoughts::DocumentManagementDialog dialog(temporary.path(), store.projects(false).first().toObject());
+    QVERIFY(dialog.selectSource(note));
 }
 
 void CommentsOverviewTest::testFailedProjectShowsWarningInLibrary()

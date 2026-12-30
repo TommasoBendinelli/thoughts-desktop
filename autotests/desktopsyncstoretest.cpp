@@ -1768,14 +1768,23 @@ void DesktopSyncStoreTest::persistsFrontierAndVerifiedObjects()
     const auto object = reopened.verifiedObject(QString(64, QLatin1Char('a')), &error);
     QVERIFY(object.has_value());
     QCOMPARE(object->sizeBytes, 123);
+    DesktopVerifiedObject changed = *object;
+    changed.sizeBytes = 456;
+    QVERIFY(!reopened.upsertVerifiedObjects({changed, DesktopVerifiedObject()}, &error));
+    QVERIFY(!error.isEmpty());
+    const auto retained = reopened.verifiedObject(changed.sha256, &error);
+    QVERIFY(retained.has_value());
+    QCOMPARE(retained->sizeBytes, 123);
     // Only the asked receipts, across more than one query (500 each), unknown and invalid ones left out.
+    QList<DesktopVerifiedObject> receipts;
     for (int index = 0; index < 1200; ++index) {
         DesktopVerifiedObject more;
         more.sha256 = QStringLiteral("%1").arg(index, 64, 16, QLatin1Char('0'));
         more.sizeBytes = index;
         more.kind = QStringLiteral("lookup");
-        QVERIFY2(reopened.upsertVerifiedObject(more, &error), qPrintable(error));
+        receipts.append(more);
     }
+    QVERIFY2(reopened.upsertVerifiedObjects(receipts, &error), qPrintable(error));
     QStringList asked{QString(64, QLatin1Char('a')), QString(64, QLatin1Char('f')), QStringLiteral("not-a-digest")};
     for (int index = 0; index < 1200; index += 2) asked.append(QStringLiteral("%1").arg(index, 64, 16, QLatin1Char('0')));
     asked.append(asked.constLast());

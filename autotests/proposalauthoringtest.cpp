@@ -172,6 +172,15 @@ private Q_SLOTS:
             QCOMPARE(get(path), saved);
         }
         revise["proposals"] = QJsonArray{b, a};
+        // Only the second ID collides, in a file the previous Sync could
+        // never have seen. The whole revision must wait.
+        writeProject(root.path(), "test:batch", "Batch", "docs-batch", {}, {});
+        QVERIFY(QDir(root.path()).mkpath("docs-batch/tex/fragments"));
+        const auto fragment = root.filePath("docs-batch/tex/fragments/added.tex");
+        put(fragment, "\\agentProposedEdit[created=bad,conversation_id=bad]{" + first.toUtf8() + "}{Why.}{Old.}{New.}\n");
+        QCOMPARE(Thoughts::authorProposal(root.path(), revise)["error_code"].toString(), "duplicate_id");
+        QCOMPARE(get(path), saved);
+        put(fragment, "A plain mention of " + first.toUtf8() + " is fine.\n");
         const auto result = Thoughts::authorProposal(root.path(), revise);
         QVERIFY2(result["accepted"].toBool(), qPrintable(result["message"].toString()));
         QCOMPARE(result["state"].toString(), QString("proposals_revised"));
@@ -574,8 +583,99 @@ private Q_SLOTS:
         QCOMPARE(current.value("stable")["kind"].toString(), "first_seen");
         QCOMPARE(current.value("stable")["snapshot"].toObject()["before"].toString(), before);
     }
+    void onlyLiveManagedSourcesCanBlockARevision() {
+        QTemporaryDir root;
+        writeLinkLibrary(root.path());
+        const auto path = root.filePath("docs-concepts/markdown/notes.md");
+        const auto created = create(root.path(), path, 3, 4, "New version.\n");
+        QVERIFY2(created["accepted"].toBool(), qPrintable(QJsonDocument(created).toJson()));
+        const auto pending = get(path);
+        auto revise = request(path, false);
+        revise["proposal_id"] = created["proposal_id"];
+        const auto hidden = root.filePath(".thoughts/projects/" + projectHash("test:followup") + "/documents/added.markdown");
+        put(hidden, pending); // First local source in a Project's PDF folder.
+        QCOMPARE(Thoughts::authorProposal(root.path(), revise)["error_code"].toString(), "duplicate_id");
+        QCOMPARE(get(path), pending);
+        QVERIFY(QFile::remove(hidden));
+
+        const QStringList copies{"copy.md", "sites/node_modules/readme.md", "docs-disconnected/markdown/source/copy.md",
+                                 ".thoughts-library-stage-old/docs-concepts/markdown/notes.md", "docs-followup/markdown/source/ignored/copy.md"};
+        for (const QString &relative : copies) {
+            const auto copy = root.filePath(relative);
+            QVERIFY(QDir().mkpath(QFileInfo(copy).path()));
+            put(copy, pending);
+        }
+        put(root.filePath("docs-followup/.ThoughtIgnore"), "ignored/\n");
+#ifdef Q_OS_UNIX
+        QVERIFY(QFile::link(root.filePath("copy.md"), root.filePath("docs-concepts/markdown/link.md")));
+        QVERIFY(QFile::link(root.filePath("sites"), root.filePath("docs-concepts/markdown/linked")));
+#endif
+        const auto result = Thoughts::authorProposal(root.path(), revise);
+        QVERIFY2(result["accepted"].toBool(), qPrintable(QJsonDocument(result).toJson()));
+        for (const QString &relative : copies) QCOMPARE(get(root.filePath(relative)), pending);
+    }
+    void aFormerSourceOutsideTheLibraryDoesNotBlockHistory() {
+        QTemporaryDir root;
+        writeLinkLibrary(root.path());
+        const auto copy = root.filePath("retired.tex");
+        const auto path = root.filePath("docs-concepts/tex/source/grpo.tex");
+        const QByteArray pending = "\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{stable}{Why.}{Old.}{New.}\n";
+        put(copy, pending);
+        QVERIFY(Thoughts::observeAgentProposalSource(root.path(), copy, pending));
+        put(path, pending);
+        auto revise = request(path, false);
+        revise["proposal_id"] = "stable";
+        const auto result = Thoughts::authorProposal(root.path(), revise);
+        QVERIFY2(result["accepted"].toBool(), qPrintable(QJsonDocument(result).toJson()));
+        QCOMPARE(get(copy), pending);
+    }
+    void aManagedTargetDoesNotMatchItself() {
+        QTemporaryDir root;
+        writeLinkLibrary(root.path());
+        const auto path = root.filePath(QStringLiteral("docs-concepts/tex/source/caf\u00e9.tex"));
+        put(path, "Old.\n");
+        const auto created = create(root.path(), path, 1, 2, "First edit.\n");
+        QVERIFY2(created["accepted"].toBool(), qPrintable(QJsonDocument(created).toJson()));
+        auto revise = request(path, false);
+        revise["proposal_id"] = created["proposal_id"];
+        const auto result = Thoughts::authorProposal(root.path(), revise);
+        QVERIFY2(result["accepted"].toBool(), qPrintable(QJsonDocument(result).toJson()));
+    }
+    void discoveryFailureRefusesTheWrite() {
+        QTemporaryDir root;
+        writeLinkLibrary(root.path());
+        const auto path = root.filePath("docs-concepts/tex/source/grpo.tex");
+        const auto before = get(path);
+        put(root.filePath("docs-followup/.ThoughtIgnore"), "!\n");
+        QCOMPARE(create(root.path(), path, 1, 2, "Change.\n")["error_code"].toString(), "read_failed");
+        QCOMPARE(get(path), before);
+        QVERIFY(QFile::remove(root.filePath("docs-followup/.ThoughtIgnore")));
+        put(root.filePath(".thoughts/projects/" + projectHash("test:followup") + "/documents/thoughts-project.json"), "{");
+        QCOMPARE(create(root.path(), path, 1, 2, "Change.\n")["error_code"].toString(), "read_failed");
+        QCOMPARE(get(path), before);
+    }
+#ifdef Q_OS_UNIX
+    void unreadableManagedSourceRefusesTheWrite() {
+        QTemporaryDir root;
+        writeLinkLibrary(root.path());
+        const auto path = root.filePath("docs-concepts/tex/source/grpo.tex");
+        const auto before = get(path);
+        QFile other(root.filePath("docs-followup/tex/source/main.tex"));
+        const auto permissions = other.permissions();
+        QVERIFY(other.setPermissions(QFileDevice::WriteOwner));
+        const auto restore = qScopeGuard([&] { other.setPermissions(permissions); });
+        if (other.open(QIODevice::ReadOnly)) QSKIP("Process can read files without permission.");
+        QCOMPARE(create(root.path(), path, 1, 2, "Change.\n")["error_code"].toString(), "read_failed");
+        QCOMPARE(get(path), before);
+        put(root.filePath("docs-followup/.ThoughtIgnore"), "main.tex\n");
+        QVERIFY(create(root.path(), path, 1, 2, "Change.\n")["accepted"].toBool());
+    }
+#endif
     void removalGuards() {
-        QTemporaryDir root; const auto path = root.filePath("note.tex");
+        QTemporaryDir root;
+        QVERIFY(QDir(root.path()).mkpath("docs-a/tex/source"));
+        writeProject(root.path(), "test:a", "A", "docs-a", {"tex/source/note.tex"}, {});
+        const auto path = root.filePath("docs-a/tex/source/note.tex");
         const QByteArray initial = "\\agentProposedEdit[created=2026-10-10T12:00:00.000Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{legacy}{Why.}{Old.}{New.}";
         put(path, initial);
         auto req = request(path, false); req.insert("command", "remove-proposal"); req.remove("replacement"); req.insert("proposal_id", "legacy");
@@ -585,13 +685,14 @@ private Q_SLOTS:
         QCOMPARE(Thoughts::authorProposal(root.path(), invalid)["error_code"].toString(), "unknown_id");
         invalid = req; invalid.insert("replacement", "Not allowed.");
         QCOMPARE(Thoughts::authorProposal(root.path(), invalid)["error_code"].toString(), "invalid_request");
-        put(root.filePath("duplicate.tex"), initial);
+        put(root.filePath("docs-a/tex/source/duplicate.tex"), initial);
         QCOMPARE(Thoughts::authorProposal(root.path(), req)["error_code"].toString(), "duplicate_id");
-        QVERIFY(QFile::remove(root.filePath("duplicate.tex")));
+        put(root.filePath("docs-a/.ThoughtIgnore"), "duplicate.tex\n");
         QCOMPARE(get(path), initial);
         const auto removed = Thoughts::authorProposal(root.path(), req);
         QVERIFY2(!removed.contains("error_code"), qPrintable(QJsonDocument(removed).toJson()));
         QCOMPARE(get(path), QByteArray("Old."));
+        QCOMPARE(get(root.filePath("docs-a/tex/source/duplicate.tex")), initial);
     }
     void preservesExistingProposalFormatting() {
         QTemporaryDir root; const auto path = root.filePath("note.tex");
@@ -699,12 +800,18 @@ private Q_SLOTS:
         QCOMPARE(get(path), QByteArray("Old text.\n"));
     }
     void rejectsOverlapDuplicatesAndOutsideSource() {
-        QTemporaryDir root; QTemporaryDir outside; const auto path = root.filePath("note.tex");
+        QTemporaryDir root; QTemporaryDir outside;
+        writeLinkLibrary(root.path());
+        const auto path = root.filePath("docs-concepts/tex/source/grpo.tex");
         const QByteArray proposal = "\\agentProposedEdit[created=2026-09-12T12:13:36Z,conversation_id=0b6c5b7e-1d2a-4c3b-9f8e-112233445566]{stable}{Why.}{Old.}{New.}\n"; put(path, proposal);
         auto req = request(path); req.insert("start_line", 1); req.insert("end_line", 2);
         QCOMPARE(Thoughts::authorProposal(root.path(), req)["error_code"].toString(), "proposal_overlap");
-        put(root.filePath("other.tex"), proposal); req = request(path, false); req.insert("proposal_id", "stable");
+        put(root.filePath("docs-followup/tex/source/new.tex"), proposal); req = request(path, false); req.insert("proposal_id", "stable");
         QCOMPARE(Thoughts::authorProposal(root.path(), req)["error_code"].toString(), "duplicate_id"); QCOMPARE(get(path), proposal);
+        QVERIFY(QDir(root.path()).mkpath("docs-followup/tex/generated"));
+        QVERIFY(QFile::rename(root.filePath("docs-followup/tex/source/new.tex"), root.filePath("docs-followup/tex/generated/copy.tex")));
+        put(root.filePath("docs-concepts/scratch.tex"), proposal);
+        QVERIFY(Thoughts::authorProposal(root.path(), req)["accepted"].toBool());
         const auto outer = outside.filePath("outside.tex"); put(outer, "Outside.\n"); req = request(outer); req.insert("start_line", 1); req.insert("end_line", 2);
         QCOMPARE(Thoughts::authorProposal(root.path(), req)["error_code"].toString(), "invalid_source");
         QVERIFY(QFile::link(outer, root.filePath("link.tex"))); req.insert("source", root.filePath("link.tex"));
@@ -1212,6 +1319,7 @@ private Q_SLOTS:
         QTemporaryDir root;
         QVERIFY(QDir(root.path()).mkpath("docs-a/tex/source"));
         QVERIFY(QDir(root.path()).mkpath("docs-b/tex/source"));
+        writeProject(root.path(), "test:a", "A", "docs-a", {"tex/source/a.tex"}, {}, {}, {"docs-b"});
         const QString a = root.filePath("docs-a/tex/source/a.tex"), b = root.filePath("docs-b/tex/source/b.tex");
         const QByteArray originalA = marked("docs-a/tex/source/a.tex", "\\documentclass{article}\n\\begin{document}\nIntro.\n\nThe answer.\n\nOutro.\n\\end{document}\n", 5);
         QVERIFY2(originalA.contains("ReviewCardMaskStart"), originalA.constData());
@@ -1293,6 +1401,7 @@ private Q_SLOTS:
     void loneHalfIsNotDecided() {
         QTemporaryDir root;
         QVERIFY(QDir(root.path()).mkpath("docs-a"));
+        writeProject(root.path(), "test:a", "A", "docs-a", {"a.tex"}, {});
         const QString a = root.filePath("docs-a/a.tex"), b = root.filePath("docs-a/b.tex");
         put(a, marked("docs-a/a.tex", "Intro.\n\nThe answer.\n\nOutro.\n", 3));
         put(b, "First.\n\nSecond.\n");
@@ -1313,14 +1422,19 @@ private Q_SLOTS:
         QVERIFY(!Thoughts::resolveLiveAgentProposedEdits(root.path(), a, Thoughts::ProposalHistory::digest(pendingA), {cut}, "accept", &error, nullptr, nullptr, &code));
         QCOMPARE(code, "move_ambiguous");
         QCOMPARE(get(a), pendingA);
-        // A copy in a hidden folder (a staging snapshot) is not a source.
-        QVERIFY(QFile::remove(root.filePath("docs-a/copy.tex")));
+        // Ignore the previously ambiguous copy and leave two more outside
+        // the Project. Only the real partner can be decided.
+        put(root.filePath("docs-a/.ThoughtIgnore"), "copy.tex\n");
+        QVERIFY(QDir(root.path()).mkpath("docs-other/tex/source"));
+        put(root.filePath("docs-other/tex/source/b.tex"), pendingB);
         QVERIFY(QDir(root.path()).mkpath(".stage/docs-a"));
         put(root.filePath(".stage/docs-a/b.tex"), pendingB);
         QVERIFY2(Thoughts::resolveLiveAgentProposedEdits(root.path(), a, Thoughts::ProposalHistory::digest(pendingA), {cut}, "accept", &error, nullptr, nullptr, &code),
                  qPrintable(error));
         QVERIFY(get(b).contains(Card));
         QCOMPARE(get(root.filePath(".stage/docs-a/b.tex")), pendingB);
+        QCOMPARE(get(root.filePath("docs-a/copy.tex")), pendingB);
+        QCOMPARE(get(root.filePath("docs-other/tex/source/b.tex")), pendingB);
     }
     // 2026-11-14: a Project's default folder (.thoughts/projects/<hex>/default, or /documents
     // before the rename) holds Library sources although it is inside the hidden .thoughts
@@ -1447,6 +1561,8 @@ private Q_SLOTS:
         put(b, copyB);
         const QString other = Thoughts::SourceOwner::defaultFolder(Thoughts::SourceOwner::projectHash("project-two"), Thoughts::SourceOwner::DefaultSegment);
         QVERIFY(QDir(root).mkpath(other + "/tex/source"));
+        QVERIFY(Thoughts::ProjectConfiguration::save(Thoughts::ProjectConfiguration::path(root, "project-two"),
+                                                     Thoughts::ProjectConfiguration::empty(root, "project-two", "Project Two")).isEmpty());
         put(root + "/" + other + "/tex/source/b.tex", copyB);
         QVERIFY(!Thoughts::resolveLiveAgentProposedEdits(root, a, Thoughts::ProposalHistory::digest(lonelyA), {cut3}, "accept", &error, nullptr, nullptr, &code));
         QCOMPARE(code, "move_ambiguous");

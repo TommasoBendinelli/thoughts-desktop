@@ -43,7 +43,9 @@
 #include <thoughts/syncclient.h>
 #include <thoughts/synccore.h>
 
+#include "clientcapabilities.h"
 #include "defaultfoldermigration.h"
+#include "foldermovemigration.h"
 #include "sourcefoldermigration.h"
 #include "sourcefoldernames.h"
 
@@ -1061,7 +1063,7 @@ bool sourceManifestIsProjectScopedImpl(const QByteArray &contents)
     if (manifest.contains(QStringLiteral("shared_files")) && !manifest.value(QStringLiteral("shared_files")).isArray()) return false;
     for (const auto &raw : manifest.value(QStringLiteral("shared_files")).toArray()) {
         const auto entry = raw.toObject();
-        if (!QRegularExpression(QStringLiteral("^\\.thoughts/projects/[a-f0-9]{64}/(default|documents)/thoughts-project\\.json$")).match(entry.value(QStringLiteral("path")).toString()).hasMatch()
+        if (!Thoughts::SourceOwner::isManifestPath(entry.value(QStringLiteral("path")).toString())
             || entry.value(QStringLiteral("role")).toString() != QLatin1String("render_manifest")) return false;
     }
     return true;
@@ -1282,9 +1284,10 @@ bool sourceInventoryCoversLibrary(const QString &docsRoot, const QString &manife
     const QSet<QString> managed = sourceManifestSharedPaths(manifestPath);
     const QDir directory(QDir(docsRoot).filePath(QStringLiteral(".thoughts/projects")));
     for (const QString &name : directory.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
-        for (const auto segment : {Thoughts::SourceOwner::DefaultSegment, Thoughts::SourceOwner::LegacyDefaultSegment}) {
-            const QString relative = QStringLiteral(".thoughts/projects/") + name + QLatin1Char('/') + segment + QStringLiteral("/thoughts-project.json");
+        for (const auto location : {QLatin1StringView("/default"), QLatin1StringView("/documents"), QLatin1StringView("")}) {
+            const QString relative = QStringLiteral(".thoughts/projects/") + name + location + QStringLiteral("/thoughts-project.json");
             const QFileInfo file(QDir(docsRoot).filePath(relative));
+            if (location.isEmpty() && !(Thoughts::SourceOwner::isProjectManifest(relative) && Thoughts::ProjectConfiguration::isManifestFile(file.filePath()))) continue;
             if (file.isFile() && !file.isSymLink() && !managed.contains(relative) && !pendingCreation.contains(relative)) {
                 return false;
             }
@@ -1630,7 +1633,7 @@ QList<Thoughts::DesktopTrackedPath> acceptedDesktopSyncBaselines(const QString &
     }
     for (const auto &raw : manifestObject.value(QStringLiteral("shared_files")).toArray()) {
         const auto entry = raw.toObject(); const auto path = entry.value(QStringLiteral("path")).toString();
-        if (!QRegularExpression(QStringLiteral("^\\.thoughts/projects/[a-f0-9]{64}/(default|documents)/thoughts-project\\.json$")).match(path).hasMatch())
+        if (!Thoughts::SourceOwner::isManifestPath(path))
             return fail(QStringLiteral("Invalid Project configuration path."));
         ManifestPath descriptor;
         descriptor.metadata = {{QStringLiteral("kind"), QStringLiteral("file")}, {QStringLiteral("source_kind"), QStringLiteral("source")},
@@ -1869,16 +1872,22 @@ bool sameReaderFileMetadata(const QJsonObject &left, const QJsonObject &right)
     return std::all_of(fields.cbegin(), fields.cend(), [&left, &right](const QString &field) { return left.value(field) == right.value(field); });
 }
 
+QJsonObject savedRenderPublication(const QJsonObject &state, const QString &target)
+{
+    const QJsonObject publication = state.value(QStringLiteral("render_statuses")).toObject().value(target).toObject().value(QStringLiteral("publication")).toObject();
+    return publication.value(QStringLiteral("filename")).toString() == target ? publication : QJsonObject();
+}
+
 QJsonObject currentPublicationForTarget(const QJsonObject &state, const QString &target)
 {
-    for (const QJsonValue &value : state.value(QStringLiteral("library")).toObject().value(QStringLiteral("publications")).toArray()) {
+    const QJsonArray publications = state.value(QStringLiteral("library")).toObject().value(QStringLiteral("publications")).toArray();
+    for (const QJsonValue &value : publications) {
         const QJsonObject publication = value.toObject();
         if (publication.value(QStringLiteral("filename")).toString() == target) {
             return publication;
         }
     }
-    const QJsonObject publication = state.value(QStringLiteral("render_statuses")).toObject().value(target).toObject().value(QStringLiteral("publication")).toObject();
-    return publication.value(QStringLiteral("filename")).toString() == target ? publication : QJsonObject();
+    return savedRenderPublication(state, target);
 }
 
 QJsonObject publicationIdentityForBuild(const QString &target, const QJsonObject &build, const QJsonObject &currentPublication)
@@ -3032,9 +3041,9 @@ bool Internal::pendingProjectFileDeclaresUnbuiltDefaultFolderDocument(const QStr
                                                                      const Thoughts::DesktopSyncSnapshot &snapshot,
                                                                      const QSet<QString> &publishedFilenames)
 {
-    static const QRegularExpression projectFile(QStringLiteral("^\\.thoughts/projects/[0-9a-f]{64}/(default|documents)/thoughts-project\\.json$"));
     for (const Thoughts::DesktopPendingFile &file : snapshot.files) {
-        if (!projectFile.match(file.path).hasMatch()) continue;
+        // Version 6 has no default folder; its documents are built like any connected folder's.
+        if (!Thoughts::SourceOwner::isManifestPath(file.path) || Thoughts::SourceOwner::isProjectManifest(file.path)) continue;
         const QJsonObject configuration = Thoughts::ProjectConfiguration::read(QDir(docsRoot).filePath(file.path));
         const QString owner = file.path.section(QLatin1Char('/'), 0, 3);
         const QString defaultFolder = configuration.value(QStringLiteral("default_folder_id")).toString();
@@ -3389,6 +3398,8 @@ void FedoraRepository::SyncCoordinator::begin(const QString &filename, bool chec
     pendingAuthoringPaths.clear();
     providerErrors.clear();
     refusedImports.clear();
+    otherChangeRefused = false;
+    sourcesStopped = false;
     publishedSourceFrontier = -1;
     renderCheckedSourceFrontier = -1;
     discoveryReentries = 0;
@@ -3722,6 +3733,11 @@ void FedoraRepository::reconcileInterruptedWorkOnStartup()
     if (const Thoughts::SourceFolderMigration folders(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)); folders.interrupted()) {
         QString error, details;
         if (!runSourceFolderMigration(folders.journalRenames(), &error, &details)) qWarning().noquote() << error << details;
+    }
+    // And moving the files of the old folders, as its journal says.
+    if (Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).interrupted()) {
+        QString error, details;
+        if (!runFolderMoveMigration({}, &error, &details)) qWarning().noquote() << error << details;
     }
 
     // This check is entirely local. It finishes an activation only when the
@@ -6297,6 +6313,7 @@ bool FedoraRepository::ensureClient()
         return false;
     }
     m_client = std::make_unique<Thoughts::SyncClient>(url, token, this);
+    m_client->setCapabilities(Thoughts::clientCapabilities());
     m_client->setTraceId(m_activeTraceId.toUtf8());
     return true;
 }
@@ -6661,44 +6678,56 @@ void FedoraRepository::emitReaderTransferSnapshot(bool flush)
     }
 }
 
-bool FedoraRepository::recordVerifiedReaderObject(const QString &path, const QString &sha256, qint64 size, const QString &kind, const QString &role, const QString &publication)
+static Thoughts::DesktopVerifiedObject readerReceipt(const QJsonObject &metadata, const QString &sha256, const QString &kind, const QString &role, const QString &publication = {})
 {
-    QString error;
-    Thoughts::DesktopSyncStore *const store = desktopSyncStore(&error);
-    if (!store || !error.isEmpty()) {
-        return false;
-    }
-    const QJsonObject metadata = readerFileMetadata(path);
-    if (metadata.isEmpty() || metadata.value(QStringLiteral("size_bytes")).toInteger(-1) != size) {
-        return false;
-    }
     Thoughts::DesktopVerifiedObject object;
     object.sha256 = sha256;
-    object.sizeBytes = size;
+    object.sizeBytes = metadata.value(QStringLiteral("size_bytes")).toInteger(-1);
     object.kind = kind;
     object.semanticRole = role;
     object.owningPublication = publication;
     object.verifiedAtMs = QDateTime::currentMSecsSinceEpoch();
     object.metadata = metadata;
-    return store->upsertVerifiedObject(object, &error);
+    return object;
+}
+
+bool FedoraRepository::recordVerifiedReaderObject(const QString &path, const QString &sha256, qint64 size, const QString &kind, const QString &role, const QString &publication)
+{
+    QString error;
+    Thoughts::DesktopSyncStore *const store = desktopSyncStore(&error);
+    if (!store || !error.isEmpty()) return false;
+    const auto receipt = readerReceipt(readerFileMetadata(path), sha256, kind, role, publication);
+    return receipt.sizeBytes >= 0 && receipt.sizeBytes == size && store->upsertVerifiedObject(receipt, &error);
 }
 
 bool FedoraRepository::recordActivatedReaderGenerationObjects(const QJsonObject &library)
 {
+    QString error;
+    Thoughts::DesktopSyncStore *const store = desktopSyncStore(&error);
+    if (!store || !error.isEmpty()) return false;
+
+    // Check each file before acquiring SQLite's write lock. A slow metadata
+    // lookup must not hold up other writers for the duration of the scan.
     const QDir current(QDir(m_docsRoot).filePath(QStringLiteral("current_pdfs")));
-    for (const QJsonValue &value : library.value(QStringLiteral("publications")).toArray()) {
+    const QJsonArray publications = library.value(QStringLiteral("publications")).toArray();
+    QList<Thoughts::DesktopVerifiedObject> receipts;
+    receipts.reserve(publications.size() + 1);
+    for (const QJsonValue &value : publications) {
         const QJsonObject publication = value.toObject();
         const QString filename = publication.value(QStringLiteral("filename")).toString();
         const QString sha256 = publication.value(QStringLiteral("sha256")).toString();
         const qint64 size = publication.value(QStringLiteral("size_bytes")).toInteger(-1);
-        if (!safePdfFilename(filename) || !validSha256(sha256) || size < 0 || !recordVerifiedReaderObject(current.filePath(filename), sha256, size, QStringLiteral("pdf"), QStringLiteral("pdf"), filename)) {
-            return false;
-        }
+        if (!safePdfFilename(filename) || !validSha256(sha256) || size < 0) return false;
+        const auto receipt = readerReceipt(readerFileMetadata(current.filePath(filename)), sha256, QStringLiteral("pdf"), QStringLiteral("pdf"), filename);
+        if (receipt.sizeBytes != size) return false;
+        receipts.append(receipt);
     }
     const QString sourceIndexSha256 = library.value(QStringLiteral("source_index_sha256")).toString();
     const QString sourceIndexPath = current.filePath(QStringLiteral(".thoughts-source-index.json"));
-    const QFileInfo sourceIndex(sourceIndexPath);
-    return validSha256(sourceIndexSha256) && sourceIndex.isFile() && recordVerifiedReaderObject(sourceIndexPath, sourceIndexSha256, sourceIndex.size(), QStringLiteral("source_index"), QStringLiteral("source_index"));
+    const auto sourceIndex = readerReceipt(readerFileMetadata(sourceIndexPath), sourceIndexSha256, QStringLiteral("source_index"), QStringLiteral("source_index"));
+    if (!validSha256(sourceIndexSha256) || sourceIndex.sizeBytes < 0) return false;
+    receipts.append(sourceIndex);
+    return store->upsertVerifiedObjects(receipts, &error);
 }
 
 void FedoraRepository::applyTraceId(const QString &traceId)
@@ -6837,6 +6866,7 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
     m_projectSyncReady = false;
     m_projectSyncRunning = false;
     m_defaultFolderMigrationChecked = false;
+    m_projectCatalogueRead = false;
     m_deviceSequenceRecoveryAttempts = 0;
     m_projectSyncDrainingOutbox = false;
     m_targetReaderPlan = {};
@@ -6927,10 +6957,16 @@ void FedoraRepository::beginManualSync(const QString &target, bool conditionalRe
 // standalone import step, which has no revisions) its name or identity is taken. A Project change
 // answers 409 also when the Project changed on another device: that one stays queued. Servers
 // before 29 Nov 2026 refused an unreadable PDF with a 409 naming it, recognised by its text.
+// The PDF would come into a folder whose .ThoughtIgnore hides it; the answer names the rule and what to do.
+bool FedoraRepository::hiddenByIgnoreRule(const QByteArray &body)
+{
+    return QJsonDocument::fromJson(body).object().value(QStringLiteral("error_code")).toString() == QLatin1String("hidden_by_ignore_rule");
+}
+
 bool FedoraRepository::importRefusedForGood(int status, const QByteArray &body, bool importStep)
 {
     const QJsonObject refusal = QJsonDocument::fromJson(body).object();
-    if (refusal.value(QStringLiteral("error_code")).toString() == QLatin1String("imported_pdf_invalid")) return true;
+    if (refusal.value(QStringLiteral("error_code")).toString() == QLatin1String("imported_pdf_invalid") || hiddenByIgnoreRule(body)) return true;
     if (status == 413 || status == 422) return true;
     if (status != 409) return false;
     if (importStep) return true;
@@ -6942,7 +6978,7 @@ bool FedoraRepository::importRefusedForGood(int status, const QByteArray &body, 
 // stayed first in the queue and every later Sync failed on it, with no way to remove it in the app.
 // Now the import is taken back (LibraryProjectStore::cancelImport), the changes after it go on in
 // this Sync, and the Sync ends by naming the PDF and the server's reason.
-void FedoraRepository::dropRefusedImport(const QJsonObject &operation, const QString &reason)
+void FedoraRepository::dropRefusedImport(const QJsonObject &operation, const QString &reason, const QByteArray &body)
 {
     const QString name = operation.value(QStringLiteral("name")).toString().trimmed().isEmpty()
         ? operation.value(QStringLiteral("filename")).toString() : operation.value(QStringLiteral("name")).toString().trimmed();
@@ -6956,8 +6992,9 @@ void FedoraRepository::dropRefusedImport(const QJsonObject &operation, const QSt
     }
     qWarning().noquote() << QStringLiteral("Refused PDF import taken out of the queue: %1 (%2)").arg(name, reason);
     m_syncCoordinator.refusedImports.append(
-        QStringLiteral("\u201c%1\u201d was not imported: %2 It was taken out of the queue; import a complete copy of the PDF to add it.")
-            .arg(name, reason.endsWith(QLatin1Char('.')) ? reason : reason + QLatin1Char('.')));
+        QStringLiteral("\u201c%1\u201d was not imported: %2 It was taken out of the queue%3.")
+            .arg(name, reason.endsWith(QLatin1Char('.')) ? reason : reason + QLatin1Char('.'),
+                 hiddenByIgnoreRule(body) ? QString() : QStringLiteral("; import a complete copy of the PDF to add it")));
     synchronizeLibraryProjects();
 }
 
@@ -6990,6 +7027,10 @@ void FedoraRepository::synchronizeLibraryProjects()
     }
     m_projectSyncDrainingOutbox = false;
     if (!pending.isEmpty()) operation = pending.first().toObject();
+    // Queued changes may name folders the server has moved back since: ask before sending any.
+    const bool readFirst = !operation.isEmpty() && !m_projectCatalogueRead
+        && Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).followed();
+    if (readFirst) operation = {};
     const bool sourceDocumentMove = operation.value(QStringLiteral("action")).toString() == Thoughts::SourceDocumentMove::action;
     if (sourceDocumentMove) {
         // Fedora deletes the old source path. Edits this computer has not
@@ -7024,10 +7065,10 @@ void FedoraRepository::synchronizeLibraryProjects()
     }
     m_projectSyncRunning = true;
     const auto fail = [this, active](const QString &error) { if (!active()) return; m_projectSyncRunning = false; failManualSync(QStringLiteral("Library project synchronization failed."), error); };
-    const auto send = [this, operation, fail, active] {
+    const auto send = [this, operation, readFirst, fail, active] {
         if (!active()) return;
         QJsonObject payload = Thoughts::SourceDocumentMove::serverPayload(operation); payload.remove(QStringLiteral("local_path")); payload.remove(QStringLiteral("size_bytes"));
-        const auto finished = [this, operation, fail, active](QNetworkReply *reply) {
+        const auto finished = [this, operation, readFirst, fail, active](QNetworkReply *reply) {
             if (!active()) { reply->deleteLater(); return; }
             if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404) {
                 reply->deleteLater();
@@ -7069,17 +7110,53 @@ void FedoraRepository::synchronizeLibraryProjects()
                                        .arg(operation.value(QStringLiteral("document_name")).toString()), error.details.isEmpty() ? error.summary : error.details);
                     return;
                 }
+                if (operation.value(QStringLiteral("action")).toString() == QLatin1String("move_document") && hiddenByIgnoreRule(body)) {
+                    // Refused at every later Sync too, until the rule changes.
+                    reply->deleteLater();
+                    const QString dropError = Thoughts::LibraryProjectStore(m_docsRoot).dropPending(operation.value(QStringLiteral("operation_id")).toString());
+                    if (!dropError.isEmpty()) { fail(error.summary + QLatin1Char('\n') + dropError); return; }
+                    m_syncCoordinator.otherChangeRefused = true;
+                    m_syncCoordinator.refusedImports.append(QStringLiteral("A PDF was not moved to the other Project: %1").arg(error.summary));
+                    m_projectSyncRunning = false;
+                    schedulePendingChangesRefresh();
+                    synchronizeLibraryProjects();
+                    return;
+                }
+                if (operation.value(QStringLiteral("action")).toString() == QLatin1String("add_source_folder") && (status == 400 || status == 409 || status == 422)) {
+                    // Another device was first, or the Project changed: refused at every later Sync too. A
+                    // note that waits for the folder asks again after the next catalogue (placeWaitingFiles).
+                    reply->deleteLater();
+                    const Thoughts::LibraryProjectStore projects(m_docsRoot);
+                    const QString dropError = projects.dropPending(operation.value(QStringLiteral("operation_id")).toString());
+                    if (!dropError.isEmpty()) { fail(error.summary + QLatin1Char('\n') + dropError); return; }
+                    if (!QFileInfo(QDir(m_docsRoot).filePath(Thoughts::LibraryProjectStore::projectNotes(operation.value(QStringLiteral("project_id")).toString()))).isDir()) {
+                        m_syncCoordinator.otherChangeRefused = true;
+                        m_syncCoordinator.refusedImports.append(QStringLiteral("The new source folder was not added: %1").arg(error.summary));
+                    }
+                    m_projectSyncRunning = false;
+                    schedulePendingChangesRefresh();
+                    synchronizeLibraryProjects();
+                    return;
+                }
                 if (operation.value(QStringLiteral("action")).toString() == QLatin1String("import") && importRefusedForGood(status, body, false)) {
                     reply->deleteLater();
-                    dropRefusedImport(operation, error.summary);
+                    dropRefusedImport(operation, error.summary, body);
                     return;
                 }
                 reply->deleteLater(); fail(error.summary + QLatin1Char('\n') + error.details); return;
             }
             const auto snapshot = QJsonDocument::fromJson(reply->readAll()).object(); reply->deleteLater();
+            m_projectCatalogueRead = true;
             // Fedora renamed its default folders: rename this computer's before
             // installing Fedora's manifests or publishing anything.
             QString migrationError, migrationDetails;
+            if (Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).check(snapshot) == Thoughts::FolderMoveMigration::Check::Undone) {
+                m_syncCoordinator.sourcesStopped = true;
+                m_projectSyncRunning = false;
+                m_projectSyncReady = true;
+                continueManualSyncAfterOverleaf();
+                return;
+            }
             if (!migrateDefaultFoldersIfNeeded(snapshot, &migrationError, &migrationDetails)) {
                 m_projectSyncRunning = false;
                 failManualSync(migrationError, migrationDetails);
@@ -7088,6 +7165,12 @@ void FedoraRepository::synchronizeLibraryProjects()
             // Fedora renamed its connected folders (source folder names spec):
             // rename this computer's before installing Fedora's manifests.
             if (!migrateSourceFoldersIfNeeded(Thoughts::SourceFolderMigration::renamesFrom(snapshot), &migrationError, &migrationDetails)) {
+                m_projectSyncRunning = false;
+                failManualSync(migrationError, migrationDetails);
+                return;
+            }
+            // The server moved the files of its old folders into docs-* folders.
+            if (!followFolderMoves(snapshot, &migrationError, &migrationDetails)) {
                 m_projectSyncRunning = false;
                 failManualSync(migrationError, migrationDetails);
                 return;
@@ -7106,7 +7189,7 @@ void FedoraRepository::synchronizeLibraryProjects()
             }
             m_projectSyncRunning = false;
             schedulePendingChangesRefresh();
-            if (operation.isEmpty()) { m_projectSyncReady = true; continueManualSyncAfterOverleaf(); }
+            if (operation.isEmpty() && !readFirst) { m_projectSyncReady = true; continueManualSyncAfterOverleaf(); }
             else synchronizeLibraryProjects();
         };
         if (operation.isEmpty()) {
@@ -7138,7 +7221,7 @@ void FedoraRepository::synchronizeLibraryProjects()
             const int status = upload->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const QByteArray body = upload->peek(upload->bytesAvailable());
             const auto error = replyErrorInfo(upload); upload->deleteLater();
-            if (!folderImport && !htmlImport && importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+            if (!folderImport && !htmlImport && importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary, body); return; }
             fail(error.summary); return;
         }
         upload->deleteLater();
@@ -7151,7 +7234,7 @@ void FedoraRepository::synchronizeLibraryProjects()
                 const int status = import->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 const QByteArray body = import->peek(import->bytesAvailable());
                 const auto error = replyErrorInfo(import); import->deleteLater();
-                if (importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary); return; }
+                if (importRefusedForGood(status, body, true)) { dropRefusedImport(operation, error.summary, body); return; }
                 fail(error.summary); return;
             }
             const auto result = QJsonDocument::fromJson(import->readAll()).object();
@@ -7248,6 +7331,31 @@ bool FedoraRepository::runSourceFolderMigration(const Thoughts::SourceFolderRena
     if (m_syncCoordinator.running()) {
         emitSyncProgress(QStringLiteral("preparing"), 0, 0, QStringLiteral("Renaming source folders"));
     }
+    stopSourceStateWriters();
+    Thoughts::SourceFolderMigration migration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
+    const auto result = migration.run(fedoraRenames);
+    const Thoughts::SourceFolderRenames renames = migration.journalRenames().isEmpty() ? fedoraRenames : migration.journalRenames();
+    QString storeError, storeDetails;
+    reloadSourceState(renames, &storeError, &storeDetails);
+    if (!result.success) {
+        qWarning().noquote() << QStringLiteral("Source folder rename failed: %1 %2").arg(result.error, result.details);
+        if (error) *error = result.error;
+        if (details) *details = result.details;
+        return false;
+    }
+    if (result.migrated) {
+        qInfo().noquote() << QStringLiteral("Renamed the source folders: %1").arg(QString::fromUtf8(QJsonDocument(result.report).toJson(QJsonDocument::Compact)));
+    }
+    if (!storeError.isEmpty()) {
+        if (error) *error = storeError;
+        if (details) *details = storeDetails;
+        return false;
+    }
+    return true;
+}
+
+void FedoraRepository::stopSourceStateWriters()
+{
     // Writers of the rewritten state stop first: the source change tracker
     // (its watchers hold the old folders) and its store reopen afterwards.
     m_sourceChangeTracker.reset();
@@ -7256,11 +7364,12 @@ bool FedoraRepository::runSourceFolderMigration(const Thoughts::SourceFolderRena
     m_desktopSyncStorePath.clear();
     m_sourceTrackingSettled = false;
     if (!Thoughts::waitForSourceTrackerWork(30000)) {
-        qWarning() << "Source tracking work is still running; renaming the source folders anyway.";
+        qWarning() << "Source tracking work is still running; changing the source folders anyway.";
     }
-    Thoughts::SourceFolderMigration migration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
-    const auto result = migration.run(fedoraRenames);
-    const Thoughts::SourceFolderRenames renames = migration.journalRenames().isEmpty() ? fedoraRenames : migration.journalRenames();
+}
+
+bool FedoraRepository::reloadSourceState(const Thoughts::SourceFolderRenames &renames, QString *error, QString *details)
+{
     const auto rewrite = [&renames](const QJsonObject &value) {
         return Thoughts::SourceFolderNames::rewriteJson(value, renames);
     };
@@ -7295,21 +7404,54 @@ bool FedoraRepository::runSourceFolderMigration(const Thoughts::SourceFolderRena
     scheduleSourceCommentRefresh();
     schedulePendingChangesRefresh();
     emitEffectiveProjections();
-    if (!result.success) {
-        qWarning().noquote() << QStringLiteral("Source folder rename failed: %1 %2").arg(result.error, result.details);
-        if (error) *error = result.error;
-        if (details) *details = result.details;
-        return false;
-    }
-    if (result.migrated) {
-        qInfo().noquote() << QStringLiteral("Renamed the source folders: %1").arg(QString::fromUtf8(QJsonDocument(result.report).toJson(QJsonDocument::Compact)));
-    }
     if (!storeError.isEmpty()) {
         if (error) *error = QStringLiteral("The local source synchronization state could not be checked safely.");
         if (details) *details = storeError;
         return false;
     }
     return true;
+}
+
+bool FedoraRepository::followFolderMoves(const QJsonObject &librarySnapshot, QString *error, QString *details)
+{
+    switch (Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).check(librarySnapshot)) {
+    case Thoughts::FolderMoveMigration::Check::Nothing:
+        return true;
+    case Thoughts::FolderMoveMigration::Check::Undone:
+        m_syncCoordinator.sourcesStopped = true;
+        return true;
+    case Thoughts::FolderMoveMigration::Check::Follow:
+        break;
+    }
+    // A run that was interrupted first, then what the server has added since.
+    if (Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).interrupted()
+        && !runFolderMoveMigration({}, error, details)) {
+        return false;
+    }
+    return runFolderMoveMigration(librarySnapshot, error, details);
+}
+
+bool FedoraRepository::runFolderMoveMigration(const QJsonObject &librarySnapshot, QString *error, QString *details)
+{
+    if (m_syncCoordinator.running()) {
+        emitSyncProgress(QStringLiteral("preparing"), 0, 0, QStringLiteral("Moving source files as on the server"));
+    }
+    stopSourceStateWriters();
+    Thoughts::FolderMoveMigration migration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
+    const auto result = migration.run(librarySnapshot);
+    const bool reloaded = reloadSourceState(result.renames, error, details);
+    if (!result.success) {
+        qWarning().noquote() << QStringLiteral("Moving the source files failed: %1 %2").arg(result.error, result.details);
+        if (error) *error = result.error;
+        if (details) *details = result.details;
+        return false;
+    }
+    if (result.migrated) {
+        const QString message = QStringLiteral("Moved source files as on the server. A copy of this computer's files from before is in %1.").arg(result.backup);
+        qInfo().noquote() << message;
+        if (m_syncCoordinator.running()) emitSyncProgress(QStringLiteral("preparing"), 0, 0, message);
+    }
+    return reloaded;
 }
 
 void FedoraRepository::checkDefaultFolderMigrationForDocumentSync()
@@ -7338,8 +7480,24 @@ void FedoraRepository::checkDefaultFolderMigrationForDocumentSync()
         }
     }
     const bool askForFolderNames = folderCheck == Thoughts::SourceFolderMigration::DocumentSyncCheck::AskFedora;
+    const Thoughts::FolderMoveMigration moves(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
+    if (moves.interrupted()) {
+        QString error, details;
+        if (!runFolderMoveMigration({}, &error, &details)) {
+            failManualSync(error, details);
+            return;
+        }
+    }
+    m_syncCoordinator.sourcesStopped = moves.undone();
+    // The server may have turned a version 5 Project into version 6 since the last whole Sync. The
+    // publisher refuses to send its sources then; follow first.
+    const QStringList manifests = Thoughts::ProjectConfiguration::manifestPaths(m_docsRoot);
+    const bool askForMoves = moves.undone()
+        || (knownServerCapabilities().contains(QStringLiteral("project_manifest_v6")) && std::any_of(manifests.cbegin(), manifests.cend(), [](const QString &manifest) {
+               return !Thoughts::ProjectConfiguration::oneFolderKind(Thoughts::ProjectConfiguration::read(manifest));
+           }));
     // Nothing on this computer to rename: Fedora's spelling no longer matters here.
-    if ((migration.legacyFolders().isEmpty() && !askForFolderNames) || !m_client) {
+    if ((migration.legacyFolders().isEmpty() && !askForFolderNames && !askForMoves) || !m_client) {
         continueManualSyncAfterOverleaf();
         return;
     }
@@ -7353,8 +7511,13 @@ void FedoraRepository::checkDefaultFolderMigrationForDocumentSync()
         if (reply->error() == QNetworkReply::NoError) {
             const auto snapshot = QJsonDocument::fromJson(reply->readAll()).object();
             QString error, details;
-            if (!migrateDefaultFoldersIfNeeded(snapshot, &error, &details)) { failManualSync(error, details); return; }
-            if (!migrateSourceFoldersIfNeeded(Thoughts::SourceFolderMigration::renamesFrom(snapshot), &error, &details)) { failManualSync(error, details); return; }
+            Thoughts::FolderMoveMigration folderMoves(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
+            m_syncCoordinator.sourcesStopped = folderMoves.check(snapshot) == Thoughts::FolderMoveMigration::Check::Undone;
+            if (!m_syncCoordinator.sourcesStopped) {
+                if (!migrateDefaultFoldersIfNeeded(snapshot, &error, &details)) { failManualSync(error, details); return; }
+                if (!migrateSourceFoldersIfNeeded(Thoughts::SourceFolderMigration::renamesFrom(snapshot), &error, &details)) { failManualSync(error, details); return; }
+                if (!followFolderMoves(snapshot, &error, &details)) { failManualSync(error, details); return; }
+            }
         }
         continueManualSyncAfterOverleaf();
     });
@@ -7604,10 +7767,12 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
     // folders missing here are part of what it last checked (18 Nov: the math Project's folder).
     const QJsonArray missingFolders = QJsonArray::fromStringList(Thoughts::ProjectConfiguration::missingConnectedFolders(m_docsRoot));
     const bool sameMissingFolders = authoringFrontier.metadata.value(QStringLiteral("materialized_missing_folders")).toArray() == missingFolders;
-    const qint64 materialized = checkedManifestMatches && sameMissingFolders ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) : -1;
+    if (m_syncCoordinator.sourcesStopped) m_syncCoordinator.authoringCheckedSourceFrontier = sourceFrontier;
+    const bool left = Thoughts::FolderMoveMigration(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath)).leftForPublisher();
+    const qint64 materialized = checkedManifestMatches && sameMissingFolders && !left ? authoringFrontier.metadata.value(QStringLiteral("materialized_source_frontier")).toInteger(-1) : -1;
     const bool sourceInventoryReady = sourceInventoryCoversLibrary(m_docsRoot, m_sourceManifestPath, m_syncCoordinator.isDocument() ? m_syncCoordinator.target : QString())
         && (checkedManifestMatches || sourceManifestPathIsProjectScoped(m_sourceManifestPath, &trackerError));
-    if (sourceInventoryReady && (m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier || !sameMissingFolders) && materialized < sourceFrontier) {
+    if (!m_syncCoordinator.sourcesStopped && sourceInventoryReady && (m_syncCoordinator.authoringCheckedSourceFrontier < sourceFrontier || !sameMissingFolders) && materialized < sourceFrontier) {
         startManualAuthoringReconciliation(sourceFrontier);
         return true;
     }
@@ -7620,7 +7785,7 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
             return true;
         }
         m_syncCoordinator.serverStatePurpose = SyncCoordinator::ServerStatePurpose::Initial;
-        if (!sourceInventoryCoversLibrary(m_docsRoot, m_sourceManifestPath, m_syncCoordinator.isDocument() ? m_syncCoordinator.target : QString())) {
+        if (!m_syncCoordinator.sourcesStopped && !sourceInventoryCoversLibrary(m_docsRoot, m_sourceManifestPath, m_syncCoordinator.isDocument() ? m_syncCoordinator.target : QString())) {
             // The download may have activated a different set of projects.
             // Re-enter discovery before declaring this Sync complete.
             if (++m_syncCoordinator.discoveryReentries > maximumDiscoveryReentries) {
@@ -7677,7 +7842,7 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
     if (store && trackerError.isEmpty() && !sourceManifestMatchesAccepted(store, &manifestMatches, &trackerError)) {
         manifestMatches = false;
     }
-    if (store && trackerError.isEmpty() && sourceSummary.status != Thoughts::DesktopSyncStatus::Clean) {
+    if (store && trackerError.isEmpty() && sourceSummary.status != Thoughts::DesktopSyncStatus::Clean && !m_syncCoordinator.sourcesStopped) {
         m_syncCoordinator.sourceSnapshot = std::make_unique<Thoughts::DesktopSyncSnapshot>(store->freezeForPublication(m_syncCoordinator.sourcePublicationTraceId, &trackerError));
     } else {
         m_syncCoordinator.sourceSnapshot.reset();
@@ -7765,6 +7930,7 @@ bool FedoraRepository::applyManualServerState(const QJsonObject &serverState)
                                                                           m_syncCoordinator.target);
         if (!m_syncCoordinator.sourceSnapshot) m_syncCoordinator.sourceSnapshot = std::make_unique<Thoughts::DesktopSyncSnapshot>();
     }
+    if (m_syncCoordinator.sourcesStopped) sourceDecision = {};
     if (sourceDecision.mode == Internal::SourcePublicationMode::ProjectScoped && !m_syncCoordinator.sourceSnapshot)
         m_syncCoordinator.sourceSnapshot = std::make_unique<Thoughts::DesktopSyncSnapshot>();
     m_syncCoordinator.setSourcePublication(sourceDecision);
@@ -11360,7 +11526,7 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
             }
         }
         const bool allChangesSynced = m_syncCoordinator.blockedAuthoringPaths.isEmpty() && m_syncCoordinator.providerErrors.isEmpty()
-            && m_syncCoordinator.refusedImports.isEmpty();
+            && m_syncCoordinator.refusedImports.isEmpty() && !m_syncCoordinator.sourcesStopped;
         emitReaderStepTiming(QStringLiteral("done"));
         m_readerPhaseClock.invalidate();
         QJsonObject completion {{QStringLiteral("failed_documents"), failedDocuments},
@@ -11375,6 +11541,18 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
                          {QStringLiteral("metadata"), completion}});
     }
     const bool refreshRenderState = !m_syncCoordinator.isDocument() && !skipRenderStateRefresh;
+    if (m_syncCoordinator.sourcesStopped) {
+        // Comments, cards and PDFs were synced (docs/one-folder-kind.md, "An applied entry is no longer there").
+        const Thoughts::FolderMoveMigration moves(sourceFolderMigrationPaths(m_docsRoot, m_stateRoot, m_sourceManifestPath));
+        const QStringList unsent = moves.unsentEdits();
+        QStringList details {moves.movedElsewhere()
+            ? QStringLiteral("Source files and Project changes stay as they are on this computer. The server has since moved the folders to other places, so this computer needs a fresh copy of the Library.")
+            : QStringLiteral("Source files and Project changes stay as they are on this computer. They sync again by themselves once the server moves the folders again; "
+                             "if it does not, this computer needs a fresh copy of the Library.")};
+        if (!unsent.isEmpty()) details += QStringList {QStringLiteral("Save these files first; the server does not have their changes:")} + unsent;
+        failManualSync(QStringLiteral("The server undid moving these folders; this computer already followed."), details.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
+        return;
+    }
     if (!m_syncCoordinator.blockedAuthoringPaths.isEmpty() || !m_syncCoordinator.providerErrors.isEmpty()) {
         const QStringList problems = m_syncCoordinator.refusedImports + m_syncCoordinator.blockedAuthoringPaths + m_syncCoordinator.providerErrors;
         failManualSync(QStringLiteral("Available updates were synchronized; some documents need attention."), problems.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
@@ -11383,7 +11561,8 @@ void FedoraRepository::completeManualSync(bool skipRenderStateRefresh)
     if (!m_syncCoordinator.refusedImports.isEmpty()) {
         // Everything else was synced; the refused PDFs are named (dropRefusedImport).
         const int count = int(m_syncCoordinator.refusedImports.size());
-        failManualSync(count == 1 ? QStringLiteral("Synced, but one PDF was not imported.") : QStringLiteral("Synced, but %1 PDFs were not imported.").arg(count),
+        failManualSync(m_syncCoordinator.otherChangeRefused ? QStringLiteral("Synced, but the server refused a Project change.")
+                       : count == 1 ? QStringLiteral("Synced, but one PDF was not imported.") : QStringLiteral("Synced, but %1 PDFs were not imported.").arg(count),
                        m_syncCoordinator.refusedImports.join(QLatin1Char('\n')), QStringLiteral("needs_user"));
         return;
     }
@@ -14871,15 +15050,24 @@ void FedoraRepository::publishNewSourceDocument(const QString &project, const QS
     startPendingSourcePublication();
 }
 
+static QJsonObject buildActivitySummary(const QJsonObject &run)
+{
+    const QString status = run.value(QStringLiteral("status")).toString();
+    if (!activeBuildStatus(status) || run.value(QStringLiteral("sync_origin")).toString() == QLatin1String("manual_conditional")) {
+        return {{QStringLiteral("active"), false}};
+    }
+    return {{QStringLiteral("active"), true}, {QStringLiteral("status"), status}};
+}
+
 QJsonObject FedoraRepository::buildActivity(const QString &target) const
 {
     if (!safePdfFilename(target)) {
         return {};
     }
     const QJsonObject run = readRepositoryState().value(QStringLiteral("build_runs")).toObject().value(target).toObject();
-    const QString status = run.value(QStringLiteral("status")).toString();
-    if (!activeBuildStatus(status) || run.value(QStringLiteral("sync_origin")).toString() == QLatin1String("manual_conditional")) {
-        return {{QStringLiteral("active"), false}};
+    const QJsonObject summary = buildActivitySummary(run);
+    if (!summary.value(QStringLiteral("active")).toBool()) {
+        return summary;
     }
     QJsonObject activity = run;
     activity.insert(QStringLiteral("active"), true);
@@ -14914,7 +15102,7 @@ QVariantMap FedoraRepository::sourceTrackingDiagnostics() const
     return diagnostics;
 }
 
-QJsonObject FedoraRepository::renderStatusOutsideRenderState(const QJsonObject &renderState, const QJsonObject &publication)
+static QJsonObject statusForOmittedPublication(const QJsonObject &renderState, const QJsonObject &publication)
 {
     const auto parsed = [](const QJsonValue &value) {
         const QDateTime withMs = QDateTime::fromString(value.toString(), Qt::ISODateWithMs);
@@ -14930,11 +15118,6 @@ QJsonObject FedoraRepository::renderStatusOutsideRenderState(const QJsonObject &
         || publication.value(QStringLiteral("metadata")).toObject().value(QStringLiteral("kind")).toString(QStringLiteral("source_linked")) != QLatin1String("source_linked")) {
         return {};
     }
-    for (const QJsonValue &value : renderState.value(QStringLiteral("documents")).toArray()) {
-        if (value.toObject().value(QStringLiteral("filename")).toString() == filename) {
-            return {};
-        }
-    }
     // A publication newer than the observation may simply not be in it yet.
     const QDateTime publishedAt = parsed(publication.value(QStringLiteral("published_at")));
     if (!publishedAt.isValid() || publishedAt > checkedAt) {
@@ -14944,6 +15127,59 @@ QJsonObject FedoraRepository::renderStatusOutsideRenderState(const QJsonObject &
             {QStringLiteral("not_build_target"), true},
             {QStringLiteral("reason"), QStringLiteral("The server does not build this PDF: its document is not selected in its Project. The last PDF is kept.")},
             {QStringLiteral("checked_at"), renderState.value(QStringLiteral("checked_at"))}};
+}
+
+QJsonObject FedoraRepository::renderStatusOutsideRenderState(const QJsonObject &renderState, const QJsonObject &publication)
+{
+    const QString filename = publication.value(QStringLiteral("filename")).toString();
+    const QJsonArray documents = renderState.value(QStringLiteral("documents")).toArray();
+    for (const QJsonValue &value : documents) {
+        if (value.toObject().value(QStringLiteral("filename")).toString() == filename) {
+            return {};
+        }
+    }
+    return statusForOmittedPublication(renderState, publication);
+}
+
+QHash<QString, FedoraRepository::DocumentBuildStatus> FedoraRepository::documentBuildStatuses(const QStringList &targets) const
+{
+    // Even a repository cache hit checks file identities. Read once per refresh
+    // and keep the indexes local so the next refresh sees external changes.
+    const QJsonObject state = readRepositoryState();
+    const QJsonObject runs = state.value(QStringLiteral("build_runs")).toObject();
+    QSet<QString> listed;
+    QHash<QString, QJsonObject> publications;
+    const bool hasDocumentList = m_renderState.value(QStringLiteral("documents")).isArray();
+    if (hasDocumentList) {
+        const QJsonArray documents = m_renderState.value(QStringLiteral("documents")).toArray();
+        for (const QJsonValue &value : documents) {
+            listed.insert(value.toObject().value(QStringLiteral("filename")).toString());
+        }
+        const QJsonArray library = state.value(QStringLiteral("library")).toObject().value(QStringLiteral("publications")).toArray();
+        for (const QJsonValue &value : library) {
+            const QJsonObject publication = value.toObject();
+            const QString filename = publication.value(QStringLiteral("filename")).toString();
+            if (!publications.contains(filename)) publications.insert(filename, publication);
+        }
+    }
+
+    QHash<QString, DocumentBuildStatus> result;
+    result.reserve(targets.size());
+    for (const QString &target : targets) {
+        if (!safePdfFilename(target)) continue;
+        DocumentBuildStatus &row = result[target];
+        // The overview needs only active/status, never paths to the build tools.
+        row.activity = buildActivitySummary(runs.value(target).toObject());
+        row.renderStatus = m_renderStatuses.value(target);
+        if (row.renderStatus.isEmpty() && hasDocumentList && !listed.contains(target)) {
+            const auto publication = publications.constFind(target);
+            row.renderStatus = statusForOmittedPublication(m_renderState, publication == publications.cend() ? savedRenderPublication(state, target) : publication.value());
+        }
+        if (m_restoredTransientRenderStatuses.contains(target)) {
+            row.renderStatus.insert(QStringLiteral("restored_from_cache"), true);
+        }
+    }
+    return result;
 }
 
 QJsonObject FedoraRepository::renderStatus(const QString &target)

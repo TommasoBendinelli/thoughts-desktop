@@ -355,7 +355,7 @@ QStringList groupNoteLines(const QHash<QString, QString> &notes, const QList<Tag
 
 /**
  * A review in two steps (review-phases spec): before the answer is shown the person picks the
- * groups asked before (ReviewTags::askedBefore) and may type a before note; after it, the other
+ * groups asked before (ReviewTags::askedBefore); after it, the other
  * groups, and again the "before_and_after" ones. An answer given so records, next to its
  * `review_tags` (the before-only groups' tags and the after step's tags):
  *
@@ -683,6 +683,8 @@ public:
 
     QString rootPath() const;
     QList<ReviewCard> cards(QStringList *errors = nullptr, const QString &pdfStem = {}) const;
+    // Fold events once for the union of the open documents. An empty selection reads nothing.
+    QList<ReviewCard> cardsForDocuments(const QSet<QString> &pdfStems, QStringList *errors = nullptr) const;
     // The cards of @p cardIds only (deleted ones too, as cards() has them), read as cards() reads
     // them but without building every other card: for one card's refresh or its feedback's homes.
     QList<ReviewCard> cardsWithIds(const QSet<QString> &cardIds, QStringList *errors = nullptr) const;
@@ -901,8 +903,7 @@ public:
                                        const QDateTime &scheduledDueAt = {});
     static QHash<QString, ReviewSchedule> foldEvents(const QList<QJsonObject> &events, QStringList *errors = nullptr);
 private:
-    // cards(), of @p pdfStem's cards or of @p cardIds' when given.
-    QList<ReviewCard> loadCards(QStringList *errors, const QString &pdfStem, const QSet<QString> *cardIds) const;
+    QList<ReviewCard> loadCards(QStringList *errors, const QSet<QString> &pdfStems, const QSet<QString> *cardIds) const;
     void migrateLegacyStore();
     void recoverSourceTransactions();
     bool saveQueueActions(const QList<QJsonObject> &actions, QString *error);
@@ -925,7 +926,7 @@ private:
     QString prepareCardMerge(const QList<ReviewCard> &cards, QString keptId, const QString &bundleRoot, CardMergePlan *plan, bool *syncFirst = nullptr) const;
     bool mergePdfCards(const CardMergePlan &plan, const QJsonArray &regions, const QStringList &answers, const QString &question, QString *error, CardMerge *result);
     // @p projectionSnapshot, when given, is read instead of calling the projection provider again.
-    QList<QJsonObject> records(const QString &entityType, const QString &collection, const QString &idField, QStringList *errors = nullptr, const QString &pdfStem = {},
+    QList<QJsonObject> records(const QString &entityType, const QString &collection, const QString &idField, QStringList *errors = nullptr, const QSet<QString> &pdfStems = {},
                                const QJsonObject *projectionSnapshot = nullptr) const;
     QList<QJsonObject> events(QStringList *errors) const;
     QList<QJsonObject> exclusions(QStringList *errors = nullptr) const;

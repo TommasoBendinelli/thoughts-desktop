@@ -5,7 +5,9 @@
 
 #include "sourcereconciliation.h"
 
+#include "foldermoves.h"
 #include "htmlpages.h"
+#include "../../part/longpath.h"
 
 #include "argparse.h"
 #include "projectconfig.h"
@@ -158,8 +160,16 @@ bool hasConflictMarkers(const QByteArray &content)
 void unlinkFile(const Py::Path &path)
 {
 #ifdef Q_OS_WIN
-    if (!DeleteFileW(path.str().toStdWString().c_str())) {
-        const DWORD error = GetLastError();
+    // The indexer or antivirus can hold the file for a moment.
+    DWORD error = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        error = DeleteFileW(extendedLengthPath(path.str()).toStdWString().c_str()) ? 0 : GetLastError();
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(25);
+    }
+    if (error) {
         Py::raiseOsError(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES, path.str());
     }
 #else
@@ -200,6 +210,8 @@ Json reconcile(SourcePublisher &publisher, qint64 through)
         Py::raiseValueError(QStringLiteral("source snapshot predates the requested server checkpoint"));
     }
     const SourceHeads heads(Py::iterate(Py::subscript(snapshot, QStringLiteral("sources"))));
+    requireFollowedFolderMoves(publisher.statePath, Py::get(publisher.state, QStringLiteral("bases"), Json::object()), heads);
+    settleFolderMoves(publisher, heads, true);
     {
         const QStringList managed = publisher.paths();
         adoptReviewSourceBases(publisher, heads, QSet<QString>(managed.cbegin(), managed.cend()));

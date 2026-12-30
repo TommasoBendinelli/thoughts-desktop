@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "thoughtsplatform.h"
 
+#include "longpath.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -51,7 +53,7 @@ namespace
 #ifdef Q_OS_WIN
 std::wstring nativePath(const QString &path)
 {
-    return QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+    return extendedLengthPath(QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath())).toStdWString();
 }
 
 // Opens path for querying its attributes only. Directories need backup
@@ -488,6 +490,32 @@ bool replaceFileContents(const QString &path, const QByteArray &bytes)
     }
 }
 
+bool withRetries(const std::function<bool()> &operation)
+{
+#ifdef Q_OS_WIN
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        if (operation()) {
+            return true;
+        }
+        QThread::msleep(50);
+    }
+#endif
+    return operation();
+}
+
+bool removeFile(const QString &path)
+{
+    return withRetries([&path] {
+        if (QFile::remove(path)) {
+            return true;
+        }
+#ifdef Q_OS_WIN
+        QFile::setPermissions(path, QFile::permissions(path) | QFileDevice::WriteOwner);
+#endif
+        return false;
+    });
+}
+
 bool flushToDisk(int fileDescriptor)
 {
 #ifdef Q_OS_WIN
@@ -632,23 +660,31 @@ bool replaceDirectoryLink(const QString &link, const QString &target, QString *e
 #endif
 }
 
+bool fileInUse(const QString &path)
+{
+#ifdef Q_OS_WIN
+    // An exclusive open fails while any other handle has the file open,
+    // which is exactly when Windows would refuse to delete it.
+    HANDLE handle = CreateFileW(nativePath(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD lastError = GetLastError();
+        return lastError != ERROR_FILE_NOT_FOUND && lastError != ERROR_PATH_NOT_FOUND;
+    }
+    CloseHandle(handle);
+#else
+    Q_UNUSED(path)
+#endif
+    return false;
+}
+
 bool directoryHasFilesInUse(const QString &directory)
 {
 #ifdef Q_OS_WIN
     QDirIterator iterator(directory, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
     while (iterator.hasNext()) {
-        const QString path = iterator.next();
-        // An exclusive open fails while any other handle has the file open,
-        // which is exactly when Windows would refuse to delete it.
-        HANDLE handle = CreateFileW(nativePath(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const DWORD lastError = GetLastError();
-            if (lastError != ERROR_FILE_NOT_FOUND && lastError != ERROR_PATH_NOT_FOUND) {
-                return true;
-            }
-            continue;
+        if (fileInUse(iterator.next())) {
+            return true;
         }
-        CloseHandle(handle);
     }
     return false;
 #else

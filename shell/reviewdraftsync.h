@@ -35,7 +35,7 @@ namespace Thoughts
 //
 // One write per card at a time (§4.1): a change made while one is in flight is sent after it,
 // with the newest content. Changes of a card from other devices wait while this computer writes
-// that card or the user types an edit not yet written (setEditing): once written, the newest one
+// that card: once written, the newest one
 // that waited comes only if the server recorded it after this computer's write (the last write
 // wins). A change older than what was heard or written of the card never comes.
 class ReviewDraftSync : public QObject
@@ -94,10 +94,7 @@ public:
     // GET the draft of @p cardId: fetched() follows when the server tells (a draft, or none). A
     // failed request is asked again with the next answer of the changes request.
     void fetch(const QString &cardId);
-    // The user is typing an edit of @p cardId's step that is not written yet: changes of the card
-    // from other devices wait until the next write() of it is stored.
-    void setEditing(const QString &cardId);
-    // Whether a write of @p cardId is in flight or waits, or an edit of it is being typed.
+    // Whether a write of @p cardId is in flight or pending.
     bool busy(const QString &cardId) const;
     // Whether the server holds a draft of @p cardId, as last heard here.
     bool hasDraft(const QString &cardId) const;
@@ -137,11 +134,10 @@ private:
         std::optional<Write> sending; // In flight.
         QPointer<QNetworkReply> reply;
         bool failed = false; // pending is a write that failed: sent again with the next change or poll.
-        bool editing = false;
         std::optional<Draft> held; // The newest change of another device that waited.
         qint64 sequence = 0; // The highest sequence of the card's draft heard or written here.
         quint64 generation = 0; // Changes applied and writes stored: a GET answered after one says nothing new.
-        bool busy() const { return editing || reply || pending; }
+        bool busy() const { return reply || pending; }
     };
 
     static QString key(const QString &cardId) { return cardId.trimmed().toLower(); }

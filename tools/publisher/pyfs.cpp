@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "pyfs.h"
 
+#include "../../part/longpath.h"
+
 #include "pyerror.h"
 #include "pyjson.h"
 #include "pystr.h"
@@ -66,7 +68,7 @@ QString errorClass(int error)
 #ifdef Q_OS_WIN
 std::wstring wide(const QString &path)
 {
-    return path.toStdWString();
+    return extendedLengthPath(path).toStdWString();
 }
 
 int errnoFromWindows(DWORD error)
@@ -887,8 +889,16 @@ void atomicWrite(const Path &path, const QByteArray &content)
         raiseOsError(syncError, {});
     }
 #ifdef Q_OS_WIN
-    if (!MoveFileExW(wide(temporary.str()).c_str(), wide(path.str()).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        const DWORD error = GetLastError();
+    // The indexer or antivirus can hold the file for a moment, which refuses the replacement.
+    DWORD error = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        error = MoveFileExW(wide(temporary.str()).c_str(), wide(path.str()).c_str(), MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(25);
+    }
+    if (error) {
         removeTemporary();
         raiseWindowsError(error, temporary.str(), path.str());
     }

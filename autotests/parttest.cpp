@@ -718,6 +718,7 @@ private Q_SLOTS:
     void testMetadataOnlyLibraryRevisionUsesFreshGeneration();
     void testSameBytesUnderANewNameAreStagedFromTheCurrentCopy();
     void testPublicationOutsideCompleteRenderStateIsNoBuildTarget();
+    void testLibrarySyncOverviewMatchesIndividualStatuses();
     void testLibraryRemovalQueuesAgainstReadOnlyGeneration();
     void testLibraryGenerationGarbageCollectionAndReadOnlyActivation();
     void testLibraryGenerationCleanupStopsWithItsRepository();
@@ -6575,6 +6576,7 @@ void PartTest::testRefusedImportForGood()
     // The standalone import step has no revisions: its 409s (name or identity taken) never pass.
     QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("A different Library PDF already uses this filename")), true));
     // A Project that changed on another device, a lost connection, a server error: kept queued.
+    QVERIFY(FedoraRepository::importRefusedForGood(409, body(QStringLiteral("The rule *.pdf in docs-a/.ThoughtIgnore would hide a.pdf."), QStringLiteral("hidden_by_ignore_rule")), false));
     QVERIFY(!FedoraRepository::importRefusedForGood(409, body(QStringLiteral("This project changed on another device. Sync and try again")), false));
     QVERIFY(!FedoraRepository::importRefusedForGood(0, QByteArray(), true));
     QVERIFY(!FedoraRepository::importRefusedForGood(500, body(QStringLiteral("Internal Server Error")), false));
@@ -11230,6 +11232,7 @@ void PartTest::testPendingDocumentChangesAreGroupedByPdf()
     QCOMPARE(paper.value(QStringLiteral("library_changes")).toInt(), 1);
     QCOMPARE(paper.value(QStringLiteral("library_operations")).toList().size(), 1);
     QCOMPARE(paper.value(QStringLiteral("total")).toInt(), 4);
+    QCOMPARE(part.documentSyncOverview({QStringLiteral("paper.pdf")}).value(QStringLiteral("paper.pdf")).toMap().value(QStringLiteral("pending")).toMap(), paper);
     QCOMPARE(part.documentSyncStatus(QStringLiteral("other.pdf")).value(QStringLiteral("total")).toInt(), 0);
     // A newly queued operation is invisible until the next refresh, proving
     // that document status reads do not rescan the outbox or source tree.
@@ -13250,7 +13253,13 @@ void PartTest::testPublicationOutsideCompleteRenderStateIsNoBuildTarget()
     };
     QFile stateFile(QDir(stateRoot.path()).filePath(QStringLiteral("repository.json")));
     QVERIFY(stateFile.open(QIODevice::WriteOnly));
-    stateFile.write(QJsonDocument(QJsonObject {{QStringLiteral("library"), QJsonObject {{QStringLiteral("publications"), publications}}}}).toJson(QJsonDocument::Compact));
+    const QJsonObject runs {
+        {QStringLiteral("kept.pdf"), QJsonObject {{QStringLiteral("status"), QStringLiteral("running")}}},
+        {QStringLiteral("newer.pdf"), QJsonObject {{QStringLiteral("status"), QStringLiteral("queued")}, {QStringLiteral("sync_origin"), QStringLiteral("manual_conditional")}}},
+    };
+    const QJsonObject saved {{QStringLiteral("fallback.pdf"), QJsonObject {{QStringLiteral("publication"), publication(QStringLiteral("fallback.pdf"), QStringLiteral("2026-10-08T10:00:00Z"), QStringLiteral("source_linked"))}}}};
+    stateFile.write(QJsonDocument(QJsonObject {{QStringLiteral("library"), QJsonObject {{QStringLiteral("publications"), publications}}},
+                                              {QStringLiteral("build_runs"), runs}, {QStringLiteral("render_statuses"), saved}}).toJson(QJsonDocument::Compact));
     stateFile.close();
     const QJsonObject renderState {{QStringLiteral("status"), QStringLiteral("current")}, {QStringLiteral("checked_at"), QStringLiteral("2026-10-15T12:00:00.000Z")},
                                    {QStringLiteral("documents"), QJsonArray {QJsonObject {{QStringLiteral("filename"), QStringLiteral("kept.pdf")}, {QStringLiteral("status"), QStringLiteral("synced")}}}}};
@@ -13267,16 +13276,90 @@ void PartTest::testPublicationOutsideCompleteRenderStateIsNoBuildTarget()
     // Not source-linked, or not in the Library: no status as before.
     QVERIFY(repository->renderStatus(QStringLiteral("imported.pdf")).isEmpty());
     QVERIFY(repository->renderStatus(QStringLiteral("absent.pdf")).isEmpty());
+    const QStringList targets {QStringLiteral("kept.pdf"), QStringLiteral("unchecked.pdf"), QStringLiteral("newer.pdf"),
+                               QStringLiteral("imported.pdf"), QStringLiteral("absent.pdf"), QStringLiteral("fallback.pdf")};
+    QVariantMap rows;
+    QVERIFY(QMetaObject::invokeMethod(&part, "documentSyncOverview", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, rows), Q_ARG(QStringList, targets)));
+    QCOMPARE(rows.size(), targets.size());
+    for (const QString &target : targets) {
+        QCOMPARE(rows.value(target).toMap().value(QStringLiteral("render")).toMap(), part.fedoraRenderStatus(target));
+    }
+    QVERIFY(rows.value(QStringLiteral("fallback.pdf")).toMap().value(QStringLiteral("render")).toMap().value(QStringLiteral("not_build_target")).toBool());
+    const QVariantMap activity = rows.value(QStringLiteral("kept.pdf")).toMap().value(QStringLiteral("activity")).toMap();
+    QVERIFY(activity.value(QStringLiteral("active")).toBool());
+    QCOMPARE(activity.value(QStringLiteral("status")).toString(), QStringLiteral("running"));
+    QVERIFY(!rows.value(QStringLiteral("newer.pdf")).toMap().value(QStringLiteral("activity")).toMap().value(QStringLiteral("active")).toBool());
+    // A listed target with no live status must never be inferred to be omitted.
+    repository->m_renderStatuses.clear();
+    QVERIFY(part.documentSyncOverview(targets).value(QStringLiteral("kept.pdf")).toMap().value(QStringLiteral("render")).toMap().isEmpty());
     // Without a complete render-state nothing is concluded.
     QVERIFY(FedoraRepository::renderStatusOutsideRenderState(QJsonObject {{QStringLiteral("checked_at"), QStringLiteral("2026-10-15T12:00:00Z")}}, publications.at(1).toObject()).isEmpty());
     repository->m_renderState = {};
     QVERIFY(repository->renderStatus(QStringLiteral("unchecked.pdf")).isEmpty());
+    QVERIFY(part.documentSyncOverview(targets).value(QStringLiteral("unchecked.pdf")).toMap().value(QStringLiteral("render")).toMap().isEmpty());
 
     repository->m_renderState = originalRenderState;
     repository->m_renderStatuses = originalRenderStatuses;
     repository->m_docsRoot = originalDocsRoot;
     repository->m_stateRoot = originalStateRoot;
     repository->m_cachedRepositoryStateValid = false;
+}
+
+void PartTest::testLibrarySyncOverviewMatchesIndividualStatuses()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    Part part(nullptr, QVariantList());
+    auto *repository = part.m_fedoraRepository;
+    QVERIFY(repository);
+    const QString originalRoot = repository->m_stateRoot;
+    const auto originalRenderState = repository->m_renderState;
+    const auto originalStatuses = repository->m_renderStatuses;
+    const auto originalRestored = repository->m_restoredTransientRenderStatuses;
+    const auto restore = qScopeGuard([&] {
+        repository->m_stateRoot = originalRoot;
+        repository->m_cachedRepositoryStateValid = false;
+        repository->m_renderState = originalRenderState;
+        repository->m_renderStatuses = originalStatuses;
+        repository->m_restoredTransientRenderStatuses = originalRestored;
+    });
+    repository->m_stateRoot = root.path();
+    repository->m_cachedRepositoryStateValid = false;
+    QStringList targets;
+    QJsonArray publications;
+    QJsonArray documents;
+    repository->m_renderStatuses.clear();
+    for (int i = 0; i < 469; ++i) {
+        const QString filename = QStringLiteral("doc-%1.pdf").arg(i);
+        targets.append(filename);
+        publications.append(QJsonObject {{QStringLiteral("filename"), filename}, {QStringLiteral("published_at"), QStringLiteral("2026-10-08T10:00:00Z")}});
+        if (i < 245) {
+            const QJsonObject status {{QStringLiteral("filename"), filename}, {QStringLiteral("status"), QStringLiteral("synced")}};
+            documents.append(status);
+            repository->m_renderStatuses.insert(filename, status);
+        }
+    }
+    repository->m_restoredTransientRenderStatuses.insert(targets.first());
+    repository->m_renderState = {{QStringLiteral("checked_at"), QStringLiteral("2026-10-15T12:00:00Z")}, {QStringLiteral("documents"), documents}};
+    QFile stateFile(QDir(root.path()).filePath(QStringLiteral("repository.json")));
+    QVERIFY(stateFile.open(QIODevice::WriteOnly));
+    stateFile.write(QJsonDocument(QJsonObject {{QStringLiteral("library"), QJsonObject {{QStringLiteral("publications"), publications}}}}).toJson(QJsonDocument::Compact));
+    stateFile.close();
+    part.documentSyncOverview(targets);
+    QElapsedTimer timer;
+    timer.start();
+    const QVariantMap rows = part.documentSyncOverview(targets);
+    const qint64 bulk = timer.nsecsElapsed();
+    QCOMPARE(rows.size(), targets.size());
+    timer.restart();
+    QVariantMap individual;
+    for (const auto &target : targets) {
+        individual.insert(target, QVariantMap {{QStringLiteral("pending"), part.documentSyncStatus(target)},
+                                              {QStringLiteral("activity"), part.fedoraBuildActivity(target)},
+                                              {QStringLiteral("render"), part.fedoraRenderStatus(target)}});
+    }
+    qInfo() << "Library status (ms): individual" << timer.nsecsElapsed() / 1e6 << "batch" << bulk / 1e6;
+    QCOMPARE(rows, individual);
 }
 
 void PartTest::testMetadataOnlyLibraryRevisionUsesFreshGeneration()

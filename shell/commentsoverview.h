@@ -294,6 +294,13 @@ public:
     void reloadReviewCards();
     // An agent created a Project or imported a PDF through the app (create-project, import-document).
     void libraryProjectsChangedByCommand();
+    void setSourceMovePlanner(SourceMovePlanner planner) { m_sourceMovePlanner = std::move(planner); }
+    void requestSourceMovePlan(const QJsonObject &request, QObject *context,
+                               std::function<void(const QJsonObject &plan, const QString &error)> reply);
+    // Queues a reviewed plan for the next Sync (Move to project… and thoughtsctl move-document):
+    // @p owner is the document's source folder. Returns why it may not move, or an empty string.
+    QString queueSourceDocumentMove(const QString &projectId, const QString &owner, const QString &destinationId, const QJsonObject &plan,
+                                    bool carryPreamble) const;
     int commentIssueCount() const;
     int reviewCardIssueCount() const;
     void showCommentIssues();
@@ -421,6 +428,7 @@ private Q_SLOTS:
     QString renameSourceFile(const QString &path, const QString &requestedName);
     QString deleteSourceFile(const QString &path);
     QString createSourceFile(const QString &folder, const QString &requestedName, const QString &extension, QString *created = nullptr);
+    QString createFirstSourceFile(const QString &projectId, const QString &requestedName, const QString &extension);
     // Opens the conversation link of an Agent conversations row; nothing happens without a link.
     void openAgentConversation(const QJsonObject &record);
     void removeAgentConversation(const QJsonObject &record);
@@ -440,7 +448,6 @@ private Q_SLOTS:
     void moveLibraryDocument(const QJsonObject &project, const QJsonObject &document);
     void moveLibrarySourceFolder(const QJsonObject &project, const QString &owner, const QString &name);
     void moveLibrarySourceDocument(const QJsonObject &project, const QJsonObject &document);
-    void setSourceMovePlanner(SourceMovePlanner planner) { m_sourceMovePlanner = std::move(planner); }
     // Where Sign In and the Server dialog keep tokens and send requests (tests: a fake secret
     // store and server).
     void setServerAccountHooks(AppSignIn::Hooks hooks) { m_serverAccountHooks = std::move(hooks); }
@@ -466,8 +473,6 @@ private Q_SLOTS:
 private:
     SourceMovePlanner m_sourceMovePlanner;
     AppSignIn::Hooks m_serverAccountHooks;
-    void requestSourceMovePlan(const QJsonObject &request, QObject *context,
-                               std::function<void(const QJsonObject &plan, const QString &error)> reply);
     struct CommentState {
         QString contents;
         QString priority;

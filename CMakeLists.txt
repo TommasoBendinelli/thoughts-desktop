@@ -615,6 +615,7 @@ if(BUILD_DESKTOP)
   add_library(thoughtsdesktopsync STATIC
     part/agentconversations.cpp
     part/defaultfoldermigration.cpp
+    part/foldermovemigration.cpp
     part/sourcefoldermigration.cpp
     part/desktopsyncstore.cpp
     part/docschangemonitor.cpp

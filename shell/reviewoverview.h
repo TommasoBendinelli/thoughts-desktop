@@ -35,7 +35,6 @@ class QLineEdit;
 class QMenu;
 class QNetworkAccessManager;
 class QNetworkReply;
-class QCheckBox;
 class QPlainTextEdit;
 class QProcess;
 class QPushButton;
@@ -574,7 +573,7 @@ private:
     void rateCurrent(const QString &rating, const QDateTime &scheduledDueAt = {}, const QDateTime &reviewedAt = QDateTime::currentDateTimeUtc(), const QStringList &tags = {},
                      const QHash<QString, QString> &groupNotes = {}, const QHash<QString, ReviewContextNotes::Note> &contextNotes = {});
     // The review in two steps (review-phases spec). The before panel under the question: the
-    // groups asked before the answer (sliders) and the before note, for the card shown; nothing
+    // groups asked before the answer (sliders) for the card shown; nothing
     // is chosen when it appears. Rebuilt when the card or the groups change.
     void rebuildBeforePanel();
     // The tag groups asked on the card under review (ReviewTags::groupsFor its kind); all groups
@@ -755,7 +754,7 @@ private:
     struct BeforeStep {
         QString cardId;
         QStringList tags; // Picked in the before panel, in the groups asked before.
-        QString note; // The before note, as typed.
+        QString note; // Preserve notes from existing drafts and other clients.
         QDateTime answerShownAt; // When the answer was first shown; invalid until then. Set: locked.
         // A group was asked before the answer (a slider of a group asked before): only then is the
         // panel shown and the answer recorded in two steps, as on the phone.
@@ -793,18 +792,14 @@ private:
     void forgetBeforeSteps(const QStringList &cardIds, const QString &draftReason = {});
     // Each group asked before and after starts the after step at the step picked before (Reveal).
     void startAfterStepAtPrediction();
-    QTimer *m_beforeNoteSaveTimer = nullptr; // Typing in the before note is kept a moment later.
     // The before step on the user's other devices (protocol/review-drafts.md §4): written to the
     // Thoughts server as it is filled in, read when a card is shown, heard while a review is open.
     ReviewDraftSync *m_draftSync = nullptr;
-    // Typing in the before note is written to the server 600 ms after the last keystroke (at once
-    // when the note loses focus, on Reveal, and when another card is shown).
-    QTimer *m_beforeDraftTimer = nullptr;
     // Another device answered the card shown: syncRequested() about 10 s later.
     QTimer *m_answeredElsewhereTimer = nullptr;
     // That card, until Sync brings its answer: then the review moves on (reloadFromProjections).
     QString m_answeredElsewhereCardId;
-    // Writes m_before to the server now (PUT), the note typed a moment ago with it.
+    // Writes the complete draft, including any existing note, to the server.
     void writeBeforeDraft();
     // The changes request is open while the card shown has a before step.
     void updateDraftWatching();
@@ -839,9 +834,6 @@ private:
     BeforeStep m_before;
     QWidget *m_beforePanel = nullptr;
     QWidget *m_beforeGroups = nullptr; // The groups' sliders, rebuilt with the groups.
-    QPlainTextEdit *m_beforeNote = nullptr;
-    // "Written after completing the card": Reveal moves the note to the answer's Note (lockBeforeStep()).
-    QCheckBox *m_beforeNoteAfterwards = nullptr;
     // "Fill it in here, or Giulio asks by voice and records it." and Review with Giulio (Setup Voice).
     QWidget *m_beforeVoiceRow = nullptr;
     // Once the answer is shown, the bar's line under the question: "Recall: Partly recalled ·

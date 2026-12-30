@@ -35,7 +35,14 @@ class LibraryProjectStore {
     bool createdHere(const QString &id, const QString &name, const QByteArray &bytes) const {
         const auto document = QJsonDocument::fromJson(bytes);
         return document.isObject() && QJsonDocument(document.object()).toJson() == bytes
-            && document.object() == ProjectConfiguration::empty(root(), id, name);
+            && document.object() == ProjectConfiguration::empty(root(), id, name, ProjectConfiguration::oneFolderKind(document.object()));
+    }
+    // The server makes version 6 Projects once the Library has one or has moved its folders.
+    static bool libraryHasVersionSix(const QJsonObject &state) {
+        const auto projects = state.value(QStringLiteral("projects")).toArray();
+        return state.value(QStringLiteral("default_folders_moved")).toBool() || std::any_of(projects.cbegin(), projects.cend(), [](const QJsonValue &value) {
+            return ProjectConfiguration::oneFolderKind(value.toObject().value(QStringLiteral("project_configuration")).toObject());
+        });
     }
     // Removes a queued operation from state. The changes queued after it counted it: the server
     // takes a Project's changes one after another, one revision each, so a later change of the
@@ -115,7 +122,11 @@ class LibraryProjectStore {
                 const auto hash = SourceOwner::projectHash(project.value(QStringLiteral("id")).toString());
                 if (SourceOwner::isManifestPath(relative) && relative.mid(SourceOwner::ProjectsPrefix.size(), SourceOwner::HashLength) == hash) {
                     const auto local = DefaultFolderLocation::existing(root(), hash);
-                    if (!local.isEmpty() && local + QStringLiteral("/thoughts-project.json") != relative)
+                    // Only a migration turns version 5 into version 6, and it takes the default folder's files along.
+                    const auto manifest = QDir(root()).relativeFilePath(ProjectConfiguration::path(root(), project.value(QStringLiteral("id")).toString()));
+                    if (SourceOwner::isProjectManifest(relative) != SourceOwner::isProjectManifest(manifest) && QFileInfo(QDir(root()).filePath(manifest)).isFile())
+                        return QStringLiteral("The Project settings on this computer (%1) have another version than the server's (%2).").arg(manifest, relative);
+                    if (!SourceOwner::isProjectManifest(relative) && !local.isEmpty() && local + QStringLiteral("/thoughts-project.json") != relative)
                         return QStringLiteral("The Project's default folder on this computer (%1) differs from the server's (%2).").arg(local, relative);
                 }
                 const auto central = QDir(root()).filePath(SourceOwner::isManifestPath(relative) && relative.mid(SourceOwner::ProjectsPrefix.size(), SourceOwner::HashLength) == hash
@@ -127,7 +138,8 @@ class LibraryProjectStore {
                     if (!QJsonDocument::fromJson(bytes).isObject()) return QStringLiteral("The Project configuration failed verification.");
                     const auto id = project.value(QStringLiteral("id")).toString();
                     if (QFileInfo(central).isSymLink()) continue;
-                    if (QFileInfo::exists(central)) {
+                    // A leftover thoughts-library-project file at a version 6 path is no manifest: replace it.
+                    if (QFileInfo::exists(central) && ProjectConfiguration::isManifestFile(central)) {
                         QFile existing(central);
                         if (!existing.open(QIODevice::ReadOnly)) return QStringLiteral("The Project configuration could not be read.");
                         const auto local = existing.readAll();
@@ -461,12 +473,12 @@ public:
             cached.insert(project.value(QStringLiteral("id")).toString(), project);
         }
         QJsonArray projects;
-        for (const auto &filename : DefaultFolderLocation::manifestPaths(root())) {
+        for (const auto &filename : ProjectConfiguration::manifestPaths(root())) {
             const auto configuration = ProjectConfiguration::read(filename, &m_error);
             if (!m_error.isEmpty()) return {};
             const auto id = configuration.value(QStringLiteral("id")).toString();
-            if (!ProjectConfiguration::storedInItsDefaultFolder(root(), filename, configuration)
-                || QFileInfo(filename).absolutePath().section(QLatin1Char('/'), -2, -2) != SourceOwner::projectHash(id)) {
+            if (!ProjectConfiguration::storedAtItsPath(root(), filename, configuration)
+                || (!ProjectConfiguration::oneFolderKind(configuration) && QFileInfo(filename).absolutePath().section(QLatin1Char('/'), -2, -2) != SourceOwner::projectHash(id))) {
                 m_error = QStringLiteral("The Project manifest belongs to a different Project."); return {};
             }
             auto project = cached.value(id, QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("revision"), 0},
@@ -492,9 +504,10 @@ public:
                         }
                     source.insert(QStringLiteral("source_folders"), folders);
                     auto documents = source.value(QStringLiteral("documents")).toArray();
+                    const auto pdfs = ProjectConfiguration::importedPdfIds(source.value(QStringLiteral("project_configuration")).toObject(), owner);
                     for (int j = documents.size() - 1; j >= 0; --j) {
                         const auto document = documents[j].toObject();
-                        if (document.value(QStringLiteral("source_project")).toString() == owner
+                        if (document.value(QStringLiteral("source_project")).toString() == owner || pdfs.contains(document.value(QStringLiteral("document_id")).toString())
                             || document.value(QStringLiteral("id")).toString().startsWith(owner + QLatin1Char('/'))) {
                             movedDocuments.prepend(document); documents.removeAt(j);
                         }
@@ -750,6 +763,7 @@ public:
                         }
                         location.insert(QStringLiteral("files"), files);
                     }
+                    location.insert(QStringLiteral("files"), ProjectConfiguration::withImportedPdfs(configuration, folder.key(), location.value(QStringLiteral("files")).toArray()));
                     location.insert(QStringLiteral("id"), folder.key());
                     location.insert(QStringLiteral("name"), folder.value().isEmpty() ? folder.key() : folder.value());
                     for (const auto &entry : project.value(QStringLiteral("sources")).toArray()) {
@@ -811,6 +825,7 @@ public:
                     local.insert(QStringLiteral("id"), owner);
                     local.insert(QStringLiteral("files"), files);
                 }
+                local.insert(QStringLiteral("files"), ProjectConfiguration::withImportedPdfs(configuration, owner, local.value(QStringLiteral("files")).toArray()));
                 QString name = folder.value().value(QStringLiteral("folder")).toString();
                 local.insert(QStringLiteral("name"), name.isEmpty() ? owner : name);
                 for (const auto &field : {"pending_import", "import_operation_id", "build_error"})
@@ -968,6 +983,16 @@ public:
                 || source.value(QStringLiteral("revision")).toInt() != project.value(QStringLiteral("revision")).toInt()
                 || destination.value(QStringLiteral("revision")).toInt() != values.value(QStringLiteral("destination_revision")).toInt())
                 return QStringLiteral("The projects changed. Close this dialog and choose the destination again.");
+            // The server would refuse these, and the queued change would stop every later Sync.
+            if (action == QLatin1String("move_source")) {
+                const auto from = source.value(QStringLiteral("project_configuration")).toObject(), to = destination.value(QStringLiteral("project_configuration")).toObject();
+                const auto name = destination.value(QStringLiteral("name")).toString();
+                const auto moved = ProjectConfiguration::importedPdfNames(from, values.value(QStringLiteral("source_project")).toString());
+                if (!moved.isEmpty() && !ProjectConfiguration::oneFolderKind(to))
+                    return QObject::tr("This folder holds imported PDFs, which “%1” cannot take together with a folder. Move the PDFs on their own first.").arg(name);
+                for (const auto &pdf : moved)
+                    if (ProjectConfiguration::importedPdfNames(to).contains(pdf)) return QObject::tr("“%1” already contains the PDF %2.").arg(name, pdf);
+            }
         }
         if (action == QLatin1String("import")) {
             QString error;
@@ -1013,7 +1038,9 @@ public:
         values.insert(QStringLiteral("base_revision"), baseRevision);
         if (action == QLatin1String("create")) {
             const auto id = project.value(QStringLiteral("id")).toString();
-            const auto error = ProjectConfiguration::save(ProjectConfiguration::path(root(), id), ProjectConfiguration::empty(root(), id, values.value(QStringLiteral("name")).toString()));
+            const bool versionSix = libraryHasVersionSix(state);
+            const auto error = ProjectConfiguration::save(versionSix ? QDir(root()).filePath(SourceOwner::projectManifest(SourceOwner::projectHash(id))) : ProjectConfiguration::path(root(), id),
+                ProjectConfiguration::empty(root(), id, values.value(QStringLiteral("name")).toString(), versionSix));
             if (!error.isEmpty()) return error;
         }
         if (action == QLatin1String("import_folder") && !values.value(QStringLiteral("git_checkout")).toString().isEmpty()) {
@@ -1026,8 +1053,76 @@ public:
         auto pending = state.value(QStringLiteral("pending")).toArray(); pending.append(values); state.insert(QStringLiteral("pending"), pending);
         return write(state);
     }
-    // Copies a chosen or downloaded PDF into the Project's documents folder and
-    // queues its import. File and link imports share this.
+    // Where a PDF imported into a Project without folders waits: the server creates its folder.
+    static QString projectImports() { return QStringLiteral(".thoughts/project-imports"); }
+    // Where the notes made in a Project without folders wait for its first one, by SHA-256 of its id.
+    static QString projectNotes(const QString &id) { return QStringLiteral(".thoughts/project-notes/") + SourceOwner::projectHash(id); }
+    // Moves those files into the Project's folder once the server has declared it and it is on this
+    // computer. For a waiting note the server is asked for the folder, unless it has one or a queued
+    // change creates it. Cheap when nothing waits.
+    QString placeWaitingFiles() const {
+        const QDir base(root()), imports(base.filePath(projectImports())), notes(base.filePath(QStringLiteral(".thoughts/project-notes")));
+        const auto pdfs = imports.entryList({QStringLiteral("*.pdf")}, QDir::Files);
+        const auto noteFolders = notes.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        if (pdfs.isEmpty() && noteFolders.isEmpty()) return {};
+        const auto state = read();
+        if (!m_error.isEmpty()) return m_error;
+        const auto pending = state.value(QStringLiteral("pending")).toArray();
+        for (const auto &name : pdfs) {
+            if (std::any_of(pending.cbegin(), pending.cend(), [&name](const QJsonValue &op) { return op.toObject().value(QStringLiteral("filename")) == name; })) continue;
+            for (const auto &filename : ProjectConfiguration::manifestPaths(root())) {
+                const auto configuration = ProjectConfiguration::read(filename);
+                for (const auto &raw : configuration.value(QStringLiteral("documents")).toArray()) {
+                    const auto document = raw.toObject();
+                    if (document.value(QStringLiteral("format")) != QLatin1String("pdf") || document.value(QStringLiteral("source")).toObject().value(QStringLiteral("path")) != name) continue;
+                    const auto staged = imports.filePath(name), target = base.filePath(ProjectConfiguration::location(configuration, document));
+                    const auto sha = configuration.value(QStringLiteral("rendering")).toObject().value(document.value(QStringLiteral("document_id")).toString()).toObject().value(QStringLiteral("sha256")).toString();
+                    QString error;
+                    if (DocumentIdentityStore::hasBytes(staged, sha) && QFileInfo(QFileInfo(target).absolutePath()).isDir() && QFile::rename(staged, target))
+                        DocumentIdentityStore(root()).registerImport(name, sha, target, &error);
+                }
+            }
+        }
+        for (const auto &hash : noteFolders) {
+            const QDir waiting(notes.filePath(hash));
+            const auto configuration = ProjectConfiguration::read(base.filePath(SourceOwner::projectManifest(hash)));
+            if (!ProjectConfiguration::oneFolderKind(configuration)) continue;
+            const auto names = waiting.entryList(QDir::Files);
+            const auto folder = ProjectConfiguration::newDocumentFolder(configuration).value(QStringLiteral("path")).toString();
+            if (!folder.isEmpty()) {
+                const QDir target(base.filePath(folder));
+                if (!target.exists()) continue;
+                for (const auto &name : names) {
+                    const QFileInfo info(name);
+                    auto free = name;
+                    for (int n = 2; target.exists(free); ++n) free = QStringLiteral("%1-%2.%3").arg(info.completeBaseName()).arg(n).arg(info.suffix());
+                    if (!QFile::rename(waiting.filePath(name), target.filePath(free))) return QObject::tr("“%1” could not be moved into %2.").arg(name, folder);
+                }
+                notes.rmdir(hash);
+                continue;
+            }
+            const auto id = configuration.value(QStringLiteral("id"));
+            const auto known = state.value(QStringLiteral("projects")).toArray();
+            const bool coming = names.isEmpty()
+                || std::any_of(known.cbegin(), known.cend(), [&id](const QJsonValue &value) {
+                       return value.toObject().value(QStringLiteral("id")) == id && !value.toObject().value(QStringLiteral("source_folders")).toArray().isEmpty();
+                   })
+                || std::any_of(pending.cbegin(), pending.cend(), [&id](const QJsonValue &value) {
+                       const auto op = value.toObject(); const auto action = op.value(QStringLiteral("action")).toString();
+                       return op.value(QStringLiteral("destination_project_id")) == id
+                           || (op.value(QStringLiteral("project_id")) == id && (action == QLatin1String("add_source_folder") || action == QLatin1String("import") || action == QLatin1String("import_folder")));
+                   });
+            if (coming) continue;
+            for (const auto &value : projects(false)) {
+                if (value.toObject().value(QStringLiteral("id")) != id) continue;
+                const auto error = enqueue(QStringLiteral("add_source_folder"), value.toObject());
+                if (!error.isEmpty()) return error;
+            }
+        }
+        return {};
+    }
+    // Copies a chosen or downloaded PDF into the folder for the Project's new
+    // documents and queues its import. File and link imports share this.
     QString importPdf(const QJsonObject &project, const QString &path, const QString &name, const QUrl &link = {}) const {
         const auto sha256 = [](const QString &filename) {
             QFile file(filename); QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -1040,13 +1135,23 @@ public:
         if (safe.isEmpty() || !safe.at(0).isLetterOrNumber()) safe.prepend(QStringLiteral("document_"));
         const QString projectKey = QString::fromLatin1(QCryptographicHash::hash(project.value(QStringLiteral("id")).toString().toUtf8(), QCryptographicHash::Sha256).toHex());
         const QString filename = safe + QLatin1Char('_') + hash.left(12) + QLatin1Char('_') + projectKey.left(8) + QStringLiteral(".pdf");
-        // The Project's default folder, or a new one in the Library's spelling (rename spec rule 5).
-        const QString directory = QDir(root()).filePath(DefaultFolderLocation::of(root(), projectKey));
+        // Version 5: the Project's default folder, or a new one in the Library's spelling (rename spec rule 5).
+        QString directory = QDir(root()).filePath(DefaultFolderLocation::of(root(), projectKey));
+        QString error;
+        const auto configuration = ProjectConfiguration::read(ProjectConfiguration::path(root(), project.value(QStringLiteral("id")).toString()), &error);
+        if (!error.isEmpty()) return error;
+        if (ProjectConfiguration::oneFolderKind(configuration)) {
+            const auto folder = ProjectConfiguration::importedPdfFolder(configuration, filename).value(QStringLiteral("path")).toString();
+            directory = QDir(root()).filePath(folder.isEmpty() ? projectImports() : folder);
+            // Creating a declared folder here would look like a folder whose files were deleted.
+            if (!folder.isEmpty() && !QFileInfo(directory).isDir())
+                return QObject::tr("The source folder %1 is not on this computer yet. Sync, then import the PDF again.").arg(folder);
+        }
         const QString staged = QDir(directory).filePath(filename);
         const bool existed = QFileInfo::exists(staged);
         if (!QDir().mkpath(directory) || (!existed && !QFile::copy(path, staged))) return QObject::tr("The PDF could not be copied into the Library.");
         if (sha256(staged) != hash) return QObject::tr("The staged PDF failed verification.");
-        const QString error = enqueue(QStringLiteral("import"), project, {{QStringLiteral("filename"), filename}, {QStringLiteral("sha256"), hash},
+        error = enqueue(QStringLiteral("import"), project, {{QStringLiteral("filename"), filename}, {QStringLiteral("sha256"), hash},
             {QStringLiteral("name"), name}, {QStringLiteral("local_path"), staged}, {QStringLiteral("size_bytes"), QFileInfo(staged).size()}});
         if (!error.isEmpty() && !existed) QFile::remove(staged);
         if (error.isEmpty() && !link.isEmpty()) recordSourceLink(root(), filename, link);
@@ -1066,8 +1171,7 @@ public:
             const auto project = value.toObject();
             const auto id = project.value(QStringLiteral("id")).toString();
             if (id.isEmpty() || current.contains(id) || busy.contains(id)) continue;
-            const auto local = DefaultFolderLocation::existing(root(), SourceOwner::projectHash(id));
-            const auto relative = local.isEmpty() ? QDir(root()).relativeFilePath(ProjectConfiguration::path(root(), id)) : local + QStringLiteral("/thoughts-project.json");
+            const auto relative = QDir(root()).relativeFilePath(ProjectConfiguration::path(root(), id));
             const QFileInfo info(QDir(root()).filePath(relative));
             if (!info.isFile() || info.isSymLink()) continue;
             QFile file(info.filePath());
@@ -1103,6 +1207,7 @@ public:
         // names a new import may not take and for PDF names of renamed folders.
         if (snapshot.value(QStringLiteral("source_folder_renames")).isArray())
             state.insert(QStringLiteral("source_folder_renames"), SourceFolderNames::toJson(SourceFolderNames::fromJson(snapshot.value(QStringLiteral("source_folder_renames")).toArray())));
+        state.insert(QStringLiteral("default_folders_moved"), !snapshot.value(QStringLiteral("default_folder_moves")).toArray().isEmpty());
         state.insert(QStringLiteral("pending"), retained); state.insert(QStringLiteral("projects"), snapshot.value(QStringLiteral("projects"))); state.insert(QStringLiteral("downloaded"), true); return write(state);
     }
     // Replace a queued operation's local bookkeeping (same operation identity).

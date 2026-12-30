@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
 
@@ -22,6 +23,12 @@ std::optional<bool> isManagedLibrarySource(const QString &docsRoot, const QStrin
 // `owner` (a docs-* folder or a Project's default folder), as a new source
 // manifest would list them under that folder. Empty when discovery fails.
 std::optional<QStringList> discoveredFolderSources(const QString &docsRoot, const QString &owner);
+
+// Visit the current local LaTeX and Markdown sources in Sync's inventory,
+// including unpublished files. The visitor receives the canonical absolute
+// path and the bytes read for discovery.
+// Returns an error message on discovery or read failure, empty on success.
+QString visitManagedProposalSources(const QString &docsRoot, const std::function<void(const QString &, const QByteArray &)> &visit);
 
 // Drops the proposal decision claims stored in `database` that no
 // publication can carry, by the publisher's own rule: the file is not a

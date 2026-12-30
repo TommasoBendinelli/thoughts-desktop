@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "part/longpath.h"
 #include "part/thoughtsplatform.h"
 #include <QDir>
 #include <QFile>
@@ -34,6 +35,45 @@ private Q_SLOTS:
         QCOMPARE(Thoughts::Platform::cleanSecret(" token-43 \n"), QByteArray("token-43"));
         QCOMPARE(Thoughts::Platform::cleanSecret("token-43"), QByteArray("token-43"));
         QCOMPARE(Thoughts::Platform::cleanSecret("\xEF\xBB\xBF"), QByteArray());
+    }
+
+    void longPathsGetThePrefixOfWindows()
+    {
+        using Thoughts::extendedLengthPath;
+        const QString name(250, QLatin1Char('n'));
+        const QString drive = QStringLiteral("C:\\") + name;
+        const QString share = QStringLiteral("\\\\server\\share\\") + name;
+        QCOMPARE(extendedLengthPath(QStringLiteral("C:\\short")), QStringLiteral("C:\\short"));
+        QCOMPARE(extendedLengthPath(drive), QStringLiteral("\\\\?\\") + drive);
+        QCOMPARE(extendedLengthPath(share), QStringLiteral("\\\\?\\UNC\\server\\share\\") + name);
+        QCOMPARE(extendedLengthPath(extendedLengthPath(drive)), extendedLengthPath(drive));
+        QCOMPARE(extendedLengthPath(name), name); // relative
+    }
+
+    void openFilesAreInUseOnlyOnWindows()
+    {
+        QTemporaryDir root;
+        const QString path = root.filePath(QStringLiteral("open.md"));
+        QVERIFY(writeBytes(path, "x"));
+        QVERIFY(!Thoughts::Platform::fileInUse(path));
+        QVERIFY(!Thoughts::Platform::fileInUse(root.filePath(QStringLiteral("missing.md"))));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+#ifdef Q_OS_WIN
+        QVERIFY(Thoughts::Platform::fileInUse(path));
+#else
+        QVERIFY(!Thoughts::Platform::fileInUse(path));
+#endif
+    }
+
+    void removesAReadOnlyFile()
+    {
+        QTemporaryDir root;
+        const QString path = root.filePath(QStringLiteral("read-only.md"));
+        QVERIFY(writeBytes(path, "x"));
+        QVERIFY(QFile::setPermissions(path, QFileDevice::ReadOwner));
+        QVERIFY(Thoughts::Platform::removeFile(path));
+        QVERIFY(!QFileInfo::exists(path));
     }
 
     void dataRootsNameOneThoughtsFolder()

@@ -179,6 +179,7 @@ private Q_SLOTS:
     void writesLocallyWithoutLegacyPhoneTransport();
     void recoversInterruptedSourceCardWithoutOverwritingLaterEdits();
     void fedoraProjectionIsAuthoritativeAndCanonical();
+    void openDocumentsShareOneEventRead();
     void projectionCardMutationUsesServerRevision();
     void browserCardsSupportRevisionSafeEditDeleteAndRestore();
     void learningQueueUsesTwentyMinuteLookahead();
@@ -3837,6 +3838,36 @@ void ReviewStoreTest::fedoraProjectionIsAuthoritativeAndCanonical()
     const QList<ReviewCard> read = store.cards();
     QCOMPARE(ids(store.activeOf(read)), QSet<QString>{activeId});
     QCOMPARE(ids(store.activeOf(read, nullptr, false)), (QSet<QString>{activeId, staleHashId}));
+}
+
+void ReviewStoreTest::openDocumentsShareOneEventRead()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    QJsonObject projections;
+    for (const auto &stem : {QStringLiteral("first"), QStringLiteral("second"), QStringLiteral("closed")}) {
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        projections.insert(QStringLiteral("review_card\ncards\n") + id, reviewCard(id, stem, QString(64, QLatin1Char('a'))));
+        const auto event = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        projections.insert(QStringLiteral("review_event\nevents\n") + event,
+                           QJsonObject{{QStringLiteral("event_id"), event}, {QStringLiteral("card_id"), id},
+                                       {QStringLiteral("rating"), QStringLiteral("good")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-09-20T10:00:00Z")}});
+    }
+    int reads = 0;
+    ReviewStore store(temporary.path(), [&] { ++reads; return projections; }, {}, true);
+    QVERIFY(store.cardsForDocuments({}).isEmpty());
+    QCOMPARE(reads, 0);
+    const QSet<QString> open{QStringLiteral("first"), QStringLiteral("second")};
+    const auto cards = store.cardsForDocuments(open);
+    QCOMPARE(reads, 2); // One provider call for the cards and one for all their events and merges.
+    QCOMPARE(cards.size(), 2);
+    QSet<QString> found;
+    for (const auto &card : cards) {
+        found.insert(card.pdfStem());
+        QCOMPARE(card.history.size(), 1);
+        QCOMPARE(card.history.first().value(QStringLiteral("card_id")).toString(), card.id());
+    }
+    QCOMPARE(found, open);
 }
 
 void ReviewStoreTest::projectionCardMutationUsesServerRevision()

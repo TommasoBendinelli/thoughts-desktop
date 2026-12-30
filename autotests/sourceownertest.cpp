@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "../part/projectconfiguration.h"
 #include "../part/sourceowner.h"
 #include <QTemporaryDir>
 #include <QTest>
@@ -182,9 +183,9 @@ private Q_SLOTS:
         QStringList expected{QDir(root.path()).filePath(SourceOwner::defaultFolder(a, SourceOwner::LegacyDefaultSegment) + QStringLiteral("/thoughts-project.json")),
                              QDir(root.path()).filePath(SourceOwner::defaultFolder(b, SourceOwner::DefaultSegment) + QStringLiteral("/thoughts-project.json"))};
         std::sort(expected.begin(), expected.end());
-        QCOMPARE(Thoughts::DefaultFolderLocation::manifestPaths(root.path()), expected);
+        QCOMPARE(Thoughts::ProjectConfiguration::manifestPaths(root.path()), expected);
         write(SourceOwner::defaultFolder(a, SourceOwner::DefaultSegment) + QStringLiteral("/thoughts-project.json"));
-        QVERIFY(Thoughts::DefaultFolderLocation::manifestPaths(root.path()).contains(
+        QVERIFY(Thoughts::ProjectConfiguration::manifestPaths(root.path()).contains(
             QDir(root.path()).filePath(SourceOwner::defaultFolder(a, SourceOwner::DefaultSegment) + QStringLiteral("/thoughts-project.json"))));
     }
     void librarySegmentFromCatalogue() {

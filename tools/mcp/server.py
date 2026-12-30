@@ -85,7 +85,9 @@ mcp = FastMCP(
     "and the strokes are what they mean. "
     "To make a file a document of a Project (tick it in Manage documents) call add_document. "
     "To delete a document, or to take it out of a Project, call remove_document, and to publish or unpublish one set_document_published, "
-    "only when the user asked for it in this conversation; never delete, move or rename a Library document's files with shell commands, "
+    "only when the user asked for it in this conversation. To move a document to another Project, call move_document: it keeps the "
+    "review cards, comments and history, and links to it are updated; never remove and add it instead, which deletes its review cards. "
+    "Never delete, move or rename a Library document's files with shell commands, "
     "because the Project keeps declaring them and every Sync then fails. "
     "On Send to Agent, use get_note's edit_context directly. Otherwise use get_edit_context for a section or recent edits. "
     "Use confirmed ranges only. Preserve surrounding lines and skip feedback already addressed by a pending proposal. "
@@ -509,7 +511,7 @@ async def create_proposal(
     """Create a pending edit, addition or deletion, capturing the exact selected original text.
 
     Thoughts generates the stable proposal ID and actual UTC creation timestamp,
-    validates the wrapper, prevents overlap/nesting and checks workspace ID uniqueness.
+    validates the wrapper, prevents overlap/nesting and checks ID uniqueness across Sync-managed Library sources.
     Stores conversation_id in creation metadata, separately from the explanation, with a
     link that reopens this conversation when Thoughts can find one (a Claude Code Remote
     Control session or a Codex thread).
@@ -854,9 +856,9 @@ DOCUMENT_TOOLS_UPDATE = ("This Thoughts build is too old for this tool; the user
                          "Do not change the files or a thoughts-project.json instead.")
 
 
-async def library_document_command(name: str, payload: dict) -> CallToolResult:
+async def library_document_command(name: str, payload: dict, timeout: float = 25) -> CallToolResult:
     try:
-        return tool_result(await command(name, payload=payload))
+        return tool_result(await command(name, payload=payload, timeout=timeout))
     except RuntimeError as error:
         # A Thoughts build without the command answers with its usage line.
         if "usage: thoughtsctl" not in str(error):
@@ -889,6 +891,41 @@ async def remove_document(
     """
     return await library_document_command("remove-document", dict(project=project, document=document, confirm=confirm,
                                                                      delete_file=delete_file, user_request=user_request))
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Move a document to another Thoughts project", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def move_document(
+    project: Annotated[str, Field(min_length=1, max_length=512, description="The Library Project the document is in now: its name or id.")],
+    document: Annotated[str, Field(min_length=1, max_length=1024, description="The document: its name in the Library, its source file (its path in the Library, or only the file name when that is unique), or its PDF filename.")],
+    destination: Annotated[str, Field(min_length=1, max_length=512, description="The Library Project it moves to: its name or id. It must exist (create_project makes one).")],
+    user_request: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own words in this conversation that ask to move this document, quoted exactly.")],
+    confirm: Annotated[bool, Field(description="False first: nothing changes and the answer says what the move does. True moves it.")] = False,
+    plan_digest: Annotated[str | None, Field(min_length=1, max_length=200, description="With confirm true: the plan_digest of the preview you read. An imported PDF has none.")] = None,
+    destination_path: Annotated[str | None, Field(min_length=1, max_length=1024, description="Only when the same path is taken (destination_exists): the path in the destination's folder, e.g. tex/source/notes_2.tex. Give it with both calls.")] = None,
+) -> CallToolResult:
+    """Move a document to another Library Project, exactly as the Library's Move to project… does.
+
+    Use it when the user asked, in this conversation, to move this document. The document keeps its identity: its PDF,
+    review cards, their history, comments and pending proposals move with it, the files it uses move or are copied, and
+    links to it in other notes are updated. Moving it back undoes it. Never use remove_document and add_document, shell
+    commands or a thoughts-project.json for a move: that deletes the review cards.
+    The first call (confirm false) changes nothing and returns the plan: from, to, files, links_updated_in,
+    definitions_added, definitions_that_differ, warnings and plan_digest. If the user already asked for exactly this move
+    and warnings is empty, call again with confirm true and that plan_digest without asking again; otherwise tell the user
+    the warnings first. An answer with state preview to a confirmed call means the plan changed: read it again.
+    State queued: the move happens with the next Sync, so call start_sync and wait for it; a refused move changes nothing.
+    Move several notes one after another, with a finished Sync after each (else error_code sync_first).
+    Errors: project_not_found, document_not_found, ambiguous_document, already_there, not_movable, destination_exists
+    (with suggested_path), sync_first, busy (a Sync is running: retry), plan_refused (the server's reason), timeout
+    (nothing moved), library_change_failed, invalid_request, app_update_required.
+    """
+    payload = dict(project=project, document=document, destination=destination, user_request=user_request, confirm=confirm)
+    if plan_digest:
+        payload["plan_digest"] = plan_digest
+    if destination_path:
+        payload["destination_path"] = destination_path
+    # The app answers once the server has planned the move, at the latest after 45 seconds.
+    return await library_document_command("move-document", payload, timeout=60)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Publish or unpublish a document of a Thoughts project", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -931,7 +968,7 @@ async def add_document(
 async def accept_proposals(
     proposal_ids: Annotated[list[str], Field(min_length=1, max_length=100, description="The ids of the pending proposals to accept (agent-…), as create_proposal and the other proposal tools returned them.")],
     user_request: Annotated[str, Field(min_length=3, max_length=1000, description="The user's own words in this conversation telling you to apply or accept these proposals yourself, quoted exactly.")],
-    sources: Annotated[list[str] | None, Field(max_length=100, description="Optional: the Library paths of the files that hold them, to find them faster.")] = None,
+    sources: Annotated[list[str] | None, Field(max_length=100, description="Optional source hints for older desktops. Current desktops locate all IDs together in Sync-managed Library sources.")] = None,
 ) -> CallToolResult:
     """Accept pending proposals exactly as the user's Accept in Thoughts does: the proposed text replaces the original
     in the source, and Thoughts syncs the decided files at once.

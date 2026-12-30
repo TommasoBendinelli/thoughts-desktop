@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "sourceinventory.h"
 
+#include "../../shell/agentproposalparser.h"
+#include "managedsource.h"
 #include "progress.h"
 #include "pyerror.h"
 #include "pyops.h"
@@ -8,6 +10,7 @@
 #include "sourceowner.h"
 #include "thoughtignore.h"
 
+#include <QFileInfo>
 #include <QMap>
 #include <QSet>
 
@@ -125,6 +128,13 @@ bool latexFolderInput(const Py::Path &project, const QString &relative)
     return latexFolderSources(project);
 }
 
+static bool inVersionSixProject(const Py::Path &project)
+{
+    const auto [root, owner] = folderOwner(project);
+    const std::optional<Configuration> configuration = findConfiguration(root, owner);
+    return configuration && configuration->value.value(QStringLiteral("schema_version")) == Json(6);
+}
+
 bool isAuthoredSourcePath(const Py::Path &project, const QString &relative)
 {
     if (relative.isEmpty() || relative.contains(QLatin1Char('\\')) || relative.startsWith(QLatin1Char('/')) || legacySettings.contains(relative)) {
@@ -149,9 +159,9 @@ bool isAuthoredSourcePath(const Py::Path &project, const QString &relative)
         return true;
     }
     const QString suffix = Py::casefold(Py::posixSuffix(relative));
-    // Discovery lists a default folder's Markdown documents and their text
-    // inputs anywhere in it.
-    if (isDefaultFolder(project) && markdownTextSuffixes.contains(suffix)) {
+    // Discovery lists Markdown documents and their text inputs anywhere in a folder. New notes go into a
+    // default folder or, in version 6, into any folder of the Project.
+    if (markdownTextSuffixes.contains(suffix) && (isDefaultFolder(project) || inVersionSixProject(project))) {
         return true;
     }
     QList<QStringList> trees{{QStringLiteral("markdown")}};
@@ -168,7 +178,10 @@ bool isAuthoredSourcePath(const Py::Path &project, const QString &relative)
     return authoredSourceExtensions.contains(suffix) && latexFolderInput(project, relative);
 }
 
-Json authoredSourceEntries(const Py::Path &docsRoot, const Py::Path &project)
+// Share discovery up to the content check. The manifest skips unreadable
+// files; a writer must report them and can check IDs in the same read.
+template<typename Visitor>
+static void visitAuthoredSourceCandidates(const Py::Path &docsRoot, const Py::Path &project, Visitor &&visit)
 {
     const ThoughtIgnore ignored(project);
     QList<QPair<Py::Path, QString>> candidates{{project / QStringLiteral("tex/docs_order_manifest.txt"), QStringLiteral("render_manifest")},
@@ -243,7 +256,6 @@ Json authoredSourceEntries(const Py::Path &docsRoot, const Py::Path &project)
         }
     }
     const Py::Path resolvedProject = Py::resolve(project);
-    QMap<QString, QString> roles;
     for (const auto &[candidate, role] : std::as_const(candidates)) {
         const QString projectRelative = *candidate.relativeTo(project);
         if (legacySettings.contains(projectRelative) || ignored.excludes(projectRelative)
@@ -283,12 +295,19 @@ Json authoredSourceEntries(const Py::Path &docsRoot, const Py::Path &project)
         if (status.size > maximumManagedSourceBytes) {
             continue;
         }
-        Progress::report("read_file", docsRoot, candidate);
-        if (!isUtf8Text(resolved)) {
-            continue;
-        }
-        roles.insert(*relative, role);
+        visit(candidate, resolved, *relative, role);
     }
+}
+
+Json authoredSourceEntries(const Py::Path &docsRoot, const Py::Path &project)
+{
+    QMap<QString, QString> roles;
+    visitAuthoredSourceCandidates(docsRoot, project, [&](const Py::Path &candidate, const Py::Path &resolved, const QString &relative, const QString &role) {
+        Progress::report("read_file", docsRoot, candidate);
+        if (isUtf8Text(resolved)) {
+            roles.insert(relative, role);
+        }
+    });
     // sorted() by code point; QMap orders by UTF-16 unit.
     QStringList paths = roles.keys();
     std::sort(paths.begin(), paths.end(), Py::codePointLess);
@@ -339,6 +358,44 @@ QSet<QString> sourceOwners(const Py::Path &docsRoot)
 {
     const Py::Path root = Py::resolve(docsRoot);
     return activeSourceOwners(root, readConfigurations(root));
+}
+
+QString visitManagedProposalSources(const QString &docsRoot, const std::function<void(const QString &, const QByteArray &)> &visit)
+{
+    try {
+        const Py::Path root = Py::resolve(Py::Path(docsRoot), true);
+        QStringList owners = sourceOwners(root).values();
+        std::sort(owners.begin(), owners.end(), Py::codePointLess);
+        QSet<QString> seen;
+        for (const QString &owner : std::as_const(owners)) {
+            const Py::Path project = root / owner;
+            if (!Py::isDir(project) || !isRealProjectPath(root, project)) {
+                continue;
+            }
+            visitAuthoredSourceCandidates(root, project, [&](const Py::Path &, const Py::Path &resolved, const QString &relative, const QString &) {
+                if (!isAgentProposalSourcePath(relative) || !resolved.isRelativeTo(root)) {
+                    return;
+                }
+                // Match the writer's QFileInfo spelling, including macOS
+                // Unicode normalization, so the target cannot match itself.
+                const QString path = QFileInfo(resolved.posix()).canonicalFilePath();
+                if (path.isEmpty()) {
+                    Py::raiseValueError(QStringLiteral("Cannot resolve proposal source: ") + relative);
+                }
+                if (seen.contains(path)) {
+                    return;
+                }
+                seen.insert(path);
+                const QByteArray bytes = Py::readBytes(resolved);
+                if (bytes.isValidUtf8()) {
+                    visit(path, bytes);
+                }
+            });
+        }
+        return {};
+    } catch (const Py::Exception &exception) {
+        return exception.line();
+    }
 }
 
 bool isManagedSourcePath(const Py::Path &docsRoot, const QSet<QString> &owners, const QString &path)

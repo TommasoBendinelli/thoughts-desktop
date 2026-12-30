@@ -6151,20 +6151,12 @@ ReviewOverview::ReviewOverview(const QString &docsRoot,
     setWindowTitle(i18n("PDF Review"));
     setModal(false);
     resize(760, 430);
-    m_beforeNoteSaveTimer = new QTimer(this);
-    m_beforeNoteSaveTimer->setSingleShot(true);
-    m_beforeNoteSaveTimer->setInterval(300);
-    connect(m_beforeNoteSaveTimer, &QTimer::timeout, this, &ReviewOverview::keepBeforeStep);
     // The before step on the other devices (protocol/review-drafts.md): asked of the server only
     // once a card with a before step is shown.
     m_draftSync = new ReviewDraftSync(this);
     connect(m_draftSync, &ReviewDraftSync::fetched, this, &ReviewOverview::beforeDraftFetched);
     connect(m_draftSync, &ReviewDraftSync::changed, this, &ReviewOverview::beforeDraftChanged);
     connect(m_draftSync, &ReviewDraftSync::written, this, &ReviewOverview::beforeDraftWritten);
-    m_beforeDraftTimer = new QTimer(this);
-    m_beforeDraftTimer->setSingleShot(true);
-    m_beforeDraftTimer->setInterval(600);
-    connect(m_beforeDraftTimer, &QTimer::timeout, this, &ReviewOverview::writeBeforeDraft);
     m_answeredElsewhereTimer = new QTimer(this);
     m_answeredElsewhereTimer->setSingleShot(true);
     m_answeredElsewhereTimer->setInterval(10 * 1000);
@@ -6181,8 +6173,6 @@ ReviewOverview::ReviewOverview(const QString &docsRoot,
 
 ReviewOverview::~ReviewOverview()
 {
-    // A note typed a moment ago is kept too.
-    if (m_beforeNoteSaveTimer->isActive()) keepBeforeStep();
     delete m_tagsDialog.data();
     delete m_sessionHostGuard.data();
     if (m_sessionHost) {
@@ -6195,8 +6185,6 @@ ReviewOverview::~ReviewOverview()
 
 void ReviewOverview::closeEvent(QCloseEvent *event)
 {
-    // The note typed a moment ago reaches the other devices too.
-    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     m_pendingSkip = {};
     m_maskClearer();
     m_currentReview = -1;
@@ -6222,8 +6210,6 @@ bool ReviewOverview::eventFilter(QObject *watched, QEvent *event)
     if (watched == m_ratingPanel && event->type() == QEvent::Hide) closeTagsDialog();
     if (watched == m_conversationLine && event->type() == QEvent::Resize) elideConversationTitle();
     if (watched == m_beforeSummaryRow && event->type() == QEvent::Resize) elideBeforeSummary();
-    // Leaving the before note writes what was typed at once (review-drafts.md §4.1).
-    if (watched == m_beforeNote && event->type() == QEvent::FocusOut && m_beforeDraftTimer->isActive()) writeBeforeDraft();
     if (watched == m_sessionHost
         && (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::LayoutRequest)) {
         positionSessionPanel();
@@ -6451,7 +6437,7 @@ void ReviewOverview::buildUi()
     sessionLayout->addWidget(m_cardKindLine);
 
     // The review in two steps (review-phases spec): under the question, before the answer is
-    // shown, the groups asked before it (a slider each) and the before note; once the answer is
+    // shown, the groups asked before it (a slider each); once the answer is
     // shown, one locked line with what was picked, and the agent's prediction under it.
     m_beforePanel = new QWidget(m_sessionPage);
     m_beforePanel->setObjectName(QStringLiteral("reviewBeforePanel"));
@@ -6464,41 +6450,6 @@ void ReviewOverview::buildUi()
         auto *groups = new QVBoxLayout(m_beforeGroups);
         groups->setContentsMargins(0, 0, 0, 0);
         before->addWidget(m_beforeGroups);
-        m_beforeNote = new QPlainTextEdit(m_beforePanel);
-        m_beforeNote->setObjectName(QStringLiteral("reviewBeforeNote"));
-        m_beforeNote->setPlaceholderText(i18n("Before note: what you expect, before seeing the answer…"));
-        m_beforeNote->setAccessibleName(i18n("Before note"));
-        m_beforeNote->setTabChangesFocus(true);
-        m_beforeNote->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_beforeNote->setFixedHeight(m_beforeNote->fontMetrics().lineSpacing() * 2 + int(std::ceil(2 * m_beforeNote->document()->documentMargin()))
-                                     + 2 * m_beforeNote->frameWidth() + 2);
-        connect(m_beforeNote, &QPlainTextEdit::textChanged, this, [this] {
-            QString text = m_beforeNote->toPlainText();
-            if (const QString cut = ReviewTags::cutGroupNote(text); cut.size() < text.size()) {
-                text = cut;
-                const QSignalBlocker blocker(m_beforeNote);
-                m_beforeNote->setPlainText(text);
-                m_beforeNote->moveCursor(QTextCursor::End);
-            }
-            // Typing after the answer was shown is not "before": the box is hidden by then.
-            if (!m_before.locked()) {
-                m_before.note = text;
-                m_before.draft = BeforeStep::Draft::Unsent;
-                m_beforeNoteSaveTimer->start();
-                // To the other devices a moment after the last keystroke; meanwhile their
-                // changes of this card wait (the last write wins).
-                m_draftSync->setEditing(m_before.cardId);
-                m_beforeDraftTimer->start();
-            }
-        });
-        m_beforeNote->installEventFilter(this);
-        before->addWidget(m_beforeNote);
-        // A note written after doing the card belongs with the answer: Reveal moves it there.
-        m_beforeNoteAfterwards = new QCheckBox(i18n("Written after completing the card"), m_beforePanel);
-        m_beforeNoteAfterwards->setObjectName(QStringLiteral("reviewBeforeNoteAfterwards"));
-        m_beforeNoteAfterwards->setToolTip(
-            i18n("This note was written after doing the card, not before seeing it: Reveal moves it to the answer's Note instead of keeping it as the before note."));
-        before->addWidget(m_beforeNoteAfterwards);
         // Setup Voice (21 Dec 2026, as on the phone): Giulio is one more way to fill the step in.
         m_beforeVoiceRow = new QWidget(m_beforePanel);
         m_beforeVoiceRow->setObjectName(QStringLiteral("reviewBeforeVoiceRow"));
@@ -6939,7 +6890,6 @@ ReviewOverview::BeforeStep ReviewOverview::keptBeforeStep(const ReviewCard &card
 
 void ReviewOverview::keepBeforeStep()
 {
-    m_beforeNoteSaveTimer->stop();
     if (m_before.cardId.isEmpty() || !m_before.shown) return;
     const QString path = beforeStepsPath();
     QJsonObject steps = readBeforeSteps(path);
@@ -6962,11 +6912,6 @@ void ReviewOverview::keepBeforeStep()
 
 void ReviewOverview::forgetBeforeSteps(const QStringList &cardIds, const QString &draftReason)
 {
-    // A note typed a moment ago must not bring the step of an answered card back.
-    if (cardIds.contains(m_before.cardId)) {
-        m_beforeNoteSaveTimer->stop();
-        m_beforeDraftTimer->stop();
-    }
     const QString path = beforeStepsPath();
     QJsonObject steps = readBeforeSteps(path);
     QStringList kept;
@@ -6985,7 +6930,6 @@ void ReviewOverview::forgetBeforeSteps(const QStringList &cardIds, const QString
 
 void ReviewOverview::writeBeforeDraft()
 {
-    m_beforeDraftTimer->stop();
     if (m_before.cardId.isEmpty() || !m_before.shown) return;
     m_draftSync->write(m_before.cardId, m_before.tags, m_before.note, m_before.answeredAt);
 }
@@ -7027,9 +6971,8 @@ void ReviewOverview::beforeDraftFetched(const QString &cardId, bool found, const
 {
     if (!isBeforeStepShown(cardId)) return;
     const ReviewCard &card = m_dueCards.at(m_currentReview);
-    // Changed here since it was last written (being written, typed a moment ago, or not sent
-    // before): this computer's step stays, and is written (§4.2).
-    const bool changedHere = m_draftSync->busy(card.id()) || m_beforeDraftTimer->isActive() || m_before.draft == BeforeStep::Draft::Unsent;
+    // Keep this computer's picks while a write is in progress or still unsent (§4.2).
+    const bool changedHere = m_draftSync->busy(card.id()) || m_before.draft == BeforeStep::Draft::Unsent;
     if (!found) {
         if (!m_before.hasContent()) return;
         if (m_before.draft == BeforeStep::Draft::Written && !changedHere) {
@@ -7101,7 +7044,7 @@ void ReviewOverview::beforeDraftWritten(const ReviewDraftSync::Draft &record)
     if (isBeforeStepShown(record.cardId)) {
         // Stored as it is now, with no newer edit waiting: the server holds this step.
         const bool same = record.deleted ? !m_before.hasContent() : record.tags == m_before.tags && record.note == m_before.note;
-        if (!same || m_beforeDraftTimer->isActive() || m_draftSync->busy(record.cardId)) return;
+        if (!same || m_draftSync->busy(record.cardId)) return;
         const BeforeStep::Draft state = record.deleted ? BeforeStep::Draft::Unknown : BeforeStep::Draft::Written;
         if (m_before.draft == state) return;
         m_before.draft = state;
@@ -7139,12 +7082,6 @@ void ReviewOverview::takeBeforeDraft(const ReviewDraftSync::Draft &draft)
         && (!m_before.answeredAt.isValid() || draft.basedOnAnswerAt.toSecsSinceEpoch() > m_before.answeredAt.toSecsSinceEpoch()))
         m_before.answeredAt = draft.basedOnAnswerAt;
     m_before.draft = BeforeStep::Draft::Written;
-    m_beforeNoteSaveTimer->stop();
-    if (m_beforeNote->toPlainText() != m_before.note) {
-        const QSignalBlocker blocker(m_beforeNote);
-        m_beforeNote->setPlainText(m_before.note);
-        m_beforeNote->moveCursor(QTextCursor::End);
-    }
     DeveloperLog::record(QStringLiteral("review.before_step.from_other_device"),
                          {{QStringLiteral("card_id"), m_before.cardId}, {QStringLiteral("tags"), int(m_before.tags.size())},
                           {QStringLiteral("note"), !m_before.note.trimmed().isEmpty()}, {QStringLiteral("locked"), m_before.locked()}});
@@ -7155,15 +7092,9 @@ void ReviewOverview::clearBeforeStepFromElsewhere(const QString &why)
 {
     DeveloperLog::record(QStringLiteral("review.before_step.cleared_elsewhere"),
                          {{QStringLiteral("card_id"), m_before.cardId}, {QStringLiteral("reason"), why}, {QStringLiteral("had_content"), m_before.hasContent()}});
-    m_beforeNoteSaveTimer->stop();
-    m_beforeDraftTimer->stop();
     m_before.tags.clear();
     m_before.note.clear();
     m_before.draft = BeforeStep::Draft::Unknown;
-    {
-        const QSignalBlocker blocker(m_beforeNote);
-        m_beforeNote->clear();
-    }
     forgetBeforeSteps({m_before.cardId});
     showBeforePicks();
 }
@@ -7814,7 +7745,6 @@ void ReviewOverview::reloadFromProjections()
             }
         }
         // Unavailable or no longer due, unanswered: its before step stays kept for when it comes back.
-        if (m_beforeNoteSaveTimer->isActive()) keepBeforeStep();
         DeveloperLog::record(QStringLiteral("review.current_card.left"),
                              {{QStringLiteral("card_id"), currentCardId}, {QStringLiteral("before_kept"), m_before.cardId == currentCardId && m_before.shown
                                                                                                     && (!m_before.tags.isEmpty() || !m_before.note.trimmed().isEmpty())}});
@@ -8193,9 +8123,6 @@ void ReviewOverview::showCurrentCard()
 
 void ReviewOverview::showCurrentCard(const BeforeStep &kept)
 {
-    // The before step on screen is kept before another one (or the same card's, read back) replaces it.
-    if (m_beforeNoteSaveTimer->isActive()) keepBeforeStep();
-    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     closeTagsDialog();
     m_lostPresentationCardId.clear();
     m_answerNotFoundCardId.clear();
@@ -8226,11 +8153,6 @@ void ReviewOverview::showCurrentCard(const BeforeStep &kept)
         // the review before it was answered: unavailable for a while, skipped, the review ended).
         m_before = kept.cardId == card.id() ? kept : keptBeforeStep(card);
         prefillBeforeStep(card);
-        {
-            const QSignalBlocker blocker(m_beforeNote);
-            m_beforeNote->setPlainText(m_before.note);
-        }
-        m_beforeNoteAfterwards->setChecked(false);
         rebuildBeforePanel();
         // Kept locked (its answer had been shown): the after step starts where Reveal started it.
         if (m_before.locked()) startAfterStepAtPrediction();
@@ -8739,8 +8661,6 @@ void ReviewOverview::updateBeforePanel()
     if (!current) return;
     const bool locked = m_before.locked();
     m_beforeGroups->setVisible(!locked);
-    m_beforeNote->setVisible(!locked);
-    m_beforeNoteAfterwards->setVisible(!locked);
     updateBeforeVoiceRow();
     const QString note = m_before.note.simplified();
     // Locked: "Recall: Partly recalled · Feeling: OK · Setup: Mac — note…", each group with the
@@ -8812,26 +8732,7 @@ void ReviewOverview::lockBeforeStep()
     // the picks may have changed since, the moment the answer was seen did not.
     if (!m_before.answerShownAt.isValid()) m_before.answerShownAt = QDateTime::currentDateTimeUtc();
     m_before.reopened = false;
-    // Written after completing the card: the note goes with the answer (its Note, after what is
-    // there), and the before step keeps none, here and on the other devices.
-    if (m_beforeNoteAfterwards->isChecked() && !m_before.note.trimmed().isEmpty()) {
-        const QString moved = m_before.note.trimmed();
-        const QString existing = m_groupNotes.value(ReviewTags::answerNoteKey()).trimmed();
-        m_groupNotes.insert(ReviewTags::answerNoteKey(), ReviewTags::cutGroupNote(existing.isEmpty() ? moved : existing + QStringLiteral("\n\n") + moved));
-        m_before.note.clear();
-        m_before.draft = BeforeStep::Draft::Unsent;
-        {
-            const QSignalBlocker blocker(m_beforeNote);
-            m_beforeNote->clear();
-        }
-        m_draftSync->setEditing(m_before.cardId);
-        m_beforeDraftTimer->start();
-        DeveloperLog::record(QStringLiteral("review.before_note.moved_to_answer"), {{QStringLiteral("card_id"), m_before.cardId}});
-    }
-    m_beforeNoteAfterwards->setChecked(false);
     keepBeforeStep();
-    // Reveal writes the note typed a moment ago at once (review-drafts.md §4.1).
-    if (m_beforeDraftTimer->isActive()) writeBeforeDraft();
     startAfterStepAtPrediction();
 }
 
@@ -8850,7 +8751,7 @@ void ReviewOverview::startAfterStepAtPrediction()
 }
 
 // The phone's "Before: … · Tap to change" (its card menu's "Back to before step"), with the same
-// data: the answer is covered again, the rows open on the picks and the note, and Reveal locks
+// data: the answer is covered again, the rows open on the picks, and Reveal locks
 // the changed picks; the answer records them with the time it was first shown, and nothing marks
 // the change.
 void ReviewOverview::reopenBeforeStep()
@@ -8863,10 +8764,6 @@ void ReviewOverview::reopenBeforeStep()
         if (!m_ratingPanel->isHidden()) return;
     }
     m_before.reopened = true;
-    {
-        const QSignalBlocker blocker(m_beforeNote);
-        m_beforeNote->setPlainText(m_before.note);
-    }
     rebuildBeforePanel();
     updateAnswerControls();
     // The pencil is gone with the line: the keyboard goes on in the first row.
@@ -9904,7 +9801,7 @@ void ReviewOverview::reviewWithGiulio()
 {
     if (m_currentReview < 0 || m_currentReview >= m_dueCards.size()) return;
     const ReviewCard card = m_dueCards.at(m_currentReview);
-    // What is picked and typed so far stays, here and on the other devices (the phone's flushBeforeStep).
+    // Keep the picks here and on the other devices (the phone's flushBeforeStep).
     keepBeforeStep();
     writeBeforeDraft();
     const QList<QJsonObject> feedback = sessionFeedback(card, false, answerFeedbackStates());

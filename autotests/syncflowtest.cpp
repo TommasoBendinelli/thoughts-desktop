@@ -5,6 +5,7 @@
 // retried.
 #include "../part/desktopsyncstore.h"
 #include "../part/fedorarepository.h"
+#include "../part/projectconfiguration.h"
 #include "../part/sourcechangetracker.h"
 
 #include <thoughts/syncclient.h>
@@ -215,6 +216,8 @@ private Q_SLOTS:
     void testFailuresHaveAKind();
     void testMissingTraceStreamAsksAboutTheBuildAtOnce_data();
     void testMissingTraceStreamAsksAboutTheBuildAtOnce();
+    void testFolderMovesTakenBackStopSourcesAndProjectChanges();
+    void testFolderMovesAreFollowedBeforeAnythingIsReadOrSent();
 
 private:
     // A Library that is in sync with the scripted server at sequence 4,
@@ -1062,6 +1065,131 @@ void SyncFlowTest::testMissingTraceStreamAsksAboutTheBuildAtOnce()
     repository->m_traceCapabilityKnown = false;
     repository->m_traceEventsSupported = false;
     repository->m_syncCoordinator.reset();
+}
+
+// The server took back moving the source folders after this computer had followed: sources and
+// queued Project changes stay as they are, the rest of the Sync goes on, and its end says so. Once
+// the entry is back, the queued change is sent, after the catalogue was read.
+void SyncFlowTest::testFolderMovesTakenBackStopSourcesAndProjectChanges()
+{
+    FedoraRepository *const repository = m_repository;
+    const QDir docs(m_docs->path()), state(m_state->path());
+    const QString id = QStringLiteral("new:apps"), folder = QStringLiteral("docs-apps-aaaaaa");
+    const QString hash = Thoughts::SourceOwner::projectHash(id);
+    QJsonObject configuration = Thoughts::ProjectConfiguration::empty({}, id, QStringLiteral("Apps"), true);
+    configuration.insert(QStringLiteral("source_folders"), QJsonArray {QJsonObject {{QStringLiteral("folder_id"), QStringLiteral("aaaaaa00-0000-4000-8000-000000000001")},
+        {QStringLiteral("path"), folder}, {QStringLiteral("document_id"), QStringLiteral("aaaaaa00-0000-4000-8000-000000000002")}}});
+    const QByteArray manifest = QJsonDocument(configuration).toJson();
+    const QString manifestPath = Thoughts::SourceOwner::projectManifest(hash);
+    QVERIFY(writeFile(docs.filePath(manifestPath), manifest));
+    QVERIFY(writeFile(docs.filePath(folder + QStringLiteral("/a.md")), "edited here\n"));
+    const QJsonObject entry {{QStringLiteral("migration_id"), QStringLiteral("m-1")}, {QStringLiteral("project_id"), id}, {QStringLiteral("folder_id"), QStringLiteral("f")},
+                             {QStringLiteral("old"), Thoughts::SourceOwner::defaultFolder(hash, Thoughts::SourceOwner::DefaultSegment)}, {QStringLiteral("new"), folder}};
+    QVERIFY(writeFile(state.filePath(QStringLiteral("default-folder-moves.json")), QJsonDocument(QJsonObject {{QStringLiteral("applied"), QJsonArray {entry}}}).toJson()));
+    QVERIFY(writeFile(state.filePath(QStringLiteral("source-publication.json")),
+                      QJsonDocument(QJsonObject {{QStringLiteral("bases"), QJsonObject {{folder + QStringLiteral("/a.md"), QJsonObject {{QStringLiteral("sha256"), QString(64, QLatin1Char('0'))}}}}}}).toJson()));
+    const QJsonObject change {{QStringLiteral("operation_id"), QStringLiteral("0190a000-0000-7000-8000-0000000000aa")}, {QStringLiteral("action"), QStringLiteral("rename")},
+                              {QStringLiteral("project_id"), id}, {QStringLiteral("base_revision"), 1}, {QStringLiteral("name"), QStringLiteral("Renamed")}};
+    const QString cataloguePath = docs.filePath(QStringLiteral(".thoughts/library-projects.json"));
+    QVERIFY(writeFile(cataloguePath, QJsonDocument(QJsonObject {{QStringLiteral("projects"), QJsonArray()}, {QStringLiteral("pending"), QJsonArray {change}}}).toJson()));
+    const auto contents = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const QByteArray catalogue = contents(cataloguePath);
+
+    QStringList requests;
+    bool back = false;
+    m_server->setHandler([&](const Request &request) {
+        requests.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.target == "/v1/library/projects") {
+            if (request.method == "POST" && !back) return json({{QStringLiteral("detail"), QStringLiteral("must not be sent")}}, 500);
+            return json({{QStringLiteral("projects"), QJsonArray()}, {QStringLiteral("default_folder_moves"), back ? QJsonArray {entry} : QJsonArray()}});
+        }
+        if (request.target == "/v1/ready") return json({{QStringLiteral("status"), QStringLiteral("ok")}, {QStringLiteral("capabilities"), QJsonArray()}});
+        if (request.target == "/v2/sync/state") return json(serverState(4, revisionA));
+        if (request.target == "/v1/render-checks") return json({{QStringLiteral("status"), QStringLiteral("current")}, {QStringLiteral("library_revision"), 7}, {QStringLiteral("documents"), QJsonArray()}});
+        return json({{QStringLiteral("detail"), QStringLiteral("unexpected")}}, 500);
+    });
+    QVERIFY(runSync(QStringLiteral("0190a000-0000-7000-8000-0000000000ab")));
+    QVERIFY(repository->m_syncCoordinator.state == FedoraRepository::ManualSyncState::Failed);
+    QCOMPARE(repository->m_syncCoordinator.message, QStringLiteral("The server undid moving these folders; this computer already followed."));
+    QVERIFY2(repository->m_syncCoordinator.details.contains(folder + QStringLiteral("/a.md")), qPrintable(failure()));
+    QCOMPARE(repository->m_syncCoordinator.failureKind, QStringLiteral("needs_user"));
+    QVERIFY(!requests.contains(QStringLiteral("POST /v1/library/projects")));
+    // Records and PDFs were still compared with the server.
+    QVERIFY(requests.contains(QStringLiteral("GET /v2/sync/state")));
+    QCOMPARE(contents(cataloguePath), catalogue);
+    QCOMPARE(contents(docs.filePath(manifestPath)), manifest);
+    QCOMPARE(contents(docs.filePath(folder + QStringLiteral("/a.md"))), QByteArray("edited here\n"));
+
+    requests.clear();
+    back = true;
+    runSync(QStringLiteral("0190a000-0000-7000-8000-0000000000ac"));
+    const auto get = requests.indexOf(QStringLiteral("GET /v1/library/projects")), post = requests.indexOf(QStringLiteral("POST /v1/library/projects"));
+    QVERIFY2(get >= 0 && post > get, qPrintable(requests.join(QLatin1Char('\n'))));
+}
+
+// After asking whether the server is there, a Sync asks for the catalogue, and when the next one is made the files, the
+// configuration and the stored paths have moved. The store reopens with what it had, so a Library
+// generation can be recorded afterwards.
+void SyncFlowTest::testFolderMovesAreFollowedBeforeAnythingIsReadOrSent()
+{
+    FedoraRepository *const repository = m_repository;
+    const QDir docs(m_docs->path()), state(m_state->path());
+    const auto bytesOf = [](const QJsonObject &value) { return QJsonDocument(value).toJson(); };
+    const auto shaOf = [](const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); };
+    const QString id = QStringLiteral("new:apps"), folder = QStringLiteral("docs-apps-aaaaaa"), hash = Thoughts::SourceOwner::projectHash(id);
+    const QString old = Thoughts::SourceOwner::defaultFolder(hash, Thoughts::SourceOwner::DefaultSegment);
+    const QByteArray five = bytesOf(Thoughts::ProjectConfiguration::empty(docs.path(), id, QStringLiteral("Apps")));
+    const QString fivePath = old + QStringLiteral("/thoughts-project.json"), sixPath = Thoughts::SourceOwner::projectManifest(hash);
+    QVERIFY(writeFile(docs.filePath(fivePath), five));
+    QVERIFY(writeFile(docs.filePath(old + QStringLiteral("/a.md")), "edited here\n"));
+    QVERIFY(writeFile(state.filePath(QStringLiteral("source-publication.json")),
+                      bytesOf({{QStringLiteral("bases"), QJsonObject {{old + QStringLiteral("/a.md"), QJsonObject {{QStringLiteral("sha256"), QString(64, QLatin1Char('0'))}}},
+                                                                      {fivePath, QJsonObject {{QStringLiteral("sha256"), shaOf(five)}}}}}})));
+
+    QJsonObject six = Thoughts::ProjectConfiguration::empty({}, id, QStringLiteral("Apps"), true);
+    six.insert(QStringLiteral("source_folders"), QJsonArray {QJsonObject {{QStringLiteral("folder_id"), QStringLiteral("aaaaaa00-0000-4000-8000-000000000001")},
+        {QStringLiteral("path"), folder}, {QStringLiteral("document_id"), QStringLiteral("aaaaaa00-0000-4000-8000-000000000002")}}});
+    const QByteArray manifest = bytesOf(six);
+    const QJsonObject answer {
+        {QStringLiteral("projects"), QJsonArray {QJsonObject {{QStringLiteral("id"), id}, {QStringLiteral("name"), QStringLiteral("Apps")}, {QStringLiteral("revision"), 1},
+            {QStringLiteral("documents"), QJsonArray()}, {QStringLiteral("sources"), QJsonArray()},
+            {QStringLiteral("source_folders"), QJsonArray {QJsonObject {{QStringLiteral("project"), folder}, {QStringLiteral("folder"), folder}}}},
+            {QStringLiteral("project_configuration"), six},
+            {QStringLiteral("source_manifests"), QJsonArray {QJsonObject {{QStringLiteral("path"), sixPath}, {QStringLiteral("content"), QString::fromLatin1(manifest.toBase64())}, {QStringLiteral("sha256"), shaOf(manifest)}}}}}}},
+        {QStringLiteral("default_folder_moves"), QJsonArray {QJsonObject {{QStringLiteral("migration_id"), QStringLiteral("m-1")}, {QStringLiteral("project_id"), id},
+            {QStringLiteral("folder_id"), QStringLiteral("f")}, {QStringLiteral("old"), old}, {QStringLiteral("new"), folder}}}}};
+
+    const QByteArray index("{}"), pdf("the-pdf-before-the-build");
+    QVERIFY(writeFile(docs.filePath(QStringLiteral("current_pdfs/.thoughts-source-index.json")), index));
+    const QJsonObject library {{QStringLiteral("source_index_sha256"), shaOf(index)}, {QStringLiteral("publications"), QJsonArray {QJsonObject {
+        {QStringLiteral("filename"), QStringLiteral("paper.pdf")}, {QStringLiteral("sha256"), shaOf(pdf)}, {QStringLiteral("size_bytes"), pdf.size()}}}}};
+    QVERIFY(repository->recordActivatedReaderGenerationObjects(library));
+
+    QStringList requests, early;
+    m_server->setHandler([&](const Request &request) {
+        if (request.target == "/v1/ready") return json({{QStringLiteral("status"), QStringLiteral("ok")}, {QStringLiteral("capabilities"), QJsonArray()}});
+        requests.append(QString::fromLatin1(request.method + ' ' + request.target));
+        if (request.target == "/v1/library/projects") return json(answer);
+        QFile publication(state.filePath(QStringLiteral("source-publication.json")));
+        if (docs.exists(old + QStringLiteral("/a.md")) || docs.exists(fivePath) || !docs.exists(folder + QStringLiteral("/a.md")) || !docs.exists(sixPath)
+            || !publication.open(QIODevice::ReadOnly) || publication.readAll().contains(old.toUtf8())) {
+            early.append(requests.constLast());
+        }
+        if (request.target == "/v2/sync/state") return json(serverState(4, revisionA));
+        if (request.target == "/v1/render-checks") return json({{QStringLiteral("status"), QStringLiteral("current")}, {QStringLiteral("library_revision"), 7}, {QStringLiteral("documents"), QJsonArray()}});
+        return json({{QStringLiteral("detail"), QStringLiteral("unexpected")}}, 500);
+    });
+    runSync(QStringLiteral("0190a000-0000-7000-8000-0000000000ad"));
+    QVERIFY2(requests.size() > 1 && requests.constFirst() == QStringLiteral("GET /v1/library/projects"), qPrintable(requests.join(QLatin1Char('\n')) + failure()));
+    QVERIFY2(early.isEmpty(), qPrintable(early.join(QLatin1Char('\n'))));
+    QFile moved(docs.filePath(folder + QStringLiteral("/a.md")));
+    QVERIFY(moved.open(QIODevice::ReadOnly));
+    QCOMPARE(moved.readAll(), QByteArray("edited here\n"));
+    QCOMPARE(repository->m_desktopSyncStore->verifiedObjects({shaOf(pdf), shaOf(index)}).size(), 2);
+    QVERIFY(repository->recordActivatedReaderGenerationObjects(library));
 }
 
 }

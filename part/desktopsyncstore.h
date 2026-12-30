@@ -190,6 +190,7 @@ public:
     // of them: the whole table holds tens of thousands, and reading it all took seconds in the window.
     QHash<QString, DesktopVerifiedObject> verifiedObjects(const QStringList &sha256s, QString *error = nullptr) const;
     bool upsertVerifiedObject(const DesktopVerifiedObject &object, QString *error = nullptr);
+    bool upsertVerifiedObjects(const QList<DesktopVerifiedObject> &objects, QString *error = nullptr);
 
     QList<DesktopLogicalOperation> logicalOperations(bool includeAcknowledged = false, QString *error = nullptr) const;
     QJsonObject enqueueLogicalOperation(QJsonObject operation, QString *error = nullptr);

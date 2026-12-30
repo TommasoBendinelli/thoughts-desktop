@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "pdfversions.h"
 
+#include "clientcapabilities.h"
 #include "feedbackversion.h"
 #include "thoughtsplatform.h"
 #include "thoughtsserveraddress.h"
@@ -212,6 +213,7 @@ QNetworkReply *Fetcher::serverDownload(const QString &sha256, Failure *failure)
             return nullptr;
         }
         m_client = new SyncClient(url, token, this);
+        m_client->setCapabilities(clientCapabilities());
     }
     // Without a Sync plan: the plain object download, which every authenticated client may use.
     return m_client->downloadObject(sha256.toLatin1());

@@ -269,6 +269,7 @@ public:
     Q_INVOKABLE bool enqueueReviewCorrespondenceReview(const QVariantMap &payload);
     Q_INVOKABLE QVariantMap openLogicalCommentLocation(const QString &commentId, int page, const QVariantMap &location);
     Q_INVOKABLE QVariantMap documentSyncStatus(const QString &target) const;
+    Q_INVOKABLE QVariantMap documentSyncOverview(const QStringList &targets) const;
     Q_INVOKABLE QVariantMap globalPendingChanges() const;
     Q_INVOKABLE QString resolveAgentProposals(const QString &bundleId, const QString &action, const QStringList &proposalIds);
     Q_INVOKABLE void requestSourceConflictResolutionBundle(const QString &path = QString());

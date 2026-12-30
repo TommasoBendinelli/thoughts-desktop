@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "sourcepublisher.h"
+#include "foldermoves.h"
 #include "proposalclaims.h"
 
 #include "pyio.h"
@@ -453,6 +454,7 @@ Json SourcePublisher::readState() const
         value.insert(QStringLiteral("bases"), Json::object());
     }
     followSourceFolderRenames(value);
+    requireFinishedFolderMoves(statePath);
     return value;
 }
 
@@ -866,6 +868,7 @@ void SourcePublisher::recordBases(const std::optional<Json> &givenSnapshot, cons
 {
     const Json snapshot = givenSnapshot ? *givenSnapshot : api.sourceTree();
     const SourceHeads current(Py::iterate(Py::get(snapshot, QStringLiteral("sources"), Json::array())));
+    requireFollowedFolderMoves(statePath, Py::get(state, QStringLiteral("bases"), Json::object()), current);
     Json bases = m_includePaths ? Py::get(state, QStringLiteral("bases"), Json::object()) : Json::object();
     for (const QString &path : paths()) {
         const std::optional<Json> item = current.get(path);
@@ -1467,6 +1470,10 @@ SourcePublisher::Report SourcePublisher::publishOnce()
         return report;
     }
 
+    QSet<QString> restored;
+    if (state.contains(QStringLiteral("folder_move_leftovers"))) {
+        restored = settleFolderMoves(*this, SourceHeads(Py::iterate(Py::get(currentSourceTree(), QStringLiteral("sources"), Json::array()))), false);
+    }
     this->report(QStringLiteral("Inspecting the selected managed source identities."), phaseFields(QStringLiteral("preparing")));
     LocalSources local = localSources();
     if (!m_includePaths) {
@@ -1491,6 +1498,7 @@ SourcePublisher::Report SourcePublisher::publishOnce()
     this->report(QStringLiteral("Checking the current server source frontier."), phaseFields(QStringLiteral("checking_server")));
     const Json snapshot = currentSourceTree();
     const SourceHeads current(Py::iterate(Py::get(snapshot, QStringLiteral("sources"), Json::array())));
+    requireFollowedFolderMoves(statePath, Py::get(state, QStringLiteral("bases"), Json::object()), current);
     QSet<QString> localPaths;
     for (const auto &entry : std::as_const(local)) {
         localPaths.insert(entry.first);
@@ -1588,7 +1596,7 @@ SourcePublisher::Report SourcePublisher::publishOnce()
                 forgetSupersededBases(path);
             }
             if (!content) {
-                if (!remoteExists) {
+                if (!remoteExists || restored.contains(path)) {
                     ++unchanged;
                     continue;
                 }

@@ -428,6 +428,7 @@ std::optional<QList<BuildInput>> FrozenInputs::buildEntries(const QString &targe
             return path.startsWith(prefix);
         });
     };
+    const QSet<QString> imported = folderPdfs(sourceRoot / project);
     std::optional<QSet<QString>> stylesheetLoaded;
     QList<BuildInput> output;
     for (const FrozenEntry &entry : *entries) {
@@ -445,7 +446,7 @@ std::optional<QList<BuildInput>> FrozenInputs::buildEntries(const QString &targe
         if (role == QLatin1String("external_pdf")) {
             const QStringList parts = entry.path.split(QLatin1Char('/'));
             valid = (parts.size() == 2 && parts.at(0) == QLatin1String("third_party") && Py::casefold(Py::posixSuffix(entry.path)) == QLatin1String(".pdf"))
-                || isManagedPdfPath(entry.path);
+                || isManagedPdfPath(entry.path) || imported.contains(entry.path);
         } else {
             valid = startsWithAny(entry.path, role == QLatin1String("asset") ? assetPrefixes : generatedPrefixes);
             QStringList sourcePrefixes;
@@ -477,7 +478,7 @@ std::optional<QList<BuildInput>> FrozenInputs::buildEntries(const QString &targe
                 valid = stylesheetLoaded->contains(entry.path);
             }
         }
-        if (!valid) {
+        if (!valid || (role != QLatin1String("external_pdf") && imported.contains(entry.path))) {
             Py::raiseValueError(QStringLiteral("frozen build-input path does not match its role: ") + entry.path);
         }
         if (entry.action == QLatin1String("delete")) {

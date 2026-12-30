@@ -11,11 +11,11 @@
 #include "../part/sourceowner.h"
 #include "../part/thoughtignore.h"
 #include "../part/fileidentitycache.h"
+#include "../tools/publisher/managedsource.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -1089,7 +1089,7 @@ static QJsonObject proposalSnapshot(const AgentProposedEdit &proposal, const QSt
 }
 
 bool observeAgentProposalSource(const QString &docsRoot, const QString &sourcePath, const QByteArray &source,
-                                QString *error, QHash<QString, QJsonObject> *latestBatch)
+                                QString *error, QHash<QString, QJsonObject> *latestBatch, const QSet<QString> *managedSources)
 {
     if (!isAgentProposalSourcePath(sourcePath)) return fail(error, QStringLiteral("Unsupported proposal source format."));
     const AgentProposalParse parse = parseAgentProposals(sourcePath, QString::fromUtf8(source));
@@ -1152,13 +1152,14 @@ bool observeAgentProposalSource(const QString &docsRoot, const QString &sourcePa
                 auto previousContent = previous.value(QStringLiteral("snapshot")).toObject();
                 const QString previousRelative = previousContent.value(QStringLiteral("source_file")).toString();
                 if (previousRelative != path && !previousRelative.isEmpty()) {
-                    // A docs-* folder or a Project's default folder applies its own policy.
-                    QString previousOwner = SourceOwner::of(previousRelative);
-                    if (previousOwner.isEmpty()) previousOwner = previousRelative.section(QLatin1Char('/'), 0, 0);
+                    const bool previousIncluded = [&] {
+                        if (managedSources) return managedSources->contains(previousRelative);
+                        QString previousOwner = SourceOwner::of(previousRelative);
+                        if (previousOwner.isEmpty()) previousOwner = previousRelative.section(QLatin1Char('/'), 0, 0);
+                        const ThoughtIgnore ignored(QDir(docsRoot).filePath(previousOwner));
+                        return ignored.error().isEmpty() && !ignored.excludes(previousRelative.mid(previousOwner.size() + 1));
+                    }();
                     const QFileInfo previousInfo(QDir(docsRoot).filePath(previousRelative));
-                    const ThoughtIgnore ignored(QDir(docsRoot).filePath(previousOwner));
-                    const bool previousIncluded = ignored.error().isEmpty()
-                        && !ignored.excludes(previousRelative.mid(previousOwner.size() + 1));
                     if (previousIncluded && previousInfo.isFile() && !previousInfo.isSymLink()) {
                         QFile previousFile(previousInfo.absoluteFilePath());
                         if (!previousFile.open(QIODevice::ReadOnly) || !isAgentProposalSourcePath(previousInfo.absoluteFilePath()))
@@ -1219,82 +1220,33 @@ QStringList newPair()
 }
 }
 
-namespace
+AgentProposalSearch findManagedProposals(const QString &docsRoot, const QSet<QString> &ids, const QString &skip)
 {
-// A source of the Library (relative to its root): a file of a connected
-// folder docs-<name> or of a Project's default folder
-// (.thoughts/projects/<64 hex>/default, or /documents before the rename),
-// anywhere in it but in a hidden or generated part. A review card's passage
-// lives only there (reviewstore.cpp, editableReviewSource). Everything else
-// is a copy: staging copies and snapshots in hidden folders, builds and
-// scratch copies in build/, tmp/ and the like, archives outside the folders.
-bool isLibraryProposalSource(const QString &relative)
-{
-    static const QStringList generated{QStringLiteral("__pycache__"), QStringLiteral("build"), QStringLiteral("current_pdfs"),
-        QStringLiteral("node_modules"), QStringLiteral("pdf"), QStringLiteral("tmp"), QStringLiteral("venv")};
-    const QString owner = SourceOwner::of(relative);
-    if (owner.isEmpty() || relative.size() <= owner.size() + 1) return false;
-    const QStringList parts = relative.mid(owner.size() + 1).split(QLatin1Char('/'));
-    for (qsizetype index = 0; index < parts.size(); ++index) {
-        const QString &part = parts.at(index);
-        if (part.isEmpty() || part.startsWith(QLatin1Char('.')) || (index + 1 < parts.size() && generated.contains(part))) return false;
-    }
-    return true;
-}
-
-// The folders that hold the Library's sources, as absolute paths below the
-// canonical root: each docs-* folder, then each Project's default folder (the
-// one on disk; default/ wins when both spellings exist). Symbolic links are
-// not followed, as a walk of the whole Library would not follow them.
-QStringList librarySourceFolders(const QString &root)
-{
-    QStringList folders;
-    const QDir library(root);
-    for (const QString &name : library.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name))
-        if (SourceOwner::isConnectedFolder(name)) folders.append(library.filePath(name));
-    const QDir projects(DefaultFolderLocation::projectsDirectory(root));
-    for (const QString &hash : projects.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name)) {
-        if (hash.size() != SourceOwner::HashLength || !SourceOwner::isLowerHex(hash)) continue;
-        const QString folder = DefaultFolderLocation::existing(root, hash);
-        if (!folder.isEmpty() && !QFileInfo(library.filePath(folder)).isSymLink()) folders.append(library.filePath(folder));
-    }
-    return folders;
-}
-}
-
-AgentProposalLocation locateAgentProposal(const QString &docsRoot, const QString &id, const QStringList &skipPaths)
-{
-    AgentProposalLocation location;
-    const QString root = QFileInfo(docsRoot).canonicalFilePath();
-    if (root.isEmpty() || !isValidAgentProposalId(id)) return location;
-    const QByteArray needle = id.toUtf8();
-    // A Project's default folder is inside the hidden .thoughts folder, so it is
-    // walked on its own; without QDir::Hidden no walk enters a hidden folder.
-    for (const QString &folder : librarySourceFolders(root)) {
-        QDirIterator files(folder, {QStringLiteral("*.tex"), QStringLiteral("*.md"), QStringLiteral("*.markdown")}, QDir::Files, QDirIterator::Subdirectories);
-        while (files.hasNext()) {
-            const QString path = files.next();
-            const QString canonical = QFileInfo(path).canonicalFilePath();
-            if (canonical.isEmpty() || !canonical.startsWith(root + QLatin1Char('/')) || skipPaths.contains(canonical)) continue;
-            if (!isLibraryProposalSource(QDir(root).relativeFilePath(path)) || !isLibraryProposalSource(QDir(root).relativeFilePath(canonical))) continue;
-            QFile file(canonical);
-            if (!file.open(QIODevice::ReadOnly)) continue;
-            const QByteArray bytes = file.readAll();
-            if (!bytes.contains(needle)) continue;
-            const AgentProposalParse parse = parseAgentProposals(canonical, QString::fromUtf8(bytes));
-            const AgentProposedEdit *proposal = parse.refusalCode(id).isEmpty() ? parse.proposal(id) : nullptr;
-            if (!proposal) continue;
-            if (location.found && location.path != canonical) {
+    AgentProposalSearch result;
+    if (ids.isEmpty()) return result;
+    const QDir root(docsRoot);
+    QList<QByteArray> needles;
+    for (const QString &id : ids) needles.append(id.toUtf8());
+    result.readError = Publisher::visitManagedProposalSources(docsRoot, [&](const QString &path, const QByteArray &bytes) {
+        result.managedSources.insert(root.relativeFilePath(path));
+        if (path == skip || std::none_of(needles.cbegin(), needles.cend(), [&](const QByteArray &needle) { return bytes.contains(needle); })) return;
+        const AgentProposalParse parse = parseAgentProposals(path, QString::fromUtf8(bytes));
+        for (const QString &id : parse.ids()) {
+            if (!ids.contains(id)) continue;
+            auto &location = result.matches[id];
+            if (!location.path.isEmpty()) {
                 location.ambiguous = true;
-                return location;
+                continue;
             }
-            location.found = true;
-            location.path = canonical;
-            location.bytes = bytes;
-            location.proposal = *proposal;
+            location.path = path;
+            if (const auto *proposal = parse.proposal(id)) {
+                location.found = true;
+                location.bytes = bytes;
+                location.proposal = *proposal;
+            }
         }
-    }
-    return location;
+    });
+    return result;
 }
 
 bool resolveLiveAgentProposedEdits(const QString &docsRoot,
@@ -1374,8 +1326,13 @@ bool resolveLiveAgentProposedEdits(const QString &docsRoot,
     // The other halves, by file.
     struct Other { QString path; QByteArray before; QByteArray after; QStringList ids; };
     QList<Other> others;
+    const auto partners = findManagedProposals(canonicalRoot, QSet<QString>(elsewhere.cbegin(), elsewhere.cend()), canonicalSource);
+    if (!partners.readError.isEmpty()) {
+        if (errorCode) *errorCode = QStringLiteral("read_failed");
+        return fail(error, QStringLiteral("Cannot check the other half of this move: %1").arg(partners.readError));
+    }
     for (const QString &id : std::as_const(elsewhere)) {
-        const AgentProposalLocation location = locateAgentProposal(canonicalRoot, id, {canonicalSource});
+        const AgentProposalLocation location = partners.matches.value(id);
         if (!location.found || location.ambiguous) {
             if (errorCode) *errorCode = QLatin1String(location.ambiguous ? AgentProposalMove::Ambiguous : AgentProposalMove::Incomplete);
             return fail(error, location.ambiguous

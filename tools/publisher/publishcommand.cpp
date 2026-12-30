@@ -54,7 +54,7 @@ QString projectFromEntries(const QList<BuildInput> &entries)
     QSet<QString> owners;
     QSet<QString> defaultOwners;
     for (const BuildInput &entry : entries) {
-        if (buildObjectRoles.contains(entry.role) && entry.path.startsWith(QLatin1String("docs-"))) {
+        if (buildObjectRoles.contains(entry.role) && entry.role != QLatin1String("external_pdf") && entry.path.startsWith(QLatin1String("docs-"))) {
             owners.insert(entry.path.section(QLatin1Char('/'), 0, 0));
         } else if (buildObjectRoles.contains(entry.role) && entry.role != QLatin1String("external_pdf")
                    && SourceOwner::isDefaultFolder(SourceOwner::of(entry.path))) {

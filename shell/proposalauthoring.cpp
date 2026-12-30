@@ -7,7 +7,7 @@
 #include "thoughtscommandprotocol.h"
 #include "../part/proposalhistory.h"
 
-#include <QDirIterator>
+#include <QDir>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <algorithm>
@@ -60,21 +60,13 @@ QVector<QPair<int, int>> occupiedSpans(const Thoughts::AgentProposalParse &parse
     for (const auto &issue : parse.issues) occupied.append({issue.offset, issue.offset + issue.length});
     return occupied;
 }
-// A workspace source other than those in `skip` with a wrapper (valid or broken)
-// carrying one of `ids`; hidden files and snapshots count (§8).
-QString sourceWithAnyId(const QString &root, const QStringList &skip, const QStringList &ids, QString *readError)
+// §8: even a broken wrapper in another managed source reserves its ID.
+QJsonObject checkProposalIds(const Thoughts::AgentProposalSearch &search, const QSet<QString> &ids)
 {
-    QDirIterator sources(root, {QStringLiteral("*.tex"), QStringLiteral("*.md"), QStringLiteral("*.markdown")}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-    while (sources.hasNext()) {
-        const QString other = sources.next();
-        const QString canonicalOther = QFileInfo(other).canonicalFilePath();
-        if (skip.contains(canonicalOther) || !canonicalOther.startsWith(root + QLatin1Char('/'))) continue;
-        QFile candidate(other);
-        if (!candidate.open(QIODevice::ReadOnly)) { *readError = other; return {}; }
-        const QByteArray content = candidate.readAll();
-        if (std::none_of(ids.cbegin(), ids.cend(), [&](const QString &id) { return content.contains(id.toUtf8()); })) continue;
-        const QSet<QString> otherIds = Thoughts::parseAgentProposals(canonicalOther, QString::fromUtf8(content)).ids();
-        if (std::any_of(ids.cbegin(), ids.cend(), [&](const QString &id) { return otherIds.contains(id); })) return other;
+    if (!search.readError.isEmpty()) return error(QStringLiteral("read_failed"), QStringLiteral("Cannot check proposal ID uniqueness: %1").arg(search.readError));
+    for (const auto &id : ids) {
+        const auto match = search.matches.constFind(id);
+        if (match != search.matches.cend()) return error(QStringLiteral("duplicate_id"), QStringLiteral("This proposal ID also occurs in %1.").arg(match->path));
     }
     return {};
 }
@@ -454,32 +446,24 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
         targets.insert(entry.id);
     }
     const QString id = entries.first().id;
-    // Check the entire source workspace, including hidden files and snapshots. Do
-    // not follow directory symlinks, and compare canonical paths for aliases.
-    QDirIterator sources(root, {QStringLiteral("*.tex"), QStringLiteral("*.md"), QStringLiteral("*.markdown")}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-    while (sources.hasNext()) {
-        const QString other = sources.next();
-        const QString canonicalOther = QFileInfo(other).canonicalFilePath();
-        if (canonicalOther == path || !canonicalOther.startsWith(root + QLatin1Char('/'))) continue;
-        QFile candidate(other);
-        if (!candidate.open(QIODevice::ReadOnly)) return error(QStringLiteral("read_failed"), QStringLiteral("Cannot check proposal ID uniqueness in %1.").arg(other));
-        const QByteArray content = candidate.readAll();
-        if (std::none_of(entries.cbegin(), entries.cend(), [&](const auto &entry) { return content.contains(entry.id.toUtf8()); })) continue;
-        // Every wrapper counts, including broken ones.
-        const QSet<QString> otherIds = parseAgentProposals(canonicalOther, QString::fromUtf8(content)).ids();
-        if (std::any_of(entries.cbegin(), entries.cend(), [&](const auto &entry) { return otherIds.contains(entry.id); }))
-            return error(QStringLiteral("duplicate_id"), QStringLiteral("This proposal ID also occurs in %1.").arg(other));
-    }
+    if (create && parsed.ids().intersects(targets))
+        return error(QStringLiteral("duplicate_id"), QStringLiteral("This proposal ID already occurs in the source."));
+    const QString other = remove ? AgentProposalMove::partner(id) : QString();
+    QSet<QString> lookup = targets;
+    if (!other.isEmpty()) lookup.insert(other);
+    const auto search = findManagedProposals(root, lookup, path);
+    if (const auto failure = checkProposalIds(search, targets); !failure.isEmpty()) return failure;
+    const auto &managed = search.managedSources;
     if (remove) {
         const AgentProposedEdit *found = parsed.proposal(id);
         if (!found) return proposalError(parsed, id);
         // Withdrawing half of a move withdraws the whole move (§12), wherever its other half is.
         QStringList withdrawn {id};
         AgentProposalLocation partner;
-        if (const QString other = AgentProposalMove::partner(id); !other.isEmpty()) {
+        if (!other.isEmpty()) {
             if (parsed.proposal(other)) withdrawn.append(other);
-            else partner = locateAgentProposal(root, other, {path});
-            if (partner.ambiguous)
+            else partner = search.matches.value(other);
+            if (partner.ambiguous || (parsed.proposal(other) && search.matches.contains(other)))
                 return error(QLatin1String(AgentProposalMove::Ambiguous), QStringLiteral("The other half of this move is pending in more than one source; withdraw it there first."));
         }
         QString updated, refusal;
@@ -514,8 +498,8 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
             }
             result.insert(QStringLiteral("message"), QStringLiteral("Move withdrawn locally: both halves removed and their original text restored; not synchronized."));
         }
-        if (!observeAgentProposalSource(root, path, bytes, &detail)) return error(QStringLiteral("history_failed"), detail);
-        if (partner.found && !observeAgentProposalSource(root, partner.path, partner.bytes, &detail)) return error(QStringLiteral("history_failed"), detail);
+        if (!observeAgentProposalSource(root, path, bytes, &detail, nullptr, &managed)) return error(QStringLiteral("history_failed"), detail);
+        if (partner.found && !observeAgentProposalSource(root, partner.path, partner.bytes, &detail, nullptr, &managed)) return error(QStringLiteral("history_failed"), detail);
         QJsonArray events;
         QList<QJsonObject> claims;
         const QString claimOrigin = origin == QLatin1String("mcp") ? origin : QStringLiteral("thoughtsctl");
@@ -721,7 +705,7 @@ QJsonObject Thoughts::authorProposal(const QString &docsRoot, const QJsonObject 
         result.insert(QStringLiteral("conversation_id"), written.first().conversationId);
         result.insert(QStringLiteral("message"), QStringLiteral("Saved locally as a pending proposal; not accepted or synchronized."));
     }
-    if (!create && !observeAgentProposalSource(root, path, bytes, &detail)) return error(QStringLiteral("history_failed"), detail);
+    if (!create && !observeAgentProposalSource(root, path, bytes, &detail, nullptr, &managed)) return error(QStringLiteral("history_failed"), detail);
     // All events share one journal. Store the replay result only on its last
     // event so the journal stays linear in the total size of the proposals.
     QJsonArray events;
@@ -917,10 +901,10 @@ QJsonObject Thoughts::authorCardMove(const QString &docsRoot, const QJsonObject 
         return error(QStringLiteral("invalid_range"), QStringLiteral("The destination's last line has no newline; insert before it, or add a final newline first."));
 
     const QStringList ids = AgentProposalMove::newPair();
-    QString unreadable;
-    if (const QString other = sourceWithAnyId(root, {}, ids, &unreadable); !other.isEmpty() || !unreadable.isEmpty())
-        return unreadable.isEmpty() ? error(QStringLiteral("duplicate_id"), QStringLiteral("This proposal ID also occurs in %1.").arg(other))
-                                    : error(QStringLiteral("read_failed"), QStringLiteral("Cannot check proposal ID uniqueness in %1.").arg(unreadable));
+    const QSet<QString> targets(ids.cbegin(), ids.cend());
+    if (originParse.ids().intersects(targets) || destinationParse.ids().intersects(targets))
+        return error(QStringLiteral("duplicate_id"), QStringLiteral("This proposal ID already occurs in a source of the move."));
+    if (const auto failure = checkProposalIds(findManagedProposals(root, targets), targets); !failure.isEmpty()) return failure;
     const QString created = formatAgentProposalTimestamp(QDateTime::currentDateTimeUtc());
     const QString cardName = card.question.trimmed().isEmpty() ? QStringLiteral("its review card")
                                                               : QStringLiteral("its review card “%1”").arg(card.question.simplified());

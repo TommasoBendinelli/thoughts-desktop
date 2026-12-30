@@ -737,7 +737,7 @@ FrozenPublicationBundle FrozenPublicationStager::stageProjectTargetsWithFreshInv
     }
     for (const auto &raw : document.object().value(QStringLiteral("shared_files")).toArray()) {
         const auto entry = raw.toObject(); const auto path = entry.value(QStringLiteral("path")).toString();
-        if (!QRegularExpression(QStringLiteral("^\\.thoughts/projects/[a-f0-9]{64}/(default|documents)/thoughts-project\\.json$")).match(path).hasMatch()) {
+        if (!SourceOwner::isManifestPath(path)) {
             result.error = QStringLiteral("Invalid Project configuration path."); return result;
         }
         const auto configuration = ProjectConfiguration::read(QDir(docsRoot).filePath(path), &result.error);
@@ -898,7 +898,7 @@ FrozenPublicationBundle FrozenPublicationStager::stageGlobal(const QString &docs
     QHash<QString, QJsonObject> manifestSources;
     for (const auto &raw : manifestObject.value(QStringLiteral("shared_files")).toArray()) {
         const auto entry = raw.toObject(); const auto path = entry.value(QStringLiteral("path")).toString();
-        if (!QRegularExpression(QStringLiteral("^\\.thoughts/projects/[a-f0-9]{64}/(default|documents)/thoughts-project\\.json$")).match(path).hasMatch()
+        if (!SourceOwner::isManifestPath(path)
             || entry.value(QStringLiteral("role")).toString() != QLatin1String("render_manifest")) {
             result.error = QStringLiteral("The discovered manifest contains unmanaged shared sources.");
             discard(result, nullptr); return result;

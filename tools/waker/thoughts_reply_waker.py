@@ -93,6 +93,7 @@ import logging
 import logging.handlers
 import ntpath
 import os
+import platform
 import posixpath
 import re
 import shutil
@@ -261,6 +262,9 @@ AUTH_FAILURE = re.compile(
     re.IGNORECASE,
 )
 UUID_TEXT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+OPENCODE_ID = re.compile(r"^ses_[0-9A-Za-z]{8,64}$")
+# "New session on <this computer>" in the phone's Send to OpenCode: this and the machine, where a session's id goes.
+OPENCODE_NEW = "ses_new_"
 # Environment of the process that started the waker which must not reach the claude it starts (an agent shell).
 DROPPED_ENV_PREFIXES = ("CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_AGENT_SDK", "CLAUDE_PID", "CLAUDE_EFFORT", "ANTHROPIC_")
 # Modes in which a resumed session does not need its folder's permission rules (they would be ignored in a folder
@@ -378,6 +382,17 @@ DEFAULTS = {
     "codex_cli": "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     "codex_queue_wait_seconds": 45,
     "codex_timeout_seconds": 900,
+    # OpenCode on this machine: the sessions in this section of its sidebar are offered on the phone (New session). A
+    # page sent to one is posted into it whole, words and picture, since OpenCode sessions have no Thoughts tools.
+    "opencode_section": "Thoughts",
+    # A page may also start a session there ("New session on Mac"): opencode_computer is that name (null: Mac, or the
+    # Linux distribution's). It gets the folder, agent and model of the section's last used session; without one,
+    # opencode_folder and OpenCode's own defaults. A page may name the model its session uses from then on (origin.model).
+    "opencode_computer": None,
+    "opencode_folder": "~",
+    "opencode_database": "~/.local/share/opencode/opencode.db",
+    "opencode_service": "~/.local/state/opencode/service.json",
+    "opencode_timeout_seconds": 60,
     # Recent chats of those apps are listed too (Send to Agent), not only the ones that sent notes.
     "app_chats_days": 14,
     "app_chats_max": 15,
@@ -645,6 +660,16 @@ class Thoughts:
 
     def note(self, note_id: str) -> dict:
         return self.get(f"/v1/agent-notes/{note_id}")
+
+    def image(self, note_id: str) -> bytes:
+        """The note's picture (a page with its drawing)."""
+        path = f"/v1/agent-notes/{note_id}/image"
+        request = urllib.request.Request(self.url + path, headers={"Authorization": "Bearer " + self._token()})
+        try:
+            with urllib.request.urlopen(request, timeout=60, context=self._ssl_context) as response:  # noqa: S310 (configured URL)
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise ThoughtsError(f"GET {path}: {error}") from None
 
     def changes(self, after: int, limit: int = 1000) -> dict:
         """One page of the Library's change feed (operations after a server sequence)."""
@@ -1104,6 +1129,248 @@ class Codex:
                         float(self.config["codex_timeout_seconds"]))
 
 
+def parse_model(text: str | None) -> dict | None:
+    """The model of an OpenCode session's row, or None."""
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        model = json.loads(text or "")
+        if isinstance(model.get("id"), str) and isinstance(model.get("providerID"), str):
+            return model
+    return None
+
+
+def model_key(model: dict | None) -> str | None:
+    return f"{model['providerID']}/{model['id']}" if model else None
+
+
+class OpenCode:
+    """The OpenCode sessions the owner keeps in one section of its sidebar (opencode_section), in the sidebar's order.
+    The database is only read; a message goes through the running service, whose address and password are in
+    service.json."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.database = config.path("opencode_database")
+        self._models: tuple[float, list[dict]] = (0.0, [])
+
+    def query(self, sql: str, args: tuple = ()) -> list[tuple]:
+        if self.database is None or not self.database.is_file():
+            return []
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{self.database}?mode=ro", uri=True, timeout=5)) as db:
+                return db.execute(sql, args).fetchall()
+        except sqlite3.Error as error:
+            log.debug("opencode: %s", error)
+            return []
+
+    def groups(self) -> list[dict]:
+        """This computer's sidebar groups ({id, name, sessions}): as the desktop app saved them, with the edits it has
+        not taken in yet (keys phone.<time>.<uuid>, which it applies in that order and then deletes)."""
+        rows = dict(self.query("select key, value from space where space = 'sidebar.sections' and value is not null"))
+        try:
+            found = [
+                {"id": group["id"], "name": group["name"], "sessions": list(group["sessions"])}
+                for group in json.loads(rows.get("desktop") or '{"sections": []}')["sections"]
+            ]
+            for key in sorted(key for key in rows if key.startswith("phone.")):
+                edit = json.loads(rows[key])
+                kind, ids = edit["kind"], list(edit.get("sessions") or [])
+                group = next((group for group in found if group["id"] == edit["group"]), None)
+                if kind in ("create", "move") and ids and (kind == "create") == (group is None):
+                    for other in found:
+                        other["sessions"] = [session_id for session_id in other["sessions"] if session_id not in ids]
+                    if group is None:
+                        group = {"id": edit["group"], "name": edit.get("name") or "", "sessions": []}
+                        found.append(group)
+                    group["sessions"] += ids
+                elif group is not None and kind == "remove":
+                    group["sessions"] = [session_id for session_id in group["sessions"] if session_id not in ids]
+                elif group is not None and kind == "rename":
+                    group["name"] = edit["name"]
+                elif group is not None and kind == "delete":
+                    found.remove(group)
+                found = [group for group in found if group["sessions"]]
+            return found
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            log.warning("opencode's sidebar sections could not be read: %r", error)
+            return []
+
+    def section(self) -> list[str]:
+        """The ids of the sessions in the section."""
+        return [
+            session_id
+            for group in self.groups()
+            if group["name"] == self.config["opencode_section"]
+            for session_id in group["sessions"]
+            if OPENCODE_ID.match(session_id)
+        ]
+
+    @property
+    def new_id(self) -> str:
+        """Where a page goes that starts a session on this computer."""
+        return OPENCODE_NEW + self.config.machine
+
+    def computer(self) -> str:
+        """This computer's name in "New session on ..."."""
+        if self.config["opencode_computer"]:
+            return self.config["opencode_computer"]
+        if sys.platform == "darwin":
+            return "Mac"
+        with contextlib.suppress(OSError, KeyError, IndexError):
+            return platform.freedesktop_os_release()["NAME"].split()[0]
+        return self.config.machine
+
+    def start(self, session_id: str) -> tuple[bool, str]:
+        """Starts session_id in the section, as the sidebar's own New Session does: with the folder, agent and model of
+        the session last used there. Once more with the same id changes nothing."""
+        members = self.section()
+        body: dict = {"id": session_id, "location": {"directory": str(expand(self.config["opencode_folder"]))}}
+        marks = ",".join("?" * len(members))
+        rows = self.query(
+            f"select directory, agent, model from session_v2 where id in ({marks}) and time_archived is null "  # noqa: S608
+            "order by time_updated desc limit 1", tuple(members)) if members else []
+        for folder, agent, model in rows:
+            if Path(folder).is_dir():
+                body["location"]["directory"] = folder
+            if agent:
+                body["agent"] = agent
+            if model:
+                body["model"] = json.loads(model)
+        try:
+            self.request("/api/session", body, float(self.config["opencode_timeout_seconds"]))
+            if session_id not in members:
+                name = self.config["opencode_section"]
+                group = next((group["id"] for group in self.groups() if group["name"] == name), None)
+                edit = {"kind": "move", "group": group} if group else {"kind": "create", "group": str(uuid.uuid4()), "name": name}
+                key = f"phone.{int(time.time() * 1000):016d}.{uuid.uuid4()}"
+                self.request("/api/experimental/space/write", {"changes": [
+                    {"space": "sidebar.sections", "key": key, "value": json.dumps({**edit, "sessions": [session_id]})}]})
+        except (OSError, ValueError, KeyError) as error:
+            return False, f"OpenCode: {error}"
+        return True, "started"
+
+    def models(self) -> list[dict]:
+        """The models a page can ask for ({key, name, provider}; key is provider/id), the ones used last first: those
+        that take a picture. OpenRouter's hundreds only when used here before. [] while OpenCode does not run."""
+        at, found = self._models
+        if not found or time.time() - at > 300:
+            try:
+                providers = {row["id"]: row["name"] for row in self.request("/api/provider")["data"]}
+                found = [
+                    {"key": f"{row['providerID']}/{row['id']}", "name": row["name"],
+                     "provider": providers.get(row["providerID"], row["providerID"])}
+                    for row in self.request("/api/model")["data"]
+                    if row.get("enabled", True) and "image" in row["capabilities"]["input"]
+                ]
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                log.debug("opencode models: %s", error)
+                return []
+            self._models = (time.time(), found)
+        used = list(dict.fromkeys(model_key(model) for model in self.used_models()))
+        listed = [row for row in found if row["key"] in used or not row["key"].startswith("openrouter/")]
+        return sorted(listed, key=lambda row: used.index(row["key"]) if row["key"] in used else len(used))
+
+    def used_models(self) -> list[dict]:
+        """The models of the owner's sessions here ({id, providerID, variant?}), the last used session's first."""
+        rows = self.query("select model from session_v2 where model is not null and parent_id is null "
+                          "order by time_updated desc limit 300")
+        return [model for (text,) in rows if (model := parse_model(text))]
+
+    def model(self, session_id: str) -> dict | None:
+        """The model a session uses now; for new_id the one a session started there gets."""
+        if session_id == self.new_id:
+            members = self.section()
+            marks = ",".join("?" * len(members))
+            rows = self.query(f"select model from session_v2 where id in ({marks}) and time_archived is null "  # noqa: S608
+                              "order by time_updated desc limit 1", tuple(members)) if members else []
+        else:
+            rows = self.query("select model from session_v2 where id = ?", (session_id,))
+        return parse_model(rows[0][0]) if rows else None
+
+    def use_model(self, session_id: str, key: str) -> tuple[bool, str]:
+        """Switches a session to a model of models(), with the effort it was last used with here; the one it already
+        uses stays as it is, effort included."""
+        if model_key(self.model(session_id)) == key:
+            return True, "in use"
+        if key not in [row["key"] for row in self.models()]:
+            return False, f"OpenCode does not offer the model {key[:80]}"
+        provider, _, model_id = key.partition("/")
+        model = next((used for used in self.used_models() if model_key(used) == key), {"id": model_id, "providerID": provider})
+        try:
+            self.request(f"/api/session/{session_id}/model", {"model": model}, float(self.config["opencode_timeout_seconds"]))
+        except (OSError, ValueError, KeyError) as error:
+            return False, f"OpenCode: {error}"
+        return True, "switched"
+
+    def conversations(self, session_id: str) -> list[str]:
+        """The ids of the Antigravity and Claude conversations behind a session. Notes sent from it name those, not
+        the session: its agent sends them with its own Thoughts tools."""
+        rows = self.query(
+            "select json_extract(value, '$.sid'), json_extract(value, '$.claudeSessionID') from kv "
+            "where key like 'plugin:%' and (substr(key, -length(?1)) = ?1 or substr(key, -length(?2)) = ?2)",
+            (f":session:{session_id}", f":sessions/{session_id}"))
+        return [value for row in rows for value in row if isinstance(value, str) and UUID_TEXT.match(value)]
+
+    def choices(self) -> list[dict]:
+        """What the phone needs besides the sessions, as records nobody can wake (the server keeps only a session's
+        known fields). Kind opencode_chat, "ses_chat_<session>": its model's key as the title and its conversations as
+        the folder. Kind opencode_model, "ses_model_<key>": a model a page can ask for (origin.model), its name and
+        provider."""
+        models = self.models()
+        if not models:
+            return []
+        plain = {"state": "closed", "last_active_at": None, "wakeable": False}
+        chats = [
+            {"session_id": f"ses_chat_{session_id}", "title": model_key(self.model(session_id)),
+             "folder": " ".join(self.conversations(session_id)[:12]) or None, "kind": "opencode_chat", **plain}
+            for session_id in [self.new_id, *self.section()]
+        ]
+        return chats + [
+            {"session_id": f"ses_model_{row['key']}", "title": row["name"], "folder": row["provider"],
+             "kind": "opencode_model", **plain}
+            for row in models[:80] if len(row["key"]) <= 100
+        ]
+
+    def session(self, session_id: str) -> dict | None:
+        """title, folder and last activity of a session in the section, or None (also when it is archived)."""
+        if session_id not in self.section():
+            return None
+        rows = self.query(
+            "select title, directory, time_updated from session_v2 where id = ? and time_archived is null", (session_id,)
+        )
+        return {"title": rows[0][0], "folder": rows[0][1], "updated": rows[0][2] / 1000} if rows else None
+
+    def request(self, path: str, body: dict | None = None, timeout: float = 5) -> dict:
+        """One call to the running service. OSError or ValueError when it does not run or refuses."""
+        service = json.loads(expand(self.config["opencode_service"]).read_text(encoding="utf-8"))
+        if not pid_alive(service["pid"]):
+            raise OSError("OpenCode is not running")
+        login = base64.b64encode(f"opencode:{service['password']}".encode()).decode("ascii")
+        request = urllib.request.Request(
+            service["url"] + path,
+            data=None if body is None else json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Basic {login}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (this computer's service)
+            return json.loads(response.read() or "{}")
+
+    def active(self) -> set[str] | None:
+        """The sessions running a turn now; None while OpenCode does not run."""
+        try:
+            return set(self.request("/api/session/active")["data"])
+        except (OSError, ValueError, KeyError) as error:
+            log.debug("opencode: %s", error)
+            return None
+
+    def send(self, session_id: str, message_id: str, text: str, picture: str) -> tuple[bool, str]:
+        """Posts a message with a picture (a data: URL). Sent again with the same id it stays one message."""
+        body = {"id": message_id, "text": text, "files": [{"uri": picture, "name": "page"}]}
+        try:
+            self.request(f"/api/session/{session_id}/prompt", body, float(self.config["opencode_timeout_seconds"]))
+        except (OSError, ValueError, KeyError) as error:
+            return False, f"OpenCode: {error}"
+        return True, "posted"
+
+
 class Sessions:
     """What this waker knows about the sessions of its machine: the registry, transcripts, the Claude app's store, and
     what it saw itself (the kind of a session that has ended)."""
@@ -1121,6 +1388,7 @@ class Sessions:
         self.cache_lock = threading.Lock()
         self.antigravity = Antigravity(config)
         self.codex = Codex(config)
+        self.opencode = OpenCode(config)
 
     def facts(self, transcript: Path) -> dict:
         """transcript_facts, read again only when the transcript changed."""
@@ -1196,6 +1464,10 @@ class Sessions:
     def info(
         self, session_id: str, live: dict[str, LiveSession] | None = None, desktop: dict[str, dict] | None = None
     ) -> SessionInfo | None:
+        if session_id == self.opencode.new_id:
+            return self.opencode_new_info()
+        if OPENCODE_ID.match(session_id):
+            return self.opencode_info(session_id)
         live = self.live() if live is None else live
         desktop = self.desktop() if desktop is None else desktop
         running = live.get(session_id)
@@ -1283,6 +1555,49 @@ class Sessions:
         else:
             info.wakeable = True
             info.app_state = "idle"
+        return info
+
+    def opencode_info(self, session_id: str) -> SessionInfo | None:
+        """A session in OpenCode's Thoughts section (kind opencode), or None."""
+        session = self.opencode.session(session_id)
+        if session is None:
+            return None
+        info = SessionInfo(
+            session_id=session_id,
+            title=session["title"] or f"OpenCode session {session_id[4:12]}",
+            folder=session["folder"],
+            kind="opencode",
+            live=None,
+            transcript=None,
+            last_active=session["updated"],
+        )
+        active = self.opencode.active()
+        if not self.allowed(session_id):
+            info.why_not = "excluded by the waker's configuration"
+        elif active is None:
+            info.why_not = "OpenCode is not running"
+        else:
+            info.wakeable = True
+            info.app_state = "busy" if session_id in active else "idle"
+        return info
+
+    def opencode_new_info(self) -> SessionInfo | None:
+        """"New session on <this computer>" (kind opencode_new); None without OpenCode here. Its state is closed: it
+        does not run yet, and Thoughts on the Mac, which has no such choice, leaves closed ones out of its menus."""
+        if self.opencode.database is None or not self.opencode.database.is_file():
+            return None
+        info = SessionInfo(
+            session_id=self.opencode.new_id,
+            title=f"New session on {self.opencode.computer()}",
+            folder=None,
+            kind="opencode_new",
+            live=None,
+            transcript=None,
+            last_active=None,
+        )
+        info.wakeable = self.opencode.active() is not None
+        if not info.wakeable:
+            info.why_not = "OpenCode is not running"
         return info
 
     def recent_app_chats(self) -> list[str]:
@@ -2416,13 +2731,16 @@ class Waker:
         owners, and the sessions seen live in the last 30 days."""
         ids = list(live)
         ids += sorted(self.note_conversations) + sorted(self.owner_conversations)
+        ids += [self.sessions.opencode.new_id, *self.sessions.opencode.section()]
         ids += self.sessions.recent_app_chats()
         ids += self.state.remembered_since(30 * 86400)
         fallback = self.fallback_id(live)
         ids[:0] = [session_id for session_id in (fallback, self.state.get("standin_fallback_id")) if session_id]
         seen, out = set(), []
         for session_id in ids:
-            if session_id and session_id not in seen and UUID_TEXT.match(session_id):
+            if session_id and session_id not in seen and (
+                UUID_TEXT.match(session_id) or OPENCODE_ID.match(session_id) or session_id == self.sessions.opencode.new_id
+            ):
                 seen.add(session_id)
                 out.append(session_id)
         return out[: self.config["max_sessions"]]
@@ -2445,7 +2763,7 @@ class Waker:
     def registration(self) -> dict:
         infos = self.session_records()
         body = {
-            "sessions": [info.record() for info in infos],
+            "sessions": [info.record() for info in infos] + self.sessions.opencode.choices(),
             "heartbeat_seconds": self.config["heartbeat_seconds"],
             "fallback_after_seconds": int(float(self.config["fallback_after_hours"]) * 3600),
             "version": VERSION,
@@ -3359,6 +3677,8 @@ class Waker:
         if info is None:
             return "failed", "the session is not on this machine"
         entry["title"] = info.title
+        if info.kind in ("opencode", "opencode_new"):
+            return self.post_opencode(event, info, payload, entry)
         extra = capture_lines(payload, self.config) if event["kind"] == "capture" else None
         text = pointer(event["kind"], payload, session_id, self.config.machine, decision.why, extra)
         nonce = pointer_tag(event["kind"], payload, self.config.machine)
@@ -3462,6 +3782,53 @@ class Waker:
                 return "retry", "posted, but it did not show in the Antigravity conversation in time"
         entry["confirmed"] = "in the conversation"
         return "done", f"posted into Antigravity's {json.dumps(info.title)}"
+
+    def post_opencode(self, event: dict, info: SessionInfo, payload: dict, entry: dict) -> tuple[str, str]:
+        """One attempt: the owner's page itself, words and picture, as their message in the OpenCode session, which
+        answers in that chat. The message id comes from the page, so a second attempt adds no second message. A page
+        for a new session names its id (origin.new_session_id, the same for every page of one Send)."""
+        entry["method"] = "opencode"
+        if event["kind"] != "page":
+            return "failed", "an OpenCode session takes only pages"
+        if not info.wakeable:
+            return "retry", info.why_not or "not wakeable"
+        note_id = payload["note_id"]
+        try:
+            note = self.thoughts.note(note_id)
+            picture = base64.b64encode(self.thoughts.image(note_id)).decode("ascii")
+        except ThoughtsError as error:
+            return "retry", str(error)
+        origin = note.get("origin") or {}
+        session_id = info.session_id
+        if info.kind == "opencode_new":
+            asked = origin.get("new_session_id")
+            session_id = asked if isinstance(asked, str) and OPENCODE_ID.match(asked) else "ses_" + note_id.replace("-", "")
+            started, detail = self.sessions.opencode.start(session_id)
+            if not started:
+                return "retry", detail
+            entry["started"] = session_id
+        asked = origin.get("model")
+        if isinstance(asked, str) and asked:
+            switched, detail = self.sessions.opencode.use_model(session_id, asked)
+            if not switched:
+                return "retry", detail
+            entry["model"] = asked
+        # A page of a document says which; Copy for agent's text already does.
+        place = note.get("title") if origin.get("own_page") and origin.get("document_name") else None
+        posted, detail = self.sessions.opencode.send(
+            session_id,
+            "msg_" + note_id.replace("-", ""),
+            "\n\n".join(filter(None, (place, note.get("message")))) or "See the page I wrote in Thoughts.",
+            f"data:{note.get('media_type') or 'image/png'};base64,{picture}",
+        )
+        if not posted:
+            return "retry", detail
+        entry["confirmed"] = "posted"
+        if info.kind == "opencode_new" or entry.get("model"):
+            # The phone sees the new session, or the chat's model, at once.
+            with contextlib.suppress(ThoughtsError):
+                self.register()
+        return "done", f"posted into OpenCode's {json.dumps(info.title)}"
 
     def message(self, info: SessionInfo, text: str, nonce: str, entry: dict) -> tuple[str, str]:
         """One attempt, at most attempt_seconds: wait a little while the session is busy, send the pointer once, and

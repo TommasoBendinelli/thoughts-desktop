@@ -56,6 +56,20 @@ public:
     explicit SourceFolderMigration(Paths paths);
 
     static constexpr QLatin1StringView JournalName{"source-folder-names-migration.json"};
+    static constexpr QLatin1StringView MovesJournalName{"default-folder-moves.json"}; // FolderMoveMigration
+
+    // Steps 4 and 5 for renames, also of default folders that moved (FolderMoveMigration).
+    // listOnly changes nothing and names the files that would change; the caches that step 5
+    // drops are not among them. The caller holds the locks.
+    struct StateRewrite {
+        QJsonObject report;
+        QStringList errors;
+        QStringList files;
+        bool changed = false;
+    };
+    static StateRewrite rewriteState(const Paths &paths, const SourceFolderRenames &renames, bool listOnly = false);
+    // Step 6: what rule P would still change.
+    static QJsonObject remainingOldNames(const Paths &paths, const SourceFolderRenames &renames);
 
     QString journalPath() const;
     QJsonObject journal() const;

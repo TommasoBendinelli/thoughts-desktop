@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "sourceapi.h"
 
+#include "../../part/clientcapabilities.h"
+
 #include "pyerror.h"
 #include "pyio.h"
 #include "pyops.h"
@@ -200,7 +202,8 @@ SourceApi::Response SourceApi::request(const QByteArray &method, const QString &
 SourceApi::Response SourceApi::requestOnce(const QByteArray &method, const QString &path, const std::optional<Json> &payload,
                                            const std::optional<QByteArray> &content, const QList<QPair<QByteArray, QByteArray>> &headers)
 {
-    QList<QPair<QByteArray, QByteArray>> outgoing{{"Authorization", "Bearer " + m_token.toUtf8()}, {"Accept", "application/json"}};
+    QList<QPair<QByteArray, QByteArray>> outgoing{{"Authorization", "Bearer " + m_token.toUtf8()}, {"Accept", "application/json"},
+                                                   {"X-Thoughts-Client-Capabilities", clientCapabilities()}};
     for (const auto &header : headers) {
         bool replaced = false;
         for (auto &existing : outgoing) {

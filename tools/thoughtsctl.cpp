@@ -43,6 +43,8 @@ namespace
 {
 constexpr int connectTimeoutMs = 10000;
 constexpr int requestTimeoutMs = 10000;
+// move-document answers once the server has planned the move (the app gives up after 45 s).
+constexpr int movePlanRequestTimeoutMs = 50000;
 constexpr int defaultWaitSeconds = 30 * 60;
 
 bool connectSocket(QLocalSocket *socket)
@@ -64,7 +66,7 @@ bool launchThoughts()
 #endif
 }
 
-QJsonObject sendRequest(const QJsonObject &request, bool launchIfNeeded, QString *error, QString *errorCode = nullptr)
+QJsonObject sendRequest(const QJsonObject &request, bool launchIfNeeded, QString *error, QString *errorCode = nullptr, int answerTimeoutMs = requestTimeoutMs)
 {
     QLocalSocket socket;
     if (!connectSocket(&socket)) {
@@ -97,8 +99,8 @@ QJsonObject sendRequest(const QJsonObject &request, bool launchIfNeeded, QString
     QByteArray response;
     QElapsedTimer timer;
     timer.start();
-    while (!response.contains('\n') && timer.elapsed() < requestTimeoutMs) {
-        if (!socket.waitForReadyRead(qMax(1, requestTimeoutMs - int(timer.elapsed())))) {
+    while (!response.contains('\n') && timer.elapsed() < answerTimeoutMs) {
+        if (!socket.waitForReadyRead(qMax(1, answerTimeoutMs - int(timer.elapsed())))) {
             break;
         }
         response += socket.readAll();
@@ -470,9 +472,10 @@ int main(int argc, char **argv)
     parser.setApplicationDescription(QStringLiteral("Open PDFs, manage pending proposals, and trigger or inspect Thoughts synchronization."));
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, revise-proposals, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("open, sync, status, create-proposal, create-proposals, revise-proposal, revise-proposals, remove-proposal, move-card-passage, create-review-card, create-pdf-review-card, list-review-cards, delete-review-card, set-review-card-interval, move-review-card, merge-review-cards, create-project, import-document, remove-project, move-document, open-agent-notes, delete-comment, list-todos, add-todo, edit-todo, decide-proposal, resolve-source-conflict, link-conversation, search-review-cards, knowledge-profile, agent-context, knowledge-levels, review-tags or store-secret. "
                                                                            "decide-proposal accepts or rejects one whole proposal for an editor integration acting on the user's click; agents never decide proposals. resolve-source-conflict settles a recorded source conflict like the Resolve dialog: path plus keep (fedora or local) or content_file (absolute path of a finished merge). "
                                                                            "open-agent-notes brings Agent Notes to the front with one document's or project's notes: {\"document\": id, Library filename, PDF path or name} or {\"project\": id or name}, and/or {\"note_id\"} to select a note. "
+                                                                           "move-document moves a document to another project with its review cards: {\"project\", \"document\", \"destination\"} answers what the move does; add \"confirm\": true and that answer's \"plan_digest\" to move it with the next Sync. "
                                                                            "search-review-cards, knowledge-profile and agent-context only read the review index and the Library, with or without Thoughts running. "
                                                                            "agent-context TOPIC prints what the review cards say about the user and the topic, to paste into any chat app. "
                                                                            "list-document-feedback lists the likes, dislikes, questions, drawings and text boxes given while reading, with the text of their pages on the PDF version they were given on (fetched from the server when not here; comments are left out); {\"starred\": true} lists only the feedback starred for the Mental Model. "
@@ -739,7 +742,7 @@ int main(int argc, char **argv)
         || command == QLatin1String("list-todos") || command == QLatin1String("add-todo") || command == QLatin1String("edit-todo")
         || command == QLatin1String("link-conversation") || command == QLatin1String("create-project") || command == QLatin1String("import-document")
         || command == QLatin1String("remove-project") || command == QLatin1String("remove-document") || command == QLatin1String("set-document-published")
-        || command == QLatin1String("add-document") || command == QLatin1String("accept-proposals") || command == QLatin1String("open-agent-notes");
+        || command == QLatin1String("add-document") || command == QLatin1String("move-document") || command == QLatin1String("accept-proposals") || command == QLatin1String("open-agent-notes");
     if (cardCommand || command == QLatin1String("create-proposal") || command == QLatin1String("create-proposals") || command == QLatin1String("revise-proposal") || command == QLatin1String("revise-proposals") || command == QLatin1String("remove-proposal")
         || command == QLatin1String("move-card-passage")) {
         bool proposalTimeoutOk = false;
@@ -762,7 +765,7 @@ int main(int argc, char **argv)
         // An automatic conversation link (linked_by tool) never launches Thoughts: the MCP adds it
         // after tools such as send_note that work without the app.
         const bool launch = command != QLatin1String("link-conversation") || request.value(QStringLiteral("linked_by")).toString() == QLatin1String("agent");
-        const auto result = cardCommand ? sendRequest(request, launch, &error, &errorCode) : authorProposalWithSync(root, request, proposalTimeout, &error);
+        const auto result = cardCommand ? sendRequest(request, launch, &error, &errorCode, command == QLatin1String("move-document") ? movePlanRequestTimeoutMs : requestTimeoutMs) : authorProposalWithSync(root, request, proposalTimeout, &error);
         if (result.isEmpty() && command == QLatin1String("decide-proposal")) {
             // Retryable with the same request_id: the app may or may not have decided.
             QJsonObject failure = Thoughts::syncCommandError(errorCode.isEmpty() ? QStringLiteral("transport_error") : errorCode, error);

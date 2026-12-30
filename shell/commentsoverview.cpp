@@ -1,4 +1,5 @@
 #include "../core/busycursor.h"
+#include "../part/clientcapabilities.h"
 #include "../part/commentauthor.h"
 #include "flowlayout.h"
 #include "../part/thoughtsplatform.h"
@@ -9181,6 +9182,7 @@ void CommentsOverview::requestSourceMovePlan(const QJsonObject &request, QObject
     const QUrl url(Thoughts::ServerAddress::normalized(address));
     if (token.isEmpty() || url.isEmpty()) { reply({}, i18n("Connect this computer to the server to plan the move.")); return; }
     auto *client = new Thoughts::SyncClient(url, token, context);
+    client->setCapabilities(Thoughts::clientCapabilities());
     auto *network = client->editLibraryProject(request);
     connect(network, &QNetworkReply::finished, context, [network, client, reply] {
         const QByteArray body = network->readAll();
@@ -9196,6 +9198,47 @@ void CommentsOverview::requestSourceMovePlan(const QJsonObject &request, QObject
         else if (!value.value(QStringLiteral("plan")).isObject()) reply({}, i18n("The server does not support moving source documents yet. Install the server update."));
         else reply(value.value(QStringLiteral("plan")).toObject(), {});
     });
+}
+
+QString CommentsOverview::queueSourceDocumentMove(const QString &projectId, const QString &owner, const QString &destinationId, const QJsonObject &plan,
+                                                  bool carryPreamble) const
+{
+    LibraryProjectStore store(m_docsRoot);
+    const auto projects = store.projects(false);
+    if (!store.error().isEmpty()) return store.error();
+    // The plan is the server's: it may only name files of the document's folder and of the
+    // chosen project's folders (any plain folder name for a project that has none yet).
+    const auto foldersOf = [](const QJsonObject &candidate) {
+        QStringList names{candidate.value(QStringLiteral("source_project")).toString()};
+        for (const auto &entry : candidate.value(QStringLiteral("source_folders")).toArray()) names << entry.toObject().value(QStringLiteral("project")).toString();
+        for (const auto &entry : candidate.value(QStringLiteral("project_configuration")).toObject().value(QStringLiteral("source_folders")).toArray())
+            names << entry.toObject().value(QStringLiteral("path")).toString();
+        names.removeAll(QString());
+        return names;
+    };
+    QJsonObject source;
+    QStringList destinationFolders, foreignFolders;
+    for (const auto &value : projects) {
+        const auto candidate = value.toObject();
+        const QString id = candidate.value(QStringLiteral("id")).toString();
+        if (id == projectId) source = candidate;
+        if (id == destinationId) destinationFolders = foldersOf(candidate);
+        else foreignFolders << foldersOf(candidate);
+    }
+    if (source.isEmpty()) return i18n("The document's project is no longer available.");
+    QString unbound;
+    if (!Thoughts::SourceDocumentMove::planBound(plan, owner, destinationFolders, foreignFolders, &unbound)) return unbound;
+    const auto values = Thoughts::SourceDocumentMove::operationValues(plan, carryPreamble);
+    // Figures and generated inputs are copied from this computer; they must be the reviewed bytes.
+    for (const auto &value : values.value(QStringLiteral("desktop_transfers")).toArray()) {
+        const auto transfer = value.toObject();
+        const QString local = Thoughts::SourceDocumentMove::boundPath(m_docsRoot, values.value(QStringLiteral("source_folder")).toString(),
+                                                                      transfer.value(QStringLiteral("source")).toString());
+        if (local.isEmpty() || Thoughts::SourceDocumentMove::fileSha256(local) != transfer.value(QStringLiteral("sha256")).toString())
+            return i18n("This computer's copy of %1 differs from the one the server knows. Sync, then move the document.", transfer.value(QStringLiteral("source")).toString());
+    }
+    source.insert(QStringLiteral("revision"), plan.value(QStringLiteral("source")).toObject().value(QStringLiteral("revision")).toInt());
+    return store.enqueue(QString(Thoughts::SourceDocumentMove::action), source, values);
 }
 
 void CommentsOverview::moveLibrarySourceDocument(const QJsonObject &project, const QJsonObject &document)
@@ -9281,43 +9324,8 @@ void CommentsOverview::moveLibrarySourceDocument(const QJsonObject &project, con
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         if (plan->isEmpty()) return;
-        // The plan is the server's: it may only name files of the document's folder and of the
-        // chosen project's folders (any plain folder name for a project that has none yet).
-        const auto foldersOf = [](const QJsonObject &candidate) {
-            QStringList names{candidate.value(QStringLiteral("source_project")).toString()};
-            for (const auto &entry : candidate.value(QStringLiteral("source_folders")).toArray()) names << entry.toObject().value(QStringLiteral("project")).toString();
-            for (const auto &entry : candidate.value(QStringLiteral("project_configuration")).toObject().value(QStringLiteral("source_folders")).toArray())
-                names << entry.toObject().value(QStringLiteral("path")).toString();
-            names.removeAll(QString());
-            return names;
-        };
-        const QJsonObject chosen = destination->currentData().toJsonObject();
-        const QStringList destinationFolders = foldersOf(chosen);
-        QStringList foreignFolders;
-        for (const auto &value : projects)
-            if (value.toObject().value(QStringLiteral("id")) != chosen.value(QStringLiteral("id"))) foreignFolders << foldersOf(value.toObject());
-        QString unbound;
-        if (!Thoughts::SourceDocumentMove::planBound(*plan, owner, destinationFolders, foreignFolders, &unbound)) {
-            review->append(QStringLiteral("<p style='color:#b00020'>%1</p>").arg(unbound.toHtmlEscaped()));
-            return;
-        }
-        const auto values = Thoughts::SourceDocumentMove::operationValues(*plan, carry->isChecked());
-        // Figures and generated inputs are copied from this computer; they must be the reviewed bytes.
-        for (const auto &value : values.value(QStringLiteral("desktop_transfers")).toArray()) {
-            const auto transfer = value.toObject();
-            const QString local = Thoughts::SourceDocumentMove::boundPath(m_docsRoot, values.value(QStringLiteral("source_folder")).toString(),
-                                                                          transfer.value(QStringLiteral("source")).toString());
-            if (local.isEmpty() || Thoughts::SourceDocumentMove::fileSha256(local) != transfer.value(QStringLiteral("sha256")).toString()) {
-                review->append(QStringLiteral("<p style='color:#b00020'>%1</p>").arg(
-                    i18n("This computer's copy of %1 differs from the one the server knows. Sync, then move the document.", transfer.value(QStringLiteral("source")).toString()).toHtmlEscaped()));
-                return;
-            }
-        }
-        QJsonObject source;
-        for (const auto &value : projects)
-            if (value.toObject().value(QStringLiteral("id")) == project.value(QStringLiteral("id"))) source = value.toObject();
-        source.insert(QStringLiteral("revision"), plan->value(QStringLiteral("source")).toObject().value(QStringLiteral("revision")).toInt());
-        const auto error = store.enqueue(QString(Thoughts::SourceDocumentMove::action), source.isEmpty() ? project : source, values);
+        const auto error = queueSourceDocumentMove(project.value(QStringLiteral("id")).toString(), owner,
+                                                   destination->currentData().toJsonObject().value(QStringLiteral("id")).toString(), *plan, carry->isChecked());
         if (!error.isEmpty()) { review->append(QStringLiteral("<p style='color:#b00020'>%1</p>").arg(error.toHtmlEscaped())); return; }
         dialog.accept();
     });
@@ -9388,6 +9396,8 @@ QString CommentsOverview::renameSourceFile(const QString &path, const QString &r
     if (name == info.fileName()) return {};
     if (name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\')) || name == QLatin1String(".") || name == QLatin1String(".."))
         return i18n("“%1” is not a valid file name.", name);
+    if (const QString project = ProjectConfiguration::projectOfImportedPdf(m_docsRoot, path); !project.isEmpty())
+        return i18n("“%1” is an imported PDF of “%2”, and its file name cannot change. To change the title you see, rename the document in the project.", info.fileName(), project);
     const QString target = info.dir().filePath(name);
     if (QFileInfo::exists(target)) return i18n("“%1” already exists in this folder.", name);
     if (!QFile::rename(path, target)) return i18n("“%1” could not be renamed.", info.fileName());
@@ -9437,10 +9447,31 @@ QString CommentsOverview::createSourceFile(const QString &folder, const QString 
     return {};
 }
 
+// The first note of a Project without folders: it waits outside the Project's
+// sources until Sync has made the folder. Returns why it could not, or an
+// empty string.
+QString CommentsOverview::createFirstSourceFile(const QString &projectId, const QString &requestedName, const QString &extension)
+{
+    const QString waiting = QDir(m_docsRoot).filePath(LibraryProjectStore::projectNotes(projectId));
+    if (!QDir().mkpath(waiting)) return i18n("The folder “%1” could not be created.", waiting);
+    QString created;
+    QString error = createSourceFile(waiting, requestedName, extension, &created);
+    if (!error.isEmpty()) return error;
+    error = LibraryProjectStore(m_docsRoot).placeWaitingFiles();
+    if (!error.isEmpty()) {
+        QFile::remove(created);
+        return error;
+    }
+    libraryProjectsChangedByCommand();
+    return {};
+}
+
 // Moves a source file to the Trash, so it can be restored. Returns why it
 // could not, or an empty string.
 QString CommentsOverview::deleteSourceFile(const QString &path)
 {
+    if (const QString project = ProjectConfiguration::projectOfImportedPdf(m_docsRoot, path); !project.isEmpty())
+        return i18n("“%1” is an imported PDF of “%2”. To delete it, remove the document from the project.", QFileInfo(path).fileName(), project);
     if (!QFile::moveToTrash(path)) return i18n("“%1” could not be moved to the Trash.", QFileInfo(path).fileName());
     requestCatalogCheck(true);
     return {};
@@ -9716,29 +9747,34 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
             if (!error.isEmpty()) KMessageBox::error(this, error, i18n("Delete Source File"));
         });
     };
-    const QString folderPath = item ? item->data(0, LibraryFolderPathRole).toString() : QString();
-    if (!folderPath.isEmpty()) {
-        QMenu menu(view);
-        addBuildFailureAction(menu);
+    const auto addNewFileMenu = [this](QMenu &menu, const QString &folderPath, const QString &folderName, const QString &firstFolderOf) {
         auto *newFile = menu.addMenu(QIcon::fromTheme(QStringLiteral("document-new")), i18n("New"));
         newFile->setObjectName(QStringLiteral("libraryNewSourceMenu"));
-        newFile->setEnabled(QFileInfo(folderPath).isDir());
+        newFile->setEnabled(!firstFolderOf.isEmpty() || QFileInfo(folderPath).isDir());
         for (const auto &[extension, label] : {std::pair(QStringLiteral("md"), i18n("Markdown file…")), std::pair(QStringLiteral("tex"), i18n("LaTeX file…"))}) {
             auto *action = newFile->addAction(label);
             action->setObjectName(QStringLiteral("libraryNewSourceAction_") + extension);
-            connect(action, &QAction::triggered, this, [this, folderPath, extension, label] {
+            connect(action, &QAction::triggered, this, [this, folderPath, folderName, firstFolderOf, extension, label] {
                 QString name = QStringLiteral("untitled.") + extension;
                 while (true) {
                     bool ok = false;
                     name = QInputDialog::getText(this, i18n("New %1", QString(label).remove(QStringLiteral("…"))),
-                                                 i18n("Name of the new file in “%1”:", QFileInfo(folderPath).fileName()), QLineEdit::Normal, name, &ok);
+                                                 i18n("Name of the new file in “%1”:", folderName), QLineEdit::Normal, name, &ok);
                     if (!ok) return;
-                    const QString error = createSourceFile(folderPath, name, extension);
-                    if (error.isEmpty()) return;
+                    const QString error = firstFolderOf.isEmpty() ? createSourceFile(folderPath, name, extension) : createFirstSourceFile(firstFolderOf, name, extension);
+                    if (error.isEmpty()) break;
                     KMessageBox::error(this, error, i18n("New File"));
                 }
+                if (!firstFolderOf.isEmpty())
+                    KMessageBox::information(this, i18n("%1 has no source folder yet. The next Sync creates one and puts the new file into it.", folderName), i18n("New File"));
             });
         }
+    };
+    const QString folderPath = item ? item->data(0, LibraryFolderPathRole).toString() : QString();
+    if (!folderPath.isEmpty()) {
+        QMenu menu(view);
+        addBuildFailureAction(menu);
+        addNewFileMenu(menu, folderPath, QFileInfo(folderPath).fileName(), {});
         menu.addSeparator();
         auto *openInCode = menu.addAction(QIcon::fromTheme(QStringLiteral("document-edit")), i18n("Open in VS Code"));
         openInCode->setObjectName(QStringLiteral("libraryOpenInVSCodeAction"));
@@ -10032,6 +10068,10 @@ void CommentsOverview::showLibraryItemContextMenu(QTreeWidgetItem *item, QTreeWi
                 });
                 menu.addSeparator();
             }
+            // A folder's row offers New; a version 6 Project may have no folder yet.
+            if (const auto configuration = project.value(QStringLiteral("project_configuration")).toObject();
+                item == root && Thoughts::ProjectConfiguration::oneFolderKind(configuration) && Thoughts::ProjectConfiguration::newDocumentFolder(configuration).isEmpty())
+                addNewFileMenu(menu, {}, project.value(QStringLiteral("name")).toString(), project.value(QStringLiteral("id")).toString());
             if (item == root || group) {
                 const auto folders = project.value(QStringLiteral("source_folders")).toArray();
                 if (folders.size() == 1) addHtmlImport(menu, folders.first().toObject().value(QStringLiteral("project")).toString(), root->data(0, LibraryFilenameRole).toString());
@@ -13744,6 +13784,8 @@ void CommentsOverview::updateLibraryTree()
         return;
     }
     refreshProjectLinks();
+    // Files made for a Project's first source folder, once Sync has brought it.
+    if (const QString error = LibraryProjectStore(m_docsRoot).placeWaitingFiles(); !error.isEmpty()) qWarning().noquote() << "New files of a Project still wait:" << error;
     // This rebuild covers every change scheduled so far.
     if (m_libraryTreeTimer) m_libraryTreeTimer->stop();
     m_libraryTreeDirty = false;

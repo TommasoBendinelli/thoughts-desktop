@@ -330,12 +330,13 @@ public:
     int remoteWorkChecks = 0;
     QList<TargetCall> targetCalls;
     QJsonArray sidebarCards;
+    int sidebarUpdates = 0;
 
     // The question the shell asks the server through the gateway part; a test
     // answers it by emitting fedoraRemoteWorkChecked.
     Q_INVOKABLE void checkFedoraRemoteWork() { ++remoteWorkChecks; }
 
-    Q_INVOKABLE void setSidebarReviewCards(const QJsonArray &cards) { sidebarCards = cards; }
+    Q_INVOKABLE void setSidebarReviewCards(const QJsonArray &cards) { ++sidebarUpdates; sidebarCards = cards; }
 
     void setDocumentUrl(const QUrl &url)
     {
@@ -606,10 +607,12 @@ private Q_SLOTS:
     void testDecideProposalCommand();
     void testLinkConversationCommand();
     void testDocumentRemoveAndPublishCommands();
+    void testMoveDocumentCommand();
     void testAgentReviewCardOnImportedPdf();
     void testAcceptProposalsCommand();
     void testReviewCardPdfWindowKeepsBrowserAvailable();
     void testSidebarReviewCardsProjection();
+    void testBackgroundSidebarRefresh();
     void testProjectTabGetsTheCardsOfItsDocuments();
     void testDocumentStartupSkipsCommentsOverview();
     void testClosingLastDocumentReturnsToOverview();
@@ -638,6 +641,7 @@ private Q_SLOTS:
     void testManyJournalEventsDoNotGrowRunPayload();
     void testAbsoluteDirectionalTransferProgressPersistence();
     void testSyncCommandServiceSurvivesMultipleWindows();
+    void testOneLibrarySyncRefreshPerWindow();
     void testSyncEndingWhileNoWindowListenedIsRecorded();
     void testOverviewTerminalStateWhileModalLogOpen();
     void testSyncDispatchRenderPolicies();
@@ -705,7 +709,7 @@ private Q_SLOTS:
     void testReviewTagsApplyCommand();
     void testReviewBarStartsWithLastAnswerTags();
     void testReviewInTwoSteps();
-    void testBeforeNoteWrittenAfterwardsMovesToTheAnswer();
+    void testBeforePanelOmitsNoteAndKeepsExistingDraft();
     void testReviewBeforeSetupIsSeparateChoices();
     void testReviewBeforeVoiceReviewWithGiulio();
     void testReviewAsksForARecallPrediction();
@@ -5619,6 +5623,175 @@ void MainShellTest::testDocumentRemoveAndPublishCommands()
     delete shell;
 }
 
+// `thoughtsctl move-document`: the Library's Move to project… for agents.
+// The first call says what the server plans; only a confirmed call with that plan's digest queues the move.
+void MainShellTest::testMoveDocumentCommand()
+{
+    QTemporaryDir library;
+    QVERIFY(library.isValid());
+    const QByteArray savedRoot = qgetenv("THOUGHTS_HOME");
+    qputenv("THOUGHTS_HOME", library.path().toLocal8Bit());
+    const auto restoreRoot = qScopeGuard([&savedRoot] {
+        if (savedRoot.isEmpty()) qunsetenv("THOUGHTS_HOME");
+        else qputenv("THOUGHTS_HOME", savedRoot);
+    });
+    const QDir root(QFileInfo(library.path()).canonicalFilePath());
+    const auto write = [&root](const QString &path, const QByteArray &content) {
+        QFile file(root.filePath(path));
+        return root.mkpath(QFileInfo(file).path()) && file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
+    };
+    const auto addProject = [&root](const QString &id, const QString &name, const QStringList &sources) {
+        const QString folderId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QJsonObject project = Thoughts::ProjectConfiguration::empty(root.path(), id, name);
+        QJsonArray folders = project.value(QStringLiteral("source_folders")).toArray();
+        folders.append(QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), QString(QStringLiteral("docs-") + id)},
+                                   {QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+        project.insert(QStringLiteral("source_folders"), folders);
+        QJsonArray documents;
+        for (const QString &source : sources)
+            documents.append(QJsonObject{{QStringLiteral("document_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)}, {QStringLiteral("format"), QStringLiteral("markdown")},
+                                         {QStringLiteral("included"), true}, {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folderId}, {QStringLiteral("path"), source}}}});
+        project.insert(QStringLiteral("documents"), documents);
+        return Thoughts::ProjectConfiguration::save(Thoughts::ProjectConfiguration::path(root.path(), id), project).isEmpty();
+    };
+    QVERIFY(addProject(QStringLiteral("one"), QStringLiteral("One"), {QStringLiteral("notes/a.md"), QStringLiteral("notes/b.md")}));
+    QVERIFY(addProject(QStringLiteral("two"), QStringLiteral("Two"), {}));
+    QVERIFY(write(QStringLiteral("docs-one/notes/a.md"), "# A\n"));
+    QVERIFY(write(QStringLiteral("docs-one/notes/b.md"), "# B\n"));
+    const auto projectNamed = [&root](const QString &name) {
+        for (const auto &value : Thoughts::LibraryProjectStore(root.path()).projects(false))
+            if (value.toObject().value(QStringLiteral("name")).toString() == name) return value.toObject();
+        return QJsonObject();
+    };
+    const auto sourcesOf = [&projectNamed](const QString &name) {
+        QStringList sources;
+        for (const auto &value : projectNamed(name).value(QStringLiteral("documents")).toArray()) sources.append(value.toObject().value(QStringLiteral("source_file")).toString());
+        sources.sort();
+        return sources;
+    };
+    const QStringList both{QStringLiteral("docs-one/notes/a.md"), QStringLiteral("docs-one/notes/b.md")};
+    QCOMPARE(sourcesOf(QStringLiteral("One")), both);
+    const auto pending = [&root] { return Thoughts::LibraryProjectStore(root.path()).pending(); };
+    // The server has the bytes this computer has (what the last publication recorded).
+    const QString publication = QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-publication.json"));
+    const auto published = [&](const QByteArray &a) {
+        QFile file(publication);
+        const QByteArray state = QJsonDocument(QJsonObject{{QStringLiteral("bases"), QJsonObject{{QStringLiteral("docs-one/notes/a.md"),
+            QJsonObject{{QStringLiteral("sha256"), QString::fromLatin1(QCryptographicHash::hash(a, QCryptographicHash::Sha256).toHex())}}}}}}).toJson();
+        return QDir().mkpath(QFileInfo(publication).path()) && file.open(QIODevice::WriteOnly) && file.write(state) == state.size();
+    };
+    const auto forget = qScopeGuard([&publication] { QFile::remove(publication); });
+    QVERIFY(published("# A\n"));
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    QList<QJsonObject> plans;
+    QString digest = QStringLiteral("digest-1"), planError;
+    QString folder = QStringLiteral("docs-two");
+    std::function<void()> late;
+    bool hold = false;
+    shell->commentsOverview()->setSourceMovePlanner([&](const QJsonObject &request, QObject *, std::function<void(const QJsonObject &, const QString &)> reply) {
+        plans.append(request);
+        const QString path = request.value(QStringLiteral("destination_path")).toString();
+        const QJsonObject source{{QStringLiteral("project_id"), request.value(QStringLiteral("project_id"))}, {QStringLiteral("project_name"), QStringLiteral("One")},
+                                 {QStringLiteral("folder"), QStringLiteral("docs-one")}, {QStringLiteral("path"), QStringLiteral("notes/a.md")},
+                                 {QStringLiteral("revision"), projectNamed(QStringLiteral("One")).value(QStringLiteral("revision")).toInt()}};
+        const bool collision = path == QLatin1String("notes/taken.md");
+        const QJsonObject destination{{QStringLiteral("project_id"), request.value(QStringLiteral("destination_project_id"))}, {QStringLiteral("project_name"), QStringLiteral("Two")},
+                                      {QStringLiteral("folder"), folder}, {QStringLiteral("path"), path}, {QStringLiteral("collision"), collision},
+                                      {QStringLiteral("suggested_path"), collision ? QStringLiteral("notes/taken_2.md") : QString()},
+                                      {QStringLiteral("revision"), projectNamed(QStringLiteral("Two")).value(QStringLiteral("revision")).toInt()}};
+        const QJsonObject plan{{QStringLiteral("document_id"), request.value(QStringLiteral("document_id"))}, {QStringLiteral("name"), QStringLiteral("a")},
+                               {QStringLiteral("source"), source}, {QStringLiteral("destination"), destination}, {QStringLiteral("files"), QJsonArray()},
+                               {QStringLiteral("link_edits"), QJsonObject{{QStringLiteral("docs-one/notes/b.md"), QJsonArray{QJsonObject{{QStringLiteral("start"), 1}}}}}},
+                               {QStringLiteral("warnings"), QJsonArray{QStringLiteral("Look at this")}}, {QStringLiteral("plan_digest"), digest}};
+        if (hold) late = [reply, plan] { reply(plan, {}); };
+        else if (!planError.isEmpty()) reply({}, planError);
+        else reply(plan, {});
+    });
+    int answers = 0;
+    const auto run = [&](const QJsonObject &fields) {
+        QJsonObject request{{QStringLiteral("schema_version"), 1}, {QStringLiteral("command"), QStringLiteral("move-document")}, {QStringLiteral("project"), QStringLiteral("one")},
+                            {QStringLiteral("document"), QStringLiteral("a.md")}, {QStringLiteral("destination"), QStringLiteral("two")}};
+        for (auto it = fields.begin(); it != fields.end(); ++it) request.insert(it.key(), it.value());
+        QJsonObject result;
+        shell->moveDocumentCommand(request, [&](const QJsonObject &answer) { result = answer; ++answers; });
+        return result;
+    };
+    const auto code = [&](const QJsonObject &fields) { return run(fields).value(QStringLiteral("error_code")).toString(); };
+    const QString confirm = QStringLiteral("confirm"), planDigest = QStringLiteral("plan_digest");
+
+    // The preview says what the move does and changes nothing.
+    QJsonObject result = run({});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("preview"));
+    QCOMPARE(result.value(QStringLiteral("from")).toString(), QStringLiteral("docs-one/notes/a.md"));
+    QCOMPARE(result.value(QStringLiteral("to")).toString(), QStringLiteral("docs-two/notes/a.md"));
+    QCOMPARE(result.value(QStringLiteral("links_updated_in")).toArray(), QJsonArray{QStringLiteral("docs-one/notes/b.md")});
+    QCOMPARE(result.value(QStringLiteral("warnings")).toArray(), QJsonArray{QStringLiteral("Look at this")});
+    QCOMPARE(result.value(planDigest).toString(), QStringLiteral("digest-1"));
+    QCOMPARE(plans.constLast().value(QStringLiteral("action")).toString(), QStringLiteral("plan_move_source_document"));
+    QVERIFY(plans.constLast().value(QStringLiteral("carry_preamble")).toBool());
+    QVERIFY(pending().isEmpty());
+    QCOMPARE(sourcesOf(QStringLiteral("One")), both);
+
+    // Refusals change nothing either.
+    QCOMPARE(code({{confirm, true}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("destination"), QStringLiteral("one")}}), QStringLiteral("invalid_request"));
+    QCOMPARE(code({{QStringLiteral("destination"), QStringLiteral("Three")}}), QStringLiteral("project_not_found"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("z.md")}}), QStringLiteral("document_not_found"));
+    result = run({{QStringLiteral("destination_path"), QStringLiteral("notes/taken.md")}, {confirm, true}, {planDigest, digest}});
+    QCOMPARE(result.value(QStringLiteral("error_code")).toString(), QStringLiteral("destination_exists"));
+    QCOMPARE(result.value(QStringLiteral("suggested_path")).toString(), QStringLiteral("notes/taken_2.md"));
+    planError = QStringLiteral("Documents of a default folder cannot move yet");
+    result = run({});
+    QCOMPARE(result.value(QStringLiteral("error_code")).toString(), QStringLiteral("plan_refused"));
+    QVERIFY(QJsonDocument(result).toJson().contains(planError.toUtf8()));
+    planError.clear();
+    // An edit the server has not seen would make it refuse the plan.
+    QVERIFY(published("# Older\n"));
+    QCOMPARE(code({{confirm, true}, {planDigest, digest}}), QStringLiteral("sync_first"));
+    QVERIFY(published("# A\n"));
+    // A plan that leaves the two projects' folders is never applied.
+    folder = QStringLiteral("../elsewhere");
+    QCOMPARE(code({{confirm, true}, {planDigest, digest}}), QStringLiteral("library_change_failed"));
+    folder = QStringLiteral("docs-two");
+    // The plan changed since the preview: a new preview, not a move.
+    digest = QStringLiteral("digest-2");
+    result = run({{confirm, true}, {planDigest, QStringLiteral("digest-1")}});
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("preview"));
+    QCOMPARE(result.value(planDigest).toString(), QStringLiteral("digest-2"));
+    QVERIFY(pending().isEmpty());
+
+    // It answers when the server does, once.
+    hold = true;
+    const int before = answers;
+    run({});
+    QCOMPARE(answers, before);
+    late();
+    late();
+    QCOMPARE(answers, before + 1);
+    hold = false;
+
+    // Confirmed: queued for the next Sync with the reviewed plan; the file stays until the server accepts it.
+    result = run({{confirm, true}, {planDigest, digest}});
+    QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
+    QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("queued"));
+    QCOMPARE(result.value(QStringLiteral("to")).toString(), QStringLiteral("docs-two/notes/a.md"));
+    QCOMPARE(pending().size(), 1);
+    const QJsonObject operation = pending().first().toObject();
+    QCOMPARE(operation.value(QStringLiteral("action")).toString(), QStringLiteral("move_source_document"));
+    QCOMPARE(operation.value(planDigest).toString(), QStringLiteral("digest-2"));
+    QCOMPARE(operation.value(QStringLiteral("destination_project_id")).toString(), projectNamed(QStringLiteral("Two")).value(QStringLiteral("id")).toString());
+    QCOMPARE(sourcesOf(QStringLiteral("One")), QStringList{QStringLiteral("docs-one/notes/b.md")});
+    QVERIFY(QFileInfo::exists(root.filePath(QStringLiteral("docs-one/notes/a.md"))));
+    // Repeated: it is there already. Another note of these projects waits for the Sync.
+    QCOMPARE(code({{confirm, true}, {planDigest, digest}}), QStringLiteral("already_there"));
+    QCOMPARE(code({{QStringLiteral("document"), QStringLiteral("b.md")}}), QStringLiteral("sync_first"));
+    QCOMPARE(pending().size(), 1);
+    delete shell;
+}
+
 // `thoughtsctl link-conversation`: an agent conversation is linked to the Project of a
 // project name, a source or a Library document (spec section 5.4).
 void MainShellTest::testLinkConversationCommand()
@@ -5754,6 +5927,10 @@ void MainShellTest::testAcceptProposalsCommand()
     };
     write(QStringLiteral("docs-one/tex/source/a.tex"), "Intro.\n" + wrapper("agent-1", "Old a.", "New a.") + "Outro.\n");
     write(QStringLiteral("docs-one/tex/source/b.tex"), "Top.\n" + wrapper("agent-2", "Old b.", "New b.") + "End.\n");
+    const auto ignored = QStringLiteral("docs-one/tex/source/ignored.tex");
+    const auto copy = read(QStringLiteral("docs-one/tex/source/a.tex"));
+    write(ignored, copy);
+    write(QStringLiteral("docs-one/.ThoughtIgnore"), "ignored.tex\n");
     auto *shell = new Shell;
     QVERIFY(shell->isValid());
     const auto run = [&](const QJsonObject &fields) {
@@ -5762,6 +5939,7 @@ void MainShellTest::testAcceptProposalsCommand()
         return shell->handleSyncCommandRequest(request);
     };
     QJsonObject result = run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-1"), QStringLiteral("agent-2")}},
+                              {QStringLiteral("sources"), QJsonArray{ignored}},
                               {QStringLiteral("user_request"), QStringLiteral("go ahead and apply them")}});
     QVERIFY2(result.value(QStringLiteral("accepted")).toBool(), QJsonDocument(result).toJson().constData());
     QCOMPARE(result.value(QStringLiteral("state")).toString(), QStringLiteral("accepted"));
@@ -5769,6 +5947,14 @@ void MainShellTest::testAcceptProposalsCommand()
     QCOMPARE(result.value(QStringLiteral("results")).toArray().at(1).toObject().value(QStringLiteral("source")).toString(), QStringLiteral("docs-one/tex/source/b.tex"));
     QCOMPARE(read(QStringLiteral("docs-one/tex/source/a.tex")), QByteArray("Intro.\nNew a.\nOutro.\n"));
     QCOMPARE(read(QStringLiteral("docs-one/tex/source/b.tex")), QByteArray("Top.\nNew b.\nEnd.\n"));
+    QCOMPARE(read(ignored), copy);
+    write(QStringLiteral("docs-one/tex/source/first.tex"), wrapper("agent-3", "Old.", "New."));
+    write(QStringLiteral("docs-one/tex/source/second.tex"), wrapper("agent-3", "Old.", "New."));
+    result = run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-3")}},
+                  {QStringLiteral("user_request"), QStringLiteral("apply it")}});
+    QCOMPARE(result.value(QStringLiteral("results")).toArray().at(0).toObject().value(QStringLiteral("error_code")).toString(), QStringLiteral("duplicate_id"));
+    QCOMPARE(read(QStringLiteral("docs-one/tex/source/first.tex")), wrapper("agent-3", "Old.", "New."));
+    QCOMPARE(read(QStringLiteral("docs-one/tex/source/second.tex")), wrapper("agent-3", "Old.", "New."));
     // Decided already, an id that is no proposal, and no quote of the user: nothing is accepted.
     result = run({{QStringLiteral("proposal_ids"), QJsonArray{QStringLiteral("agent-1"), QStringLiteral("not an id")}},
                   {QStringLiteral("user_request"), QStringLiteral("apply it")}});
@@ -6274,6 +6460,70 @@ void MainShellTest::testSidebarReviewCardsProjection()
     QCOMPARE(versionPart.sidebarCards.first().toObject().value(QStringLiteral("card_id")).toString(), id);
     QCOMPARE(versionPart.sidebarCards.first().toObject().value(QStringLiteral("sidebar_schedule")).toObject().value(QStringLiteral("state")).toString(),
              QStringLiteral("retired"));
+}
+
+void MainShellTest::testBackgroundSidebarRefresh()
+{
+    Shell shell;
+    // Only the snapshots below should reach the probes. The real repository also
+    // emits a (possibly delayed) initial projection when its pending count settles.
+    QVERIFY(QObject::disconnect(shell.m_tabs.constFirst().part, SIGNAL(fedoraProjectionsChanged(QJsonObject, qint64)),
+                                &shell, SLOT(updateCommentsOverviewFedoraProjections(QJsonObject, qint64)))); // clazy:exclude=old-style-connect
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(!shell.m_fedoraProjectionsUpdateScheduled && !shell.m_sidebarRefreshRunning);
+    SyncDispatchProbe first, second, history;
+    const auto originalTabs = shell.m_tabs;
+    const auto restore = qScopeGuard([&] { shell.m_tabs = originalTabs; });
+    first.setDocumentUrl(QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    second.setDocumentUrl(QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    const QString hash(64, QLatin1Char('a'));
+    history.setDocumentUrl(QUrl::fromLocalFile(Thoughts::PdfVersions::cachePath(Thoughts::PdfVersions::defaultCacheRoot(), hash)));
+    for (auto *part : {&first, &second, &history}) shell.m_tabs.append(Shell::TabState(part));
+
+    QJsonObject projections;
+    const QString id = QStringLiteral("02db2cd5-b7b9-4b90-a655-fc1c761303a4");
+    const QString key = QStringLiteral("review_card\ncards\n") + id;
+    const QJsonObject primary{{QStringLiteral("pdf_stem"), QStringLiteral("file1")}, {QStringLiteral("pdf_sha256"), hash},
+                              {QStringLiteral("question"), QStringLiteral("What is shown?")}, {QStringLiteral("regions"), QJsonArray()}};
+    projections.insert(key, QJsonObject{{QStringLiteral("card_id"), id}, {QStringLiteral("schema_version"), 4},
+                                        {QStringLiteral("status"), QStringLiteral("approved")}, {QStringLiteral("primary"), primary}});
+    const auto loads = Thoughts::ReviewStore::guiThreadFullLoads();
+    shell.scheduleSidebarReviewCards(projections);
+    QCOMPARE(first.sidebarUpdates, 0);
+    QCOMPARE(Thoughts::ReviewStore::guiThreadFullLoads(), loads);
+    // The next snapshot supersedes the one already in flight, even if the worker finished.
+    const QString eventId = QStringLiteral("0190a000-0000-7000-8000-0000000000c2");
+    projections.insert(QStringLiteral("review_event\nevents\n") + eventId,
+                       QJsonObject{{QStringLiteral("schema_version"), 3}, {QStringLiteral("event_id"), eventId}, {QStringLiteral("card_id"), id},
+                                   {QStringLiteral("queue_action"), QStringLiteral("retire")}, {QStringLiteral("reviewed_at"), QStringLiteral("2026-09-20T10:00:00Z")}});
+    shell.scheduleSidebarReviewCards(projections);
+    QTRY_VERIFY(!shell.m_sidebarRefreshRunning);
+    QCOMPARE(first.sidebarUpdates, 1);
+    QCOMPARE(first.sidebarCards.size(), 1);
+    QCOMPARE(first.sidebarCards.first().toObject().value(QStringLiteral("sidebar_schedule")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("retired"));
+    QCOMPARE(history.sidebarCards, first.sidebarCards);
+    QCOMPARE(second.sidebarUpdates, 1);
+    QVERIFY(second.sidebarCards.isEmpty());
+
+    // A local edit, a reused tab and a closed tab while the second read runs.
+    shell.scheduleSidebarReviewCards(projections);
+    shell.refreshSidebarReviewCards(&first, {});
+    second.setDocumentUrl(first.url());
+    shell.m_tabs.removeLast();
+    QTRY_VERIFY(!shell.m_sidebarRefreshRunning);
+    QCOMPARE(first.sidebarUpdates, 2);
+    QVERIFY(first.sidebarCards.isEmpty());
+    QCOMPARE(second.sidebarUpdates, 1);
+    QCOMPARE(history.sidebarUpdates, 1);
+
+    shell.scheduleSidebarReviewCards(projections);
+    QTRY_VERIFY(!shell.m_sidebarRefreshRunning);
+    QCOMPARE(first.sidebarCards.size(), 1);
+    QCOMPARE(second.sidebarCards, first.sidebarCards);
+    shell.scheduleSidebarReviewCards({});
+    QTRY_VERIFY(!shell.m_sidebarRefreshRunning);
+    QVERIFY(first.sidebarCards.isEmpty());
+    QVERIFY(second.sidebarCards.isEmpty());
 }
 
 void MainShellTest::testCommentsOverviewStartup()
@@ -8784,6 +9034,33 @@ void MainShellTest::testAbsoluteDirectionalTransferProgressPersistence()
     QVERIFY(!QJsonDocument::fromJson(stored.value(0).toString().toUtf8()).object().contains(QStringLiteral("events")));
     stored.finish();
     delete restartedShell;
+}
+
+void MainShellTest::testOneLibrarySyncRefreshPerWindow()
+{
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    shell->openUrl(QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file1.pdf")));
+    shell->openNewTab(QUrl::fromLocalFile(QStringLiteral(KDESRCDIR "data/file2.pdf")), QString());
+    QCOMPARE(shell->m_tabs.size(), 2);
+    auto *second = shell->m_tabs.at(1).part;
+    const auto forward = [](QObject *part) {
+        return QMetaObject::invokeMethod(part, "fedoraManualSyncStateChanged", Qt::DirectConnection,
+                                         Q_ARG(int, 0), Q_ARG(QString, QString()), Q_ARG(QString, QString()));
+    };
+    // A refresh replaces the pending snapshot with the one from the repository.
+    const QString marker = QStringLiteral("test_marker");
+    shell->m_globalPendingChangesSnapshot.insert(marker, true);
+    QVERIFY(forward(second));
+    QVERIFY(shell->m_globalPendingChangesSnapshot.contains(marker));
+    QVERIFY(forward(shell->m_tabs.constFirst().part));
+    QVERIFY(!shell->m_globalPendingChangesSnapshot.contains(marker));
+    shell->closeTab(0);
+    QCOMPARE(shell->m_tabs.size(), 1);
+    shell->m_globalPendingChangesSnapshot.insert(marker, true);
+    QVERIFY(forward(second));
+    QVERIFY(!shell->m_globalPendingChangesSnapshot.contains(marker));
+    delete shell;
 }
 
 void MainShellTest::testSyncCommandServiceSurvivesMultipleWindows()
@@ -14897,11 +15174,7 @@ QWidget *beforeScale(QWidget *panel, const QString &groupId)
 }
 }
 
-// review-phases spec, section 2: before the answer the groups asked before it and a before note,
-// locked once the answer is shown; the after step leaves out the before-only groups and starts
-// the groups asked before and after at the prediction; the answer records both steps.
-// "Written after completing the card": Reveal moves the before note to the answer's Note.
-void MainShellTest::testBeforeNoteWrittenAfterwardsMovesToTheAnswer()
+void MainShellTest::testBeforePanelOmitsNoteAndKeepsExistingDraft()
 {
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
@@ -14922,34 +15195,23 @@ void MainShellTest::testBeforeNoteWrittenAfterwardsMovesToTheAnswer()
         [&reviewHost] { return &reviewHost; });
     overview.reviewCard(ids.at(0));
 
-    // The tick sits under the before note, off for every card.
-    QVERIFY(overview.m_beforeNoteAfterwards->isVisible());
-    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
+    const auto checkPanel = [&overview] {
+        QVERIFY(overview.m_beforeGroups->isVisible());
+        QVERIFY(overview.m_revealButton->isVisible());
+        QVERIFY(overview.m_beforePanel->findChildren<QPlainTextEdit *>().isEmpty());
+        QVERIFY(!overview.m_beforePanel->findChild<QWidget *>(QStringLiteral("reviewBeforeNoteAfterwards")));
+    };
+    checkPanel();
+    overview.m_before.note = QStringLiteral("expect the chain rule");
     overview.m_groupNotes.insert(QStringLiteral("note"), QStringLiteral("typed after"));
-    overview.m_beforeNote->setPlainText(QStringLiteral("did it with help, still unsure"));
-    QCOMPARE(overview.m_before.note, QStringLiteral("did it with help, still unsure"));
-    overview.m_beforeNoteAfterwards->setChecked(true);
-    if (const auto screenshot = qEnvironmentVariable("THOUGHTS_BEFORE_NOTE_SCREENSHOT"); !screenshot.isEmpty()) {
-        QTest::qWait(100);
-        QVERIFY(overview.m_beforePanel->grab().save(screenshot));
-    }
-
-    // Reveal: the note goes after the answer's Note; the before step keeps none, and the tick hides.
-    overview.revealAnswer();
-    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), QStringLiteral("typed after\n\ndid it with help, still unsure"));
-    QVERIFY(overview.m_before.note.isEmpty());
-    QVERIFY(overview.m_beforeNote->toPlainText().isEmpty());
-    QVERIFY(!overview.m_beforeNoteAfterwards->isVisible());
-    QVERIFY(!overview.m_beforeSummary->text().contains(QStringLiteral("did it with help")));
-
-    // Without the tick the note stays the before note.
-    overview.reviewCard(ids.at(1));
-    QVERIFY(!overview.m_beforeNoteAfterwards->isChecked());
-    const QString answerNote = overview.m_groupNotes.value(QStringLiteral("note"));
-    overview.m_beforeNote->setPlainText(QStringLiteral("expect the chain rule"));
     overview.revealAnswer();
     QCOMPARE(overview.m_before.note, QStringLiteral("expect the chain rule"));
-    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), answerNote);
+    QCOMPARE(overview.m_groupNotes.value(QStringLiteral("note")), QStringLiteral("typed after"));
+    overview.reopenBeforeStep();
+    checkPanel();
+    overview.reviewCard(ids.at(1));
+    checkPanel();
+    QVERIFY(overview.m_before.note.isEmpty());
 }
 
 void MainShellTest::testReviewInTwoSteps()
@@ -14981,7 +15243,7 @@ void MainShellTest::testReviewInTwoSteps()
     overview.reviewCard(answered);
     QCOMPARE(overview.m_dueCards.at(overview.m_currentReview).id(), answered);
 
-    // The before panel: Feeling and Recall, nothing picked, an empty before note.
+    // The before panel: Feeling and Recall, nothing picked.
     auto *panel = overview.m_beforePanel;
     QVERIFY(panel->isVisible());
     auto *feeling = beforeScale(panel, QStringLiteral("g-f"));
@@ -14990,8 +15252,7 @@ void MainShellTest::testReviewInTwoSteps()
     QVERIFY(!beforeScale(panel, QStringLiteral("g-u")));
     QCOMPARE(feeling->property("reviewTagScaleValue").toInt(), -1);
     QCOMPARE(recall->property("reviewTagScaleValue").toInt(), -1);
-    QVERIFY(overview.m_beforeNote->isVisible());
-    QVERIFY(overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(overview.m_before.note.isEmpty());
     QVERIFY(overview.m_beforeSummaryRow->isHidden());
     // The after step starts from the last answer without its Feeling.
     QCOMPARE(overview.m_selectedTags, (QStringList{QStringLiteral("Recalled"), QStringLiteral("I get it")}));
@@ -15005,7 +15266,7 @@ void MainShellTest::testReviewInTwoSteps()
     QTest::keyClick(recall, Qt::Key_Home);
     QTest::keyClick(recall, Qt::Key_Right);
     QTest::keyClick(feeling, Qt::Key_Home);
-    overview.m_beforeNote->setPlainText(QStringLiteral("not sure"));
+    overview.m_before.note = QStringLiteral("not sure"); // A draft from an earlier client.
     QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Partly recalled")}));
     QCOMPARE(overview.m_before.note, QStringLiteral("not sure"));
 
@@ -15013,7 +15274,6 @@ void MainShellTest::testReviewInTwoSteps()
     overview.revealAnswer();
     QVERIFY(overview.m_before.answerShownAt.isValid());
     QVERIFY(!overview.m_beforeGroups->isVisible());
-    QVERIFY(!overview.m_beforeNote->isVisible());
     QVERIFY(overview.m_beforeSummary->isVisible());
     QCOMPARE(overview.m_beforeSummary->text(), QStringLiteral("Feeling: Meh · Recall: Partly recalled — not sure"));
     QCOMPARE(overview.m_predictionLine->text(), QStringLiteral("Agent: predicting…"));
@@ -15022,7 +15282,6 @@ void MainShellTest::testReviewInTwoSteps()
     // Picks after this point are never "before".
     const QDateTime shownAt = overview.m_before.answerShownAt;
     QTest::keyClick(feeling, Qt::Key_End);
-    overview.m_beforeNote->setPlainText(QStringLiteral("changed my mind"));
     QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Partly recalled")}));
     QCOMPARE(overview.m_before.note, QStringLiteral("not sure"));
     // The prediction arrives after the answer was shown; Hide keeps the panel locked.
@@ -15113,7 +15372,7 @@ void MainShellTest::testReviewInTwoSteps()
     QVERIFY(panel->isVisible());
     QTRY_VERIFY(beforeScale(panel, QStringLiteral("g-f")));
     QCOMPARE(beforeScale(panel, QStringLiteral("g-f"))->property("reviewTagScaleValue").toInt(), -1);
-    QVERIFY(overview.m_before.tags.isEmpty() && overview.m_before.note.isEmpty() && overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(overview.m_before.tags.isEmpty() && overview.m_before.note.isEmpty());
     QVERIFY(!overview.m_before.answerShownAt.isValid());
     const auto askAfter = [&](const QString &groupId) {
         for (auto *button : panel->findChildren<QToolButton *>(QStringLiteral("reviewBeforeGroupMenu"))) {
@@ -15224,7 +15483,8 @@ void MainShellTest::testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep()
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_End);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-r")), Qt::Key_Home);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-r")), Qt::Key_Right);
-    overview.m_beforeNote->setPlainText(QStringLiteral("the second lemma?"));
+    overview.m_before.note = QStringLiteral("the second lemma?");
+    overview.keepBeforeStep();
     QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Good"), QStringLiteral("Partly recalled")}));
     // Copy for agent gives the before step already, before the answer shows (22 Nov 2026).
     QVERIFY(overview.m_ratingPanel->isHidden());
@@ -15244,12 +15504,12 @@ void MainShellTest::testReviewMergeOfTheCardUnderReviewKeepsItsBeforeStep()
     // Its before step, with what was picked and typed for the card it was made of.
     QCOMPARE(overview.m_before.cardId, queue.at(1));
     QVERIFY(panel->isVisible());
-    QVERIFY(overview.m_beforeGroups->isVisible() && overview.m_beforeNote->isVisible());
+    QVERIFY(overview.m_beforeGroups->isVisible());
     QVERIFY(!overview.m_before.answerShownAt.isValid());
     QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Good"), QStringLiteral("Partly recalled")}));
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), 1);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), 1);
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("the second lemma?"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("the second lemma?"));
     // Sync's refresh changes nothing more.
     presented.clear();
     overview.reloadFromProjections();
@@ -15538,7 +15798,7 @@ void MainShellTest::testReviewBeforeStepIsLiveOnEveryDevice()
     QTRY_COMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Partly recalled")}));
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), 0);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), 1);
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("phone note"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("phone note"));
     QCOMPARE(server.requestsOf("GET", QStringLiteral("/v1/health")).size(), 1);
     // One changes request waits; what the server has is what the Mac shows, so nothing is written.
     QTRY_COMPARE(server.heldCount(), 1);
@@ -15554,30 +15814,20 @@ void MainShellTest::testReviewBeforeStepIsLiveOnEveryDevice()
                           {QStringLiteral("based_on_answer_at"), firstAnswer.toUTC().toString(Qt::ISODateWithMs)}}));
     QTRY_VERIFY(overview.m_before.draft == Thoughts::ReviewOverview::BeforeStep::Draft::Written);
 
-    // Typing in the before note: written once, 600 ms after the last keystroke.
-    QTest::keyClicks(overview.m_beforeNote, QStringLiteral(" and more"));
-    QCOMPARE(overview.m_before.note, QStringLiteral("phone note and more"));
-    QTest::qWait(300);
-    QCOMPARE(server.requestsOf("PUT", firstPath).size(), 1);
-    QTRY_COMPARE(server.requestsOf("PUT", firstPath).size(), 2);
-    QCOMPARE(lastBody("PUT", firstPath).value(QStringLiteral("before_note")).toString(), QStringLiteral("phone note and more"));
-    QTest::qWait(700);
-    QCOMPARE(server.requestsOf("PUT", firstPath).size(), 2);
-
     // The phone changes it while the review is open: the sliders move and the note is replaced.
     server.push(first, {QStringLiteral("Meh"), QStringLiteral("Recalled")}, QStringLiteral("from the phone"), firstAnswer);
     QTRY_COMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Recalled")}));
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), 0);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), 2);
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("from the phone"));
-    QCOMPARE(server.requestsOf("PUT", firstPath).size(), 2);
+    QCOMPARE(overview.m_before.note, QStringLiteral("from the phone"));
+    QCOMPARE(server.requestsOf("PUT", firstPath).size(), 1);
     // The Mac's own write heard back changes nothing; another card's change is kept for that card.
     server.push(first, {QStringLiteral("Good")}, QStringLiteral("an echo"), firstAnswer, true);
     server.push(other, {QStringLiteral("Good")}, QStringLiteral("for later"), {});
     QTRY_COMPARE(overview.keptBeforeStep(reviewCardOf(store, other)).tags, QStringList{QStringLiteral("Good")});
     QCOMPARE(overview.keptBeforeStep(reviewCardOf(store, other)).note, QStringLiteral("for later"));
     QCOMPARE(overview.m_before.tags, (QStringList{QStringLiteral("Meh"), QStringLiteral("Recalled")}));
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("from the phone"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("from the phone"));
 
     // Shown, the answer locks the step; a change from the phone still shows in its summary line.
     overview.revealAnswer();
@@ -15606,7 +15856,7 @@ void MainShellTest::testReviewBeforeStepIsLiveOnEveryDevice()
     QVERIFY(!overview.keptBeforeStep(reviewCardOf(store, second)).tags.isEmpty());
     server.pushDeleted(second, QStringLiteral("answered"));
     QTRY_VERIFY(overview.m_before.tags.isEmpty());
-    QVERIFY(overview.m_before.note.isEmpty() && overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(overview.m_before.note.isEmpty());
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), -1);
     QVERIFY(overview.keptBeforeStep(reviewCardOf(store, second)).tags.isEmpty());
     QVERIFY(syncs.isEmpty());
@@ -15624,7 +15874,7 @@ void MainShellTest::testReviewBeforeStepIsLiveOnEveryDevice()
     overview.reviewCard(first);
     QTRY_COMPARE(server.requestsOf("DELETE", firstPath).size(), 2);
     QCOMPARE(lastBody("DELETE", firstPath), (QJsonObject{{QStringLiteral("reason"), QStringLiteral("cleared")}}));
-    QVERIFY(overview.m_before.tags.isEmpty() && overview.m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(overview.m_before.tags.isEmpty() && overview.m_before.note.isEmpty());
 }
 
 // Without review_drafts_v1 (a server before it) the before step stays on this computer, as before:
@@ -15654,8 +15904,7 @@ void MainShellTest::testReviewBeforeStepStaysHereWithoutReviewDrafts()
     overview.reviewCard(ids.first());
     QTRY_COMPARE(server.requests.size(), 1);
     QTest::keyClick(beforeScale(overview.m_beforePanel, QStringLiteral("g-r")), Qt::Key_End);
-    QTest::keyClicks(overview.m_beforeNote, QStringLiteral("kept here"));
-    QTest::qWait(800);
+    overview.m_before.note = QStringLiteral("kept here");
     overview.revealAnswer();
     overview.m_nextButton->click();
     QVERIFY(overview.m_sessionComplete);
@@ -15701,7 +15950,8 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
     overview.m_nextButton->click();
     QCOMPARE(shown(), queue.at(1));
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-r")), Qt::Key_End);
-    overview.m_beforeNote->setPlainText(QStringLiteral("sure"));
+    overview.m_before.note = QStringLiteral("sure");
+    overview.keepBeforeStep();
     // A reload (here: another card's question changed) reads a queue without the answered card.
     QVERIFY(store.updateQuestion(queue.at(3), QStringLiteral("Changed elsewhere?"), &error));
     overview.reload();
@@ -15712,7 +15962,7 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
     QCOMPARE(overview.m_before.cardId, queue.at(1));
     QVERIFY(panel->isVisible() && overview.m_beforeGroups->isVisible());
     QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Recalled")});
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("sure"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("sure"));
 
     // Skip: the next card with its own, empty before step; Undo: the skipped one, with the before
     // step it had (a skip records no answer, so the step is kept until the card is answered).
@@ -15725,7 +15975,7 @@ void MainShellTest::testReviewReloadKeepsTheCardUnderReview()
     QCOMPARE(overview.m_before.cardId, queue.at(1));
     QVERIFY(panel->isVisible() && overview.m_beforeGroups->isVisible());
     QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Recalled")});
-    QCOMPARE(overview.m_beforeNote->toPlainText(), QStringLiteral("sure"));
+    QCOMPARE(overview.m_before.note, QStringLiteral("sure"));
 
     // Review now of a card that is not due: Sync's refresh keeps it, and only it.
     overview.revealAnswer();
@@ -15805,18 +16055,17 @@ void MainShellTest::testReviewBeforeVoiceReviewWithGiulio()
     QVERIFY(voiceRow);
     QVERIFY(!voiceRow->isVisible());
 
-    // Voice: the row comes, under the rows and the note, which stay.
+    // Voice adds its controls below the existing rows.
     clickChoice(3);
     QCOMPARE(overview.m_before.tags, QStringList{QStringLiteral("Voice")});
     QVERIFY(voiceRow->isVisible());
-    QVERIFY(overview.m_beforeNote->isVisible());
     QVERIFY(row->isVisible());
     QCOMPARE(voiceRow->findChild<QLabel *>(QStringLiteral("reviewBeforeVoiceHint"))->text(),
              QStringLiteral("Fill it in here, or Giulio asks by voice and records it."));
     auto *button = voiceRow->findChild<QPushButton *>(QStringLiteral("reviewWithGiulioButton"));
     QVERIFY(button);
     QCOMPARE(KLocalizedString::removeAcceleratorMarker(button->text()), QStringLiteral("Review with Giulio"));
-    overview.m_beforeNote->setPlainText(QStringLiteral("Talked it through with Giulio yesterday"));
+    overview.m_before.note = QStringLiteral("Talked it through with Giulio yesterday");
 
     // Review with Giulio: the card's text in a file only this user reads, opened with Giulio's app.
     button->click();
@@ -15990,8 +16239,8 @@ void MainShellTest::testReviewBeforeLineAndPencil()
     overview.reviewCard(cardId);
     auto *panel = overview.m_beforePanel;
     auto *pencil = overview.m_beforeEditButton;
-    // Before the answer: the rows and the note; no line, no pencil, no pages line.
-    QVERIFY(panel->isVisible() && overview.m_beforeGroups->isVisible() && overview.m_beforeNote->isVisible());
+    // Before the answer: the rows; no line, no pencil, no pages line.
+    QVERIFY(panel->isVisible() && overview.m_beforeGroups->isVisible());
     QVERIFY(overview.m_beforeSummaryRow->isHidden() && !pencil->isVisible());
     QVERIFY(overview.m_reviewStatus->isHidden());
 
@@ -16000,7 +16249,7 @@ void MainShellTest::testReviewBeforeLineAndPencil()
     QVERIFY(overview.m_beforeSummaryRow->isVisible() && pencil->isVisible());
     QCOMPARE(overview.m_beforeSummary->text(), QStringLiteral("Before: not rated"));
     QCOMPARE(pencil->toolTip(), QStringLiteral("Change what you picked before seeing the answer"));
-    QVERIFY(!overview.m_beforeGroups->isVisible() && !overview.m_beforeNote->isVisible());
+    QVERIFY(!overview.m_beforeGroups->isVisible());
     const QDateTime shownAt = overview.m_before.answerShownAt;
     QVERIFY(shownAt.isValid());
 
@@ -16010,7 +16259,7 @@ void MainShellTest::testReviewBeforeLineAndPencil()
     QCOMPARE(masked, maskedBefore + 1);
     QVERIFY(overview.m_ratingPanel->isHidden() && overview.m_revealButton->isVisible());
     QVERIFY(overview.m_before.reopened && !overview.m_before.locked());
-    QVERIFY(overview.m_beforeGroups->isVisible() && overview.m_beforeNote->isVisible());
+    QVERIFY(overview.m_beforeGroups->isVisible());
     QVERIFY(overview.m_beforeSummaryRow->isHidden());
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), -1);
     // Picked now, then the answer shown again with Reveal: back to the line.
@@ -16020,7 +16269,7 @@ void MainShellTest::testReviewBeforeLineAndPencil()
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_Right);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-s")), Qt::Key_Home);
     const QString note = QStringLiteral("Thought it was the one about the GPU count, not the interconnect, and not the memory either");
-    overview.m_beforeNote->setPlainText(note);
+    overview.m_before.note = note;
     overview.revealAnswer();
     QVERIFY(overview.m_before.locked() && !overview.m_before.reopened);
     QCOMPARE(overview.m_before.answerShownAt, shownAt); // When the answer was first shown.
@@ -16049,10 +16298,10 @@ void MainShellTest::testReviewBeforeLineAndPencil()
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), 1);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), 1);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-s")), 0);
-    QCOMPARE(overview.m_beforeNote->toPlainText(), note);
+    QCOMPARE(overview.m_before.note, note);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_End);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-s")), Qt::Key_Right);
-    overview.m_beforeNote->setPlainText(QStringLiteral("on the phone after all"));
+    overview.m_before.note = QStringLiteral("on the phone after all");
     const int revealedBefore = revealed.count();
     overview.revealAnswer();
     QCOMPARE(revealed.count(), revealedBefore + 1);
@@ -16148,12 +16397,11 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     auto *panel = overview->m_beforePanel;
     overview->reviewCard(rl);
     QCOMPARE(overview->m_before.cardId, rl);
-    // The before step filled in: Good, Partly recalled, and the note (typed: kept a moment later).
+    // A draft with a note from an older client and two picks on this Mac.
+    overview->m_before.note = note;
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_End);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-r")), Qt::Key_Home);
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-r")), Qt::Key_Right);
-    overview->m_beforeNote->setPlainText(note);
-    QVERIFY(overview->m_beforeNoteSaveTimer->isActive());
 
     // The card becomes unavailable for a while: Sync's refresh ends the review of it.
     QVERIFY(setAvailable(rl, false));
@@ -16163,7 +16411,7 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     // The review goes on: another card, with its own empty before step, answered.
     overview->reviewCard(other);
     QCOMPARE(overview->m_before.cardId, other);
-    QVERIFY(overview->m_before.tags.isEmpty() && overview->m_beforeNote->toPlainText().isEmpty());
+    QVERIFY(overview->m_before.tags.isEmpty() && overview->m_before.note.isEmpty());
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_Home);
     overview->revealAnswer();
     overview->m_nextButton->click();
@@ -16176,12 +16424,12 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     panel = overview->m_beforePanel;
     overview->reviewCard(rl);
     QCOMPARE(overview->m_before.cardId, rl);
-    QVERIFY(panel->isVisible() && overview->m_beforeGroups->isVisible() && overview->m_beforeNote->isVisible());
+    QVERIFY(panel->isVisible() && overview->m_beforeGroups->isVisible());
     QVERIFY(!overview->m_before.locked());
     QCOMPARE(overview->m_before.tags, (QStringList{QStringLiteral("Good"), QStringLiteral("Partly recalled")}));
     QCOMPARE(beforeValue(panel, QStringLiteral("g-f")), 1);
     QCOMPARE(beforeValue(panel, QStringLiteral("g-r")), 1);
-    QCOMPARE(overview->m_beforeNote->toPlainText(), note);
+    QCOMPARE(overview->m_before.note, note);
 
     // Reveal locks it; the card leaves the review again, and comes back locked, the time the answer
     // was first shown kept, and the after step's Recall starting at the step picked before.
@@ -16196,7 +16444,7 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     QVERIFY(overview->m_ratingPanel->isHidden());
     QVERIFY(overview->m_before.locked());
     QCOMPARE(overview->m_before.answerShownAt, shownAt);
-    QVERIFY(!overview->m_beforeGroups->isVisible() && !overview->m_beforeNote->isVisible());
+    QVERIFY(!overview->m_beforeGroups->isVisible());
     QVERIFY(overview->m_beforeSummaryRow->isVisible());
     QCOMPARE(overview->m_beforeSummaryText, QStringLiteral("Feeling: Good · Recall: Partly recalled — ") + note);
     QVERIFY(overview->m_selectedTags.contains(QStringLiteral("Partly recalled")));
@@ -16214,7 +16462,7 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     QCOMPARE(before.value(QStringLiteral("answer_shown_at")).toString(), shownAt.toString(Qt::ISODateWithMs));
     QVERIFY(!QFile::exists(overview->beforeStepsPath()));
     overview->reviewCard(rl);
-    QVERIFY(overview->m_before.tags.isEmpty() && overview->m_beforeNote->toPlainText().isEmpty() && !overview->m_before.answerShownAt.isValid());
+    QVERIFY(overview->m_before.tags.isEmpty() && overview->m_before.note.isEmpty() && !overview->m_before.answerShownAt.isValid());
 
     // A step kept for a card answered since elsewhere (the phone's answer, brought by Sync) is obsolete.
     overview->reviewCard(third);
@@ -16229,14 +16477,10 @@ void MainShellTest::testReviewBeforeStepSurvivesTheCardLeavingTheReview()
     QVERIFY(overview->m_before.tags.isEmpty());
     QVERIFY(!QFile::exists(overview->beforeStepsPath()));
 
-    // Clearing the picks and the note clears the step.
+    // Clearing the last pick clears the step.
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_End);
-    overview->m_beforeNote->setPlainText(QStringLiteral("x"));
-    overview->keepBeforeStep();
     QVERIFY(QFile::exists(overview->beforeStepsPath()));
     QTest::keyClick(beforeScale(panel, QStringLiteral("g-f")), Qt::Key_Delete);
-    overview->m_beforeNote->setPlainText(QString());
-    overview->keepBeforeStep();
     QVERIFY(!QFile::exists(overview->beforeStepsPath()));
 }
 

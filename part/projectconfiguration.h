@@ -18,13 +18,80 @@
 #include <atomic>
 
 namespace Thoughts {
-// Schema 5 is authoritative. Per-folder manifests below are ephemeral compiler views.
+// Schema 5 or 6 is authoritative. Per-folder manifests below are ephemeral compiler views.
+// A version 5 Project has a default folder, which holds the manifest and the imported PDFs. In
+// version 6 (docs/one-folder-kind.md of the server) every source folder is a docs-* folder and the
+// manifest lies in none. A Project is written in the version it has.
 class ProjectConfiguration {
 public:
-    // The Project's manifest: in its default folder as found on disk
-    // (default/ before documents/), or where a new one goes.
+    static constexpr int OneFolderKind = 6;
+    static bool oneFolderKind(const QJsonObject &value) { return value.value(QStringLiteral("schema_version")).toInt() == OneFolderKind; }
+    // The Project's manifest as found on disk (version 6, then default/ before
+    // documents/), or where a new one goes.
     static QString path(const QString &root, const QString &id) {
+        const auto manifest = QDir(root).filePath(SourceOwner::projectManifest(SourceOwner::projectHash(id)));
+        if (isManifestFile(manifest)) return manifest;
         return QDir(root).filePath(DefaultFolderLocation::ofProject(root, id) + QStringLiteral("/thoughts-project.json"));
+    }
+    // A version 6 manifest. Before version 5 a file of kind thoughts-library-project had this
+    // location; the ones left over are no manifest.
+    static bool isManifestFile(const QString &filename) {
+        const QFileInfo info(filename);
+        return info.isSymLink() || (info.exists() && cachedJsonFile(filename).object().value(QStringLiteral("kind")) != QLatin1String("thoughts-library-project"));
+    }
+    // The Project manifests under root, by directory name. A Project with a version 5 and a
+    // version 6 manifest has both listed; reading either one reports it.
+    static QStringList manifestPaths(const QString &root) {
+        QStringList result;
+        const QDir projects(DefaultFolderLocation::projectsDirectory(root));
+        for (const auto &name : projects.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+            for (const auto segment : {SourceOwner::DefaultSegment, SourceOwner::LegacyDefaultSegment}) {
+                const auto candidate = projects.filePath(name + QLatin1Char('/') + segment + QStringLiteral("/thoughts-project.json"));
+                if (QFileInfo::exists(candidate)) { result.append(candidate); break; }
+            }
+            const auto manifest = projects.filePath(name + QStringLiteral("/thoughts-project.json"));
+            if (SourceOwner::isProjectManifest(SourceOwner::projectManifest(name)) && isManifestFile(manifest)) result.append(manifest);
+        }
+        return result;
+    }
+    // The folder new notes and imported PDFs go to: version 5's default folder, else the first one
+    // listed (empty for a version 6 Project without folders: its first document creates one).
+    static QJsonObject newDocumentFolder(const QJsonObject &value) {
+        const auto folders = value.value(QStringLiteral("source_folders")).toArray();
+        if (oneFolderKind(value)) return folders.isEmpty() ? QJsonObject() : folders.first().toObject();
+        for (const auto &folder : folders)
+            if (folder.toObject().value(QStringLiteral("folder_id")) == value.value(QStringLiteral("default_folder_id"))) return folder.toObject();
+        return {};
+    }
+    // The folder of an imported PDF: the one it is in, else newDocumentFolder.
+    static QJsonObject importedPdfFolder(const QJsonObject &value, const QString &filename) {
+        for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
+            const auto document = raw.toObject(); const auto source = document.value(QStringLiteral("source")).toObject();
+            if (document.value(QStringLiteral("format")) != QLatin1String("pdf") || source.value(QStringLiteral("path")) != filename) continue;
+            for (const auto &folder : value.value(QStringLiteral("source_folders")).toArray())
+                if (folder.toObject().value(QStringLiteral("folder_id")) == source.value(QStringLiteral("folder_id"))) return folder.toObject();
+        }
+        return newDocumentFolder(value);
+    }
+    // A declared document's path relative to the docs root.
+    static QString location(const QJsonObject &value, const QJsonObject &document) {
+        const auto source = document.value(QStringLiteral("source")).toObject();
+        for (const auto &folder : value.value(QStringLiteral("source_folders")).toArray())
+            if (folder.toObject().value(QStringLiteral("folder_id")) == source.value(QStringLiteral("folder_id")))
+                return folder.toObject().value(QStringLiteral("path")).toString() + QLatin1Char('/') + source.value(QStringLiteral("path")).toString();
+        return {};
+    }
+    // Where an imported PDF is, seen from one of its Project's folders.
+    static QString pdfSource(const QJsonObject &value, const QString &owner, const QString &filename) {
+        const auto folder = importedPdfFolder(value, filename).value(QStringLiteral("path")).toString();
+        if (folder.isEmpty()) return {};
+        return oneFolderKind(value) && folder == owner ? filename : QStringLiteral("../") + folder + QLatin1Char('/') + filename;
+    }
+    // Where the manifest lives: version 5 inside the default folder it declares.
+    static QString configuredPath(const QJsonObject &value) {
+        if (oneFolderKind(value)) return SourceOwner::projectManifest(SourceOwner::projectHash(value.value(QStringLiteral("id")).toString()));
+        const auto folder = defaultFolderPath(value);
+        return folder.isEmpty() ? QString() : folder + QStringLiteral("/thoughts-project.json");
     }
     // The default folder's path in a schema 5 configuration, or empty.
     static QString defaultFolderPath(const QJsonObject &value) {
@@ -33,10 +100,9 @@ public:
                 return raw.toObject().value(QStringLiteral("path")).toString();
         return {};
     }
-    // Rename spec rule 3: a manifest lives inside the default folder it declares.
-    static bool storedInItsDefaultFolder(const QString &root, const QString &filename, const QJsonObject &value) {
-        const auto folder = defaultFolderPath(value);
-        return !folder.isEmpty() && QDir::cleanPath(QDir(root).filePath(folder + QStringLiteral("/thoughts-project.json"))) == QDir::cleanPath(filename);
+    static bool storedAtItsPath(const QString &root, const QString &filename, const QJsonObject &value) {
+        const auto path = configuredPath(value);
+        return !path.isEmpty() && QDir::cleanPath(QDir(root).filePath(path)) == QDir::cleanPath(filename);
     }
     // Shared by all readers in this process, including successive Syncs.
     // Inode and nanosecond ctime detect atomic replacements and same-size edits.
@@ -46,6 +112,10 @@ public:
         static QMutex mutex;
         static QCache<QString, Entry> cache(512);
         const QString path = QFileInfo(filename).absoluteFilePath();
+        if (hasBothVersions(path)) {
+            if (error) *error = QStringLiteral("Project has both a version 5 and a version 6 configuration: ") + path;
+            return {};
+        }
         QMutexLocker lock(&mutex);
         const QString identity = artifactFileIdentity(path);
         if (!QFileInfo(path).isSymLink() && !identity.isEmpty()) {
@@ -79,10 +149,22 @@ public:
                 const auto path = projects.filePath(directory + QLatin1Char('/') + segment + QStringLiteral("/thoughts-project.json"));
                 result.insert(path, (QFileInfo(path).isSymLink() ? QStringLiteral("symlink:") : QString()) + artifactFileIdentity(path));
             }
+            const auto manifest = projects.filePath(directory + QStringLiteral("/thoughts-project.json"));
+            if (isManifestFile(manifest)) result.insert(manifest, (QFileInfo(manifest).isSymLink() ? QStringLiteral("symlink:") : QString()) + artifactFileIdentity(manifest));
         }
         return result;
     }
 private:
+    // A Project has its manifest at one location; at both, neither may be chosen.
+    static bool hasBothVersions(const QString &path) {
+        const auto name = QStringLiteral("/thoughts-project.json");
+        const auto directory = QFileInfo(path).absolutePath();
+        const auto last = QFileInfo(directory).fileName();
+        if (last == SourceOwner::DefaultSegment || last == SourceOwner::LegacyDefaultSegment)
+            return QFileInfo::exists(path) && isManifestFile(QFileInfo(directory).absolutePath() + name);
+        return isManifestFile(path) && (QFileInfo::exists(directory + QLatin1Char('/') + SourceOwner::DefaultSegment + name)
+            || QFileInfo::exists(directory + QLatin1Char('/') + SourceOwner::LegacyDefaultSegment + name));
+    }
     static std::atomic<quint64> &reads() { static std::atomic<quint64> count{0}; return count; }
     static QJsonObject readUncached(const QString &filename, QString *error = nullptr) {
         QFile file(filename);
@@ -93,26 +175,33 @@ private:
         }
         QJsonParseError parse;
         const auto value = QJsonDocument::fromJson(file.readAll(), &parse).object();
-        if (parse.error != QJsonParseError::NoError || value.value(QStringLiteral("schema_version")).toInt() != 5
+        const bool oneKind = oneFolderKind(value);
+        if (parse.error != QJsonParseError::NoError || (!oneKind && value.value(QStringLiteral("schema_version")).toInt() != 5)
+            || (oneKind && (value.contains(QStringLiteral("default_folder_id")) || value.value(QStringLiteral("id")).toString().isEmpty()))
             || value.value(QStringLiteral("kind")).toString() != QLatin1String("thoughts-project")
             || !value.value(QStringLiteral("documents")).isArray() || !value.value(QStringLiteral("source_folders")).isArray()) {
             if (error) *error = QStringLiteral("Invalid Project configuration.");
             return {};
         }
-        QSet<QString> folders, identifiers, locations, documentLocations;
+        QSet<QString> folders, identifiers, locations, documentLocations, pdfs;
         bool valid = true;
         for (const auto &raw : value.value(QStringLiteral("source_folders")).toArray()) {
             const auto folder = raw.toObject(); const auto id = folder.value(QStringLiteral("folder_id")).toString();
             const auto location = folder.value(QStringLiteral("path")).toString();
             valid &= folder.size() == 3 && !QUuid(id).isNull() && !folders.contains(id) && safeRelative(location)
                 && !locations.contains(location) && !QUuid(folder.value(QStringLiteral("document_id")).toString()).isNull();
+            if (oneKind) {
+                const auto aggregate = folder.value(QStringLiteral("document_id")).toString();
+                valid &= SourceOwner::isConnectedFolder(location) && !locations.contains(location.toCaseFolded()) && !identifiers.contains(aggregate);
+                locations.insert(location.toCaseFolded()); identifiers.insert(aggregate);
+            }
             // Either spelling of this Project's default folder (rename spec rule 3).
-            if (id == value.value(QStringLiteral("default_folder_id")).toString())
+            else if (id == value.value(QStringLiteral("default_folder_id")).toString())
                 valid &= SourceOwner::isDefaultFolder(location)
                     && location.mid(SourceOwner::ProjectsPrefix.size(), SourceOwner::HashLength) == SourceOwner::projectHash(value.value(QStringLiteral("id")).toString());
             folders.insert(id); locations.insert(location);
         }
-        valid &= folders.contains(value.value(QStringLiteral("default_folder_id")).toString());
+        valid &= oneKind || folders.contains(value.value(QStringLiteral("default_folder_id")).toString());
         for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
             const auto document = raw.toObject(); const auto id = document.value(QStringLiteral("document_id")).toString();
             const auto source = document.value(QStringLiteral("source")).toObject();
@@ -125,7 +214,11 @@ private:
             const auto sourcePath = source.value(QStringLiteral("path")).toString();
             const auto sourceKey = source.value(QStringLiteral("folder_id")).toString() + QLatin1Char('/') + sourcePath;
             valid &= !documentLocations.contains(sourceKey);
-            if (format == QLatin1String("pdf"))
+            if (oneKind && format == QLatin1String("pdf")) {
+                // In any folder of the Project; builds and the Library know it by its filename alone.
+                valid &= SourceOwner::isPdfFilename(sourcePath) && !pdfs.contains(sourcePath.toCaseFolded());
+                pdfs.insert(sourcePath.toCaseFolded());
+            } else if (format == QLatin1String("pdf"))
                 valid &= source.value(QStringLiteral("folder_id")) == value.value(QStringLiteral("default_folder_id"))
                     && QFileInfo(sourcePath).fileName() == sourcePath && sourcePath.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive);
             identifiers.insert(id); documentLocations.insert(sourceKey);
@@ -144,7 +237,7 @@ public:
     // found here, nor the server's source frontier changes when a Project gains it.
     static QStringList missingConnectedFolders(const QString &root) {
         QStringList missing;
-        for (const auto &filename : DefaultFolderLocation::manifestPaths(root)) {
+        for (const auto &filename : manifestPaths(root)) {
             const auto configuration = read(filename);
             const auto defaultId = configuration.value(QStringLiteral("default_folder_id"));
             for (const auto &raw : configuration.value(QStringLiteral("source_folders")).toArray()) {
@@ -160,10 +253,10 @@ public:
     }
     static QJsonObject find(const QString &root, const QString &owner, QString *filename = nullptr, QString *error = nullptr) {
         QJsonObject result;
-        for (const auto &candidate : DefaultFolderLocation::manifestPaths(root)) {
+        for (const auto &candidate : manifestPaths(root)) {
             const auto value = read(candidate, error);
             if (value.isEmpty()) return {};
-            if (!storedInItsDefaultFolder(root, candidate, value)
+            if (!storedAtItsPath(root, candidate, value)
                 || !QFileInfo(candidate).canonicalFilePath().startsWith(QFileInfo(root).canonicalFilePath() + QLatin1Char('/'))) {
                 if (error) *error = QStringLiteral("The Project configuration belongs to a different folder.");
                 return {};
@@ -183,12 +276,12 @@ public:
             if (raw.toObject().value(QStringLiteral("path")).toString() == owner) folder = raw.toObject();
         if (folder.isEmpty()) return {};
         QJsonArray documents; QJsonObject rendering;
-        const auto defaultDirectory = QStringLiteral("../") + defaultFolderPath(value) + QLatin1Char('/');
         for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
             auto document = raw.toObject(); const auto source = document.value(QStringLiteral("source")).toObject();
             const bool pdf = document.value(QStringLiteral("format")).toString() == QLatin1String("pdf");
             if (!pdf && source.value(QStringLiteral("folder_id")) != folder.value(QStringLiteral("folder_id"))) continue;
-            document.insert(QStringLiteral("source"), QString((pdf ? defaultDirectory : QString()) + source.value(QStringLiteral("path")).toString()));
+            const auto path = source.value(QStringLiteral("path")).toString();
+            document.insert(QStringLiteral("source"), pdf ? pdfSource(value, owner, path) : path);
             documents.append(document);
             const auto id = document.value(QStringLiteral("document_id")).toString();
             const auto options = value.value(QStringLiteral("rendering")).toObject().value(id);
@@ -230,7 +323,7 @@ public:
     // The same, read from this computer's Project manifests; empty when one cannot be read.
     static QSet<QString> unpublishedDocumentIds(const QString &root) {
         QList<QJsonObject> configurations;
-        for (const auto &filename : DefaultFolderLocation::manifestPaths(root)) {
+        for (const auto &filename : manifestPaths(root)) {
             QString error;
             const auto configuration = read(filename, &error);
             if (!error.isEmpty()) return {};
@@ -238,7 +331,12 @@ public:
         }
         return unpublishedDocumentIds(configurations);
     }
-    static QJsonObject empty(const QString &root, const QString &id, const QString &name) {
+    // A new Project: version 6 without folders in a Library that has version 6 (the server decides the same way).
+    static QJsonObject empty(const QString &root, const QString &id, const QString &name, bool versionSix = false) {
+        if (versionSix)
+            return {{QStringLiteral("schema_version"), OneFolderKind}, {QStringLiteral("kind"), QStringLiteral("thoughts-project")},
+                {QStringLiteral("id"), id}, {QStringLiteral("name"), name}, {QStringLiteral("source_folders"), QJsonArray{}},
+                {QStringLiteral("documents"), QJsonArray{}}, {QStringLiteral("rendering"), QJsonObject{}}, {QStringLiteral("document_names"), QJsonObject{}}};
         const QUuid urlNamespace(QStringLiteral("6ba7b811-9dad-11d1-80b4-00c04fd430c8"));
         const auto folderId = QUuid::createUuidV5(urlNamespace, QString(QStringLiteral("thoughts:default-folder:") + id)).toString(QUuid::WithoutBraces);
         const auto aggregate = QUuid::createUuidV5(urlNamespace, QString(QStringLiteral("thoughts:default-document:") + id)).toString(QUuid::WithoutBraces);
@@ -252,10 +350,57 @@ public:
         const auto source = document.value(QStringLiteral("source")).toObject();
         if (document.value(QStringLiteral("format")).toString() == QLatin1String("pdf"))
             return QStringLiteral("third_party/") + source.value(QStringLiteral("path")).toString();
-        for (const auto &folder : value.value(QStringLiteral("source_folders")).toArray())
-            if (folder.toObject().value(QStringLiteral("folder_id")) == source.value(QStringLiteral("folder_id")))
-                return folder.toObject().value(QStringLiteral("path")).toString() + QLatin1Char('/') + source.value(QStringLiteral("path")).toString();
+        return location(value, document);
+    }
+    // The name of the version 6 Project that lists the imported PDF at path, or an empty string. The PDF lies
+    // among the Project's sources there, but its filename is its identity: only the Project can remove it.
+    static QString projectOfImportedPdf(const QString &root, const QString &path) {
+        if (!path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) return {};
+        const QString relative = QDir(root).relativeFilePath(path);
+        for (const auto &filename : manifestPaths(root)) {
+            const auto value = read(filename);
+            if (!oneFolderKind(value)) continue;
+            for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
+                const auto document = raw.toObject();
+                if (document.value(QStringLiteral("format")) == QLatin1String("pdf") && location(value, document) == relative) return value.value(QStringLiteral("name")).toString();
+            }
+        }
         return {};
+    }
+    // The identities of the PDFs imported into a version 6 folder: they go where the folder goes.
+    static QSet<QString> importedPdfIds(const QJsonObject &value, const QString &owner) {
+        QSet<QString> ids;
+        for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
+            const auto document = raw.toObject();
+            if (document.value(QStringLiteral("format")) == QLatin1String("pdf") && location(value, document).startsWith(owner + QLatin1Char('/')))
+                ids.insert(document.value(QStringLiteral("document_id")).toString());
+        }
+        return ids;
+    }
+    // The filenames, in lower case, of the PDFs imported into a version 6 Project, or into one of its folders.
+    static QStringList importedPdfNames(const QJsonObject &value, const QString &owner = {}) {
+        QStringList names;
+        if (!oneFolderKind(value)) return names;
+        for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
+            const auto document = raw.toObject();
+            if (document.value(QStringLiteral("format")) == QLatin1String("pdf") && (owner.isEmpty() || location(value, document).startsWith(owner + QLatin1Char('/'))))
+                names.append(QFileInfo(location(value, document)).fileName().toLower());
+        }
+        return names;
+    }
+    // A version 6 folder's file list with the PDFs imported into it, which the manifest lists even
+    // when the file is not on this computer.
+    static QJsonArray withImportedPdfs(const QJsonObject &value, const QString &owner, QJsonArray files) {
+        if (!oneFolderKind(value)) return files;
+        QSet<QString> known;
+        for (const auto &file : files) known.insert(file.toObject().value(QStringLiteral("id")).toString());
+        for (const auto &raw : value.value(QStringLiteral("documents")).toArray()) {
+            const auto document = raw.toObject(); const auto path = location(value, document);
+            if (document.value(QStringLiteral("format")) != QLatin1String("pdf") || !path.startsWith(owner + QLatin1Char('/')) || known.contains(path)) continue;
+            const auto name = path.mid(owner.size() + 1);
+            files.append(QJsonObject{{QStringLiteral("id"), path}, {QStringLiteral("name"), name}, {QStringLiteral("relative_path"), name}, {QStringLiteral("size_bytes"), -1}});
+        }
+        return files;
     }
     static QJsonObject organize(const QJsonObject &value, QJsonObject project) {
         QSet<QString> owners;
@@ -337,6 +482,7 @@ public:
         project.insert(QStringLiteral("documents"), documents);
         if (publication) project.insert(QStringLiteral("unpublished_documents"), unpublished);
         project.insert(QStringLiteral("name"), value.value(QStringLiteral("name")));
+        if (oneFolderKind(value)) return project;
         QString defaultDirectory;
         for (const auto &folder : value.value(QStringLiteral("source_folders")).toArray())
             if (folder.toObject().value(QStringLiteral("folder_id")) == value.value(QStringLiteral("default_folder_id")))
@@ -363,6 +509,8 @@ public:
     static QString change(const QString &root, const QJsonObject &project, const QString &action, const QJsonObject &values) {
         // A source folder's display name lives in the Library record, not in the manifest.
         if (action == QLatin1String("rename_source")) return {};
+        // The server names and declares the folder.
+        if (action == QLatin1String("add_source_folder")) return {};
         // A Project's review card kind lives in its Library record too (review-card-kinds.md §2.3).
         if (action == QLatin1String("set_review_kind")) return {};
         const auto filename = path(root, project.value(QStringLiteral("id")).toString());
@@ -394,10 +542,14 @@ public:
                 else names.insert(d.value(QStringLiteral("document_id")).toString(), values.value(QStringLiteral("name")));
             }
         }
-        if (action == QLatin1String("import")) {
+        // Without a folder the server creates one for the PDF and declares both.
+        if (const auto folder = importedPdfFolder(value, values.value(QStringLiteral("filename")).toString()); action == QLatin1String("import") && !folder.isEmpty()) {
             const auto id = values.value(QStringLiteral("document_id")).toString();
-            documents.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("format"), QStringLiteral("pdf")}, {QStringLiteral("included"), true},
-                {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), value.value(QStringLiteral("default_folder_id"))}, {QStringLiteral("path"), values.value(QStringLiteral("filename"))}}}});
+            const bool declared = oneFolderKind(value) && std::any_of(documents.cbegin(), documents.cend(), [&id](const QJsonValue &raw) {
+                return raw.toObject().value(QStringLiteral("document_id")) == id;
+            });
+            if (!declared) documents.append(QJsonObject{{QStringLiteral("document_id"), id}, {QStringLiteral("format"), QStringLiteral("pdf")}, {QStringLiteral("included"), true},
+                {QStringLiteral("source"), QJsonObject{{QStringLiteral("folder_id"), folder.value(QStringLiteral("folder_id"))}, {QStringLiteral("path"), values.value(QStringLiteral("filename"))}}}});
             auto rendering = value.value(QStringLiteral("rendering")).toObject();
             rendering.insert(id, QJsonObject{{QStringLiteral("sha256"), values.value(QStringLiteral("sha256"))}});
             value.insert(QStringLiteral("rendering"), rendering); names.insert(id, values.value(QStringLiteral("name")));
@@ -449,14 +601,22 @@ public:
         for (const auto &raw : incoming.value(QStringLiteral("documents")).toArray()) {
             auto document = raw.toObject(); const bool pdf = document.value(QStringLiteral("format")).toString() == QLatin1String("pdf");
             const auto source = document.value(QStringLiteral("source")).toString();
-            if (pdf) {
+            QJsonValue pdfFolder = value.value(QStringLiteral("default_folder_id"));
+            if (pdf && oneFolderKind(value)) {
+                const auto path = QDir::cleanPath(owner + QLatin1Char('/') + source);
+                pdfFolder = {};
+                for (const auto &holder : value.value(QStringLiteral("source_folders")).toArray())
+                    if (holder.toObject().value(QStringLiteral("path")).toString() + QLatin1Char('/') + QFileInfo(source).fileName() == path)
+                        pdfFolder = holder.toObject().value(QStringLiteral("folder_id"));
+                if (!pdfFolder.isString()) return QStringLiteral("The PDF belongs to a different Project.");
+            } else if (pdf) {
                 const auto expected = QStringLiteral("../") + defaultFolderPath(value) + QLatin1Char('/') + QFileInfo(source).fileName();
                 // Either spelling of the same default folder.
                 if (SourceOwner::rewriteLegacyDefaultFolder(source) != SourceOwner::rewriteLegacyDefaultFolder(expected))
                     return QStringLiteral("The PDF belongs to a different Project.");
             }
             document.insert(QStringLiteral("source"), QJsonObject{
-                {QStringLiteral("folder_id"), pdf ? value.value(QStringLiteral("default_folder_id")) : folder.value(QStringLiteral("folder_id"))},
+                {QStringLiteral("folder_id"), pdf ? pdfFolder : folder.value(QStringLiteral("folder_id"))},
                 {QStringLiteral("path"), pdf ? QFileInfo(source).fileName() : source}});
             replacements.append(document);
         }

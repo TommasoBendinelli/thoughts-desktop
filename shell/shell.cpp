@@ -202,6 +202,7 @@
 #include "../part/pdfversions.h"
 #include "../part/projectconfiguration.h"
 #include "../part/projectreadingcontext.h"
+#include "../part/sourcedocumentmove.h"
 #include "../core/busycursor.h"
 #include "documentsyncpresentation.h"
 #include "kdocumentviewer.h"
@@ -980,6 +981,21 @@ private:
             socket->setProperty("thoughts_command_finished", true);
             const QPointer<QLocalSocket> guard(socket);
             shell->checkSourcesCurrent([guard](const QJsonObject &answer) {
+                if (guard) finishSocket(guard, answer);
+            });
+            return;
+        }
+        if (document.isObject() && document.object().value(QStringLiteral("command")).toString() == QLatin1String("move-document")) {
+            // Answered once the server has planned the move.
+            socket->setProperty("thoughts_command_input", QByteArray());
+            Shell *shell = commandShell();
+            if (!shell) {
+                finishSocket(socket, Thoughts::syncCommandError(QStringLiteral("app_unavailable"), QStringLiteral("No Thoughts window is available.")));
+                return;
+            }
+            socket->setProperty("thoughts_command_finished", true);
+            const QPointer<QLocalSocket> guard(socket);
+            shell->moveDocumentCommand(document.object(), [guard](const QJsonObject &answer) {
                 if (guard) finishSocket(guard, answer);
             });
             return;
@@ -4631,6 +4647,7 @@ Shell::TransferredTab Shell::takeTab(int tab)
     transferredTab.part = tabState.part;
     transferredTab.printEnabled = tabState.printEnabled;
     transferredTab.closeEnabled = tabState.closeEnabled;
+    transferredTab.sidebarRefreshPending = !tabState.sidebarRefreshPath.isEmpty();
     transferredTab.text = m_tabWidget->tabText(tab);
     transferredTab.toolTip = m_tabWidget->tabToolTip(tab);
     transferredTab.icon = m_tabWidget->tabIcon(tab);
@@ -4684,6 +4701,7 @@ void Shell::applyTransferredTabMetadata(int tab, const TransferredTab &transferr
     m_showSidebarAction->setChecked(transferredTab.sidebarVisible);
     m_sidebar->setVisible(transferredTab.sidebarVisible);
     setCaption(transferredTab.text);
+    if (transferredTab.sidebarRefreshPending) refreshSidebarReviewCards(transferredTab.part, effectiveFedoraProjections());
 }
 
 bool Shell::insertTransferredTab(TransferredTab transferredTab, int insertionIndex)
@@ -7836,8 +7854,7 @@ void Shell::refreshReviewCardsEverywhere()
     for (KMainWindow *window : KMainWindow::memberList()) {
         auto *shell = qobject_cast<Shell *>(window);
         if (!shell) continue;
-        const auto projections = shell->effectiveFedoraProjections();
-        for (const auto &tab : std::as_const(shell->m_tabs)) shell->refreshSidebarReviewCards(tab.part, projections);
+        shell->scheduleSidebarReviewCards(shell->effectiveFedoraProjections());
         if (shell->m_reviewOverview) QTimer::singleShot(0, shell->m_reviewOverview, &Thoughts::ReviewOverview::reloadFromProjections);
     }
     if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
@@ -7890,8 +7907,12 @@ void Shell::mergeReviewCardsIn(KParts::ReadWritePart *readerPart, const QStringL
     Thoughts::ReviewStore::CardMerge merged;
     if (!Thoughts::mergeReviewCards(this, store, cards, Thoughts::defaultReviewSourceBundleRoot(), &merged)) return;
     const auto projections = effectiveFedoraProjections();
-    for (const auto &tab : std::as_const(m_tabs)) refreshSidebarReviewCards(tab.part, projections);
-    if (part) QMetaObject::invokeMethod(part, "focusSidebarReviewCard", Qt::DirectConnection, Q_ARG(QString, merged.keptId));
+    scheduleSidebarReviewCards(projections);
+    if (part) {
+        // Focus needs the merged card in this tab immediately.
+        refreshSidebarReviewCards(part, projections);
+        QMetaObject::invokeMethod(part, "focusSidebarReviewCard", Qt::DirectConnection, Q_ARG(QString, merged.keptId));
+    }
     if (m_reviewOverview) m_reviewOverview->reload();
     if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
 }
@@ -8393,33 +8414,37 @@ void Shell::updateCommentsOverviewDocumentSyncPresentations()
     QJsonObject presentations;
     QList<Thoughts::DocumentSyncPresentation> aggregateDocuments;
     const QVariantList descriptors = s_commentsOverview->documentSyncDescriptors();
+    QStringList targets;
+    targets.reserve(descriptors.size());
     for (const QVariant &descriptorValue : descriptors) {
         const QVariantMap descriptor = descriptorValue.toMap();
-        const QString target = descriptor.value(QStringLiteral("filename")).toString().isEmpty() ? QFileInfo(descriptor.value(QStringLiteral("pdf_path")).toString()).fileName() : descriptor.value(QStringLiteral("filename")).toString();
+        const QString filename = descriptor.value(QStringLiteral("filename")).toString();
+        targets.append(filename.isEmpty() ? QFileInfo(descriptor.value(QStringLiteral("pdf_path")).toString()).fileName() : filename);
+    }
+    QVariantMap rows;
+    if (part && !targets.isEmpty()) {
+        QMetaObject::invokeMethod(part, "documentSyncOverview", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, rows), Q_ARG(QStringList, targets));
+    }
+    for (qsizetype index = 0; index < descriptors.size(); ++index) {
+        const QString &target = targets.at(index);
         if (target.isEmpty()) {
             continue;
         }
-        QVariantMap pendingDocumentSync;
-        QVariantMap activity;
-        QVariantMap renderStatus;
-        if (part) {
-            QMetaObject::invokeMethod(part, "documentSyncStatus", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, pendingDocumentSync), Q_ARG(QString, target));
-            QMetaObject::invokeMethod(part, "fedoraBuildActivity", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, activity), Q_ARG(QString, target));
-            QMetaObject::invokeMethod(part, "fedoraRenderStatus", Qt::DirectConnection, Q_RETURN_ARG(QVariantMap, renderStatus), Q_ARG(QString, target));
-        }
+        const QVariantMap descriptor = descriptors.at(index).toMap();
+        const QVariantMap row = rows.value(target).toMap();
         Thoughts::DocumentSyncState state;
+        state.pendingDocumentSync = row.value(QStringLiteral("pending")).toMap();
+        state.buildActivity = row.value(QStringLiteral("activity")).toMap();
+        state.renderStatus = row.value(QStringLiteral("render")).toMap();
         state.sourceLinked = descriptor.value(QStringLiteral("source_linked")).toBool();
         state.buildTarget = descriptor.value(QStringLiteral("build_target"), true).toBool()
-            && !renderStatus.value(QStringLiteral("not_build_target")).toBool();
+            && !state.renderStatus.value(QStringLiteral("not_build_target")).toBool();
         state.libraryPdfStale = descriptor.value(QStringLiteral("library_pdf_stale")).toBool();
         state.deferLocalFreshness = state.sourceLinked;
         state.manualSyncState = (m_fedoraManualSyncTarget.isEmpty() || m_fedoraManualSyncTarget == target) ? m_fedoraManualSyncState : 0;
         state.manualSyncMessage = m_fedoraManualSyncMessage;
         state.manualSyncDetails = m_fedoraManualSyncDetails;
         state.latestBuildMessage = descriptor.value(QStringLiteral("latest_build_message")).toString();
-        state.pendingDocumentSync = pendingDocumentSync;
-        state.buildActivity = activity;
-        state.renderStatus = renderStatus;
         const Thoughts::DocumentSyncPresentation presentation = Thoughts::documentSyncPresentation(state);
         presentations.insert(target, presentation.toJson());
         aggregateDocuments.append(presentation);
@@ -9118,51 +9143,74 @@ void Shell::applyCommentsOverviewFedoraProjections()
     if (m_reviewOverview) {
         m_reviewOverview->reloadFromProjections();
     }
-    for (const auto &tab : std::as_const(m_tabs)) {
-        refreshSidebarReviewCards(tab.part, projections);
-    }
+    scheduleSidebarReviewCards(projections);
 }
 
-void Shell::refreshSidebarReviewCards(KParts::ReadOnlyPart *part, const QJsonObject &projections)
+struct SidebarCards {
+    QJsonArray records;
+    bool history = false;
+};
+
+using SidebarCardsByPath = QHash<QString, SidebarCards>;
+static QString libraryIndexDocumentId(const QString &filename);
+
+static SidebarCardsByPath sidebarCardsForPaths(const QSet<QString> &paths, const QJsonObject &projections, bool snapshot)
 {
-    if (!part || !part->url().isLocalFile()) return;
-    Thoughts::ReviewStore store(ShellUtils::docsRoot(), [projections] { return projections; });
-    QJsonArray cards;
-    const QString stem = QFileInfo(part->url().toLocalFile()).completeBaseName();
-    // An earlier version opened from History (pdf-versions/<sha256>.pdf) shows the cards
-    // retired on it: each stays on the version it was on when it was retired.
-    if (Thoughts::PdfVersions::isCachedVersion(part->url().toLocalFile())) {
-        for (const auto &card : store.cards()) {
-            if (!card.schedule.retired || card.schedule.deleted || card.pdfSha256() != stem) continue;
+    const QString root = ShellUtils::docsRoot();
+    Thoughts::ReviewStore store(root, [projections] { return projections; }, {}, snapshot);
+    SidebarCardsByPath result;
+    QHash<QString, QStringList> documents;
+    QSet<QString> stems, versions;
+    for (const QString &path : paths) {
+        const QFileInfo file(path);
+        const QString stem = file.completeBaseName();
+        if (Thoughts::PdfVersions::isCachedVersion(path)) {
+            versions.insert(stem);
+            continue;
+        }
+        // A Project read as one PDF shows each document's cards in reading order.
+        auto &members = documents[path];
+        if (const auto reading = Thoughts::ProjectReadingContext::load(path)) {
+            for (const auto &document : reading->documents) members.append(document.stem());
+        } else {
+            members.append(stem);
+        }
+        for (const QString &member : std::as_const(members)) stems.insert(member);
+        // Avoid probing both Library files on the GUI thread for every non-Library tab.
+        result[path].history = !snapshot || !Thoughts::DocumentIdentityStore(root).byFilename(file.fileName()).isEmpty()
+            || !libraryIndexDocumentId(file.fileName()).isEmpty();
+    }
+    // History names a revision by hash, without a document stem. Only those tabs need
+    // a full read. Each retired card stays on the version it was on when retired.
+    QList<Thoughts::ReviewCard> documentCards = versions.isEmpty() ? store.cardsForDocuments(stems) : store.cards();
+    if (!versions.isEmpty()) {
+        QHash<QString, QJsonArray> retired;
+        for (const auto &card : std::as_const(documentCards)) {
+            if (!card.schedule.retired || card.schedule.deleted || !versions.contains(card.pdfSha256())) continue;
             QJsonObject record = card.record;
             record.insert(QStringLiteral("sidebar_schedule"), Thoughts::sidebarReviewSchedule(card, false, false));
-            cards.append(record);
+            retired[card.pdfSha256()].append(record);
         }
-        QMetaObject::invokeMethod(part, "setSidebarReviewCards", Qt::DirectConnection, Q_ARG(QJsonArray, cards));
-        return;
+        for (const QString &path : paths) {
+            if (!documents.contains(path)) result[path].records = retired.value(QFileInfo(path).completeBaseName());
+        }
+        documentCards.removeIf([&](const auto &card) { return !stems.contains(card.pdfStem()); });
     }
-    // A Project read as one PDF shows the cards of each of its documents, on that document's pages
-    // there (Reviews::rebuildReviewCards places them); a PDF shows its own.
-    QStringList stems{stem};
-    if (const auto reading = Thoughts::ProjectReadingContext::load(part->url().toLocalFile())) {
-        stems.clear();
-        for (const auto &document : reading->documents) stems.append(document.stem());
-    }
-    QList<Thoughts::ReviewCard> documentCards;
-    for (const QString &documentStem : std::as_const(stems)) documentCards += store.cards(nullptr, documentStem);
+    if (documentCards.isEmpty()) return result;
     // Each card's schedule rides along, read from the cards already folded here. Which of them the
     // review queue takes is activeCards()' rule; the tab compares the cards with its own PDF.
     QSet<QString> active;
     for (const auto &card : store.activeOf(documentCards, nullptr, false)) active.insert(card.id());
+    QHash<QString, QJsonArray> byStem;
     std::optional<QSet<QString>> unpublished;
-    for (const auto &card : documentCards) {
-        if (stems.contains(card.pdfStem()) && !card.schedule.deleted
+    for (const auto &card : std::as_const(documentCards)) {
+        if (!card.schedule.deleted
             && (card.isApproved() || card.status() == QLatin1String("candidate") || card.status() == QLatin1String("needs_reanchor"))) {
             const bool queued = active.contains(card.id());
             bool unpublishedCard = false;
             if (!queued && !card.schedule.retired && !card.schedule.retained) {
-                if (!unpublished) unpublished = Thoughts::ProjectConfiguration::unpublishedDocumentIds(ShellUtils::docsRoot());
-                unpublishedCard = !unpublished->isEmpty() && unpublished->contains(Thoughts::cardDocumentId(card, ShellUtils::docsRoot()));
+                if (!unpublished) unpublished = Thoughts::ProjectConfiguration::unpublishedDocumentIds(root);
+                unpublishedCard = !unpublished->isEmpty() && unpublished->contains(Thoughts::cardDocumentId(card, root));
             }
             QJsonObject record = card.record;
             QJsonObject schedule = Thoughts::sidebarReviewSchedule(card, queued, unpublishedCard);
@@ -9173,11 +9221,74 @@ void Shell::refreshSidebarReviewCards(KParts::ReadOnlyPart *part, const QJsonObj
                 && !card.sourceLocation.value(QStringLiteral("checking")).toBool())
                 schedule.insert(QStringLiteral("not_offered"), QStringLiteral("source"));
             record.insert(QStringLiteral("sidebar_schedule"), schedule);
-            cards.append(record);
+            byStem[card.pdfStem()].append(record);
         }
     }
-    QMetaObject::invokeMethod(part, "setSidebarReviewCards", Qt::DirectConnection, Q_ARG(QJsonArray, cards));
-    attachDocumentHistory(part);
+    for (auto it = documents.cbegin(); it != documents.cend(); ++it) {
+        auto &cards = result[it.key()].records;
+        for (const QString &stem : it.value()) {
+            for (const QJsonValue &record : byStem.value(stem)) cards.append(record);
+        }
+    }
+    return result;
+}
+
+void Shell::refreshSidebarReviewCards(KParts::ReadOnlyPart *part, const QJsonObject &projections)
+{
+    if (!part || !part->url().isLocalFile()) return;
+    // A tab opening or a local card edit takes precedence over an older Sync result.
+    const int index = findTabIndex(part);
+    if (index >= 0) m_tabs[index].sidebarRefreshPath.clear();
+    const QString path = part->url().toLocalFile();
+    const auto cards = sidebarCardsForPaths({path}, projections, false).value(path);
+    QMetaObject::invokeMethod(part, "setSidebarReviewCards", Qt::DirectConnection, Q_ARG(QJsonArray, cards.records));
+    if (cards.history) attachDocumentHistory(part);
+}
+
+void Shell::scheduleSidebarReviewCards(const QJsonObject &projections)
+{
+    // One worker per window. During a burst keep just the latest snapshot and its tabs.
+    for (auto &tab : m_tabs) tab.sidebarRefreshPath = tab.part ? tab.part->url().toLocalFile() : QString();
+    m_pendingSidebarProjections = projections;
+    if (!m_sidebarRefreshRunning) startSidebarReviewCards();
+}
+
+void Shell::startSidebarReviewCards()
+{
+    const auto projections = *m_pendingSidebarProjections;
+    m_pendingSidebarProjections.reset();
+    QSet<QString> paths;
+    for (const auto &tab : std::as_const(m_tabs)) {
+        if (!tab.sidebarRefreshPath.isEmpty()) paths.insert(tab.sidebarRefreshPath);
+    }
+    if (paths.isEmpty()) return;
+    m_sidebarRefreshRunning = true;
+    auto *watcher = new QFutureWatcher<SidebarCardsByPath>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+        watcher->deleteLater();
+        QElapsedTimer timer;
+        timer.start();
+        int updated = 0;
+        const auto results = watcher->result();
+        // Only touch live tabs on the GUI thread. A closed, moved or reopened tab
+        // no longer has the request, even if it now shows the same path.
+        for (auto &tab : m_tabs) {
+            if (m_pendingSidebarProjections) break;
+            const QString path = std::exchange(tab.sidebarRefreshPath, {});
+            if (path.isEmpty() || !tab.part || tab.part->url().toLocalFile() != path) continue;
+            const auto cards = results.value(path);
+            QMetaObject::invokeMethod(tab.part, "setSidebarReviewCards", Qt::DirectConnection, Q_ARG(QJsonArray, cards.records));
+            if (tab.part->widget() && (cards.history || documentHistoryPanelOf(tab.part))) attachDocumentHistory(tab.part);
+            ++updated;
+        }
+        if (updated) Thoughts::DeveloperLog::record(QStringLiteral("reader.sidebar_cards.applied"),
+            {{QStringLiteral("tabs"), updated}, {QStringLiteral("duration_ms"), timer.elapsed()}});
+        m_sidebarRefreshRunning = false;
+        if (m_pendingSidebarProjections) startSidebarReviewCards();
+    });
+    // The repository's effective projections already include unsent operations.
+    // Read them as a snapshot; a sidebar refresh must not flush the outbox.
+    watcher->setFuture(QtConcurrent::run([paths, projections] { return sidebarCardsForPaths(paths, projections, true); }));
 }
 
 // The document ID the Library index gives a Library PDF (current_pdfs), for one this Mac has no
@@ -9380,8 +9491,7 @@ QJsonObject Shell::handleSyncCommandRequest(const QJsonObject &request)
             if (s_commentsOverview) s_commentsOverview->reloadReviewCards();
             // An agent's card on a PDF: in the Cards list of every tab showing it at once, as Add Review Card.
             if (command == QLatin1String("create-pdf-review-card")) {
-                const QJsonObject projections = effectiveFedoraProjections();
-                for (const auto &tab : std::as_const(m_tabs)) refreshSidebarReviewCards(tab.part, projections);
+                scheduleSidebarReviewCards(effectiveFedoraProjections());
             }
             QString error;
             store.refreshQueryDatabase(QDir(dataRoot).filePath(QStringLiteral("thoughts-server/review-query.sqlite")), &error);
@@ -9574,9 +9684,267 @@ QString sourceSha256(const QByteArray &bytes)
 }
 }
 
-// Deletes one comment by the ID in its source marker, through the same
-// explicit Delete as the comment UI: it is recorded as user_deleted, its
-// marker leaves the source, and the next Sync sends the deletion.
+namespace
+{
+// The Library project @p wanted names by its ID or name; empty with *refused set when none does.
+QJsonObject namedLibraryProject(const QJsonArray &projects, const QString &wanted, QJsonObject *refused)
+{
+    for (const auto &value : projects) {
+        const auto candidate = value.toObject();
+        if (candidate.value(QStringLiteral("id")).toString() == wanted || candidate.value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0)
+            return candidate;
+    }
+    *refused = Thoughts::syncCommandError(QStringLiteral("project_not_found"), QStringLiteral("No Library project is named \"%1\".").arg(wanted));
+    return {};
+}
+
+// The one document of @p project that @p wanted names: its ID, name, source file or PDF filename.
+QJsonObject namedLibraryDocument(const QJsonObject &project, const QString &wanted, QJsonObject *refused)
+{
+    if (wanted.isEmpty()) {
+        *refused = Thoughts::syncCommandError(QStringLiteral("invalid_request"), QStringLiteral("document must name one document of the project."));
+        return {};
+    }
+    QList<QJsonObject> matches;
+    QStringList names;
+    // Unpublished documents are listed apart, so Publish can find them again.
+    QJsonArray documents = project.value(QStringLiteral("documents")).toArray();
+    for (const auto &value : project.value(QStringLiteral("unpublished_documents")).toArray()) documents.append(value);
+    for (const auto &value : std::as_const(documents)) {
+        const auto document = value.toObject();
+        const QString source = document.value(QStringLiteral("source_file")).toString();
+        names.append(document.value(QStringLiteral("name")).toString(document.value(QStringLiteral("id")).toString()));
+        const QStringList exact{document.value(QStringLiteral("id")).toString(), document.value(QStringLiteral("document_id")).toString(),
+                                document.value(QStringLiteral("filename")).toString(), document.value(QStringLiteral("attachment_filename")).toString(), source};
+        if (exact.contains(wanted) || document.value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0
+            || (!source.isEmpty() && QFileInfo(source).fileName() == wanted))
+            matches.append(document);
+    }
+    if (matches.size() == 1) return matches.constFirst();
+    if (matches.isEmpty())
+        *refused = Thoughts::syncCommandError(QStringLiteral("document_not_found"), QStringLiteral("Project \"%1\" has no document \"%2\". Its documents: %3.")
+                                                  .arg(project.value(QStringLiteral("name")).toString(), wanted, names.mid(0, 40).join(QStringLiteral(", "))));
+    else
+        *refused = Thoughts::syncCommandError(QStringLiteral("ambiguous_document"),
+                                              QStringLiteral("\"%1\" names %2 documents of the project; give its source file or PDF filename.").arg(wanted).arg(matches.size()));
+    return {};
+}
+
+// What a source move's plan does, in plain fields for an agent to tell the user (the dialog's describe()).
+QJsonObject sourceMoveSummary(const QJsonObject &plan)
+{
+    const QJsonObject source = plan.value(QStringLiteral("source")).toObject();
+    const QJsonObject destination = plan.value(QStringLiteral("destination")).toObject();
+    const QString from = source.value(QStringLiteral("folder")).toString() + QLatin1Char('/') + source.value(QStringLiteral("path")).toString();
+    QJsonArray files;
+    for (const auto &value : plan.value(QStringLiteral("files")).toArray()) {
+        const auto file = value.toObject();
+        QJsonObject row;
+        for (const QString &key : {QStringLiteral("source"), QStringLiteral("destination"), QStringLiteral("action"), QStringLiteral("generated"), QStringLiteral("reason")})
+            if (file.contains(key)) row.insert(key, file.value(key));
+        files.append(row);
+    }
+    const auto listed = [](const QJsonArray &entries, const QString &key, bool requiredOnly = false) {
+        QJsonArray values;
+        for (const auto &value : entries)
+            if (!requiredOnly || value.toObject().value(QStringLiteral("required")).toBool()) values.append(value.toObject().value(key));
+        return values;
+    };
+    const QJsonObject preamble = plan.value(QStringLiteral("preamble")).toObject();
+    QJsonArray added = listed(preamble.value(QStringLiteral("missing")).toArray(), QStringLiteral("name"));
+    for (const auto &name : listed(preamble.value(QStringLiteral("packages")).toArray(), QStringLiteral("name"), true)) added.append(name);
+    QJsonArray linkedFrom;
+    const QJsonObject edits = plan.value(QStringLiteral("link_edits")).toObject();
+    for (auto it = edits.begin(); it != edits.end(); ++it)
+        if (it.key() != from) linkedFrom.append(it.key());
+    return {{QStringLiteral("from"), from},
+            {QStringLiteral("to"), QString(destination.value(QStringLiteral("folder")).toString() + QLatin1Char('/') + destination.value(QStringLiteral("path")).toString())},
+            {QStringLiteral("creates_folder"), destination.value(QStringLiteral("new_folder")).toBool()},
+            {QStringLiteral("files"), files},
+            {QStringLiteral("links_updated_in"), linkedFrom},
+            {QStringLiteral("own_links_rewritten"), edits.value(from).toArray().size()},
+            {QStringLiteral("definitions_added"), added},
+            {QStringLiteral("definitions_that_differ"), listed(preamble.value(QStringLiteral("different")).toArray(), QStringLiteral("name"))},
+            {QStringLiteral("pending_proposals"), plan.value(QStringLiteral("markers")).toObject().value(QStringLiteral("proposals")).toInt()},
+            {QStringLiteral("warnings"), plan.value(QStringLiteral("warnings")).toArray()},
+            {QStringLiteral("plan_digest"), plan.value(QStringLiteral("plan_digest"))}};
+}
+
+// Below thoughtsctl's wait for this command, so a slow server gets an answer.
+constexpr int MovePlanTimeoutMs = 45000;
+}
+
+void Shell::moveDocumentCommand(const QJsonObject &request, std::function<void(const QJsonObject &answer)> answer)
+{
+    // Without this an agent could only remove a document and add it again, which deletes its review cards.
+    const auto failed = [](const QString &code, const QString &message) { return Thoughts::syncCommandError(code, message); };
+    if (request.value(QStringLiteral("schema_version")).toInt() != 1) {
+        answer(failed(QStringLiteral("invalid_request"), QStringLiteral("Unsupported command schema version.")));
+        return;
+    }
+    const QString docsRoot = ShellUtils::docsRoot();
+    Thoughts::LibraryProjectStore store(docsRoot);
+    const QJsonArray projects = store.projects(false);
+    if (!store.error().isEmpty()) { answer(failed(QStringLiteral("library_change_failed"), store.error())); return; }
+    QJsonObject refused;
+    const QJsonObject project = namedLibraryProject(projects, request.value(QStringLiteral("project")).toString(), &refused);
+    if (project.isEmpty()) { answer(refused); return; }
+    const QJsonObject destination = namedLibraryProject(projects, request.value(QStringLiteral("destination")).toString(), &refused);
+    if (destination.isEmpty()) { answer(refused); return; }
+    const QString projectId = project.value(QStringLiteral("id")).toString();
+    const QString destinationId = destination.value(QStringLiteral("id")).toString();
+    const QString destinationName = destination.value(QStringLiteral("name")).toString();
+    const QJsonObject document = namedLibraryDocument(project, request.value(QStringLiteral("document")).toString().trimmed(), &refused);
+    if (document.isEmpty()) {
+        // Moved already (a repeated call): say so instead of "not found".
+        QJsonObject ignored;
+        const QJsonObject there = projectId == destinationId ? QJsonObject() : namedLibraryDocument(destination, request.value(QStringLiteral("document")).toString().trimmed(), &ignored);
+        if (refused.value(QStringLiteral("error_code")).toString() == QLatin1String("document_not_found") && !there.isEmpty())
+            refused = failed(QStringLiteral("already_there"), QStringLiteral("\"%1\" is in Project \"%2\" already%3.")
+                                 .arg(there.value(QStringLiteral("name")).toString(), destinationName,
+                                      there.value(QStringLiteral("pending_move")).toBool() ? QStringLiteral("; the next Sync sends the move") : QString()));
+        answer(refused);
+        return;
+    }
+    if (projectId == destinationId) {
+        answer(failed(QStringLiteral("invalid_request"), QStringLiteral("destination must be another project than the document's.")));
+        return;
+    }
+    const bool confirm = request.value(QStringLiteral("confirm")).toBool();
+    if (confirm && (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation())) {
+        answer(failed(QStringLiteral("busy"), QStringLiteral("A Sync is running. Retry the identical call when it has finished.")));
+        return;
+    }
+    const QString source = document.value(QStringLiteral("source_file")).toString();
+    const QString filename = document.value(QStringLiteral("attachment_filename")).toString(document.value(QStringLiteral("filename")).toString());
+    const QString name = document.value(QStringLiteral("name")).toString(document.value(QStringLiteral("id")).toString());
+    int cards = 0;
+    if (!filename.isEmpty()) {
+        const Thoughts::ReviewStore reviews(docsRoot, [this] { return effectiveFedoraProjections(); });
+        for (const auto &card : reviews.cards(nullptr, QFileInfo(filename).completeBaseName()))
+            if (!card.schedule.deleted && !card.schedule.retired) ++cards;
+    }
+    QJsonObject result{{QStringLiteral("schema_version"), 1}, {QStringLiteral("accepted"), true}, {QStringLiteral("terminal"), true},
+                       {QStringLiteral("project_id"), projectId}, {QStringLiteral("project"), project.value(QStringLiteral("name"))},
+                       {QStringLiteral("destination_id"), destinationId}, {QStringLiteral("destination"), destinationName},
+                       {QStringLiteral("document"), document.value(QStringLiteral("id"))}, {QStringLiteral("name"), name},
+                       {QStringLiteral("filename"), filename}, {QStringLiteral("review_cards"), cards}};
+    if (!source.isEmpty()) result.insert(QStringLiteral("source_file"), source);
+    const QString moved = QStringLiteral("\"%1\" moves to Project \"%2\" with the next Sync (start_sync). It keeps its PDF, its %3 review card(s) and its comments.")
+                              .arg(name, destinationName).arg(cards);
+    const auto queued = [moved](QJsonObject done) {
+        commentsOverview()->libraryProjectsChangedByCommand();
+        done.insert(QStringLiteral("state"), QStringLiteral("queued"));
+        done.insert(QStringLiteral("message"), moved);
+        return done;
+    };
+
+    // The same documents as the menu offers each move for.
+    const bool editable = source.endsWith(QLatin1String(".tex"), Qt::CaseInsensitive) || source.endsWith(QLatin1String(".md"), Qt::CaseInsensitive)
+        || source.endsWith(QLatin1String(".markdown"), Qt::CaseInsensitive);
+    const bool imported = document.value(QStringLiteral("imported")).toBool() || source.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)
+        || (source.isEmpty() && document.value(QStringLiteral("source_project")).toString().isEmpty());
+    if (document.value(QStringLiteral("pending_move")).toBool()) {
+        answer(failed(QStringLiteral("sync_first"), QStringLiteral("\"%1\" is moving already. Sync (start_sync), then call again.").arg(name)));
+        return;
+    }
+    if (imported) {
+        // An imported PDF has no source to plan: Move PDF to different project.
+        for (const auto &value : destination.value(QStringLiteral("documents")).toArray()) {
+            const auto other = value.toObject();
+            if (other.value(QStringLiteral("attachment_filename")).toString(other.value(QStringLiteral("filename")).toString()) != filename) continue;
+            answer(failed(QStringLiteral("destination_exists"), QStringLiteral("Project \"%1\" already contains this PDF.").arg(destinationName)));
+            return;
+        }
+        if (!confirm) {
+            result.insert(QStringLiteral("state"), QStringLiteral("preview"));
+            result.insert(QStringLiteral("message"), QString(QStringLiteral("Not moved yet; call again with confirm true. ") + moved));
+            answer(result);
+            return;
+        }
+        const QString error = store.enqueue(QStringLiteral("move_document"), project,
+                                            {{QStringLiteral("document_id"), document.value(QStringLiteral("id"))},
+                                             {QStringLiteral("destination_project_id"), destinationId},
+                                             {QStringLiteral("destination_revision"), destination.value(QStringLiteral("revision")).toInt()}});
+        answer(error.isEmpty() ? queued(result) : failed(QStringLiteral("library_change_failed"), error));
+        return;
+    }
+    if (!editable || document.value(QStringLiteral("document_id")).toString().isEmpty()) {
+        answer(failed(QStringLiteral("not_movable"), QStringLiteral("Only LaTeX and Markdown documents and imported PDFs move to another project.")));
+        return;
+    }
+    // The server plans a move against the revisions it has, so a change of either project that
+    // still waits here (another move, a project just created) has to reach it first.
+    for (const auto &value : store.pending()) {
+        const auto operation = value.toObject();
+        const QStringList touched{operation.value(QStringLiteral("project_id")).toString(), operation.value(QStringLiteral("destination_project_id")).toString()};
+        if (!touched.contains(projectId) && !touched.contains(destinationId)) continue;
+        answer(failed(QStringLiteral("sync_first"), QStringLiteral("Another change of these projects still waits for a Sync. Sync (start_sync), wait until it has finished, then call again. "
+                                                                   "Several documents move one after another, with a Sync after each.")));
+        return;
+    }
+    const QString owner = document.value(QStringLiteral("source_project")).toString();
+    const QString relative = source.startsWith(owner + QLatin1Char('/')) ? source.mid(owner.size() + 1) : source.section(QLatin1Char('/'), 1);
+    const QString path = request.value(QStringLiteral("destination_path")).toString(relative).trimmed();
+    const QString reviewed = request.value(QStringLiteral("plan_digest")).toString();
+    if (confirm && reviewed.isEmpty()) {
+        answer(failed(QStringLiteral("invalid_request"), QStringLiteral("confirm needs the plan_digest of the preview (call without confirm first).")));
+        return;
+    }
+    const auto answered = std::make_shared<bool>(false);
+    const auto once = [answered, answer](const QJsonObject &value) {
+        if (!std::exchange(*answered, true)) answer(value);
+    };
+    QTimer::singleShot(MovePlanTimeoutMs, this, [once, failed] {
+        once(failed(QStringLiteral("timeout"), QStringLiteral("The server did not plan the move in time; nothing was moved.")));
+    });
+    commentsOverview()->requestSourceMovePlan(
+        Thoughts::SourceDocumentMove::planRequest(project, document.value(QStringLiteral("document_id")).toString(), destinationId, path, true), this,
+        [=, this](const QJsonObject &plan, const QString &planError) mutable {
+            // Given up already: a late plan must not move anything.
+            if (*answered) return;
+            if (!planError.isEmpty()) { once(failed(QStringLiteral("plan_refused"), planError)); return; }
+            const QJsonObject summary = sourceMoveSummary(plan);
+            for (auto it = summary.begin(); it != summary.end(); ++it) result.insert(it.key(), it.value());
+            const QJsonObject target = plan.value(QStringLiteral("destination")).toObject();
+            if (target.value(QStringLiteral("collision")).toBool()) {
+                QJsonObject collision = failed(QStringLiteral("destination_exists"), QStringLiteral("%1 already exists. Give another destination_path, e.g. %2.")
+                                                   .arg(summary.value(QStringLiteral("to")).toString(), target.value(QStringLiteral("suggested_path")).toString()));
+                collision.insert(QStringLiteral("suggested_path"), target.value(QStringLiteral("suggested_path")));
+                once(collision);
+                return;
+            }
+            const QString digest = summary.value(QStringLiteral("plan_digest")).toString();
+            if (digest.isEmpty()) { once(failed(QStringLiteral("plan_refused"), QStringLiteral("The server's plan cannot be applied."))); return; }
+            // Edits the server has not seen would change the plan, and the server then refuses the move.
+            const QStringList unpublished = Thoughts::SourceDocumentMove::unpublishedEdits(
+                docsRoot, QDir(Thoughts::Platform::applicationDataRoot()).filePath(QStringLiteral("thoughts-server/source-publication.json")),
+                Thoughts::SourceDocumentMove::operationValues(plan, true));
+            if (!unpublished.isEmpty()) {
+                once(failed(QStringLiteral("sync_first"), QStringLiteral("Edits of %1 have not reached the server. Sync (start_sync), wait until it has finished, then call again.")
+                                .arg(unpublished.join(QStringLiteral(", ")))));
+                return;
+            }
+            if (!confirm || reviewed != digest) {
+                result.insert(QStringLiteral("state"), QStringLiteral("preview"));
+                result.insert(QStringLiteral("message"),
+                              QString((confirm ? QStringLiteral("Not moved: the plan changed since the preview. Read this one and call again with its plan_digest. ")
+                                               : QStringLiteral("Not moved yet; call again with confirm true and this plan_digest. ")) + moved));
+                once(result);
+                return;
+            }
+            // A Sync may have started while the server planned.
+            if (m_fedoraManualSyncState == 1 || hasProcessManualSyncOperation()) {
+                once(failed(QStringLiteral("busy"), QStringLiteral("A Sync is running. Retry the identical call when it has finished.")));
+                return;
+            }
+            const QString error = commentsOverview()->queueSourceDocumentMove(projectId, owner, destinationId, plan, true);
+            if (!error.isEmpty()) { once(failed(QStringLiteral("library_change_failed"), error)); return; }
+            once(queued(result));
+        });
+}
+
+// Library project commands (create-project, import-document, remove-document, …) for agents and thoughtsctl.
 QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
 {
     // The same Library changes as Add project and Import document: Sync then
@@ -9618,15 +9986,9 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
     }
 
     // The other commands name a Project by its ID or name.
-    const QString wanted = request.value(QStringLiteral("project")).toString();
-    QJsonObject project;
-    for (const auto &value : projects) {
-        const auto candidate = value.toObject();
-        if (candidate.value(QStringLiteral("id")).toString() == wanted || candidate.value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0) {
-            project = candidate; break;
-        }
-    }
-    if (project.isEmpty()) return Thoughts::syncCommandError(QStringLiteral("project_not_found"), QStringLiteral("No Library project is named \"%1\".").arg(wanted));
+    QJsonObject refused;
+    const QJsonObject project = namedLibraryProject(projects, request.value(QStringLiteral("project")).toString(), &refused);
+    if (project.isEmpty()) return refused;
     if (request.value(QStringLiteral("command")).toString() == QLatin1String("remove-project")) {
         // Remove project in the Library (thoughtsctl only; agents get no MCP tool for it).
         const QString error = store.enqueue(QStringLiteral("remove"), project);
@@ -9659,30 +10021,8 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
         // The Library's Remove… and Publish/Unpublish on one document, for agents the user asked to
         // do it (4 Dec 2026: an agent asked to delete two notes deleted their files instead, and every
         // Sync then failed on the documents left without a source).
-        const QString wanted = request.value(QStringLiteral("document")).toString().trimmed();
-        if (wanted.isEmpty()) return invalid(QStringLiteral("document must name one document of the project."));
-        QList<QJsonObject> matches;
-        QStringList names;
-        // Unpublished documents are listed apart, so Publish can find them again.
-        QJsonArray documents = project.value(QStringLiteral("documents")).toArray();
-        for (const auto &value : project.value(QStringLiteral("unpublished_documents")).toArray()) documents.append(value);
-        for (const auto &value : std::as_const(documents)) {
-            const auto document = value.toObject();
-            const QString source = document.value(QStringLiteral("source_file")).toString();
-            names.append(document.value(QStringLiteral("name")).toString(document.value(QStringLiteral("id")).toString()));
-            const QStringList exact{document.value(QStringLiteral("id")).toString(), document.value(QStringLiteral("document_id")).toString(),
-                                    document.value(QStringLiteral("filename")).toString(), document.value(QStringLiteral("attachment_filename")).toString(), source};
-            if (exact.contains(wanted) || document.value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0
-                || (!source.isEmpty() && QFileInfo(source).fileName() == wanted))
-                matches.append(document);
-        }
-        if (matches.isEmpty())
-            return Thoughts::syncCommandError(QStringLiteral("document_not_found"), QStringLiteral("Project \"%1\" has no document \"%2\". Its documents: %3.")
-                                                  .arg(project.value(QStringLiteral("name")).toString(), wanted, names.mid(0, 40).join(QStringLiteral(", "))));
-        if (matches.size() > 1)
-            return Thoughts::syncCommandError(QStringLiteral("ambiguous_document"),
-                                              QStringLiteral("\"%1\" names %2 documents of the project; give its source file or PDF filename.").arg(wanted).arg(matches.size()));
-        const QJsonObject document = matches.constFirst();
+        const QJsonObject document = namedLibraryDocument(project, request.value(QStringLiteral("document")).toString().trimmed(), &refused);
+        if (document.isEmpty()) return refused;
         const QString source = document.value(QStringLiteral("source_file")).toString();
         const QString filename = document.value(QStringLiteral("attachment_filename")).toString(document.value(QStringLiteral("filename")).toString());
         QJsonObject result{{QStringLiteral("project_id"), project.value(QStringLiteral("id"))}, {QStringLiteral("project"), project.value(QStringLiteral("name"))},
@@ -9779,47 +10119,6 @@ QJsonObject Shell::libraryProjectCommand(const QJsonObject &request)
     return done(result({{QStringLiteral("name"), name}}, false));
 }
 
-namespace
-{
-// The Library source that holds the pending proposal @p id: one of @p hints, else a .tex or Markdown
-// file of a docs-* folder or a Project's default folder that mentions the id. Empty when none does.
-QString locateAgentProposal(const QString &root, const QString &id, const QStringList &hints)
-{
-    const QByteArray needle = id.toUtf8();
-    const auto holds = [&needle, &id](const QString &path) {
-        QFile file(path);
-        if (file.size() > 8 * 1024 * 1024 || !file.open(QIODevice::ReadOnly) || !file.readAll().contains(needle)) return false;
-        file.close();
-        QFile again(path);
-        if (!again.open(QIODevice::ReadOnly)) return false;
-        return Thoughts::parseAgentProposals(path, QString::fromUtf8(again.readAll())).proposal(id) != nullptr;
-    };
-    for (const QString &hint : hints) {
-        if (QFileInfo(hint).isFile() && holds(hint)) return QFileInfo(hint).canonicalFilePath();
-    }
-    static const QSet<QString> skipped{QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("archive"), QStringLiteral("node_modules"),
-                                       QStringLiteral("tmp"), QStringLiteral("third_party"), QStringLiteral("pdf"), QStringLiteral("comments")};
-    QStringList folders;
-    for (const QFileInfo &entry : QDir(root).entryInfoList({QStringLiteral("docs-*")}, QDir::Dirs | QDir::NoDotAndDotDot)) folders.append(entry.filePath());
-    for (const QFileInfo &entry : QDir(QDir(root).filePath(QStringLiteral(".thoughts/projects"))).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
-        folders.append(QDir(entry.filePath()).filePath(QStringLiteral("default")));
-    while (!folders.isEmpty()) {
-        const QDir folder(folders.takeLast());
-        for (const QFileInfo &entry : folder.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot)) {
-            if (entry.isSymLink()) continue;
-            if (entry.isDir()) {
-                if (!skipped.contains(entry.fileName())) folders.append(entry.filePath());
-                continue;
-            }
-            const QString suffix = entry.suffix().toLower();
-            if ((suffix == QLatin1String("tex") || suffix == QLatin1String("md") || suffix == QLatin1String("markdown")) && holds(entry.filePath()))
-                return entry.canonicalFilePath();
-        }
-    }
-    return {};
-}
-}
-
 QJsonObject Shell::acceptProposalsCommand(const QJsonObject &request)
 {
     // Accept on the user's word (4 Dec 2026): an agent the user told to apply its proposals decides each
@@ -9832,11 +10131,13 @@ QJsonObject Shell::acceptProposalsCommand(const QJsonObject &request)
     if (userRequest.size() < 3) return invalid(QStringLiteral("user_request must quote the user's words asking to apply the proposals."));
     const QString root = QFileInfo(ShellUtils::docsRoot()).canonicalFilePath();
     if (root.isEmpty()) return Thoughts::syncCommandError(QStringLiteral("not_in_library"), QStringLiteral("The Thoughts Library is unavailable."));
-    QStringList hints;
-    for (const auto &value : request.value(QStringLiteral("sources")).toArray()) {
-        const QString source = value.toString();
-        if (!source.isEmpty()) hints.append(QFileInfo(source).isAbsolute() ? source : QDir(root).filePath(source));
-    }
+    // One lookup for the entire batch. A stale source hint can point to a
+    // disconnected or ignored copy, where the ID is free to recur.
+    QSet<QString> requested;
+    for (const auto &value : ids)
+        if (Thoughts::isValidAgentProposalId(value.toString())) requested.insert(value.toString());
+    const auto search = Thoughts::findManagedProposals(root, requested);
+    if (!search.readError.isEmpty()) return Thoughts::syncCommandError(QStringLiteral("read_failed"), search.readError);
     QJsonArray results;
     QStringList decidedPaths;
     int acceptedCount = 0;
@@ -9849,9 +10150,18 @@ QJsonObject Shell::acceptProposalsCommand(const QJsonObject &request)
             results.append(row);
             continue;
         }
-        const QString path = locateAgentProposal(root, id, hints);
+        const auto match = search.matches.value(id);
+        if (match.ambiguous) {
+            row.insert(QStringLiteral("state"), QStringLiteral("refused"));
+            row.insert(QStringLiteral("error_code"), QStringLiteral("duplicate_id"));
+            row.insert(QStringLiteral("message"), QStringLiteral("This proposal ID occurs in multiple Library sources."));
+            results.append(row);
+            continue;
+        }
+        // A previous decision in this batch can already have changed the file.
+        const QString path = match.path;
         QFile file(path);
-        if (path.isEmpty() || !file.open(QIODevice::ReadOnly)) {
+        if (!match.found || !file.open(QIODevice::ReadOnly)) {
             row.insert(QStringLiteral("state"), QStringLiteral("not_found"));
             row.insert(QStringLiteral("message"), QStringLiteral("No pending proposal with this id is in the Library: decided already (a move pair is decided with its other half), or removed."));
             results.append(row);
@@ -10034,6 +10344,9 @@ void Shell::backfillAgentConversations(const QJsonObject &projections)
     m_agentConversationBackfillRunning = false;
 }
 
+// Deletes one comment by the ID in its source marker, through the same
+// explicit Delete as the comment UI: it is recorded as user_deleted, its
+// marker leaves the source, and the next Sync sends the deletion.
 QJsonObject Shell::deleteCommentCommand(const QJsonObject &request)
 {
     const QSet<QString> allowed {QStringLiteral("schema_version"), QStringLiteral("command"), QStringLiteral("comment_id"),
@@ -10901,14 +11214,23 @@ void Shell::triggerFedoraSyncWithInitiationControl(const QString &initiationCont
     updatePdfSyncStatus();
 }
 
+void Shell::handleTabManualSyncState(int state, const QString &message, const QString &details)
+{
+    // Every tab forwards the same repository signal. Use one relay per
+    // window, chosen at delivery so closing or moving a tab needs no rewire.
+    if (m_tabs.isEmpty() || sender() != m_tabs.constFirst().part) return;
+    updateCommentsOverviewManualSyncState(state, message, details);
+}
+
 void Shell::updateCommentsOverviewManualSyncState(int state, const QString &message, const QString &details)
 {
     const bool wasSyncing = m_fedoraManualSyncState == 1;
     m_fedoraManualSyncState = state;
     if (m_reviewOverview) { m_reviewOverview->setSyncInProgress(state == 1); }
-    if (wasSyncing && state != 1) {
-        const QJsonObject projections = effectiveFedoraProjections();
-        for (const auto &tab : std::as_const(m_tabs)) { refreshSidebarReviewCards(tab.part, projections); }
+    const bool syncEnded = wasSyncing && state != 1;
+    const QJsonObject finalProjections = syncEnded ? effectiveFedoraProjections() : QJsonObject();
+    if (syncEnded) {
+        scheduleSidebarReviewCards(finalProjections);
         // A merge waiting for this Sync: once only, so a Sync that did not send the source shows why.
         if (m_mergeAfterSync) {
             const PendingCardMerge pending = *m_mergeAfterSync;
@@ -10932,9 +11254,9 @@ void Shell::updateCommentsOverviewManualSyncState(int state, const QString &mess
         updateSyncOperation(operationId, Thoughts::SyncOperationState::Running, QStringLiteral("downloading"), Thoughts::SyncStatusLabels::syncing());
     } else if (journalState && state == 2) {
         int unresolvedLinks = 0;
-        const QJsonObject projections = effectiveFedoraProjections();
+        const QJsonObject projections = syncEnded ? finalProjections : effectiveFedoraProjections();
         const QString target = QFileInfo(m_fedoraManualSyncTarget).completeBaseName();
-        for (auto it = projections.begin(); it != projections.end(); ++it) {
+        for (auto it = projections.constBegin(); it != projections.constEnd(); ++it) {
             if (!it.key().startsWith(QLatin1String("logical_comment\ncomments\n"))) continue;
             const QJsonObject comment = it.value().toObject();
             if (comment.value(QStringLiteral("deleted")).toBool() || !comment.value(QStringLiteral("parent_id")).toString().isEmpty()) continue;
@@ -14657,7 +14979,7 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     connect(part, SIGNAL(libraryRemovalFinished(QString, QString, QString, bool, QString)), this, SLOT(handleLibraryRemovalFinished(QString, QString, QString, bool, QString)));                           // clazy:exclude=old-style-connect
     connect(part, SIGNAL(fedoraProjectionsChanged(QJsonObject, qint64)), this, SLOT(updateCommentsOverviewFedoraProjections(QJsonObject, qint64)));                                                        // clazy:exclude=old-style-connect
     connect(part, SIGNAL(pendingChangesChanged(QJsonObject)), this, SLOT(updateCommentsOverviewPendingChanges(QJsonObject)));                                                                              // clazy:exclude=old-style-connect
-    connect(part, SIGNAL(fedoraManualSyncStateChanged(int, QString, QString)), this, SLOT(updateCommentsOverviewManualSyncState(int, QString, QString)));                                                  // clazy:exclude=old-style-connect
+    connect(part, SIGNAL(fedoraManualSyncStateChanged(int, QString, QString)), this, SLOT(handleTabManualSyncState(int, QString, QString)));                                                              // clazy:exclude=old-style-connect
     connect(part, SIGNAL(fedoraRemoteWorkFound(bool, QString)), this, SLOT(remoteWorkAnnounced(bool, QString))); // clazy:exclude=old-style-connect
     connect(part, SIGNAL(syncProgressChanged(QString, QString, qint64, qint64, QString)), this, SLOT(updateSyncOperationProgress(QString, QString, qint64, qint64, QString)));                             // clazy:exclude=old-style-connect
     connect(part, SIGNAL(syncTransferProgressChanged(QString, QJsonObject)), this, SLOT(updateSyncOperationTransferProgress(QString, QJsonObject)));                                                       // clazy:exclude=old-style-connect

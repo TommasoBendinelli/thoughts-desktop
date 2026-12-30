@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "sourcefoldermigration.h"
 
+#include "projectconfiguration.h"
 #include "sourceowner.h"
 #include "thoughtsplatform.h"
 
@@ -17,7 +18,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
-#include <QSaveFile>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -33,7 +33,9 @@ namespace Thoughts
 namespace
 {
 // The map itself stays as Fedora sent it wherever it is stored.
-const QStringList KeptKeys{QStringLiteral("source_folder_renames")};
+const QStringList KeptKeys{QStringLiteral("source_folder_renames"), QStringLiteral("default_folder_moves")};
+// What the migrations did, old names included.
+const QStringList Journals{SourceFolderMigration::JournalName, SourceFolderMigration::MovesJournalName, QStringLiteral("default-folder-migration.json")};
 
 QString sha256Hex(const QByteArray &bytes)
 {
@@ -52,8 +54,7 @@ std::optional<QByteArray> readFile(const QString &path)
 bool writeFile(const QString &path, const QByteArray &bytes)
 {
     const QFileDevice::Permissions permissions = QFileInfo::exists(path) ? QFile::permissions(path) : QFileDevice::Permissions();
-    QSaveFile file(path);
-    if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !Platform::replaceFileContents(path, bytes)) {
         return false;
     }
     if (permissions) {
@@ -132,9 +133,12 @@ SourceFolderRenames merged(const SourceFolderRenames &first, const SourceFolderR
 class Migrator
 {
 public:
-    Migrator(const SourceFolderMigration::Paths &paths, const SourceFolderRenames &renames)
+    // listOnly: changes nothing and collects the files it would change.
+    Migrator(const SourceFolderMigration::Paths &paths, const SourceFolderRenames &renames, bool listOnly = false)
         : m_paths(paths)
         , m_renames(renames)
+        , m_needle(!renames.isEmpty() && renames.first().oldName.startsWith(SourceOwner::ProjectsPrefix) ? SourceOwner::ProjectsPrefix : SourceFolderNames::Prefix)
+        , m_listOnly(listOnly)
     {
     }
 
@@ -232,12 +236,16 @@ public:
     bool rewriteFile(const QString &path)
     {
         const auto bytes = readFile(path);
-        if (!bytes || !bytes->contains("docs-")) {
+        if (!bytes || !bytes->contains(m_needle.toUtf8())) {
             return true;
         }
         qsizetype count = 0;
         const QByteArray rewritten = rewriteStored(*bytes, m_renames, &count);
         if (!count || rewritten == *bytes) {
+            return true;
+        }
+        if (m_listOnly) {
+            m_listed.append(path);
             return true;
         }
         if (!writeFile(path, rewritten)) {
@@ -257,8 +265,7 @@ public:
         while (walk.hasNext()) {
             const QString path = walk.next();
             const QString relative = QDir(directory).relativeFilePath(path);
-            // The journals record what the migrations did, old names included.
-            if (walk.fileName() == SourceFolderMigration::JournalName || walk.fileName() == QLatin1String("default-folder-migration.json")) {
+            if (Journals.contains(walk.fileName())) {
                 continue;
             }
             if (std::any_of(skippedDirectories.cbegin(), skippedDirectories.cend(), [&relative](const QString &skipped) {
@@ -289,16 +296,23 @@ public:
             }
             const QString newStem = sha256Hex(rewrittenPath.toUtf8());
             const QString local = directory.filePath(stem + QStringLiteral(".local"));
+            if (m_listOnly) {
+                m_listed.append(recordPath);
+                if (QFileInfo::exists(local)) {
+                    m_listed.append(local);
+                }
+                continue;
+            }
             const QString newLocal = directory.filePath(newStem + QStringLiteral(".local"));
             if (QFileInfo::exists(local)) {
                 QFile::remove(newLocal);
-                if (!QFile::rename(local, newLocal)) {
+                if (!Platform::withRetries([&] { return QFile::rename(local, newLocal); })) {
                     m_errors.append(QStringLiteral("%1 could not be renamed.").arg(local));
                     continue;
                 }
             }
             qsizetype count = 0;
-            if (!writeFile(directory.filePath(newStem + QStringLiteral(".json")), rewriteStored(*bytes, m_renames, &count)) || !QFile::remove(recordPath)) {
+            if (!writeFile(directory.filePath(newStem + QStringLiteral(".json")), rewriteStored(*bytes, m_renames, &count)) || !Platform::removeFile(recordPath)) {
                 m_errors.append(QStringLiteral("%1 could not be renamed.").arg(recordPath));
                 continue;
             }
@@ -328,6 +342,10 @@ public:
                 }
                 continue;
             }
+            if (m_listOnly) {
+                m_listed.append(file);
+                continue;
+            }
             const QString target = QDir(root).filePath(rewritten);
             if (QFileInfo::exists(target)) {
                 if (!sameFileContent(file, target)) {
@@ -335,7 +353,7 @@ public:
                     continue;
                 }
                 QFile::remove(file);
-            } else if (!QDir().mkpath(QFileInfo(target).absolutePath()) || !QFile::rename(file, target)) {
+            } else if (!QDir().mkpath(QFileInfo(target).absolutePath()) || !Platform::withRetries([&] { return QFile::rename(file, target); })) {
                 m_errors.append(QStringLiteral("%1 could not be moved.").arg(file));
                 continue;
             }
@@ -429,6 +447,12 @@ public:
         if (!QFileInfo(path).isFile() || QFileInfo(path).size() == 0) {
             return;
         }
+        if (m_listOnly) {
+            if (scanDatabase(path)) {
+                m_listed.append(path);
+            }
+            return;
+        }
         Database database(path);
         if (!database.db.open()) {
             m_errors.append(QStringLiteral("%1 could not be opened: %2").arg(path, database.db.lastError().text()));
@@ -448,8 +472,9 @@ public:
             for (const QString &column : table.columns) {
                 const QString quoted = QLatin1Char('"') + column + QLatin1Char('"');
                 QSqlQuery select(database.db);
-                select.prepare(QStringLiteral("SELECT %1, %2, typeof(%2) FROM %3 WHERE CAST(%2 AS TEXT) LIKE '%docs-%'")
+                select.prepare(QStringLiteral("SELECT %1, %2, typeof(%2) FROM %3 WHERE CAST(%2 AS TEXT) LIKE '%' || ? || '%'")
                                    .arg(table.withoutRowid ? QStringLiteral("NULL") : QStringLiteral("rowid"), quoted, quotedTable));
+                select.addBindValue(QString(m_needle));
                 if (!select.exec()) {
                     continue;
                 }
@@ -573,7 +598,7 @@ public:
     qint64 scanFile(const QString &path) const
     {
         const auto bytes = readFile(path);
-        return bytes && bytes->contains("docs-") ? oldCount(*bytes, m_renames) : 0;
+        return bytes && bytes->contains(m_needle.toUtf8()) ? oldCount(*bytes, m_renames) : 0;
     }
     qint64 scanDatabase(const QString &path) const
     {
@@ -588,7 +613,8 @@ public:
         for (const TableInfo &table : tables(database.db)) {
             for (const QString &column : table.columns) {
                 QSqlQuery select(database.db);
-                select.prepare(QStringLiteral("SELECT CAST(\"%1\" AS BLOB) FROM \"%2\" WHERE CAST(\"%1\" AS TEXT) LIKE '%docs-%'").arg(column, table.name));
+                select.prepare(QStringLiteral("SELECT CAST(\"%1\" AS BLOB) FROM \"%2\" WHERE CAST(\"%1\" AS TEXT) LIKE '%' || ? || '%'").arg(column, table.name));
+                select.addBindValue(QString(m_needle));
                 if (!select.exec()) {
                     continue;
                 }
@@ -617,6 +643,10 @@ public:
         }
         return result;
     }
+    const QStringList &listed() const
+    {
+        return m_listed;
+    }
     const QStringList &errors() const
     {
         return m_errors;
@@ -634,6 +664,9 @@ private:
 
     const SourceFolderMigration::Paths &m_paths;
     const SourceFolderRenames &m_renames;
+    const QLatin1StringView m_needle; // in every old name
+    const bool m_listOnly;
+    QStringList m_listed;
     QStringList m_errors;
     QJsonObject m_files;
     QJsonObject m_databases;
@@ -712,7 +745,7 @@ bool SourceFolderMigration::needed(const QJsonObject &librarySnapshot) const
 QStringList SourceFolderMigration::declaredFolders() const
 {
     QStringList result;
-    for (const QString &manifest : DefaultFolderLocation::manifestPaths(m_paths.docsRoot)) {
+    for (const QString &manifest : ProjectConfiguration::manifestPaths(m_paths.docsRoot)) {
         const auto bytes = readFile(manifest);
         if (!bytes) {
             continue;
@@ -776,6 +809,183 @@ SourceFolderMigration::DocumentSyncCheck SourceFolderMigration::documentSyncChec
         *askedKey = catalogueKey;
     }
     return DocumentSyncCheck::AskFedora;
+}
+
+SourceFolderMigration::StateRewrite SourceFolderMigration::rewriteState(const Paths &paths, const SourceFolderRenames &renames, bool listOnly)
+{
+    StateRewrite result;
+    Migrator migrator(paths, renames, listOnly);
+    const QDir docs(paths.docsRoot);
+    const QString cataloguePath = docs.filePath(QStringLiteral(".thoughts/library-projects.json"));
+
+    // Step 4: rule P on every local record of source paths and folder names.
+    const QStringList stateRoots = migrator.stateRoots();
+    for (const QString &stateRoot : stateRoots) {
+        // source-publication.json (bases, pending publication, materialized
+        // sources, conflicts), repository.json, source-comment-snapshot.json,
+        // render statuses, the dependency graph...
+        migrator.rewriteFiles(stateRoot, {QStringLiteral("*.json")}, false);
+        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("source-comment-journal")), {QStringLiteral("*.json")}, true);
+        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("comment-sidecar-pending")),
+                              {QStringLiteral("*.json"), QStringLiteral("*.jsonl"), QStringLiteral("*.journal")}, true);
+        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("build-runs")), {QStringLiteral("*.json")}, true);
+        migrator.renameMergeRecoveries(stateRoot);
+        migrator.moveConflictFiles(stateRoot);
+        // desktop-sync.sqlite, repository projections, the review query index,
+        // current annotations. sync-operations.sqlite is the Sync history.
+        const QDir directory(stateRoot);
+        for (const QString &name : directory.entryList({QStringLiteral("*.sqlite")}, QDir::Files, QDir::Name)) {
+            if (name != QLatin1String("sync-operations.sqlite")) {
+                migrator.rewriteDatabase(directory.filePath(name));
+            }
+        }
+        migrator.rewriteDatabase(directory.filePath(QStringLiteral(".runtime/current-annotations.sqlite")));
+    }
+    if (!paths.thoughtsDataRoot.isEmpty()) {
+        migrator.rewriteFile(QDir(paths.thoughtsDataRoot).filePath(QStringLiteral("source-manifest.json")));
+        migrator.rewriteFile(QDir(paths.thoughtsDataRoot).filePath(QStringLiteral("source-sync-state.json")));
+    }
+    // The Library catalogue (pending operations, generated_manifests keys;
+    // source_folder_renames stays), document identities, the Sources
+    // inventory, link records.
+    migrator.rewriteFiles(docs.filePath(QStringLiteral(".thoughts")), {QStringLiteral("*.json")}, false);
+    migrator.rewriteFiles(docs.filePath(QStringLiteral("comments")), {QStringLiteral("*.json"), QStringLiteral("*.jsonl")}, true);
+    migrator.rewriteFiles(docs.filePath(QStringLiteral("reviews")), {QStringLiteral("*.json"), QStringLiteral("*.jsonl")}, true,
+                          {QStringLiteral("objects"), QStringLiteral("source-objects")});
+    migrator.rewriteFiles(docs.filePath(QStringLiteral("library")), {QStringLiteral("*.json")}, false);
+    // current_pdfs/.thoughts-source-index.json is left alone: it belongs to
+    // Fedora's published generation (a read-only stage whose SHA-256 the
+    // generation records). Fedora rewrote its own index, and this Sync
+    // installs that generation.
+
+    // The local Project manifests, as Fedora rewrote its own. A copy this
+    // computer installed or wrote itself stays recorded as its own.
+    QHash<QString, QPair<QString, QString>> manifestDigests; // relative path -> (old, new) SHA-256
+    for (const QString &manifest : ProjectConfiguration::manifestPaths(paths.docsRoot)) {
+        const auto before = readFile(manifest);
+        migrator.rewriteFile(manifest);
+        const auto after = readFile(manifest);
+        if (before && after && *before != *after) {
+            manifestDigests.insert(docs.relativeFilePath(manifest), {sha256Hex(*before), sha256Hex(*after)});
+        }
+    }
+    // Folder manifests of the renamed folders, and the import receipt that
+    // marks an untouched provisional one.
+    for (const SourceFolderRename &rename : renames) {
+        const QString folder = docs.filePath(rename.newName);
+        const QString manifest = QDir(folder).filePath(QStringLiteral("thoughts-project.json"));
+        const auto before = readFile(manifest);
+        migrator.rewriteFile(manifest);
+        const auto after = readFile(manifest);
+        if (!before || !after || *before == *after) {
+            continue;
+        }
+        const QString receiptPath = QDir(folder).filePath(QStringLiteral(".thoughts-import.json"));
+        if (const auto receiptBytes = readFile(receiptPath)) {
+            QJsonObject receipt = QJsonDocument::fromJson(*receiptBytes).object();
+            if (receipt.value(QStringLiteral("manifest_sha256")).toString() == sha256Hex(*before)) {
+                receipt.insert(QStringLiteral("manifest_sha256"), sha256Hex(*after));
+                writeFile(receiptPath, QJsonDocument(receipt).toJson());
+            }
+        }
+    }
+    if (!manifestDigests.isEmpty()) {
+        const auto bytes = readFile(cataloguePath);
+        QJsonObject catalogue = bytes ? QJsonDocument::fromJson(*bytes).object() : QJsonObject();
+        QJsonObject generated = catalogue.value(QStringLiteral("generated_manifests")).toObject();
+        bool changed = false;
+        for (auto it = manifestDigests.cbegin(); it != manifestDigests.cend(); ++it) {
+            if (generated.value(it.key()).toString() == it.value().first) {
+                generated.insert(it.key(), it.value().second);
+                changed = true;
+            }
+        }
+        if (changed) {
+            catalogue.insert(QStringLiteral("generated_manifests"), generated);
+            if (!writeFile(cataloguePath, QJsonDocument(catalogue).toJson())) {
+                result.errors.append(QStringLiteral("%1 could not be rewritten.").arg(cataloguePath));
+                return result;
+            }
+        }
+    }
+
+    if (listOnly) {
+        result.files = migrator.listed();
+        return result;
+    }
+
+    // Step 5: rebuildable caches keyed by path.
+    QJsonObject &report = result.report;
+    const QString locationIndex = docs.filePath(QStringLiteral(".runtime/source-location-index.json"));
+    if (QFileInfo::exists(locationIndex) && QFile::remove(locationIndex)) {
+        report.insert(QStringLiteral("source_location_index_dropped"), true);
+    }
+    // HTML editions (Fedora's, verified by SHA-256) list their PDF's source
+    // files; the rebuild after the rename publishes new ones, and the HTML
+    // view downloads them again.
+    for (const QString &stateRoot : stateRoots) {
+        QDir editions(QDir(stateRoot).filePath(QStringLiteral("html-editions")));
+        if (editions.exists() && editions.removeRecursively()) {
+            report.insert(QStringLiteral("html_editions_dropped"), true);
+        }
+    }
+    if (!paths.applicationDataRoot.isEmpty()) {
+        if (const qint64 dropped = migrator.dropSearchRows(QDir(paths.applicationDataRoot).filePath(QStringLiteral("library-search.sqlite")))) {
+            report.insert(QStringLiteral("library_search_rows_dropped"), dropped);
+        }
+    }
+    const QJsonObject changes = migrator.report();
+    for (auto it = changes.constBegin(); it != changes.constEnd(); ++it) {
+        report.insert(it.key(), it.value());
+    }
+    result.errors = migrator.errors();
+    result.changed = migrator.changed();
+    return result;
+}
+
+QJsonObject SourceFolderMigration::remainingOldNames(const Paths &paths, const SourceFolderRenames &renames)
+{
+    QJsonObject report;
+    const Migrator migrator(paths, renames);
+    const QStringList stateRoots = migrator.stateRoots();
+    const QDir docs(paths.docsRoot);
+    QJsonObject remaining;
+    qint64 remainingTotal = 0;
+    const auto scanFiles = [&](const QString &directory, const QStringList &filters) {
+        if (!QFileInfo(directory).isDir()) {
+            return;
+        }
+        QDirIterator walk(directory, filters, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
+        while (walk.hasNext()) {
+            const QString path = walk.next();
+            if (Journals.contains(walk.fileName())) {
+                continue;
+            }
+            if (const qint64 count = migrator.scanFile(path)) {
+                remaining.insert(path, count);
+                remainingTotal += count;
+            }
+        }
+    };
+    for (const QString &stateRoot : stateRoots) {
+        scanFiles(stateRoot, {QStringLiteral("*.json")});
+        const QDir directory(stateRoot);
+        for (const QString &name : directory.entryList({QStringLiteral("*.sqlite")}, QDir::Files, QDir::Name)) {
+            if (name == QLatin1String("sync-operations.sqlite")) {
+                continue;
+            }
+            if (const qint64 count = migrator.scanDatabase(directory.filePath(name))) {
+                remaining.insert(directory.filePath(name), count);
+                remainingTotal += count;
+            }
+        }
+    }
+    scanFiles(docs.filePath(QStringLiteral(".thoughts")), {QStringLiteral("*.json")});
+    report.insert(QStringLiteral("remaining_old_names"), remainingTotal);
+    if (!remaining.isEmpty()) {
+        report.insert(QStringLiteral("remaining"), remaining);
+    }
+    return report;
 }
 
 SourceFolderMigration::Result SourceFolderMigration::run(const SourceFolderRenames &fedoraRenames)
@@ -866,161 +1076,21 @@ SourceFolderMigration::Result SourceFolderMigration::run(const SourceFolderRenam
     value.insert(QStringLiteral("updated_at"), now());
     writeFile(journalPath(), QJsonDocument(value).toJson());
 
-    // Step 4: rule P on every local record of source paths and folder names.
-    const QStringList stateRoots = migrator.stateRoots();
-    for (const QString &stateRoot : stateRoots) {
-        // source-publication.json (bases, pending publication, materialized
-        // sources, conflicts), repository.json, source-comment-snapshot.json,
-        // render statuses, the dependency graph...
-        migrator.rewriteFiles(stateRoot, {QStringLiteral("*.json")}, false);
-        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("source-comment-journal")), {QStringLiteral("*.json")}, true);
-        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("comment-sidecar-pending")),
-                              {QStringLiteral("*.json"), QStringLiteral("*.jsonl"), QStringLiteral("*.journal")}, true);
-        migrator.rewriteFiles(QDir(stateRoot).filePath(QStringLiteral("build-runs")), {QStringLiteral("*.json")}, true);
-        migrator.renameMergeRecoveries(stateRoot);
-        migrator.moveConflictFiles(stateRoot);
-        // desktop-sync.sqlite, repository projections, the review query index,
-        // current annotations. sync-operations.sqlite is the Sync history.
-        const QDir directory(stateRoot);
-        for (const QString &name : directory.entryList({QStringLiteral("*.sqlite")}, QDir::Files, QDir::Name)) {
-            if (name != QLatin1String("sync-operations.sqlite")) {
-                migrator.rewriteDatabase(directory.filePath(name));
-            }
-        }
-        migrator.rewriteDatabase(directory.filePath(QStringLiteral(".runtime/current-annotations.sqlite")));
+    // Steps 4 and 5.
+    const StateRewrite rewritten = rewriteState(m_paths, renames);
+    QJsonObject report = rewritten.report;
+    if (const QJsonObject folders = migrator.report(); !folders.isEmpty()) {
+        report.insert(QStringLiteral("folders"), folders.value(QStringLiteral("folders")));
     }
-    if (!m_paths.thoughtsDataRoot.isEmpty()) {
-        migrator.rewriteFile(QDir(m_paths.thoughtsDataRoot).filePath(QStringLiteral("source-manifest.json")));
-        migrator.rewriteFile(QDir(m_paths.thoughtsDataRoot).filePath(QStringLiteral("source-sync-state.json")));
-    }
-    // The Library catalogue (pending operations, generated_manifests keys;
-    // source_folder_renames stays), document identities, the Sources
-    // inventory, link records.
-    migrator.rewriteFiles(docs.filePath(QStringLiteral(".thoughts")), {QStringLiteral("*.json")}, false);
-    migrator.rewriteFiles(docs.filePath(QStringLiteral("comments")), {QStringLiteral("*.json"), QStringLiteral("*.jsonl")}, true);
-    migrator.rewriteFiles(docs.filePath(QStringLiteral("reviews")), {QStringLiteral("*.json"), QStringLiteral("*.jsonl")}, true,
-                          {QStringLiteral("objects"), QStringLiteral("source-objects")});
-    migrator.rewriteFiles(docs.filePath(QStringLiteral("library")), {QStringLiteral("*.json")}, false);
-    // current_pdfs/.thoughts-source-index.json is left alone: it belongs to
-    // Fedora's published generation (a read-only stage whose SHA-256 the
-    // generation records). Fedora rewrote its own index, and this Sync
-    // installs that generation.
-
-    // The local Project manifests, as Fedora rewrote its own. A copy this
-    // computer installed or wrote itself stays recorded as its own.
-    QHash<QString, QPair<QString, QString>> manifestDigests; // relative path -> (old, new) SHA-256
-    for (const QString &manifest : DefaultFolderLocation::manifestPaths(m_paths.docsRoot)) {
-        const auto before = readFile(manifest);
-        migrator.rewriteFile(manifest);
-        const auto after = readFile(manifest);
-        if (before && after && *before != *after) {
-            manifestDigests.insert(docs.relativeFilePath(manifest), {sha256Hex(*before), sha256Hex(*after)});
-        }
-    }
-    // Folder manifests of the renamed folders, and the import receipt that
-    // marks an untouched provisional one.
-    for (const SourceFolderRename &rename : renames) {
-        const QString folder = docs.filePath(rename.newName);
-        const QString manifest = QDir(folder).filePath(QStringLiteral("thoughts-project.json"));
-        const auto before = readFile(manifest);
-        migrator.rewriteFile(manifest);
-        const auto after = readFile(manifest);
-        if (!before || !after || *before == *after) {
-            continue;
-        }
-        const QString receiptPath = QDir(folder).filePath(QStringLiteral(".thoughts-import.json"));
-        if (const auto receiptBytes = readFile(receiptPath)) {
-            QJsonObject receipt = QJsonDocument::fromJson(*receiptBytes).object();
-            if (receipt.value(QStringLiteral("manifest_sha256")).toString() == sha256Hex(*before)) {
-                receipt.insert(QStringLiteral("manifest_sha256"), sha256Hex(*after));
-                writeFile(receiptPath, QJsonDocument(receipt).toJson());
-            }
-        }
-    }
-    if (!manifestDigests.isEmpty()) {
-        const auto bytes = readFile(cataloguePath);
-        QJsonObject catalogue = bytes ? QJsonDocument::fromJson(*bytes).object() : QJsonObject();
-        QJsonObject generated = catalogue.value(QStringLiteral("generated_manifests")).toObject();
-        bool changed = false;
-        for (auto it = manifestDigests.cbegin(); it != manifestDigests.cend(); ++it) {
-            if (generated.value(it.key()).toString() == it.value().first) {
-                generated.insert(it.key(), it.value().second);
-                changed = true;
-            }
-        }
-        if (changed) {
-            catalogue.insert(QStringLiteral("generated_manifests"), generated);
-            if (!writeFile(cataloguePath, QJsonDocument(catalogue).toJson())) {
-                return fail(QStringLiteral("The source folder rename could not update the project catalogue."), cataloguePath);
-            }
-        }
-    }
-
-    // Step 5: rebuildable caches keyed by path.
-    QJsonObject report;
-    const QString locationIndex = docs.filePath(QStringLiteral(".runtime/source-location-index.json"));
-    if (QFileInfo::exists(locationIndex) && QFile::remove(locationIndex)) {
-        report.insert(QStringLiteral("source_location_index_dropped"), true);
-    }
-    // HTML editions (Fedora's, verified by SHA-256) list their PDF's source
-    // files; the rebuild after the rename publishes new ones, and the HTML
-    // view downloads them again.
-    for (const QString &stateRoot : stateRoots) {
-        QDir editions(QDir(stateRoot).filePath(QStringLiteral("html-editions")));
-        if (editions.exists() && editions.removeRecursively()) {
-            report.insert(QStringLiteral("html_editions_dropped"), true);
-        }
-    }
-    if (!m_paths.applicationDataRoot.isEmpty()) {
-        if (const qint64 dropped = migrator.dropSearchRows(QDir(m_paths.applicationDataRoot).filePath(QStringLiteral("library-search.sqlite")))) {
-            report.insert(QStringLiteral("library_search_rows_dropped"), dropped);
-        }
-    }
-    const QJsonObject changes = migrator.report();
-    for (auto it = changes.constBegin(); it != changes.constEnd(); ++it) {
-        report.insert(it.key(), it.value());
-    }
-    if (!migrator.errors().isEmpty()) {
+    if (!rewritten.errors.isEmpty()) {
         value.insert(QStringLiteral("report"), report);
-        return fail(QStringLiteral("The source folder rename could not update this computer's Sync records."), migrator.errors().join(QLatin1Char('\n')));
+        return fail(QStringLiteral("The source folder rename could not update this computer's Sync records."), rewritten.errors.join(QLatin1Char('\n')));
     }
 
     // Step 6: the final scan.
-    QJsonObject remaining;
-    qint64 remainingTotal = 0;
-    const auto scanFiles = [&](const QString &directory, const QStringList &filters) {
-        if (!QFileInfo(directory).isDir()) {
-            return;
-        }
-        QDirIterator walk(directory, filters, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
-        while (walk.hasNext()) {
-            const QString path = walk.next();
-            if (walk.fileName() == JournalName || walk.fileName() == QLatin1String("default-folder-migration.json")) {
-                continue;
-            }
-            if (const qint64 count = migrator.scanFile(path)) {
-                remaining.insert(path, count);
-                remainingTotal += count;
-            }
-        }
-    };
-    for (const QString &stateRoot : stateRoots) {
-        scanFiles(stateRoot, {QStringLiteral("*.json")});
-        const QDir directory(stateRoot);
-        for (const QString &name : directory.entryList({QStringLiteral("*.sqlite")}, QDir::Files, QDir::Name)) {
-            if (name == QLatin1String("sync-operations.sqlite")) {
-                continue;
-            }
-            if (const qint64 count = migrator.scanDatabase(directory.filePath(name))) {
-                remaining.insert(directory.filePath(name), count);
-                remainingTotal += count;
-            }
-        }
-    }
-    scanFiles(docs.filePath(QStringLiteral(".thoughts")), {QStringLiteral("*.json")});
-    report.insert(QStringLiteral("remaining_old_names"), remainingTotal);
-    if (!remaining.isEmpty()) {
-        report.insert(QStringLiteral("remaining"), remaining);
+    const QJsonObject remaining = remainingOldNames(m_paths, renames);
+    for (auto it = remaining.constBegin(); it != remaining.constEnd(); ++it) {
+        report.insert(it.key(), it.value());
     }
     QStringList left;
     for (const SourceFolderRename &rename : renames) {
@@ -1034,7 +1104,7 @@ SourceFolderMigration::Result SourceFolderMigration::run(const SourceFolderRenam
         return fail(QStringLiteral("A source folder could not be renamed."), left.join(QLatin1Char('\n')));
     }
 
-    result.migrated = migrator.changed();
+    result.migrated = migrator.changed() || rewritten.changed;
     result.report = report;
     value.insert(QStringLiteral("phase"), QStringLiteral("done"));
     value.insert(QStringLiteral("finished_at"), now());

@@ -262,6 +262,11 @@ public:
     OKULARPART_EXPORT bool publishAcceptedSources(const QStringList &paths, const QString &traceId = QString());
     void publishNewSourceDocument(const QString &project, const QString &buildTarget, const QString &traceId = QString());
     OKULARPART_EXPORT QJsonObject buildActivity(const QString &target) const;
+    struct DocumentBuildStatus {
+        QJsonObject activity;
+        QJsonObject renderStatus;
+    };
+    QHash<QString, DocumentBuildStatus> documentBuildStatuses(const QStringList &targets) const;
     QJsonObject sourcePublicationActivity() const;
     QVariantMap sourceTrackingDiagnostics() const;
     OKULARPART_EXPORT QJsonObject renderStatus(const QString &target);
@@ -310,6 +315,7 @@ public:
     // first of them and remoteWorkFound announces the Sync that fetches the new PDFs.
     OKULARPART_EXPORT QJsonArray pendingServerBuilds() const;
     // Whether the server refused a queued PDF import for good (see the definition).
+    static bool hiddenByIgnoreRule(const QByteArray &body);
     OKULARPART_EXPORT static bool importRefusedForGood(int status, const QByteArray &body, bool importStep);
     // A finished Sync's warning: "pdf_build_failed" when the sources were synced and the server
     // could not build a PDF. Empty while a Sync runs and after one without warnings.
@@ -427,6 +433,10 @@ private:
         QStringList providerErrors;
         // Queued PDF imports the server refused for good in this Sync, one line each (dropRefusedImport).
         QStringList refusedImports;
+        bool otherChangeRefused = false; // refusedImports also names another refused Project change
+        // The server took back moving the source folders, and this computer has followed
+        // (FolderMoveMigration::Check::Undone): sources and Project changes stay as they are.
+        bool sourcesStopped = false;
         qint64 publishedSourceFrontier = -1;
         qint64 renderCheckedSourceFrontier = -1;
         QJsonObject serverState;
@@ -562,7 +572,7 @@ private:
     void retryGlobalReaderPlanWithoutPdfDelta(const QString &message);
     void retryTargetReaderPlanWithoutPdfDelta(const QString &target, const QJsonObject &publication, const QString &message);
     bool recordVerifiedReaderObject(const QString &path, const QString &sha256, qint64 size, const QString &kind, const QString &role = QString(), const QString &publication = QString());
-    bool recordActivatedReaderGenerationObjects(const QJsonObject &library);
+    OKULARPART_EXPORT bool recordActivatedReaderGenerationObjects(const QJsonObject &library);
     Q_INVOKABLE void markGlobalReaderCacheCurrent();
     void pullLibraryWithReaderPlan();
     void applyTraceId(const QString &traceId);
@@ -613,7 +623,7 @@ private:
     OKULARPART_EXPORT void beginManualSync(const QString &target, bool conditionalRenderCheck, const QString &traceId);
     void continueManualSyncAfterOverleaf();
     void synchronizeLibraryProjects();
-    void dropRefusedImport(const QJsonObject &operation, const QString &reason);
+    void dropRefusedImport(const QJsonObject &operation, const QString &reason, const QByteArray &body = {});
     // The default-folder rename (documents/ -> default/): runs the local
     // migration when Fedora's catalogue shows it migrated, or when a previous
     // run was interrupted; reloads this repository's in-memory state after it.
@@ -628,6 +638,13 @@ private:
     // interrupted run; reloads the in-memory state after it.
     bool migrateSourceFoldersIfNeeded(const Thoughts::SourceFolderRenames &renames, QString *error, QString *details);
     bool runSourceFolderMigration(const Thoughts::SourceFolderRenames &renames, QString *error, QString *details);
+    // The migration to one kind of folder (foldermovemigration.h): follows the server's
+    // default_folder_moves, or records in this Sync that the server took them back.
+    bool followFolderMoves(const QJsonObject &librarySnapshot, QString *error, QString *details);
+    bool runFolderMoveMigration(const QJsonObject &librarySnapshot, QString *error, QString *details);
+    // Around a change of the folders and the state that names them.
+    void stopSourceStateWriters();
+    bool reloadSourceState(const Thoughts::SourceFolderRenames &renames, QString *error, QString *details);
     bool m_overleafSyncRunning = false;
     QString m_sourceReconciliationProgram;
     void scheduleManualSyncAdvance(int delayMs = 0);
@@ -786,6 +803,7 @@ private:
     bool m_projectSyncReady = false;
     bool m_projectSyncRunning = false;
     bool m_defaultFolderMigrationChecked = false;
+    bool m_projectCatalogueRead = false; // in this Sync
     // The stored catalogue (SourceFolderMigration::catalogueKey) for which a
     // document Sync already asked Fedora about old folder names in this run.
     QString m_folderNamesAskedCatalogue;

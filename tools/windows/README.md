@@ -51,7 +51,7 @@ Each Windows release is a GitHub Release of the desktop repository it was built 
 
 ### Updates
 
-Thoughts checks for a newer release 30 seconds after it starts, at most once a day, and asks before downloading. **Help › Check for Updates…** checks at once.
+Thoughts checks for a newer release 30 seconds after it starts, at most once in 20 hours, downloads it in the background and asks before it installs it (**Install and Restart** or **Later**). It never installs by itself. **Help › Check for Updates…** checks at once.
 
 - The installer it downloads is checked against the release's SHA-256.
 - Thoughts closes, the installer replaces the program files, and Thoughts opens again.
@@ -77,7 +77,7 @@ python3 tools/windows/release.py --no-publish   # only builds the installer
 - The build runs on a Linux builder, not on the Mac. It is cross-compiled with clang-cl against KDE Craft's Windows libraries; see `tools/windows/cross/README.md`.
 - The release goes to `TommasoBendinelli/thoughts-desktop` unless `--repository` or `THOUGHTS_RELEASE_REPOSITORY` names another; the installer checks that repository for updates.
 - Before the installer is packed, its files are scanned for personal or private strings (`tools/release_scan.py`: home folders, tailnet hosts, keys, tokens, and your own markers from `~/.config/thoughts/release-private-patterns.txt`). A hit stops a published release. The scan runs on the builder with your markers and the generic hits you accept (`~/.config/thoughts/release-accepted.txt`), which the script copies there; a marker is never accepted. The programs are built with neutral source paths (`src\…`, `wincross\…`), so the builder's folder does not show up.
-- The release notes default to the commit subjects since the previous release.
+- The release notes default to the commit subjects since the previous release; `--notes "$(cat FILE)"` gives others. Thoughts shows them as plain text and only the first 1200 characters, so what everyone must read comes first.
 - The installer is kept in `~/.cache/thoughts-windows-releases`.
 
 The rest of this guide builds Thoughts from source on the PC instead.

@@ -24,10 +24,7 @@ class DocumentBuildSelection {
 public:
     static QString managedPdfSource(const QString &root, const QString &owner, const QString &filename) {
         const auto configuration = ProjectConfiguration::find(root, owner);
-        const auto projectKey = configuration.value(QStringLiteral("id")).toString();
-        if (projectKey.isEmpty()) return {};
-        const auto folder = ProjectConfiguration::defaultFolderPath(configuration);
-        return QStringLiteral("../") + (folder.isEmpty() ? DefaultFolderLocation::ofProject(root, projectKey) : folder) + QLatin1Char('/') + filename;
+        return configuration.isEmpty() ? QString() : ProjectConfiguration::pdfSource(configuration, owner, filename);
     }
     static QJsonObject uniformStorage(QJsonObject manifest) {
         manifest.insert(QStringLiteral("schema_version"), 4);
@@ -76,7 +73,8 @@ public:
             ids.insert(id);
             QString alias;
             if (format == QLatin1String("pdf")) {
-                if (!QRegularExpression(QStringLiteral("^\\.\\./\\.thoughts/projects/[a-f0-9]{64}/(default|documents)/[A-Za-z0-9][A-Za-z0-9_.-]*\\.pdf$")).match(source).hasMatch()) return fail();
+                // In the default folder (version 5), or directly in this or another docs-* folder (version 6).
+                if (!QRegularExpression(QStringLiteral("^(\\.\\./(\\.thoughts/projects/[a-f0-9]{64}/(default|documents)|docs-[A-Za-z0-9_.-]+)/)?[A-Za-z0-9][A-Za-z0-9_.-]*\\.pdf$")).match(source).hasMatch()) return fail();
                 const auto filename = QFileInfo(source).fileName();
                 alias = QStringLiteral("third_party/") + filename;
                 entry.insert(QStringLiteral("filename"), filename);
@@ -308,8 +306,8 @@ public:
         }
         QJsonArray result;
         const QString manifestPath = project.filePath(QStringLiteral("thoughts-project.json"));
-        // A default folder offers its Markdown and LaTeX documents; its PDFs are declared on import.
-        const auto manifest = folderManifest(manifestPath, !SourceOwner::isDefaultFolder(owner), error);
+        // A folder offers its Markdown and LaTeX documents; imported PDFs are declared on import.
+        const auto manifest = folderManifest(manifestPath, false, error);
         const bool explicitManifest = manifest.value(QStringLiteral("schema_version")).toInt() >= 2 || QFileInfo::exists(manifestPath);
         if (manifest.isEmpty()) return {};
         QSet<QString> known;
@@ -385,7 +383,7 @@ public:
             && (options.contains(QStringLiteral("selected_documents")) ? options.value(QStringLiteral("selected_documents")).toArray().contains(id) : entry.value(QStringLiteral("default_selected")).toBool());
     }
     static QString rawWrite(const QString &path, QJsonObject value) {
-        if (value.value(QStringLiteral("schema_version")).toInt() == 5) return ProjectConfiguration::save(path, value);
+        if (value.value(QStringLiteral("schema_version")).toInt() >= 5) return ProjectConfiguration::save(path, value);
         if (!path.endsWith(QLatin1String("/thoughts-project.json"))) return QObject::tr("Unsupported Project settings path.");
         const auto [root, owner] = folderLocation(path);
         QString configurationPath, error;

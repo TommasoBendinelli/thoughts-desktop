@@ -1,0 +1,16 @@
+IMPORTANT: install this version on every computer before the date you have been told. Then open Thoughts and press Sync once.
+
+On that date the server changes how Projects store their files. Older versions of Thoughts cannot read your Library after that. This version works before and after the change, so please install it now. Please also update Thoughts on your phone.
+
+What you will notice
+- On that date the server is off for about 15 minutes. You can go on working. Your changes are kept and sent later.
+- Your first Sync after that moves files on your computer into the folders of their Projects. Thoughts makes a copy of them first.
+- On Windows, close the files of your Library in other programs before that Sync. If one is open, Thoughts names it and changes nothing.
+
+If you update later
+- Sync shows an error until you update. Your changes stay on your computer.
+- Do not delete, move or reinstall anything. Install this version, open Thoughts and press Sync.
+
+Also new
+- Review: the note before a card is gone. Drafts you already wrote are kept.
+- Sync needs less work when several windows are open.

@@ -132,11 +132,46 @@ struct SourceOwner {
         }
         return path.left(19 + HashLength + 1) + LegacyDefaultSegment + path.mid(DefaultFolderLength);
     }
-    // ^\.thoughts/projects/[0-9a-f]{64}/(default|documents)/thoughts-project\.json$
+    // Where a version 6 Project's manifest lives: in no source folder
+    // (docs/one-folder-kind.md of the server).
+    static QString projectManifest(const QString &hash)
+    {
+        return ProjectsPrefix + hash + QStringLiteral("/thoughts-project.json");
+    }
+    // ^\.thoughts/projects/[0-9a-f]{64}/thoughts-project\.json$
+    static bool isProjectManifest(const QString &path)
+    {
+        return path.startsWith(ProjectsPrefix) && isLowerHex(QStringView(path).mid(19, HashLength))
+            && QStringView(path).mid(19 + HashLength) == u"/thoughts-project.json";
+    }
+    // A Project manifest, of version 5 (in the default folder) or version 6:
+    // ^\.thoughts/projects/[0-9a-f]{64}/((default|documents)/)?thoughts-project\.json$
     static bool isManifestPath(const QString &path)
     {
         const qsizetype length = defaultFolderPrefixLength(path);
-        return length && QStringView(path).mid(length) == u"/thoughts-project.json";
+        return length ? QStringView(path).mid(length) == u"/thoughts-project.json" : isProjectManifest(path);
+    }
+    // A PDF directly in a docs-* folder, where a version 6 Project keeps its
+    // imported PDFs. An ordinary file has the same form: only the manifest tells.
+    static bool isFolderPdf(const QString &path)
+    {
+        const qsizetype slash = path.indexOf(QLatin1Char('/'));
+        return slash > 0 && isConnectedFolder(QStringView(path).left(slash)) && isPdfFilename(QStringView(path).mid(slash + 1));
+    }
+    // ^[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf$
+    static bool isPdfFilename(QStringView value)
+    {
+        if (value.size() < 5 || !value.endsWith(u".pdf")) {
+            return false;
+        }
+        for (qsizetype index = 0; index < value.size(); ++index) {
+            const char16_t c = value.at(index).unicode();
+            const bool alphanumeric = (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9');
+            if (!alphanumeric && (index == 0 || (c != u'_' && c != u'.' && c != u'-'))) {
+                return false;
+            }
+        }
+        return true;
     }
     // The Library PDF of a LaTeX or Markdown document in a default folder
     // (spec Rule 2): document_ + 20 hex of SHA-256(owner/relative) + .pdf.
@@ -336,23 +371,6 @@ struct DefaultFolderLocation {
     static QString ofProject(const QString &root, const QString &projectId)
     {
         return of(root, SourceOwner::projectHash(projectId));
-    }
-    // The Project manifest files under root: <hash>/default first, then
-    // <hash>/documents, by directory name.
-    static QStringList manifestPaths(const QString &root)
-    {
-        QStringList result;
-        const QDir projects(projectsDirectory(root));
-        for (const QString &name : projects.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
-            for (const QLatin1StringView segment : {SourceOwner::DefaultSegment, SourceOwner::LegacyDefaultSegment}) {
-                const QString candidate = projects.filePath(name + QLatin1Char('/') + segment + QStringLiteral("/thoughts-project.json"));
-                if (QFileInfo::exists(candidate)) {
-                    result.append(candidate);
-                    break;
-                }
-            }
-        }
-        return result;
     }
 };
 }
