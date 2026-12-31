@@ -383,7 +383,7 @@ DEFAULTS = {
     "codex_queue_wait_seconds": 45,
     "codex_timeout_seconds": 900,
     # OpenCode on this machine: the sessions in this section of its sidebar are offered on the phone (New session). A
-    # page sent to one is posted into it whole, words and picture, since OpenCode sessions have no Thoughts tools.
+    # page sent to one is posted into it whole, words and picture, and asks for its answer as an agent note.
     "opencode_section": "Thoughts",
     # A page may also start a session there ("New session on Mac"): opencode_computer is that name (null: Mac, or the
     # Linux distribution's). It gets the folder, agent and model of the section's last used session; without one,
@@ -1140,6 +1140,19 @@ def parse_model(text: str | None) -> dict | None:
 
 def model_key(model: dict | None) -> str | None:
     return f"{model['providerID']}/{model['id']}" if model else None
+
+
+def answer_with_note(note: dict) -> str:
+    """The end of the owner's page in an OpenCode session. Without it the page reads as typed in that chat, and is
+    answered there, where the owner, who is in Thoughts, does not see it. Copy for agent's text gets none: it is
+    context for a later request."""
+    ids = [f"{name} {note[name]}" for name in ("document_id", "review_card_id") if note.get(name)]
+    place = f"attached to {' and '.join(ids)}" if ids else "attached to the document or review card it is about, if any"
+    return (
+        f"(I sent this page from Thoughts, note_id {note['note_id']}. Answer with an agent note, {place}: use the Thoughts "
+        "tool send_note and follow note_rules. An answer only in this chat does not reach me. If I ask for work, do it "
+        "and say in the note what you did. Without the Thoughts tools, answer here and say so.)"
+    )
 
 
 class OpenCode:
@@ -3785,8 +3798,9 @@ class Waker:
 
     def post_opencode(self, event: dict, info: SessionInfo, payload: dict, entry: dict) -> tuple[str, str]:
         """One attempt: the owner's page itself, words and picture, as their message in the OpenCode session, which
-        answers in that chat. The message id comes from the page, so a second attempt adds no second message. A page
-        for a new session names its id (origin.new_session_id, the same for every page of one Send)."""
+        is asked to answer with an agent note (answer_with_note). The message id comes from the page, so a second
+        attempt adds no second message. A page for a new session names its id (origin.new_session_id, the same for
+        every page of one Send)."""
         entry["method"] = "opencode"
         if event["kind"] != "page":
             return "failed", "an OpenCode session takes only pages"
@@ -3815,10 +3829,13 @@ class Waker:
             entry["model"] = asked
         # A page of a document says which; Copy for agent's text already does.
         place = note.get("title") if origin.get("own_page") and origin.get("document_name") else None
+        text = "\n\n".join(filter(None, (place, note.get("message")))) or "See the page I wrote in Thoughts."
+        if origin.get("own_page"):
+            text += "\n\n" + answer_with_note(note)
         posted, detail = self.sessions.opencode.send(
             session_id,
             "msg_" + note_id.replace("-", ""),
-            "\n\n".join(filter(None, (place, note.get("message")))) or "See the page I wrote in Thoughts.",
+            text,
             f"data:{note.get('media_type') or 'image/png'};base64,{picture}",
         )
         if not posted:

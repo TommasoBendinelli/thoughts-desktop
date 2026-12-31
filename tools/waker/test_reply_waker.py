@@ -2157,18 +2157,43 @@ def test_only_the_sessions_in_opencodes_thoughts_section_are_registered(home, op
 def test_a_page_is_posted_whole_into_the_opencode_session(home, opencode_app):
     thoughts = FakeThoughts()
     thoughts.notes_list = [{"note_id": PAGE, "title": "RL Notes · page 4", "message": "Why is this biased?",
-                            "media_type": "image/jpeg", "origin": {"own_page": True, "document_name": "RL Notes"}}]
+                            "document_id": "doc-1", "review_card_id": "card-1", "media_type": "image/jpeg",
+                            "origin": {"own_page": True, "document_name": "RL Notes"}}]
     thoughts.image = lambda note_id: b"picture"
     waker = make_waker(home, thoughts)
     row = copy_row(OPC)
     waker.state.add_event({"id": row["id"], "kind": "page", "payload": json.loads(row["payload"])})
     waker.deliver(row, Decision("deliver", OPC, "It is yours."))
-    # Answered in that chat: delivered is done, and no note is waited for.
+    # Delivered is done: the message asks for a note, and the waker does not wait for it.
     assert waker.state.event(row["id"])["status"] == "done"
     [(path, login, body)] = opencode_app.prompts
     assert path == f"/api/session/{OPC}/prompt" and login == "Basic " + base64.b64encode(b"opencode:secret").decode()
-    assert body["id"] == "msg_" + PAGE.replace("-", "") and body["text"] == "RL Notes · page 4\n\nWhy is this biased?"
+    assert body["id"] == "msg_" + PAGE.replace("-", "")
+    assert body["text"].startswith("RL Notes · page 4\n\nWhy is this biased?\n\n(I sent this page from Thoughts, ")
+    assert PAGE in body["text"] and "send_note" in body["text"] and "note_rules" in body["text"]
+    assert "attached to document_id doc-1 and review_card_id card-1" in body["text"]
     assert body["files"] == [{"uri": "data:image/jpeg;base64," + base64.b64encode(b"picture").decode(), "name": "page"}]
+
+
+def test_only_the_owners_own_pages_ask_opencode_for_a_note(home, opencode_app):
+    thoughts = FakeThoughts()
+    thoughts.image = lambda note_id: b"picture"
+    waker = make_waker(home, thoughts)
+    row = copy_row(OPC)
+
+    def text(message, **origin):
+        thoughts.notes_list[:] = [{"note_id": PAGE, "title": "Page", "message": message, "origin": origin}]
+        opencode_app.prompts.clear()
+        assert waker.wake(row, json.loads(row["payload"]), Decision("deliver", OPC, "x"), {})[0] == "done"
+        return opencode_app.prompts[0][2]["text"]
+
+    # Copy for agent's text is context for a later request: as is.
+    assert text("The selection") == "The selection"
+    # A drawing on an agent's note, or a page without words, has no document or card of its own.
+    assert text("Why?", own_page=True).startswith("Why?\n\n(I sent this page from Thoughts, ")
+    wordless = text(None, own_page=True)
+    assert wordless.startswith("See the page I wrote in Thoughts.\n\n(") and "None" not in wordless
+    assert "attached to the document or review card it is about, if any" in wordless
 
 
 def test_a_page_for_opencode_is_tried_again_while_it_does_not_run(home, opencode_app):
